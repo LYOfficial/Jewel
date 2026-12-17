@@ -284,8 +284,15 @@ export type Server = {
   last_probe?: Probe | null;
   probed_at?: string | null;
 };
-const agentWorker = (s: Server) =>
+export const agentWorker = (s: Server) =>
   s.role === "worker" && s.status === "ready" && !!s.host_key_confirmed && s.last_probe?.node.agent_sandbox === 1;
+export const jobWorker = (s: Server) =>
+  (s.role === "worker" || s.role === "trusted") &&
+  s.status === "ready" &&
+  !!s.host_key_confirmed &&
+  s.last_probe?.node.job_sandbox === 1 &&
+  s.last_probe.node.job_deadline === 1 &&
+  (s.role !== "trusted" || s.last_probe.node.job_env_pipe === 1);
 type Model = {
   id: string;
   name: string;
@@ -1754,15 +1761,7 @@ function RunDetailPage({
     confirmGrant(undefined);
   }
   const showGrants = canDispatch && admin && postMergeChecks;
-  const trustedReady = data.servers.some(
-    (s) =>
-      s.role === "trusted" &&
-      s.status === "ready" &&
-      !!s.host_key_confirmed &&
-      s.last_probe?.node.job_env_pipe === 1 &&
-      s.last_probe.node.job_deadline === 1 &&
-      s.last_probe.node.job_sandbox === 1,
-  );
+  const trustedReady = data.servers.some((s) => s.role === "trusted" && jobWorker(s));
   const grants = useResource<GrantPreview>(
     api,
     showGrants ? `/api/v1/runs/${encodeURIComponent(run.id)}/workflow-grant` : undefined,
@@ -2243,15 +2242,12 @@ function RunDetailPage({
         api={api}
         models={models}
       />
-      {history.page?.queued &&
-        !workers.some(
-          (s) => s.status === "ready" && s.last_probe?.node.job_sandbox === 1 && s.last_probe.node.job_deadline === 1,
-        ) && (
-          <p role="status" className="flex items-start gap-2 text-sm text-[var(--muted)]">
-            <Icon name="alert" size={16} />
-            {tr("waitingForSandbox")}
-          </p>
-        )}
+      {history.page?.queued && !workers.some(jobWorker) && (
+        <p role="status" className="flex items-start gap-2 text-sm text-[var(--muted)]">
+          <Icon name="alert" size={16} />
+          {tr("waitingForSandbox")}
+        </p>
+      )}
       <PageBoundary inline>
         <WorkflowJobs
           key={initialJob}

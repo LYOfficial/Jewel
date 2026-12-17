@@ -4,7 +4,7 @@
 import { lazy, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ApiError, asError, useErrorText, useFeedback, useLanguage } from "../i18n";
-import { CreateDialog } from "./JewelApp";
+import { agentWorker, CreateDialog, jobWorker } from "./JewelApp";
 import { Icon } from "./Icon";
 import type { Api, DataState, NodeUpdate, Probe, ProbeAction, Server } from "./JewelApp";
 import { NodeDisk } from "./NodeDisk";
@@ -93,6 +93,37 @@ export default function ServersPage({
     </>
   );
 }
+function WorkerChecks({ server, expanded }: { server: Server; expanded: boolean }) {
+  const { tr } = useLanguage();
+  const node = server.last_probe?.node;
+  if (!node || server.status !== "ready" || !server.host_key_confirmed || !["worker", "trusted"].includes(server.role))
+    return null;
+  const agent = server.role === "worker" && !agentWorker(server);
+  const jobs = !jobWorker(server);
+  if (!agent && !jobs) return null;
+
+  const sandbox = (agent && node.agent_sandbox === 0) || (jobs && node.job_sandbox === 0);
+  const refresh = (agent && node.agent_sandbox !== 0) || (jobs && node.job_sandbox !== 0 && node.job_sandbox !== 1);
+  return (
+    <div className="space-y-1 rounded-lg bg-[var(--warn-soft)] px-3 py-2 text-xs leading-relaxed">
+      <p className="flex items-center gap-2 font-semibold">
+        <Icon name="alert" size={15} />
+        {tr(agent ? (jobs ? "nodeBothBlocked" : "nodeAgentBlocked") : "nodeJobsBlocked")}
+      </p>
+      {expanded && (
+        <ul className="list-disc space-y-1 pl-4">
+          {refresh && <li>{tr("nodeRefreshHint")}</li>}
+          {node.job_deadline !== 1 && <li>{tr("nodeFeatureHint", tr("nodeDeadline"))}</li>}
+          {server.role === "trusted" && node.job_env_pipe !== 1 && <li>{tr("nodeFeatureHint", tr("nodeEnvPipe"))}</li>}
+          {node.git === false && <li>{tr("nodeGitHint")}</li>}
+          {agent && node.agent_runtime === false && <li>{tr("nodeRuntimeHint")}</li>}
+          {sandbox && <li>{tr("nodeIsolationHint")}</li>}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function ServerCard({
   api,
   refresh,
@@ -160,9 +191,9 @@ function ServerCard({
   const online = statusKind(server.status) === "ok" || server.status === "online";
   return (
     <div className="j-card flex min-w-0 flex-col gap-3 p-4 [overflow-wrap:anywhere]">
-      <div className="flex items-center justify-between">
-        <h2 className="flex items-center gap-2 text-[15px] font-bold">
-          <span className={`h-2 w-2 rounded-full ${online ? "bg-[var(--ok)]" : "bg-[var(--faint)]"}`} />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="flex min-w-0 items-center gap-2 text-[15px] font-bold">
+          <span className={`h-2 w-2 shrink-0 rounded-full ${online ? "bg-[var(--ok)]" : "bg-[var(--faint)]"}`} />
           {server.name}
         </h2>
         <div className="flex shrink-0 items-center gap-1">
@@ -243,6 +274,7 @@ function ServerCard({
               ),
           )}
       </div>
+      <WorkerChecks server={server} expanded={expanded} />
       {server.host_key_fingerprint && (
         <p className="truncate font-mono text-[10px] text-[var(--faint)]" title={server.host_key_fingerprint}>
           {server.host_key_fingerprint}
@@ -271,6 +303,9 @@ function ServerCard({
                     ["Git", result.node.git],
                     [tr("nodeAgentRuntime"), result.node.agent_runtime],
                     [tr("nodeAgentSandbox"), result.node.agent_sandbox === 1],
+                    ...(server.role === "worker"
+                      ? ([[tr("nodePlannerHarness"), result.node.planner_harness === 1]] as const)
+                      : []),
                     ["Docker", result.node.docker],
                     ["Podman", result.node.podman],
                     ["Bubblewrap", result.node.bubblewrap],
@@ -281,7 +316,7 @@ function ServerCard({
                     [tr("nodeSystemdUser"), result.node.systemd_user],
                   ] as const
                 ).map(([label, present]) => (
-                  <span key={label} className="j-chip">
+                  <span key={label} className="j-chip h-auto min-h-[22px] max-w-full whitespace-normal">
                     {label} · {present == null ? "—" : present ? tr("nodeDetected") : tr("nodeNotDetected")}
                   </span>
                 ))}

@@ -1291,6 +1291,14 @@ user namespace and systemd checks run `unshare` and `systemctl --user`.
 A failed check can also mean a missing utility or timeout. These probes do
 not enable job isolation. Check capabilities again after changing the host.
 
+**Ready** means the node answered. A warning on a connected worker names the
+work it cannot accept. Expand **Details** for the affected checks and next
+steps. An ordinary worker can pass just one of the agent and job sandbox
+checks. Trusted workers only run trusted jobs and also need a working job
+environment pipe. Missing or malformed capability flags do not qualify a
+worker. A separate planner Harness is optional except for groups with an
+explicit planner override, which also need two free slots on one worker.
+
 Keep `JEWEL_MASTER_KEY` stable across restarts and restores. Servers registered
 without a login still need the `JEWEL_SSH_PRIVATE_KEY` file on the forge.
 

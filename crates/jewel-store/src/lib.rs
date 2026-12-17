@@ -5288,6 +5288,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn server_edit_rechecks_manager_and_counts_running_jobs_with_agents(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let session = issue_owner(&store).await;
+        ready_worker(&store, "worker", 2).await;
+        let grant = "INSERT INTO server_grants VALUES('worker','owner',1,0,0,0)";
+        sqlx::query(grant).execute(store.pool()).await?;
+        let settings = |capacity| ServerSettings {
+            name: "worker".into(),
+            region: "test".into(),
+            labels: vec!["linux".into()],
+            capacity,
+        };
+        let shrink = || {
+            with_request_actor(
+                "owner".into(),
+                store.edit_server(
+                    &session,
+                    "worker",
+                    ServerSettingsChange {
+                        expected: settings(2),
+                        settings: settings(1),
+                    },
+                ),
+            )
+        };
+        // Management is still visible to the request while the revoking writer
+        // holds the lock. It must be rechecked after acquiring the write slot.
+        let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM server_grants WHERE server_id='worker'")
+            .execute(&mut *tx)
+            .await?;
+        assert!(store.server_grant("worker", "owner").await?.manage);
+        {
+            let pending = shrink();
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending)
+                    .await
+                    .is_err()
+            );
+            tx.commit().await?;
+            assert!(matches!(pending.await, Err(StoreError::Forbidden)));
+        }
+        sqlx::query(grant).execute(store.pool()).await?;
+        store
+            .set_repository_models("acme", "api", "model", None, "owner")
+            .await?;
+        store.create_run("run", "task").await?;
+        store.enqueue_agent("run", "owner").await?;
+        assert_eq!(store.claim_agent().await?.unwrap().worker, "worker");
+        store
+            .create_job(
+                "test",
+                &CreateJobInput {
+                    skipped: false,
+                    timeout_minutes: 2,
+                    workflow_timeout_minutes: 5,
+                    run_id: "run",
+                    workflow_name: "CI",
+                    job_key: "test",
+                    needs: "[]",
+                    matrix: "{}",
+                    commands: r#"[["echo","ok"]]"#,
+                    env: "{}",
+                    step_env: "[]",
+                    trust_level: "presubmit",
+                    runner_server_id: None,
+                    max_attempts: 1,
+                    required_labels: "[]",
+                },
+            )
+            .await?;
+        let job = store.claim_job("test").await?;
+        assert_eq!(job.runner_server_id.as_deref(), Some("worker"));
+        assert!(
+            matches!(shrink().await, Err(StoreError::InvalidTransition(code)) if code == "server_capacity_busy")
+        );
+        assert_eq!(store.server("worker").await?.capacity, 2);
+        store
+            .finish_job_attempt("test", job.attempts, true, None)
+            .await?;
+        assert_eq!(shrink().await?, settings(1));
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn trusted_host_is_exclusive_and_not_a_general_worker() -> Result<(), StoreError> {
         let (store, path) = dispatch_fixture().await?;
         sqlx::raw_sql("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1),('user','user','User',0);

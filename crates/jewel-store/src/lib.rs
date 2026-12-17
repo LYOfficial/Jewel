@@ -4224,19 +4224,30 @@ fn validate_job_commands(commands: &str) -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Dropping a pool does not wait for the SQLite workers to release their
+    // file handles. On Windows an early unlink can silently leave the whole DB.
+    async fn remove_fixture(store: Store, path: std::path::PathBuf) {
+        store.pool.close().await;
+        std::fs::remove_file(&path).unwrap();
+        for suffix in ["db-wal", "db-shm"] {
+            assert!(!path.with_extension(suffix).try_exists().unwrap());
+        }
+    }
+
     #[tokio::test]
     async fn sqlite_is_repeatable() {
         let path = std::env::temp_dir().join(format!("jewel-store-{}.db", uuid::Uuid::now_v7()));
         let store = Store::connect(&path).await.unwrap();
         store.append_audit("test").await.unwrap();
-        drop(store);
+        store.pool.close().await;
         let store = Store::connect(&path).await.unwrap();
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log")
             .fetch_one(store.pool())
             .await
             .unwrap();
         assert_eq!(count, 1);
-        let _ = std::fs::remove_file(path);
+        remove_fixture(store, path).await;
     }
 
     #[tokio::test]
@@ -4265,7 +4276,7 @@ mod tests {
             .acquire_scheduler_lease("jobs", "holder-b", 30)
             .await
             .unwrap());
-        let _ = std::fs::remove_file(path);
+        remove_fixture(store, path).await;
     }
 
     #[tokio::test]
@@ -4346,8 +4357,7 @@ mod tests {
         ));
         assert_eq!(store.run("run-1").await.unwrap().state, "Cancelled");
         assert_eq!(store.run_events("run-1").await.unwrap().len(), 36);
-        drop(store);
-        let _ = std::fs::remove_file(path);
+        remove_fixture(store, path).await;
     }
 
     #[tokio::test]
@@ -4408,8 +4418,7 @@ mod tests {
         assert_eq!(store.run(&run.id).await.unwrap().state, "Working");
         let events = store.run_events(&run.id).await.unwrap();
         assert_eq!(events.last().unwrap().state, "Working");
-        drop(store);
-        let _ = std::fs::remove_file(path);
+        remove_fixture(store, path).await;
     }
 
     #[tokio::test]
@@ -4755,8 +4764,7 @@ mod tests {
         store.pool().close().await;
         let store = Store::connect(&path).await.unwrap();
         assert_eq!(store.merged_revisions(id).await.unwrap(), revisions);
-        drop(store);
-        let _ = std::fs::remove_file(path);
+        remove_fixture(store, path).await;
     }
 
     #[tokio::test]
@@ -4797,8 +4805,7 @@ mod tests {
                 .len(),
             1
         );
-        drop(store);
-        let _ = std::fs::remove_file(path);
+        remove_fixture(store, path).await;
     }
 
     async fn issue_owner(store: &Store) -> String {
@@ -5018,7 +5025,7 @@ mod tests {
             ));
         })
         .await;
-        let _ = std::fs::remove_file(path);
+        remove_fixture(store, path).await;
     }
 
     #[tokio::test]
@@ -5086,8 +5093,7 @@ mod tests {
                 .state,
             "rolled_back"
         );
-        drop(store);
-        let _ = std::fs::remove_file(path);
+        remove_fixture(store, path).await;
     }
 
     async fn unprobed_worker(store: &Store, name: &str, capacity: i64) {
@@ -9314,8 +9320,7 @@ mod tests {
         assert!(finished.started_at.is_some());
         assert!(finished.finished_at.is_some());
         assert_eq!(store.jobs_for_run(&run.id).await.unwrap().len(), 2);
-        drop(store);
-        let _ = std::fs::remove_file(path);
+        remove_fixture(store, path).await;
     }
 
     #[tokio::test]
@@ -9541,7 +9546,7 @@ mod tests {
             store.retry_job(&first.id).await,
             Err(StoreError::InvalidTransition(_))
         ));
-        let _ = std::fs::remove_file(path);
+        remove_fixture(store, path).await;
     }
 
     #[tokio::test]
@@ -9615,7 +9620,7 @@ mod tests {
             .job_git_token_allows(&token, "acme", "api")
             .await
             .unwrap());
-        let _ = std::fs::remove_file(path);
+        remove_fixture(store, path).await;
     }
 
     #[tokio::test]
@@ -9719,8 +9724,7 @@ mod tests {
             .issue_gateway_token("token-3", "late", &limits)
             .await
             .is_err());
-        drop(store);
-        let _ = std::fs::remove_file(path);
+        remove_fixture(store, path).await;
     }
 
     async fn issue_gateway_token_for_test(store: &Store, model_id: &str, run_id: &str) -> String {
@@ -10021,7 +10025,7 @@ mod tests {
             Err(StoreError::NotFound)
         ));
         assert!(store.artifacts_for_job(&job.id).await.unwrap().is_empty());
-        let _ = std::fs::remove_file(path);
+        remove_fixture(store, path).await;
     }
 
     #[tokio::test]
@@ -10354,8 +10358,7 @@ mod tests {
         assert_eq!(item.state, "failed");
         assert_eq!(item.error.as_deref(), Some("network unavailable"));
         assert_eq!(store.import_items(&job.id).await.unwrap().len(), 1);
-        drop(store);
-        let _ = std::fs::remove_file(path);
+        remove_fixture(store, path).await;
     }
 
     #[tokio::test]
@@ -10392,8 +10395,7 @@ mod tests {
         assert!(!owner.must_change_password);
         store.revoke_session(&token).await.unwrap();
         assert!(store.session_user(&token).await.unwrap().is_none());
-        drop(store);
-        let _ = std::fs::remove_file(path);
+        remove_fixture(store, path).await;
     }
 
     #[test]

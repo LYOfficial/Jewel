@@ -79,6 +79,77 @@ impl Inspection {
     }
 }
 
+/// Advisory checks for installed workers, including older nodes. Keep the SSH
+/// reply a fixed alphabet: never persist shell output, package lists or UIDs.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct WorkerChecks {
+    root: bool,
+    bwrap: bool,
+    prlimit: bool,
+    git: bool,
+    python: PythonCheck,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum PythonCheck {
+    Unavailable,
+    Outdated,
+    Failed,
+    Ready,
+}
+
+impl WorkerChecks {
+    fn parse(reply: &[u8]) -> Option<Self> {
+        let [root, bwrap, prlimit, git, python, b'\n'] = *reply else {
+            return None;
+        };
+        let flag = |byte| match byte {
+            b'0' => Some(false),
+            b'1' => Some(true),
+            _ => None,
+        };
+        Some(Self {
+            root: flag(root)?,
+            bwrap: flag(bwrap)?,
+            prlimit: flag(prlimit)?,
+            git: flag(git)?,
+            python: match python {
+                b'0' => PythonCheck::Unavailable,
+                b'1' => PythonCheck::Outdated,
+                b'2' => PythonCheck::Failed,
+                b'3' => PythonCheck::Ready,
+                _ => return None,
+            },
+        })
+    }
+}
+
+impl NodeSession {
+    /// Run on a separate channel over the same pinned connection. Check the
+    /// system paths used by the sandbox, independent of the login shell PATH.
+    pub async fn worker_checks(&self) -> Option<WorkerChecks> {
+        const CHECK: &[u8] = br#"set -eu
+PATH=/usr/bin:/bin
+export PATH
+uid=$(id -u)
+case "$uid" in 0) printf 1 ;; ''|*[!0-9]*) exit 1 ;; *) printf 0 ;; esac
+for file in /usr/bin/bwrap /usr/bin/prlimit /usr/bin/git; do
+    if test -f "$file" && test -x "$file"; then printf 1; else printf 0; fi
+done
+if ! test -f /usr/bin/python3 || ! test -x /usr/bin/python3; then
+    echo 0
+elif timeout -k 1 2 /usr/bin/python3 -I -S -B -c 'import sys; sys.exit(0 if sys.version_info >= (3,11) else 42)' >/dev/null 2>&1; then
+    echo 3
+elif test "$?" = 42; then
+    echo 1
+else
+    echo 2
+fi"#;
+        WorkerChecks::parse(&inspect(&self.session, CHECK).await.ok()?)
+    }
+}
+
 fn valid_sha256(value: &str) -> bool {
     value.len() == 64
         && value
@@ -401,6 +472,26 @@ impl Enrollment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_checks_only_accept_exact_flags() {
+        assert_eq!(
+            serde_json::to_value(WorkerChecks::parse(b"10111\n")).unwrap(),
+            serde_json::json!({
+                "root":true, "bwrap":false, "prlimit":true, "git":true, "python":"outdated"
+            })
+        );
+        for invalid in [
+            "",
+            "1011\n",
+            "10114\n",
+            "02x03\n",
+            "11113\nextra",
+            "11113\r\n",
+        ] {
+            assert!(WorkerChecks::parse(invalid.as_bytes()).is_none());
+        }
+    }
 
     #[test]
     fn inspection_waits_for_both_exit_and_complete_stdout() {

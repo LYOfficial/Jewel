@@ -505,7 +505,7 @@ fn check_public_key(result: client::AuthResult) -> Result<(), SshClientError> {
 }
 
 mod enrollment;
-pub use enrollment::{host_identity, Enrollment, Login, NodeArch, NodeInstaller};
+pub use enrollment::{host_identity, Enrollment, Login, NodeArch, NodeInstaller, WorkerChecks};
 
 impl NodeSession {
     pub async fn forward_loopback(&mut self, local: u16) -> Result<u16, SshClientError> {

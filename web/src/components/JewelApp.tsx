@@ -118,6 +118,13 @@ export type Probe = {
     user_namespace?: boolean | null;
     systemd_user?: boolean | null;
     agent_runtime?: boolean | null;
+    worker_checks?: {
+      root: boolean;
+      bwrap: boolean;
+      prlimit: boolean;
+      git: boolean;
+      python: "unavailable" | "outdated" | "failed" | "ready";
+    };
     agent_sandbox?: number;
     planner_harness?: number;
     git: boolean;

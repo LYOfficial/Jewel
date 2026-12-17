@@ -160,7 +160,8 @@ pub(super) async fn manual(
         .unwrap_or_else(store_error)
 }
 
-async fn measure(options: SshConnectOptions, worker: bool) -> Result<(Value, Value), ProbeFailure> {
+async fn measure(options: SshConnectOptions, role: &str) -> Result<(Value, Value), ProbeFailure> {
+    let started = Instant::now();
     let mut session = NodeSession::connect(options).await.map_err(|e| match e {
         SshClientError::FingerprintMismatch { .. } => ProbeFailure::Identity,
         SshClientError::Key(_)
@@ -170,8 +171,26 @@ async fn measure(options: SshConnectOptions, worker: bool) -> Result<(Value, Val
         SshClientError::Timeout => ProbeFailure::Timeout,
         _ => ProbeFailure::Connection,
     })?;
-    let result = capabilities(&mut session, worker).await;
+    let worker = matches!(role, "worker" | "trusted");
+    let mut result = capabilities(&mut session, worker).await;
     let _ = timeout(Duration::from_secs(1), session.close()).await;
+    // Preserve successful node.info even when a restricted account cannot open
+    // another channel. Never promote a failed sandbox based on file presence.
+    if let Ok((node, _)) = &mut result {
+        if worker
+            && node["os"] == "linux"
+            && (node["job_sandbox"] != 1 || (role == "worker" && node["agent_sandbox"] != 1))
+        {
+            let budget = Duration::from_secs(43)
+                .saturating_sub(started.elapsed())
+                .min(Duration::from_secs(5));
+            if !budget.is_zero() {
+                if let Ok(Some(checks)) = timeout(budget, session.worker_checks()).await {
+                    node["worker_checks"] = json!(checks);
+                }
+            }
+        }
+    }
     result
 }
 
@@ -310,15 +329,9 @@ pub(super) async fn run(
         enrollment::managed_options(store, &server).await
     };
     let measured = match options {
-        Ok(options) => timeout(
-            Duration::from_secs(45),
-            measure(
-                options,
-                matches!(server.role.as_str(), "worker" | "trusted"),
-            ),
-        )
-        .await
-        .unwrap_or(Err(ProbeFailure::Timeout)),
+        Ok(options) => timeout(Duration::from_secs(45), measure(options, &server.role))
+            .await
+            .unwrap_or(Err(ProbeFailure::Timeout)),
         Err(StoreError::InvalidMasterKey | StoreError::InvalidValue(_)) => {
             Err(ProbeFailure::Credentials)
         }

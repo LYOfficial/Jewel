@@ -329,6 +329,7 @@ def main(base, role, name, fingerprint):
     assert compose(host, 'stat', '-c', '%i', node) == inode
     probe = post(update, apply, 200, receipt=role == 'worker')
     assert probe['server']['status'] == 'ready' and probe['node']['agent_runtime'] is True
+    assert 'worker_checks' not in probe['node']
     assert compose(host, 'stat', '-c', '%a %U', node).strip() == '700 jewel'
     assert compose(host, 'stat', '-c', '%i', node) != inode
     assert compose(host, 'stat', '-c', '%i', backup) == inode
@@ -375,6 +376,24 @@ with (root / 'artifact-quota-mib').open('x') as f: f.write('1')
         quota_check(False)
         print('Artifact quota: SSH, history, alerts, metrics and recovery OK', file=sys.stderr)
     if role == 'worker':
+        # Only in this disposable worker, make the real sandbox unavailable.
+        # Reuse the pinned SSH transport to distinguish a missing executable
+        # from a host policy failure, then verify that the next probe clears it.
+        program = '/usr/bin/bwrap'
+        mode = compose(host, 'stat', '-c', '%a', program).strip()
+        compose(host, 'chmod', '600', program)
+        try:
+            restricted = post('/' + result['id'] + '/probe', {}, 200)
+            assert restricted['server']['status'] == 'ready'
+            assert restricted['node']['agent_sandbox'] == restricted['node']['job_sandbox'] == 0
+            assert restricted['node']['worker_checks'] == dict(root=False, bwrap=False, prlimit=True,
+                                                               git=True, python='ready')
+        finally:
+            compose(host, 'chmod', mode, program)
+        probe = post('/' + result['id'] + '/probe', {}, 200)
+        assert 'worker_checks' not in probe['node']
+        assert probe['node']['agent_sandbox'] == probe['node']['job_sandbox'] == 1
+        print('SSH worker diagnostics: restricted Bubblewrap, system paths and recovery OK', file=sys.stderr)
         # Interrupt the node only in the disposable container; retain the
         # successful snapshot until the manual check in e2e-demo recovers it.
         compose(host, 'chmod', '600', node)

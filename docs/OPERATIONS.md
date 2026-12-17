@@ -1305,6 +1305,23 @@ environment pipe. Missing or malformed capability flags do not qualify a
 worker. A separate planner Harness is optional except for groups with an
 explicit planner override, which also need two free slots on one worker.
 
+On Linux, if a required sandbox check fails, Jewel uses up to five seconds of
+the remaining probe deadline for a read-only check on the same pinned SSH
+connection. It also works with older installed nodes. Managers and operators
+can see which system executable is missing or not executable and whether the
+SSH session runs as root. For a root login, prepare a dedicated unprivileged
+account, drain the worker and enroll it again under that account. Changing a
+display name does not change the SSH identity.
+
+Check `/usr/bin/bwrap` (Bubblewrap), `/usr/bin/prlimit` (util-linux),
+`/usr/bin/git`, and for agents `/usr/bin/python3` (3.11 or later). A Python
+environment in the login user's home is not mounted in the sandbox. If the
+files are executable but isolation still fails, check the host's namespace
+policy, security logs and write access to the node's workspace. Repeat the
+capability probe after repairs. If the SSH account only permits the node
+command, the separate diagnostic may be unavailable; the original sandbox
+test is still authoritative.
+
 Keep `JEWEL_MASTER_KEY` stable across restarts and restores. Servers registered
 without a login still need the `JEWEL_SSH_PRIVATE_KEY` file on the forge.
 

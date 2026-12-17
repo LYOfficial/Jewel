@@ -2774,8 +2774,11 @@ def check_storage_inbox(directory, base, member, admin, user, host, alice, grant
     for endpoint, field in [('bootstrap', 'servers'), ('servers', 'items')]:
         row = next(r for r in api(endpoint, token=user)[field] if r['id'] == host)
         assert 'build_cache' not in row['last_probe']['node']
+        assert 'worker_checks' not in row['last_probe']['node']
     api(path + '/probe-history', token=user, status=403)
     api(path + '/permissions', grant(alice, operate=True), admin)
+    row = next(r for r in api('servers', token=user)['items'] if r['id'] == host)
+    assert row['last_probe']['node']['worker_checks'] == sample['worker_checks']
     assert api(path + '/probe-history', token=user)['items'][0]['build_cache'] == sample['build_cache']
     items = alerts(user)
     assert {n['state'] for n in items} == {'disk_critical', 'cleanup_error', 'artifact_full', 'cache_high'}
@@ -3563,6 +3566,30 @@ def exercise(directory, admin, password, browser, extra_secrets):
             expect(machine_card.get_by_text(messages[key], exact=True)).to_be_visible()
         expect(machine_card.get_by_text(messages['nodePlannerHarness'] + ' · ' + messages['nodeDetected'])).to_be_visible()
         assert view.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    checks = dict(root=True, bwrap=False, prlimit=False, python='outdated', git=False)
+    info.update(worker_checks=checks, git=True)
+    view.reload()
+    machine_card.get_by_role('button', name=m['details'], exact=True).click()
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        view.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        for key in ('nodeRootHint', 'nodePythonOld', 'nodeGitHint'):
+            expect(machine_card.get_by_text(messages[key], exact=True)).to_be_visible()
+        for name, package in (('bwrap', 'Bubblewrap'), ('prlimit', 'util-linux')):
+            text = messages['nodeProgramHint'].format('/usr/bin/' + name, package)
+            expect(machine_card.get_by_text(text, exact=True)).to_be_visible()
+        for key in ('nodeIsolationHint', 'nodeRuntimeHint', 'nodePolicyHint'):
+            expect(machine_card.get_by_text(messages[key], exact=True)).to_have_count(0)
+        assert view.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    checks.update(root=False, bwrap=True, prlimit=True, git=True)
+    for status, text in [('failed', m['nodePythonFailed']), ('ready', m['nodeRuntimeHint']),
+                         ('unavailable', m['nodeProgramHint'].format('/usr/bin/python3', 'Python 3.11+'))]:
+        checks['python'] = status
+        view.reload()
+        machine_card.get_by_role('button', name=m['details'], exact=True).click()
+        expect(machine_card.get_by_text(text, exact=True)).to_be_visible()
+        expect(machine_card.get_by_text(m['nodePolicyHint'])).to_be_visible()
+        expect(machine_card.get_by_text(m['nodeRootHint'])).to_have_count(0)
     info.update(git=True, job_sandbox=1, job_env_pipe='1')
     view.reload()
     expect(machine_card.get_by_text(m['nodeAgentBlocked'])).to_be_visible()
@@ -3572,6 +3599,7 @@ def exercise(directory, admin, password, browser, extra_secrets):
     expect(machine_card.get_by_text(m['nodeJobsBlocked'])).to_be_visible()
     expect(machine_card.get_by_text(m['nodeFeatureHint'].format(m['nodeEnvPipe']))).to_be_visible()
     expect(machine_card.get_by_text(m['nodeRuntimeHint'])).to_have_count(0)
+    expect(machine_card.get_by_text('/usr/bin/python3', exact=False)).to_have_count(0)
     info.update(job_env_pipe=1)
     view.reload()
     expect(machine_card).to_be_visible()
@@ -4038,6 +4066,7 @@ def exercise(directory, admin, password, browser, extra_secrets):
     # have no total; a missing cleanup response must not read as zero errors.
     gib = 2**30
     sample = dict(os='linux', arch='x86_64', git=True, disk_available_bytes=0, disk_total_bytes=100*gib,
+                  worker_checks=dict(root=False, bwrap=False, prlimit=True, git=True, python='ready'),
                   build_cache=dict(bytes=23*gib, idle_bytes=18*gib),
                   artifact_quota=dict(limit_bytes=8*gib, used_bytes=9*gib),
                   workspace_cleanup=dict(removed=3, errors=1, pressure=True))

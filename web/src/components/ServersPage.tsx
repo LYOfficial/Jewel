@@ -104,6 +104,8 @@ function WorkerChecks({ server, expanded }: { server: Server; expanded: boolean 
 
   const sandbox = (agent && node.agent_sandbox === 0) || (jobs && node.job_sandbox === 0);
   const refresh = (agent && node.agent_sandbox !== 0) || (jobs && node.job_sandbox !== 0 && node.job_sandbox !== 1);
+  const checks = node.worker_checks;
+  const python = agent && checks?.python;
   return (
     <div className="space-y-1 rounded-lg bg-[var(--warn-soft)] px-3 py-2 text-xs leading-relaxed">
       <p className="flex items-center gap-2 font-semibold">
@@ -115,9 +117,21 @@ function WorkerChecks({ server, expanded }: { server: Server; expanded: boolean 
           {refresh && <li>{tr("nodeRefreshHint")}</li>}
           {node.job_deadline !== 1 && <li>{tr("nodeFeatureHint", tr("nodeDeadline"))}</li>}
           {server.role === "trusted" && node.job_env_pipe !== 1 && <li>{tr("nodeFeatureHint", tr("nodeEnvPipe"))}</li>}
-          {node.git === false && <li>{tr("nodeGitHint")}</li>}
-          {agent && node.agent_runtime === false && <li>{tr("nodeRuntimeHint")}</li>}
-          {sandbox && <li>{tr("nodeIsolationHint")}</li>}
+          {checks?.root && <li>{tr("nodeRootHint")}</li>}
+          {checks?.bwrap === false && <li>{tr("nodeProgramHint", "/usr/bin/bwrap", "Bubblewrap")}</li>}
+          {checks?.prlimit === false && <li>{tr("nodeProgramHint", "/usr/bin/prlimit", "util-linux")}</li>}
+          {(node.git === false || checks?.git === false) && <li>{tr("nodeGitHint")}</li>}
+          {python === "unavailable" ? (
+            <li>{tr("nodeProgramHint", "/usr/bin/python3", "Python 3.11+")}</li>
+          ) : python === "outdated" ? (
+            <li>{tr("nodePythonOld")}</li>
+          ) : python === "failed" ? (
+            <li>{tr("nodePythonFailed")}</li>
+          ) : agent && node.agent_runtime === false ? (
+            <li>{tr("nodeRuntimeHint")}</li>
+          ) : null}
+          {sandbox && !checks && <li>{tr("nodeIsolationHint")}</li>}
+          {sandbox && checks?.bwrap && checks.prlimit && <li>{tr("nodePolicyHint")}</li>}
         </ul>
       )}
     </div>

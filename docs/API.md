@@ -352,6 +352,17 @@ counts acknowledge complete 256 KiB blocks at the receiver. `received == total`
 means publication succeeded and probing is in progress. The field is absent
 after completion or process restart; absence alone does not imply success.
 
+### Worker prerequisites
+
+If a Linux worker fails a required agent or job sandbox test, the controller
+can add `node.worker_checks` to the probe result and `last_probe` snapshot.
+Only the superadmin and members with `operate` or `manage` see this field.
+`root` is the effective SSH account's root flag. `bwrap`, `prlimit` and `git`
+are booleans for executable files in `/usr/bin`. `python` reports the system
+interpreter as `unavailable`, `outdated` (before 3.11), `failed` (including
+timeout) or `ready`. This optional SSH check accepts no user arguments. A
+missing result is inconclusive. These flags do not grant scheduling eligibility.
+
 ### Deployment history
 
 `GET /api/v1/deployments?limit=25` returns `{items,counts,older,newer,missing}` ordered by `(created_at,id)` descending. Pass the last ID as `before` for older results or the first ID as `after` for newer ones. Cursors are exclusive and mutually exclusive. `limit` defaults to 25 when a cursor is supplied and accepts 1–100. Empty or oversized cursors (over 128 bytes), invalid limits and unknown parameters return 400. Missing and inaccessible IDs both return the latest page with `missing:true`. Without any query parameters the legacy response is still `{items}` containing all visible deployments.

@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 "use client";
 
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { asError, useErrorText, useFeedback, useLanguage } from "../i18n";
 import { Icon } from "./Icon";
 import type { Api, PullRequest } from "./JewelApp";
 import { PageBoundary } from "./PageBoundary";
-import { ReviewBody, ReviewDiff, type InlineReview, type DiffFile, type DiffJump, type Review } from "./ReviewDiff";
+import { ReviewBody, ReviewDiff, type DiffFile, type DiffJump, type Review } from "./ReviewDiff";
 import { CardHead, Chip, Empty, shortId } from "./RunShared";
+import { mergePull, sendReview, validPullDiff, type ReloadPull } from "./pullRequests";
+import { useResource } from "./useResource";
 
 const PullRequestActions = lazy(() => import("./PullRequestActions"));
 const RepositoryChecks = lazy(() => import("./RepositoryChecks"));
@@ -17,6 +19,8 @@ const mergeLabels = { merge: "mergeCommit", squash: "squashMerge", rebase: "reba
 const mergeHints = { merge: "mergeHint", squash: "squashHint", rebase: "rebaseHint" } as const;
 export type MergeMethod = keyof typeof mergeLabels;
 export type DiffSummary = {
+  pr_id: string;
+  edit_revision: number;
   merge_method?: MergeMethod;
   path_approvals?: {
     invalid?: boolean;
@@ -34,12 +38,17 @@ export type DiffSummary = {
   files: DiffFile[];
 };
 export type MergePool = {
+  pr_id: string;
   run_id: string | null;
   state?: string;
   held?: boolean;
   candidate: null | {
+    pr_id: string;
+    run_id: string;
+    review_id: string;
+    held: boolean;
     position: number | null;
-    awaiting_signatures?: boolean;
+    awaiting_signatures: boolean;
     source_oid: string;
     target_oid: string;
     job_id: string | null;
@@ -47,6 +56,7 @@ export type MergePool = {
     tree_oid: string | null;
   };
 };
+
 export type PrDetailState = {
   pullRequest: PullRequest;
   reviews: Review[];
@@ -59,28 +69,18 @@ export default function PullRequestPage({
   admin,
   username,
   reload,
-  onReview,
-  onMerge,
+  onMerged,
   api,
 }: {
   detail: PrDetailState;
   admin: boolean;
   username?: string;
-  reload: (id: string) => Promise<void>;
-  onReview: (
-    pr: PullRequest,
-    decision: string,
-    body: string,
-    revision: DiffSummary,
-    inline?: InlineReview,
-  ) => Promise<void>;
-  onMerge: (pr: PullRequest, diff: DiffSummary, method: MergeMethod) => Promise<void>;
+  reload: ReloadPull;
+  onMerged: () => Promise<void>;
   api: Api;
 }) {
   const { tr, term, diagnostic } = useLanguage();
-  const [diff, setDiff] = useState<DiffSummary | null>(null);
   const errorText = useErrorText();
-  const [diffError, setDiffError] = useFeedback();
   const [jump, setJump] = useState<DiffJump>();
   const [actionError, setActionError] = useFeedback();
   const [editing, setEditing] = useState(false);
@@ -96,39 +96,50 @@ export default function PullRequestPage({
   const open = detail?.pullRequest.state === "open";
   useEffect(() => {
     if (!auto || !open || !pullRequestId || busy || editing) return;
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void reload(pullRequestId);
-    }, 5000);
-    return () => window.clearInterval(timer);
+    let stopped = false;
+    async function poll() {
+      if (!document.hidden) await reload(pullRequestId!);
+      if (!stopped) timer = window.setTimeout(poll, 5000);
+    }
+    let timer = window.setTimeout(poll, 5000);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
   }, [auto, open, pullRequestId, busy, editing, reload]);
-  useEffect(() => {
-    const controller = new AbortController();
-    setDiff(null);
-    setJump(undefined);
-    setEditing(false);
-    setDiffError(null);
-    if (pullRequestId)
-      void api<DiffSummary>(`/api/v1/pull-requests/${encodeURIComponent(pullRequestId)}/diff`, {
-        signal: controller.signal,
-      })
-        .then((value) => {
-          if (!controller.signal.aborted) setDiff(value);
-        })
-        .catch((reason) => {
-          if (!controller.signal.aborted) setDiffError(asError(reason));
-        });
-    return () => controller.abort();
-  }, [
-    api,
-    pullRequestId,
+  const { id, edit_revision, source_branch, target_branch, state } = detail?.pullRequest ?? {};
+  const validate = useCallback(
+    (value: DiffSummary) =>
+      !!id &&
+      edit_revision !== undefined &&
+      !!source_branch &&
+      !!target_branch &&
+      !!state &&
+      validPullDiff(value, { id, edit_revision, source_branch, target_branch, state }),
+    [id, edit_revision, source_branch, target_branch, state],
+  );
+  const diffKey = JSON.stringify([
     revision,
-    open,
-    detail?.pullRequest.edit_revision,
+    state,
+    edit_revision,
+    source_branch,
+    target_branch,
     candidate?.source_oid,
     candidate?.target_oid,
     candidate?.awaiting_signatures,
     detail?.reviews.filter((r) => !r.anchor).length,
   ]);
+  const { value: diff, error: diffError } = useResource<DiffSummary>(
+    api,
+    pullRequestId ? `/api/v1/pull-requests/${encodeURIComponent(pullRequestId)}/diff` : undefined,
+    diffKey,
+    15000,
+    validate,
+  );
+  useEffect(() => {
+    setJump(undefined);
+    setEditing(false);
+  }, [pullRequestId, diffKey]);
   if (!detail) return <Empty title={tr("pullRequestNotFound")} detail={tr("selectAValidPullRequestFromThe")} />;
   const { pullRequest: pr, reviews } = detail;
   if (pr.source_provider) return <HistoricalPull api={api} pr={pr} key={pr.id} />;
@@ -148,16 +159,19 @@ export default function PullRequestPage({
   const blocked = ordinary && gate?.conflict;
   const reserved = ["/hold", "/unhold", "/retest"].includes(comment.trim());
   const canSign = pending.some((r) => r.username === username);
+  const locked = busy || !!detail.refreshError;
   const decide = async (decision: string, command?: string) => {
-    if (!diff || busy || editing || changing) return;
+    if (!diff || locked || editing || changing) return;
     setBusy(true);
     try {
       setActionError(null);
-      await onReview(pr, decision, command ?? comment, diff);
+      const current = await sendReview(api, reload, pr, username, decision, command ?? comment, diff);
       if (!command) setComment("");
       if (decision === "approve") {
-        if (!signatureOnly) await onMerge(pr, diff, chooseMethod ? method : "merge");
-        else refresh((n) => n + 1);
+        if (!signatureOnly) {
+          await mergePull(api, reload, current, pr, diff, chooseMethod ? method : "merge");
+          await onMerged();
+        } else refresh((n) => n + 1);
       }
     } catch (error) {
       setActionError(asError(error));
@@ -213,7 +227,7 @@ export default function PullRequestPage({
             api={api}
             pr={pr}
             reload={reload}
-            locked={busy || editing || !!comment}
+            locked={locked || editing || !!comment}
             setBusy={setBusy}
             setChanging={setChanging}
           />
@@ -223,6 +237,9 @@ export default function PullRequestPage({
         <p role="alert" className="mb-3 text-sm text-[var(--warn)]">
           {tr("refreshFailedShowingPreviousStatus")}
           {errorText(detail.refreshError)}
+          <button className="j-btn j-btn-sm ml-2 max-[821px]:min-h-11" onClick={() => void reload(pr.id)}>
+            {tr("retry")}
+          </button>
         </p>
       )}
       <div className="grid grid-cols-[minmax(0,1fr)_340px] gap-4 max-[820px]:block">
@@ -263,14 +280,14 @@ export default function PullRequestPage({
               diff={diff}
               reviews={reviews.filter(current)}
               jump={jump}
-              busy={busy || changing}
+              busy={locked || changing}
               onEditing={setEditing}
               send={
                 open
                   ? async (inline, body) => {
                       setBusy(true);
                       try {
-                        await onReview(pr, "comment", body, diff, inline);
+                        await sendReview(api, reload, pr, username, "comment", body, diff, inline);
                       } finally {
                         setBusy(false);
                       }
@@ -400,14 +417,14 @@ export default function PullRequestPage({
                     <div className="flex flex-wrap gap-2">
                       <button
                         className="j-btn j-btn-sm"
-                        disabled={!diff || busy || editing}
+                        disabled={!diff || locked || editing}
                         onClick={() => void decide("comment", pool?.held ? "/unhold" : "/hold")}
                       >
                         {pool?.held ? tr("releaseHold") : tr("hold")}
                       </button>
                       <button
                         className="j-btn j-btn-sm"
-                        disabled={!diff || busy || editing || !candidate?.job_id}
+                        disabled={!diff || locked || editing || !candidate?.job_id}
                         onClick={() => void decide("comment", "/retest")}
                       >
                         {tr("retest")}
@@ -426,7 +443,7 @@ export default function PullRequestPage({
                 pr={pr}
                 source={diff?.source_oid ?? ""}
                 target={diff?.target_oid ?? ""}
-                locked={busy || editing || changing}
+                locked={locked || editing || changing}
                 refreshDiff={() => {
                   void reload(pr.id);
                   refresh((n) => n + 1);
@@ -469,7 +486,7 @@ export default function PullRequestPage({
               {(!auto || canSign) && (
                 <button
                   className="j-btn min-h-11 self-end"
-                  disabled={reserved || editing || changing || !comment.trim() || !diff || busy}
+                  disabled={reserved || editing || changing || !comment.trim() || !diff || locked}
                   onClick={() => void decide("comment")}
                 >
                   {tr("comment")}
@@ -499,7 +516,7 @@ export default function PullRequestPage({
                   <span className="text-xs text-[var(--muted)]">{tr(mergeHints[method])}</span>
                 </label>
               )}
-              <fieldset disabled={editing || changing} className="j-review-actions flex min-w-0 gap-2">
+              <fieldset disabled={locked || editing || changing} className="j-review-actions flex min-w-0 gap-2">
                 <button
                   className="j-btn j-btn-danger flex-1"
                   disabled={!diff || busy}

@@ -220,5 +220,5 @@ pub(super) async fn merge(
         )
         .await?;
     merge_pool::publish(store, &attempt).await?;
-    store.pull_request(&pr.id).await
+    store.read_pull(&pr.id, session).await
 }

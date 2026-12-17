@@ -38,9 +38,9 @@ import { collectTools } from "./toolHistory";
 import type { GroupEventData } from "./GroupHistory";
 import type { TakeoverAction, TakeoverPreview } from "./TakeoverDialog";
 import type { Workspace } from "./WorkspaceEditor";
-import type { InlineReview, Review } from "./ReviewDiff";
 import { PageBoundary, PageSkeleton } from "./PageBoundary";
-import type { DiffSummary, MergeMethod, MergePool, PrDetailState } from "./PullRequestPage";
+import type { DiffSummary, PrDetailState } from "./PullRequestPage";
+import type { AutoMergeReceipt } from "./AutoMergeSetup";
 import { InstallApp, useInstallApp } from "./InstallApp";
 import { InboxDialog, InboxLink, useInbox, type Inbox } from "./Inbox";
 import type { Grant } from "./ServerAccess";
@@ -52,6 +52,7 @@ const VirtualLog = lazy(() =>
 ) as typeof import("./VirtualLog").VirtualLog;
 const loadPanels = () => import("./RunPanels").then((m) => ({ default: m.RunPanels }));
 const RunPanels = lazy(loadPanels);
+const AutoMergeSetup = lazy(() => import("./AutoMergeSetup"));
 const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTools })));
 const RunGuidance = lazy(() => import("./RunGuidance"));
 const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
@@ -1222,10 +1223,20 @@ function RunActivity({
     : pr
       ? `/api/v1/pull-requests/${encodeURIComponent(pr)}/diff`
       : undefined;
-  const diff = useResource<Pick<DiffSummary, "files" | "patch" | "source_oid" | "target_oid">>(
+  const patchRef = contribution?.info.data?.patch_ref;
+  const validateDiff = useCallback(
+    async (value: Pick<DiffSummary, "files" | "patch" | "source_oid" | "target_oid"> & { pr_id?: string }) => {
+      if (!value || (patchRef ? value.source_oid !== patchRef : value.pr_id !== pr)) return false;
+      return (await import("./pullRequests")).validDiffFiles(value);
+    },
+    [pr, patchRef],
+  );
+  const diff = useResource(
     api,
     tab === "changes" ? diffUrl : undefined,
     contribution ? diffRetry : `${published?.source_oid}:${run.state}:${diffRetry}`,
+    15000,
+    validateDiff,
   );
   const { tools: allTools, checkout } = useMemo(() => collectTools(activity), [activity]);
   const first = attempt[0]?.sequence ?? 0;
@@ -1622,70 +1633,6 @@ function RunActivity({
   );
 }
 
-type AutoConfig = { command: string[]; held: boolean };
-function AutoMergeSetup({ url, api, onConfirmed }: { url: string; api: Api; onConfirmed: () => void }) {
-  const { tr } = useLanguage();
-  const [command, setCommand] = useState("");
-  const [held, setHeld] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useFeedback();
-  async function confirm(e: FormEvent) {
-    e.preventDefault();
-    if (saving) return;
-    const args = command.trim().split(/\r?\n/);
-    if (!args[0] || args.length > 64 || args.some((a) => !a.trim())) {
-      setError("enterAProgramAndArgumentsOnePer");
-      return;
-    }
-    if (
-      !window.confirm(
-        tr(
-          "confirmAutoMerge",
-          JSON.stringify(args),
-          held ? tr("putOnHoldUntilReleasedInThe") : tr("mergeAutomaticallyWhenChecksPass"),
-        ),
-      )
-    )
-      return;
-    setSaving(true);
-    setError("");
-    try {
-      await api(url, { method: "POST", body: JSON.stringify({ command: args, held, confirm: true }) });
-      onConfirmed();
-    } catch (e) {
-      setError(asError(e));
-    } finally {
-      setSaving(false);
-    }
-  }
-  return (
-    <form className="mt-4 space-y-3 border-t border-[var(--line)] pt-4 text-sm" onSubmit={confirm}>
-      <b>{tr("confirmAutomaticMerging")}</b>
-      <p className="text-xs text-[var(--muted)]">{tr("setTheRequiredTestOnTheWorker")}</p>
-      <textarea
-        required
-        aria-label={tr("requiredTestCommand")}
-        className="j-input min-h-20 py-2 font-mono"
-        placeholder={"python3\ntest_health.py"}
-        value={command}
-        onChange={(e) => setCommand(e.target.value)}
-      />
-      <label className="flex items-center gap-2">
-        <input type="checkbox" checked={held} onChange={(e) => setHeld(e.target.checked)} />
-        {tr("holdTestingAndMergingUntilAnAdministrator")}
-      </label>
-      {error && (
-        <p role="alert" className="text-[var(--bad)]">
-          {error}
-        </p>
-      )}
-      <button className="j-btn j-btn-sm" disabled={saving || !command.trim()}>
-        {tr("lockCommandAndConfirm")}
-      </button>
-    </form>
-  );
-}
-
 function RunDetailPage({
   initialJob,
   initialCheckpoint,
@@ -1771,12 +1718,18 @@ function RunDetailPage({
   );
   const [configVersion, reloadConfig] = useState(0);
   const autoUrl = `/api/v1/runs/${encodeURIComponent(run.id)}/auto-merge`;
-  const config = useResource<{ configuration: AutoConfig | null }>(
+  const validateConfig = useCallback(
+    async (value: AutoMergeReceipt) => (await import("./AutoMergeSetup")).validConfig(value, run.id),
+    [run.id],
+  );
+  const config = useResource<AutoMergeReceipt>(
     api,
     eligible && isAuto && dual ? autoUrl : undefined,
     configVersion,
+    15000,
+    validateConfig,
   );
-  const canDispatch = eligible && (!isAuto || !!config.value?.configuration);
+  const canDispatch = eligible && !detail.refreshError && (!isAuto || !!config.value?.configuration);
   const [autoChecks, setAutoChecks] = useState(false);
   const [runChecks, setRunChecks] = useState(false);
   const [checkVersion, reloadChecks] = useState(0);
@@ -2160,23 +2113,17 @@ function RunDetailPage({
           isAuto &&
           (!dual ? (
             <p className="mt-3 text-sm text-[var(--warn)]">{tr("automaticMergingRequiresSeparateCodingAndReview")}</p>
-          ) : config.error ? (
-            <p role="alert">
-              {config.error}{" "}
-              <button className="j-btn j-btn-sm" onClick={() => reloadConfig((v) => v + 1)}>
-                {tr("retry")}
-              </button>
-            </p>
-          ) : config.value?.configuration ? (
-            <p className="mt-3 break-all text-xs">
-              {tr("automaticMergingConfirmed")}{" "}
-              {config.value.configuration.held ? tr("onHold") : tr("queueAutomatically")} {tr("requiredTest")}{" "}
-              {JSON.stringify(config.value.configuration.command)}
-            </p>
-          ) : config.value ? (
-            <AutoMergeSetup api={api} url={autoUrl} onConfirmed={() => reloadConfig((v) => v + 1)} />
           ) : (
-            <p>{tr("loadingMergeSettings")}</p>
+            <Suspense fallback={<p>{tr("loadingMergeSettings")}</p>}>
+              <AutoMergeSetup
+                api={api}
+                run={run.id}
+                url={autoUrl}
+                config={config}
+                locked={busy || !!detail.refreshError}
+                reload={() => reloadConfig((v) => v + 1)}
+              />
+            </Suspense>
           ))}
         {models.error && (
           <p className="mt-3 text-sm text-[var(--bad)]" role="alert">
@@ -3698,19 +3645,17 @@ function Application() {
   );
   const loadPr = useCallback(
     async (id: string) => {
+      if (window.location.hash.split("?")[0] !== `#/pr/${encodeURIComponent(id)}`) return;
       const version = ++prVersion.current;
       const active = () =>
         prVersion.current === version && window.location.hash.split("?")[0] === `#/pr/${encodeURIComponent(id)}`;
       try {
-        const [pullRequest, reviews, pool] = await Promise.all([
-          api<PullRequest>(`/api/v1/pull-requests/${encodeURIComponent(id)}`),
-          api<{ items: Review[] }>(`/api/v1/pull-requests/${encodeURIComponent(id)}/reviews`),
-          api<MergePool>(`/api/v1/pull-requests/${encodeURIComponent(id)}/merge-pool`),
-        ]);
+        const next = await (await import("./pullRequests")).readPull(api, id);
         if (!active()) return;
         setDetailError("");
-        setPrDetail({ pullRequest, reviews: reviews.items, pool });
-        setData((d) => ({ ...d, pullRequests: d.pullRequests.map((p) => (p.id === id ? pullRequest : p)) }));
+        setPrDetail(next);
+        setData((d) => ({ ...d, pullRequests: d.pullRequests.map((p) => (p.id === id ? next.pullRequest : p)) }));
+        return next;
       } catch (error) {
         if (!active()) return;
         const failure = asError(error);
@@ -4058,31 +4003,6 @@ function Application() {
       if (error instanceof ApiError && [400, 403].includes(error.status)) await loadRun(id);
     }
   };
-  const review = async (
-    { id, edit_revision }: PullRequest,
-    decision: string,
-    body: string,
-    { source_oid, target_oid }: DiffSummary,
-    inline?: InlineReview,
-  ) => {
-    await api(`/api/v1/pull-requests/${encodeURIComponent(id)}/reviews`, {
-      method: "POST",
-      body: JSON.stringify({ source_oid, target_oid, decision, body, ...inline, expected_revision: edit_revision }),
-    });
-    await loadPr(id);
-  };
-  const merge = async (
-    { id, edit_revision }: PullRequest,
-    { source_oid, target_oid }: DiffSummary,
-    method: MergeMethod,
-  ) => {
-    await api(`/api/v1/pull-requests/${encodeURIComponent(id)}/merge`, {
-      method: "POST",
-      body: JSON.stringify({ expected_revision: edit_revision, source_oid, target_oid, method }),
-    });
-    await load();
-    await loadPr(id);
-  };
   const probeServer = async (id: string, action: ProbeAction = "probe") => {
     const endpoint = typeof action === "object" ? "node-update" : action === "install" ? "install-node" : "probe";
     const body =
@@ -4259,7 +4179,18 @@ function Application() {
   else if (path.startsWith("/pr/"))
     content =
       detailError && prDetail?.pullRequest.id !== decodeURIComponent(path.slice(4)) ? (
-        <Empty title={tr("cannotLoadPullRequest")} detail={detailError} />
+        <Empty
+          title={tr("cannotLoadPullRequest")}
+          detail={detailError}
+          action={
+            <button
+              className="j-btn max-[821px]:min-h-11"
+              onClick={() => void loadPr(decodeURIComponent(path.slice(4)))}
+            >
+              {tr("retry")}
+            </button>
+          }
+        />
       ) : prDetail?.pullRequest.id !== decodeURIComponent(path.slice(4)) ? (
         <PageSkeleton />
       ) : (
@@ -4269,8 +4200,7 @@ function Application() {
           username={data.identity?.user.username}
           reload={loadPr}
           detail={prDetail}
-          onReview={review}
-          onMerge={merge}
+          onMerged={load}
           api={api}
         />
       );

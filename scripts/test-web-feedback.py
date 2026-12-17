@@ -2604,6 +2604,22 @@ def check_review(page, directory, admin):
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         assert page.locator('.j-review-actions').evaluate('e => getComputedStyle(e).position === "fixed" && e.getBoundingClientRect().bottom <= innerHeight - 60')
     m = messages['zh-CN']
+    diff_url = base + '/api/v1/' + path + '/diff'
+    approve = page.get_by_role('button', name=m['approveAndMerge'])
+    refresh = page.get_by_role('button', name=m['refreshDiff'])
+    for change in [dict(pr_id='other'), dict(edit_revision=1), dict(target_branch='other'), dict(source_oid='bad'),
+                   dict(path_approvals=dict(items=None)), dict(files=[dict(diff['files'][0], start=9)])]:
+        def invalid_diff(route, *, changes=change):
+            route.fulfill(json={**diff, **changes})
+
+        page.route(diff_url, invalid_diff, times=1)
+        with page.expect_response(diff_url):
+            refresh.click()
+        expect(page.get_by_role('alert').filter(has_text=m['couldNotLoadDataTryAgain'])).to_be_visible()
+        expect(approve).to_be_disabled()
+        expect(viewer).to_have_count(0)
+    refresh.click()
+    expect(approve).to_be_enabled()
     expect(viewer.locator('.j-inline')).to_contain_text('/hold')
     select.select_option(index=199)
     next_lines = viewer.get_by_role('button', name=m['nextLines'])
@@ -2631,7 +2647,17 @@ def check_review(page, directory, admin):
         expect(viewer.get_by_text(text['reviewSuggestionHint'])).to_be_visible()
         assert viewer.locator('.j-inline').evaluate('e => e.scrollWidth <= e.clientWidth + 1')
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-    with page.expect_response(lambda r: r.url == base + '/api/v1/' + path + '/reviews' and r.request.method == 'POST') as response:
+    review_url = base + '/api/v1/' + path + '/reviews'
+    wrong = dict(removed, anchor=dict(path=large, side='target', line=250), body='please verify the final row',
+                 findings=[dict(file=large, line=250, severity='warning', message='please verify the final row',
+                                suggestion='test the boundary\n<code>literal</code>')])
+    page.route(review_url, lambda r: r.fulfill(status=201, json=wrong), times=1)
+    viewer.get_by_role('button', name=m['send']).click()
+    expect(viewer.get_by_text(m['pullUnconfirmed'])).to_be_visible()
+    expect(draft).to_have_value('please verify the final row')
+    expect(suggestion).to_have_value('test the boundary\n<code>literal</code>')
+    assert api(path + '/reviews', token=admin)['items'] == [removed]
+    with page.expect_response(lambda r: r.url == review_url and r.request.method == 'POST') as response:
         viewer.get_by_role('button', name=m['send']).click()
     assert response.value.status == 201
     assert response.value.json()['anchor'] == dict(path=large, side='source', line=250)
@@ -2661,6 +2687,29 @@ def check_review(page, directory, admin):
             page.reload()
     page.go_back()
     page.get_by_role('textbox', name=m['reviews']).fill('approved revision')
+    sent = []
+
+    def missing_review(route):
+        if route.request.method == 'POST':
+            sent.append('review')
+            approval = {k: v for k, v in removed.items() if k not in ('anchor', 'findings')}
+            route.fulfill(status=201, json=dict(approval, body='approved revision', decision='approve'))
+        else:
+            sent.append('read')
+            route.continue_()
+
+    def unexpected_merge(route):
+        sent.append('merge')
+        route.abort()
+
+    merge_url = base + '/api/v1/' + path + '/merge'
+    page.route(merge_url, unexpected_merge)
+    page.route(review_url, missing_review, times=2)
+    page.get_by_role('button', name=m['approveAndMerge']).click()
+    expect(page.get_by_text(m['pullUnconfirmed'])).to_be_visible()
+    expect(page.get_by_role('textbox', name=m['reviews'])).to_have_value('approved revision')
+    assert sent == ['review', 'read']
+    page.unroute(merge_url, unexpected_merge)
     page.get_by_role('button', name=m['approveAndMerge']).click()
     expect(page.get_by_role('heading', name=m['reviewedChanges'])).to_be_visible()
     merged = api(f'runs/{run}', token=admin)

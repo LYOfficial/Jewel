@@ -116,7 +116,7 @@ pub(crate) async fn start(
             .await
             .map_err(store_error)?;
     }
-    let snapshot = Snapshot::load(&store, &id).await?;
+    let snapshot = Snapshot::requested(&store, &id, Some(session)).await?;
     if snapshot.pr.source_branch.starts_with("agent/")
         || snapshot.pr.state != "open"
         || snapshot.pr.edit_revision != body.expected_revision
@@ -152,7 +152,7 @@ pub(crate) async fn start(
 }
 
 async fn scan(store: &Store, watch: &Watch) -> Result<()> {
-    let Ok(snapshot) = Snapshot::load(store, &watch.pr_id).await else {
+    let Ok(snapshot) = Snapshot::background(store, &watch.pr_id).await else {
         return Ok(store.finish_pr_scan(watch, Scan::Unavailable).await?);
     };
     if snapshot.pr.state != "open"

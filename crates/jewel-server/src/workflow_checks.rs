@@ -39,8 +39,17 @@ fn workflow_changed(changes: &[String]) -> bool {
 }
 
 impl Snapshot {
-    async fn load(store: &Store, id: &str) -> Result<Self, Response> {
+    async fn requested(store: &Store, id: &str, session: Option<&str>) -> Result<Self, Response> {
+        let pr = store.read_pull(id, session).await.map_err(store_error)?;
+        Self::load(store, pr).await
+    }
+
+    async fn background(store: &Store, id: &str) -> Result<Self, Response> {
         let pr = store.pull_request(id).await.map_err(store_error)?;
+        Self::load(store, pr).await
+    }
+
+    async fn load(store: &Store, pr: PullRequestRecord) -> Result<Self, Response> {
         if pr.origin.imported_at.is_some() {
             return Err(store_error(StoreError::InvalidTransition(
                 "historical pull request".into(),
@@ -50,7 +59,7 @@ impl Snapshot {
             .map_err(IntoResponse::into_response)?;
         let (source, target, merged) = if pr.state == "merged" {
             let (source, target, merged, _) = store
-                .merged_revisions(id)
+                .merged_revisions(&pr.id)
                 .await
                 .map_err(store_error)?
                 .ok_or_else(|| store_error(StoreError::NotFound))?;
@@ -154,7 +163,7 @@ impl Snapshot {
 }
 
 async fn discover(store: &Store, event: &PendingCheck) -> Result<&'static str> {
-    let snapshot = Snapshot::load(store, &event.pr_id)
+    let snapshot = Snapshot::background(store, &event.pr_id)
         .await
         .map_err(|_| anyhow::anyhow!("cannot load check snapshot"))?;
     let merged = event.merge_oid.is_some();
@@ -359,7 +368,7 @@ pub(super) async fn list(
     Query(options): Query<ListOptions>,
 ) -> Result<impl IntoResponse, Response> {
     let session = server_access::optional_session(&auth, &headers)?;
-    let snapshot = Snapshot::load(&store, &id).await?;
+    let snapshot = Snapshot::requested(&store, &id, session).await?;
     let (snapshot, workflows, workflow_changed) = if snapshot.pr.state == "open"
         && !options.results_only
     {
@@ -425,7 +434,7 @@ pub(super) async fn dispatch(
     Json(input): Json<Dispatch>,
 ) -> Result<Response, Response> {
     let session = server_access::optional_session(&auth, &headers)?;
-    let snapshot = Snapshot::load(&store, &id).await?;
+    let snapshot = Snapshot::requested(&store, &id, session).await?;
     if snapshot.pr.state != "open"
         || input.expected_revision != snapshot.pr.edit_revision
         || input.source_oid != snapshot.source

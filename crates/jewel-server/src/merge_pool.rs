@@ -4,63 +4,90 @@
 use super::*;
 use jewel_store::Candidate;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = AutoMergeConfirmation)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Confirmation {
     confirm: bool,
+    #[schema(min_items = 1, max_items = 64)]
     command: Vec<String>,
     #[serde(default)]
     held: bool,
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct AutoMergeReceipt {
+    run_id: String,
+    #[schema(required = true)]
+    configuration: Option<jewel_store::AutoMergeConfig>,
+}
+
+/// Pin the required presubmit once, before dispatch, using a human superadmin session.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/auto-merge", operation_id = "confirm_auto_merge", tag = "Pull requests", request_body = Confirmation,
+    responses((status = 201, body = AutoMergeReceipt), (status = 400), (status = 409), (status = 413), (status = 422)))]
 pub(super) async fn confirm(
     State(store): State<Store>,
     Path(run): Path<String>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Json(input): Json<Confirmation>,
-) -> Result<StatusCode, Response> {
-    let actor = superadmin_id(&store, &headers).await?;
+) -> Result<impl IntoResponse, Response> {
+    let session = server_access::admin(&auth, &headers)?;
     if !input.confirm {
         return Err(store_error(StoreError::InvalidValue(
             "explicit confirmation required".into(),
         )));
     }
-    store
-        .confirm_auto_merge(&run, &actor, &input.command, input.held)
+    let config = store
+        .confirm_auto_merge(&run, session, &input.command, input.held)
         .await
         .map_err(store_error)?;
-    Ok(StatusCode::CREATED)
+    Ok((
+        StatusCode::CREATED,
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(AutoMergeReceipt {
+            run_id: run,
+            configuration: Some(config),
+        }),
+    ))
 }
 
+/// Read the pinned command and current hold flag as a human superadmin.
+#[utoipa::path(get, path = "/api/v1/runs/{id}/auto-merge", operation_id = "auto_merge_configuration", tag = "Pull requests",
+    responses((status = 200, body = AutoMergeReceipt), (status = 404)))]
 pub(super) async fn configuration(
     State(store): State<Store>,
     Path(run): Path<String>,
+    auth: server_access::Session,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, Response> {
-    superadmin_id(&store, &headers).await?;
-    store.run(&run).await.map_err(store_error)?;
+) -> Result<impl IntoResponse, Response> {
     let config = store
-        .auto_merge_configuration(&run)
+        .auto_merge_configuration(&run, server_access::admin(&auth, &headers)?)
         .await
         .map_err(store_error)?;
-    Ok(Json(json!({"configuration":config})))
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(AutoMergeReceipt {
+            run_id: run,
+            configuration: config,
+        }),
+    ))
 }
 
+/// Read this pull request's queue binding and current candidate in one snapshot.
+#[utoipa::path(get, path = "/api/v1/pull-requests/{id}/merge-pool", operation_id = "merge_pool_status", tag = "Pull requests",
+    responses((status = 200, body = jewel_store::MergePoolStatus), (status = 404)))]
 pub(super) async fn status(
     State(store): State<Store>,
     Path(pr): Path<String>,
-) -> Result<Json<serde_json::Value>, Response> {
-    let Some((run, held, state)) = store.pool_run(&pr).await.map_err(store_error)? else {
-        return Ok(Json(json!({"run_id":null,"candidate":null})));
-    };
-    let candidate = match store.merge_candidate(&pr).await {
-        Ok(item) => Some(item),
-        Err(StoreError::NotFound) => None,
-        Err(error) => return Err(store_error(error)),
-    };
-    Ok(Json(
-        json!({"run_id":run,"state":state,"held":held,"candidate":candidate}),
-    ))
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let pool = store
+        .merge_pool_status(&pr, server_access::optional_session(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(pool)))
 }
 
 pub(super) async fn scheduler(store: Store) {
@@ -148,7 +175,7 @@ async fn advance(store: &Store, c: &Candidate) -> Result<()> {
     if matches!(c.job_state.as_deref(), Some("queued" | "running")) {
         return Ok(());
     }
-    let (pr, dir, source, target) = pull_request_heads(store, &c.pr_id)
+    let (pr, dir, source, target) = inspect_pull_heads(store.pull_request(&c.pr_id).await?)
         .await
         .map_err(|_| anyhow::anyhow!("missing PR branch"))?;
     if source != c.source_oid {

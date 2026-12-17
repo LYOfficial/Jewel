@@ -250,7 +250,10 @@ pub struct PublicationSnapshot<'a> {
 impl Store {
     /// Only trust the dispatch binding and the two events written together by
     /// resolve_publication. A branch name or a user-supplied PR body is not evidence.
-    pub async fn pull_publication(&self, pr: &str) -> Result<Option<PullPublication>, StoreError> {
+    pub(super) async fn pull_publication_in(
+        db: &mut SqliteConnection,
+        pr: &str,
+    ) -> Result<Option<PullPublication>, StoreError> {
         let pair: Option<(String, String, String)> = sqlx::query_as(
             "SELECT d.run_id,e.message,c.message FROM agent_dispatch d
              JOIN runs r ON r.id=d.run_id JOIN tasks t ON t.id=r.task_id
@@ -261,7 +264,7 @@ impl Store {
              WHERE d.pr_id=? ORDER BY e.sequence DESC LIMIT 1",
         )
         .bind(pr)
-        .fetch_optional(&self.pool)
+        .fetch_optional(db)
         .await?;
         let Some((run, published, checkpoint)) = pair else {
             return Ok(None);
@@ -291,6 +294,14 @@ impl Store {
             source_oid: source_oid.into(),
             checkpoint: checkpoint.into(),
         }))
+    }
+
+    #[cfg(test)]
+    pub(super) async fn pull_publication(
+        &self,
+        pr: &str,
+    ) -> Result<Option<PullPublication>, StoreError> {
+        Self::pull_publication_in(&mut *self.pool.acquire().await?, pr).await
     }
 
     #[cfg(test)]

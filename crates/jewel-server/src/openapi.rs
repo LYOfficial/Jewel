@@ -143,6 +143,11 @@ fn pull_checks(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
             .layer(DefaultBodyLimit::max(16384)),
         )
         .routes(routes!(workflow_checks::watch::stop))
+        .routes(routes!(merge_pool::status))
+        .routes(
+            routes!(merge_pool::configuration, merge_pool::confirm)
+                .layer(DefaultBodyLimit::max(32 * 1024)),
+        )
 }
 
 fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
@@ -445,6 +450,8 @@ pub(super) struct PullDetail {
 
 #[derive(Serialize, ToSchema)]
 pub(super) struct PullDiff {
+    pub pr_id: String,
+    pub edit_revision: i64,
     #[serde(flatten)]
     pub diff: jewel_git::DiffSummary,
     #[serde(skip_serializing_if = "Option::is_none")]

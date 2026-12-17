@@ -229,6 +229,7 @@ def check_model_choices(call, admin, alice, actor, shared, directory, extra_secr
     assert set(items[0]) == {'model_id', 'scope', 'name', 'model', 'protocol', 'harness'}
     task = dict(owner='alice', repository='choice', title='Priority', mode='group', merge_policy='agent_plus_human')
     preview = dict(repository_id=repo['id'], default_branch='main', models=bindings, coder_choice='priority')
+    check_auto_merge(call, admin, alice, directory, task, bindings, repo['id'])
     request = dict(task=task, preview=preview, request_id=secrets.token_hex(16))
     before = call('tasks', token=alice)
     assert call('task-runs', request, 409, token=alice)['error'] == 'task_preview_changed'
@@ -663,6 +664,38 @@ def check_vault(call, spec, alice, key, extra_secrets):
     print('SSH vault: ownership, import, generation, audit rollback and redaction OK')
 
 
+def check_auto_merge(call, admin, member, directory, task, bindings, repo):
+    created = call('task-runs', dict(task=dict(task, merge_policy='auto'), request_id=secrets.token_hex(16),
+                                     preview=dict(repository_id=repo, default_branch='main', models=bindings)), 201)
+    run = created['id']
+    url = 'runs/'+run+'/auto-merge'
+    data = dict(command=['python3', 'required.py'], held=True, confirm=True)
+    for token, status in [(None, 401), (fixture['STATIC'], 403), (member, 403)]:
+        call(url, status=status, token=token)
+        call(url, data, status, token=token)
+    call('runs/missing/auto-merge', status=404)
+    call(url, dict(data, confirm=False), 400)
+    for cmd in [[' '], ['__jewel_checkout__'], ['test', '\0'], ['界'*1366]]:
+        call(url, dict(data, command=cmd), 400)
+    for cmd in [[], ['x']*65]:
+        api(url, dict(data, command=cmd), admin, 400)
+    api(url, dict(data, actor='other'), admin, 422)
+    api(url, dict(data, command=['x'*32768]), admin, 413)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        db.executescript('''CREATE TRIGGER reject_confirmation BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.event'='merge.confirmed' BEGIN SELECT RAISE(ABORT,'fixture'); END;''')
+        api(url, data, admin, 500)
+        db.executescript('DROP TRIGGER reject_confirmation;')
+        assert call(url) == dict(run_id=run, configuration=None)
+        saved = call(url, data, 201)
+        assert saved == dict(run_id=run, configuration=dict(command=data['command'], held=True))
+        call(url, dict(data, held=False), 409)
+        assert call(url) == saved
+        event, = db.execute("SELECT event FROM audit_log WHERE event->>'$.event'='merge.confirmed' AND event->>'$.run_id'=?", (run,))
+        assert 'required.py' not in event[0] and json.loads(event[0])['held']
+    print('Auto merge: live admin, immutable command, request limits and atomic confirmation OK')
+
+
 def check_run_control(call, admin, member, task):
     run = call('tasks/'+task['id']+'/runs', {}, 201)
     path = 'runs/'+run['id']
@@ -789,6 +822,10 @@ def check_pull_checks(call, admin, member, run, path, target):
     pull = call('pull-requests', dict(owner='admin', repository='triggers', title='Check proposal',
                                       source_branch='proposal'), 201)
     url = 'pull-requests/'+pull['id']+'/checks'
+    pool = 'pull-requests/'+pull['id']+'/merge-pool'
+    call(pool, status=403, token=member)
+    call('pull-requests/missing/merge-pool', status=404)
+    assert call(pool) == call(pool, token=fixture['STATIC']) == dict(pr_id=pull['id'], run_id=None, candidate=None)
     watch = url+'/watch'
     view = call(url)
     assert view['dispatch'] == 'select_run' and view['runs'][0]['id'] == run and view['watch'] is None
@@ -1358,10 +1395,23 @@ def exercise(spec, directory, admin, extra_secrets, password):
     call(pr)
     revision = call(pr, dict(action='edit', expected_revision=0, title='Review', body=''), method='PATCH')['edit_revision']
     pins = dict(expected_revision=revision, source_oid=head, target_oid=base)
-    call(pr + '/diff')
+    diff = call(pr + '/diff')
+    assert diff['pr_id'] == pull['id'] and diff['edit_revision'] == revision
+    assert diff['source_oid'] == head and diff['target_oid'] == base
     anchor = dict(path='demo.txt', side='source', line=1)
     reviews = pr + '/reviews'
+    fresh = call('auth/login', dict(username='alice', password=alice_password), token=None)['token']
+    for endpoint in ('pull-requests', pr, reviews, pr + '/diff'):
+        req = Request(api.__globals__['base'] + '/api/v1/' + endpoint, headers={'Authorization': 'Bearer ' + admin})
+        with urlopen(req, timeout=10) as response:
+            assert response.headers['Cache-Control'] == 'private, no-store'
+            assert json.load(response) == call(endpoint, token=fixture['STATIC'])
+        call(endpoint, token=alice, status=401)
+        if endpoint != 'pull-requests':
+            call(endpoint, token=fresh, status=403)
+    assert pull['id'] not in {entry['id'] for entry in call('pull-requests', token=fresh)['items']}
     note = dict(pins, decision='comment', body='line', anchor=anchor)
+    api(reviews, note, fixture['STATIC'], 401)
     plain = call(reviews, note, 201)
     assert not {'findings', 'confidence', 'system_reviewer', 'annotation'} & plain.keys()
     schema = root.evolve(schema=spec['components']['schemas']['CreateReviewRequest'])
@@ -1385,7 +1435,10 @@ def exercise(spec, directory, admin, extra_secrets, password):
     call(pr + '/reviews')
     call(pr + '/merge', method='POST', status=409)
     call(pr + '/merge', dict(pins, method='squash'))
-    call(pr + '/diff')
+    merged = call(pr + '/diff')
+    assert merged['merge_method'] == 'squash' and 'path_approvals' not in merged
+    for name in ('pr_id', 'edit_revision', 'source_oid', 'target_oid', 'patch', 'files'):
+        assert merged[name] == diff[name]
     change = dict(path='demo.txt', content='incompatible\n')
     call(code + 'commit', dict(edit, branch='parallel', changes=[change]), 201)
     other = 'pull-requests/' + call('pull-requests', dict(project, source_branch='parallel'), 201)['id']
@@ -1422,7 +1475,6 @@ def exercise(spec, directory, admin, extra_secrets, password):
         else:
             api(url, invalid, admin, 422, method=method)
     linked = call(path + '/links', link)
-    fresh = call('auth/login', dict(username='alice', password=alice_password), token=None)['token']
     # A bound, non-listening loopback socket gives a deterministic connection refusal.
     with socket.socket() as refused:
         refused.bind(('127.0.0.1', 0))

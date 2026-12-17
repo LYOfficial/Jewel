@@ -210,7 +210,76 @@ def check_task_dialog(base, page, member, admin, user, model):
     assert {p['role']: p['harness'] for p in api('runs/'+created.value.json()['id']+'/models', token=admin)['items']} == submitted['role_harnesses']
     automatic = api('tasks/' + created.value.json()['task_id'], token=admin)
     assert automatic['mode'] == 'single' and automatic['merge_policy'] == 'auto' and automatic['max_rework'] == 2
+    check_auto_merge(page, base, created.value.json()['id'], admin)
     print('Task previews, stale binding rollback, lost receipt, role snapshots, limits and policy permissions OK')
+
+
+def check_auto_merge(page, base, run, admin):
+    path = 'runs/' + run + '/auto-merge'
+    url = base + '/api/v1/' + path
+    page.wait_for_url(base + '/#/run/' + run)
+    panel = page.get_by_role('region', name=m['confirmAutomaticMerging'])
+    field = panel.get_by_role('textbox', name=m['requiredTestCommand'])
+    save = panel.get_by_role('button', name=m['lockCommandAndConfirm'])
+    dispatch = page.get_by_role('button', name=m['dispatchAgent'])
+    args = ['python3', 'unit test.py']
+    command = '\n'.join(args)
+    expect(field).to_be_enabled()
+    expect(dispatch).to_have_count(0)
+    for bad in ['__jewel_checkout__', '界'*1366, 'x\n'*65, 'test\n'+('y'*4096+'\n')*8]:
+        field.fill(bad)
+        save.click()
+        expect(panel.get_by_text(m['enterAProgramAndArgumentsOnePer'])).to_be_visible()
+    field.fill(command)
+    for lang, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        words = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=820))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        view = page.get_by_role('region', name=words['confirmAutomaticMerging'])
+        expect(view.get_by_role('textbox', name=words['requiredTestCommand'])).to_have_value(command)
+        expect(view.get_by_role('checkbox')).to_be_checked()
+        assert view.evaluate('e=>e.scrollWidth<=e.clientWidth')
+    page.once('dialog', lambda d: d.dismiss())
+    save.click()
+    assert api(path, token=admin)['configuration'] is None
+    for code, wrong in [(200, {}), (201, dict(run_id='other')), (201, dict(configuration=dict(held=False, command=args))),
+                        (201, dict(configuration=dict(held=True, command=['true'])))]:
+        attempts = []
+
+        def mismatch(route, *, calls=attempts, status=code, change=wrong):
+            calls.append(route.request.method)
+            receipt = dict(run_id=run, configuration=dict(command=args, held=True))
+            if route.request.method == 'POST':
+                route.fulfill(status=status, json={**receipt, **change})
+            else:
+                route.fulfill(json=dict(receipt, run_id='different'))
+
+        page.route(url, mismatch, times=2)
+        page.once('dialog', lambda d: d.accept())
+        save.click()
+        retry = panel.get_by_role('button', name=m['retry'])
+        expect(retry).to_be_visible()
+        expect(panel.get_by_text(m['autoMergeUnconfirmed'])).to_be_visible()
+        expect(dispatch).to_have_count(0)
+        assert attempts == ['POST', 'GET']
+        retry.click()
+        expect(field).to_have_value(command)
+    writes = []
+
+    def lost(route):
+        response = route.fetch()
+        writes.append((response.status, route.request.post_data_json))
+        route.abort()
+
+    page.route(url, lost, times=1)
+    page.once('dialog', lambda d: d.accept())
+    save.click()
+    expect(panel.get_by_text(m['autoMergeUnconfirmed'])).to_be_visible()
+    expect(panel.locator('code')).to_have_text(json.dumps(args, separators=(',', ':')))
+    expect(dispatch).to_be_visible()
+    assert writes == [(201, dict(command=args, held=True, confirm=True))]
+    assert api(path, token=admin) == dict(run_id=run, configuration=dict(command=args, held=True))
+    print('Automatic merge: confirmation, trilingual drafts, mismatched receipts, read failure and lost response OK')
 
 
 def check_issues(directory, base, member, admin, user):
@@ -1670,6 +1739,11 @@ def check_pull_changes(directory, base, member, admin, user, path, diff):
     expect(title).to_have_value(edit['title'])
     title.fill('Move protected files')
     form.get_by_role('textbox', name=m['description'], exact=True).fill('updated description')
+    member.route(endpoint, lambda r: r.fulfill(json=dict(id='another', edit_revision=2)), times=1)
+    save.click()
+    expect(form.get_by_text(m['pullUnconfirmed'])).to_be_visible()
+    expect(title).to_have_value('Move protected files')
+    assert api(path, token=user)['edit_revision'] == 1
     with member.expect_response(lambda r: r.url == endpoint and r.request.method == 'PATCH') as saved:
         save.click()
     assert saved.value.status == 200 and saved.value.json()['edit_revision'] == 2
@@ -1787,7 +1861,35 @@ def check_path_approvals(directory, base, page, member, admin, user):
             method.select_option(value)
             expect(page.get_by_text(messages[value+'Hint'], exact=True)).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-    with page.expect_request(base + '/api/v1/' + path + '/merge') as sent:
+    review_url = base + '/api/v1/' + path + '/reviews'
+    pool_url = base + '/api/v1/' + path + '/merge-pool'
+    merge_url = base + '/api/v1/' + path + '/merge'
+    draft = page.get_by_role('textbox', name=m['reviews'], exact=True)
+    draft.fill('Review before squash')
+    approve = page.get_by_role('button', name=m['approveAndMerge'])
+    attempts = []
+
+    def forbid_merge(route):
+        attempts.append('merge')
+        route.abort()
+
+    def bad_approval(route):
+        attempts.append('review')
+        receipt = dict(review.value.json(), reviewer='admin', body='Review before squash', target_oid='0'*40)
+        route.fulfill(status=201, json=receipt)
+
+    page.route(merge_url, forbid_merge)
+    page.route(review_url, bad_approval, times=1)
+    page.route(pool_url, lambda r: r.fulfill(json=dict(pr_id='other', run_id=None, candidate=None)), times=1)
+    approve.click()
+    expect(page.get_by_text(m['pullUnconfirmed'])).to_be_visible()
+    expect(approve).to_be_disabled()
+    expect(draft).to_have_value('Review before squash')
+    page.get_by_role('alert').filter(has_text=m['refreshFailedShowingPreviousStatus']).get_by_role('button', name=m['retry']).click()
+    expect(approve).to_be_enabled()
+    assert attempts == ['review']
+    page.unroute(merge_url, forbid_merge)
+    with page.expect_request(merge_url) as sent:
         page.get_by_role('button', name=m['approveAndMerge']).click()
     assert sent.value.post_data_json == dict(pins, method='squash')
     expect(page.get_by_role('heading', name=m['reviewedChanges'] + ' 3', exact=True)).to_be_visible()

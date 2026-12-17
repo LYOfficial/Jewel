@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import sqlite3
@@ -117,6 +118,8 @@ def api(path, data=None, token=None, status=200, *, method=None):
     with response:
         raw = response.read()
         assert response.status == status, (path, response.status, status)
+        if status in (200, 201) and re.fullmatch(r'pull-requests(?:/[^/]+(?:/(?:reviews|merge|merge-pool|diff))?)?', path):
+            assert response.headers.get('Cache-Control') == 'private, no-store', path
         if path.startswith('auth/') or path in ('admin/audit/search', 'admin/usage'):
             assert 'no-store' in response.headers['Cache-Control']
             assert response.headers['X-Frame-Options'] == 'DENY'

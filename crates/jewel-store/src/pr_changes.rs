@@ -52,15 +52,7 @@ pub(super) async fn check_session(
     id: &str,
     session: &str,
 ) -> Result<(), StoreError> {
-    if !sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM pull_requests p JOIN repository_git_access r ON p.repository_id=r.id
-        JOIN auth_sessions s ON s.user_id=r.user_id JOIN auth_accounts a ON a.user_id=r.user_id
-        WHERE p.id=? AND r.project_access AND r.user_id=? AND s.token_hash=?
-        AND s.expires_at>CURRENT_TIMESTAMP AND NOT a.must_change_password)",
-    )
-    .bind(id).bind(audit_actor()).bind(hash_token(session)).fetch_one(&mut **tx).await? {
-        return Err(StoreError::Forbidden);
-    }
+    Store::check_pr_reader(tx, id, Some(session)).await?;
     Ok(())
 }
 
@@ -269,6 +261,19 @@ async fn revisions_fence_parallel_edits_old_clients_and_revoked_sessions() -> Re
         sqlx::query("INSERT INTO organizations(id,name,slug) VALUES('org','Alice','alice')")
             .execute(store.pool())
             .await?;
+        assert!(store.list_pulls(Some(&session)).await?.is_empty());
+        assert!(matches!(
+            store.pull_detail("pr", Some(&session)).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store.read_reviews("pr", Some(&session)).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store.read_pull("pr", Some(&session)).await,
+            Err(StoreError::Forbidden)
+        ));
         assert!(matches!(reserve(1).await, Err(StoreError::Forbidden)));
         assert!(matches!(
             store
@@ -300,7 +305,28 @@ async fn revisions_fence_parallel_edits_old_clients_and_revoked_sessions() -> Re
         let fresh = reserve(1).await?;
         assert!(!store.resolve_merge(&fresh, true, |_| Ok(false)).await?);
         store.revoke_session(&session).await?;
-        let _replacement = store.issue_password_session("owner", "fixture").await?;
+        let replacement = store.issue_password_session("owner", "fixture").await?;
+        assert!(matches!(
+            store.list_pulls(Some(&session)).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store.pull_detail("pr", Some(&session)).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store.read_reviews("pr", Some(&session)).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store.read_pull("pr", Some(&session)).await,
+            Err(StoreError::Forbidden)
+        ));
+        let (pull, publication) = store.pull_detail("pr", Some(&replacement)).await?;
+        assert!(publication.is_none());
+        assert_eq!(store.read_pull("pr", Some(&replacement)).await?, pull);
+        assert_eq!(store.list_pulls(Some(&replacement)).await?, [pull]);
+        assert_eq!(store.read_reviews("pr", Some(&replacement)).await?.len(), 2);
         assert!(matches!(
             store
                 .create_pull_request("another", Some(&session), &draft)

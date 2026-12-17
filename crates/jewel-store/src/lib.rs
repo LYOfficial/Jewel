@@ -54,7 +54,7 @@ pub use git_access::{GitKey, VisibleRepository};
 pub use job_control::{JobAction, JobVersion, ReplayReader, RetryGroup};
 pub use job_history::{FullJobs, JobHistory, JobQuery};
 mod merge_pool;
-pub use merge_pool::Candidate;
+pub use merge_pool::{AutoMergeConfig, Candidate, MergePoolStatus};
 mod merge_journal;
 pub use merge_journal::{MergeIntent, PreparedMerge};
 mod models;
@@ -1972,24 +1972,61 @@ impl Store {
     }
 
     pub async fn pull_request(&self, id: &str) -> Result<PullRequestRecord, StoreError> {
+        Self::pull_in(&mut *self.pool.acquire().await?, id).await
+    }
+
+    async fn pull_in(
+        db: &mut sqlx::SqliteConnection,
+        id: &str,
+    ) -> Result<PullRequestRecord, StoreError> {
         sqlx::query_as("SELECT * FROM forge_pulls WHERE id = ?")
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(db)
             .await?
             .ok_or(StoreError::NotFound)
     }
 
-    pub async fn pull_requests(&self) -> Result<Vec<PullRequestRecord>, StoreError> {
-        self.visible_pull_requests(None).await
+    pub async fn pull_detail(
+        &self,
+        id: &str,
+        session: Option<&str>,
+    ) -> Result<(PullRequestRecord, Option<PullPublication>), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        Self::check_pr_reader(&mut tx, id, session).await?;
+        let pull = Self::pull_in(&mut tx, id).await?;
+        let publication = Self::pull_publication_in(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok((pull, publication))
     }
 
-    pub async fn visible_pull_requests(
+    pub async fn read_pull(
         &self,
-        member: Option<&AuthUserRecord>,
+        id: &str,
+        session: Option<&str>,
+    ) -> Result<PullRequestRecord, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        Self::check_pr_reader(&mut tx, id, session).await?;
+        let pull = Self::pull_in(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(pull)
+    }
+
+    #[cfg(test)]
+    async fn pull_requests(&self) -> Result<Vec<PullRequestRecord>, StoreError> {
+        self.list_pulls(None).await
+    }
+
+    pub async fn list_pulls(
+        &self,
+        session: Option<&str>,
     ) -> Result<Vec<PullRequestRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT * FROM forge_pulls WHERE ?1 IS NULL OR repository_id IN
+        let mut tx = self.pool.begin().await?;
+        let operator = job_control::Operator::resolve(&mut tx, session).await?;
+        let rows = sqlx::query_as("SELECT * FROM forge_pulls WHERE ?1 IS NULL OR repository_id IN
             (SELECT id FROM repository_git_access WHERE user_id=?1 AND project_access) ORDER BY created_at DESC")
-            .bind(member.map(|u| &u.user.id)).fetch_all(&self.pool).await?)
+            .bind(operator.member()).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(rows)
     }
 
     pub async fn issue(&self, id: &str) -> Result<IssueRecord, StoreError> {
@@ -2164,25 +2201,40 @@ impl Store {
             )
             .await?;
         }
-        transaction.commit().await?;
-        self.review(id).await
-    }
-
-    pub async fn review(&self, id: &str) -> Result<ReviewRecord, StoreError> {
-        sqlx::query_as(review_select!("WHERE r.id = ?"))
+        let receipt = sqlx::query_as(review_select!("WHERE r.id = ?"))
             .bind(id)
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or(StoreError::NotFound)
+            .fetch_one(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(receipt)
     }
 
     pub async fn reviews(&self, pull_request_id: &str) -> Result<Vec<ReviewRecord>, StoreError> {
         self.pull_request(pull_request_id).await?;
+        Self::reviews_in(&mut *self.pool.acquire().await?, pull_request_id).await
+    }
+
+    pub async fn read_reviews(
+        &self,
+        id: &str,
+        session: Option<&str>,
+    ) -> Result<Vec<ReviewRecord>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        Self::check_pr_reader(&mut tx, id, session).await?;
+        let rows = Self::reviews_in(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    async fn reviews_in(
+        db: &mut sqlx::SqliteConnection,
+        pull_request_id: &str,
+    ) -> Result<Vec<ReviewRecord>, StoreError> {
         Ok(sqlx::query_as(review_select!(
             "WHERE r.pull_request_id = ? ORDER BY r.rowid"
         ))
         .bind(pull_request_id)
-        .fetch_all(&self.pool)
+        .fetch_all(db)
         .await?)
     }
 
@@ -7786,10 +7838,9 @@ mod tests {
     async fn merge_pool_rechecks_the_queue_job_and_base_at_publication() -> Result<(), StoreError> {
         let (store, path) = dispatch_fixture().await?;
         ready_worker(&store, "worker", 1).await;
-        store.ensure_bootstrap_admin().await?;
-        let admin: String = sqlx::query_scalar("SELECT id FROM users WHERE is_superadmin=1")
-            .fetch_one(store.pool())
-            .await?;
+        let admin = String::from("admin");
+        let session = trigger_admin(&store).await?;
+        let expired = store.issue_password_session(&admin, "unused").await?;
         sqlx::query("UPDATE tasks SET merge_policy='auto' WHERE id='task'")
             .execute(store.pool())
             .await?;
@@ -7802,15 +7853,55 @@ mod tests {
         for id in ["one", "two"] {
             store.create_run(id, "task").await?;
             assert!(store.enqueue_agent(id, &admin).await.is_err());
-            assert!(store
-                .confirm_auto_merge(id, "other", &check, false)
-                .await
-                .is_err());
-            store.confirm_auto_merge(id, &admin, &check, false).await?;
-            assert!(store
-                .confirm_auto_merge(id, &admin, &["true".into()], false)
-                .await
-                .is_err());
+            with_request_actor(admin.clone(), async {
+                if id == "one" {
+                    let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+                    sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+                        .bind(hash_token(&expired))
+                        .execute(&mut *lock)
+                        .await?;
+                    let confirmation = store.confirm_auto_merge(id, &expired, &check, false);
+                    tokio::pin!(confirmation);
+                    assert!(tokio::time::timeout(
+                        std::time::Duration::from_millis(50),
+                        &mut confirmation
+                    )
+                    .await
+                    .is_err());
+                    lock.commit().await?;
+                    assert!(matches!(confirmation.await, Err(StoreError::Forbidden)));
+                    sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+                        .execute(store.pool())
+                        .await?;
+                    assert!(matches!(
+                        store.confirm_auto_merge(id, &session, &check, false).await,
+                        Err(StoreError::Forbidden)
+                    ));
+                    sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='admin'")
+                        .execute(store.pool())
+                        .await?;
+                }
+                assert!(store
+                    .auto_merge_configuration(id, &session)
+                    .await?
+                    .is_none());
+                let cfg = store
+                    .confirm_auto_merge(id, &session, &check, false)
+                    .await?;
+                assert_eq!(cfg.command, check);
+                assert!(matches!(
+                    store.auto_merge_configuration(id, &expired).await,
+                    Err(StoreError::Forbidden)
+                ));
+                assert!(matches!(
+                    store
+                        .confirm_auto_merge(id, &session, &["true".into()], false)
+                        .await,
+                    Err(StoreError::InvalidTransition(_))
+                ));
+                Ok::<_, StoreError>(())
+            })
+            .await?;
             store.enqueue_agent(id, &admin).await?;
             let agent = store.claim_agent().await?.unwrap();
             publish_fixture(&store, &agent, id, "snapshot").await?;
@@ -7820,7 +7911,19 @@ mod tests {
                 .await?;
             prs.push(claim.pr_id);
         }
-        let first = store.merge_candidate(&prs[0]).await?;
+        let first = with_request_actor(admin.clone(), async {
+            assert!(matches!(
+                store.merge_pool_status(&prs[0], Some(&expired)).await,
+                Err(StoreError::Forbidden)
+            ));
+            let status = store.merge_pool_status(&prs[0], Some(&session)).await?;
+            assert_eq!(status.run_id.as_deref(), Some("one"));
+            assert_eq!(status.held, Some(false));
+            assert_eq!(status.state.as_deref(), Some("Reviewing"));
+            assert!(!serde_json::to_string(&status).unwrap().contains("command"));
+            Ok::<_, StoreError>(status.candidate.unwrap())
+        })
+        .await?;
         let second = store.merge_candidate(&prs[1]).await?;
         assert_eq!(second.position, Some(2));
         assert!(store.schedule_presubmit(&second, "tree2").await.is_err());

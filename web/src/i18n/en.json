@@ -1127,6 +1127,7 @@
   "generatePersonalKey": "Generate an Ed25519 key pair",
   "savePersonalKey": "Save to personal vault",
   "personalKeyHelp": "Private keys are encrypted, available only to you for initial server sign-in, and cannot be exported.",
+  "keyReceiptUnknown": "The key change could not be confirmed. Check the name and fingerprint in your vault before trying again.",
   "publicKeyHelp": "View public key · Add it to ~/.ssh/authorized_keys on the target account before signing in",
   "copyPublicKey": "Copy public key",
   "copyPublicKeyManually": "Expand the public key and copy it manually.",

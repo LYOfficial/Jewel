@@ -1127,6 +1127,7 @@
   "generatePersonalKey": "生成 Ed25519 密钥对",
   "savePersonalKey": "保存到个人密钥库",
   "personalKeyHelp": "私钥加密保存，仅供本人首次登录服务器使用，保存后无法导出。",
+  "keyReceiptUnknown": "未能确认密钥操作结果。请先核对密钥库中的名称和指纹，再决定是否重试。",
   "publicKeyHelp": "查看公钥 · 首次登录前请将它添加到目标账号的 ~/.ssh/authorized_keys",
   "copyPublicKey": "复制公钥",
   "copyPublicKeyManually": "请展开公钥并手动复制。",

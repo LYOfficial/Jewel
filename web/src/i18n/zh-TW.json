@@ -1127,6 +1127,7 @@
   "generatePersonalKey": "產生 Ed25519 金鑰組",
   "savePersonalKey": "儲存到個人金鑰庫",
   "personalKeyHelp": "私鑰加密儲存，僅供本人首次登入伺服器使用，儲存後無法匯出。",
+  "keyReceiptUnknown": "無法確認金鑰操作結果。請先核對金鑰庫中的名稱和指紋，再決定是否重試。",
   "publicKeyHelp": "檢視公鑰 · 首次登入前請將它加入目標帳號的 ~/.ssh/authorized_keys",
   "copyPublicKey": "複製公鑰",
   "copyPublicKeyManually": "請展開公鑰並手動複製。",

@@ -901,6 +901,11 @@ imports a private key (with its passphrase if encrypted) or generates an
 Ed25519 pair. Copy the public key to the target account's `~/.ssh/authorized_keys`
 before using a newly generated pair. The same vault is in personal settings;
 the separate Git SSH listener is only for cloning and pushing repositories.
+If the vault fails to load, retry in place. A lost save or removal receipt
+triggers a list refresh, never an automatic second write. Check the name and
+full fingerprint before retrying. Switching to password login or closing the
+form cancels the browser request but cannot undo a committed change. If the
+selected key was removed, select a key again from the refreshed list.
 Sign in once. The browser then requests a
 capability check. Only ready nodes run work.
 

@@ -79,9 +79,17 @@ def exercise(page, base, password):
     page.goto(base + '/#/servers')
     page.get_by_role('button', name=m['addServer'], exact=True).click()
     dialog = page.get_by_role('dialog')
-    dialog.locator('select:has(option[value="private_key"])').select_option('private_key')
+    vault_url = base + '/api/v1/ssh-keys'
+    page.route(vault_url, lambda r: r.fulfill(json=dict(enabled=True, items=[{}])), times=1)
+    method = dialog.locator('select:has(option[value="private_key"])')
+    method.select_option('private_key')
     select = dialog.get_by_label(m['selectPersonalKey'])
     expect(select).to_be_visible()
+    expect(dialog.get_by_role('alert')).to_have_text(m['couldNotLoadDataTryAgain'])
+    expect(select).to_be_disabled()
+    dialog.get_by_role('button', name=m['retry']).click()
+    expect(select).to_be_enabled()
+    check_vault_receipts(page, dialog, method, select, vault_url)
     dialog.get_by_role('button', name=m['addPersonalKey']).click()
     dialog.get_by_label(m['addPersonalKey'], exact=True).select_option('generate')
     dialog.get_by_label(m['privateKeyTitle']).fill('fixture')
@@ -96,7 +104,6 @@ def exercise(page, base, password):
     identity = dict(host='fixture.invalid', name='lost-receipt', port=22)
     fingerprint = 'SHA256:' + 'B' * 43
     page.route(register + '/identity', lambda r: r.fulfill(json=dict(fingerprint=fingerprint)), times=1)
-    page.route(register, lambda r: pending.append(r), times=1)
     dialog.get_by_placeholder('worker-a').fill(identity['name'])
     dialog.get_by_placeholder('10.0.0.11').fill(identity['host'])
     dialog.get_by_placeholder('jewel', exact=True).fill('runner')
@@ -105,6 +112,17 @@ def exercise(page, base, password):
         dialog.get_by_role('button', name=m['readServerIdentity']).click()
     assert lookup.value.post_data_json == identity
     dialog.get_by_role('checkbox').check()
+    # A key removed by another tab cannot be resubmitted after a 404. A
+    # replacement still needs explicit selection, even with the same title.
+    page.route(register, lambda r: r.fulfill(status=404, json=dict(error='ssh_key_missing')), times=1)
+    with page.expect_response(vault_url):
+        dialog.get_by_role('button', name=m['signInAndAdd']).click()
+    expect(select).to_have_value('')
+    expect(dialog.get_by_role('alert')).to_have_text(m['errors']['ssh_key_missing'])
+    expect(dialog.locator('button[type=submit]')).to_be_disabled()
+    select.select_option(key['id'])
+    expect(dialog.get_by_role('alert')).to_have_count(0)
+    page.route(register, lambda r: pending.append(r), times=1)
     with page.expect_request(register) as attempt:
         dialog.get_by_role('button', name=m['signInAndAdd']).click()
     assert attempt.value.post_data_json == dict(**identity, user='runner', role='deploy', region='', capacity=1,
@@ -120,17 +138,75 @@ def exercise(page, base, password):
         expect(dialog.locator('button[type=submit]')).to_be_disabled()
         expect(dialog.get_by_placeholder('worker-a')).to_be_disabled()
         assert dialog.evaluate('d => d.scrollWidth <= d.clientWidth')
-    assert calls.count(register) == 1
+    assert calls.count(register) == 2
     dialog.get_by_role('button', name=m['close'], exact=True).click()
     page.goto(base + '/#/settings')
     vault = page.locator('section').filter(has_text=m['personalKeyVault']).filter(has_text='fixture')
     expect(vault.get_by_text(key['fingerprint'], exact=True)).to_be_visible()
     page.once('dialog', lambda d: d.accept())
-    vault.get_by_role('button', name=m['remove']).click()
+    page.route(vault_url + '/' + key['id'] + '/remove', lose_vault_receipt, times=1)
+    with page.expect_response(vault_url) as listing:
+        vault.get_by_role('button', name=m['remove']).click()
+    assert listing.value.json()['items'] == []
+    expect(page.get_by_text(m['keyReceiptUnknown'], exact=True)).to_be_visible()
     expect(vault).to_have_count(0)
     assert not errors, errors
     print('Private key selection, saved-key payload, lost receipt lock, trilingual recovery and removal OK')
     check_git_keys(page, base, key)
+
+
+def lose_vault_receipt(route):
+    assert route.request.method == 'POST'
+    assert route.fetch().status in (200, 201)
+    route.fulfill(status=200, content_type='application/json', body='{')
+
+
+def check_vault_receipts(page, dialog, method, select, url):
+    m = messages['zh-CN']
+    save = dialog.get_by_role('button', name=m['savePersonalKey'])
+    add = dialog.get_by_role('button', name=m['addPersonalKey'])
+    add.click()
+    dialog.get_by_label(m['addPersonalKey'], exact=True).select_option('generate')
+    dialog.get_by_label(m['privateKeyTitle']).fill('verify-receipt')
+    page.route(url, lose_vault_receipt, times=1)
+    with page.expect_response(lambda r: r.url == url and r.request.method == 'GET') as refreshed:
+        save.click()
+    saved, = refreshed.value.json()['items']
+    assert saved['title'] == 'verify-receipt'
+    for lang, catalog in messages.items():
+        dialog.locator('select:has(option[value="zh-TW"])').select_option(lang)
+        expect(dialog.get_by_role('alert')).to_have_text(catalog['keyReceiptUnknown'])
+        expect(dialog.locator('button[type=submit]')).to_be_disabled()
+        assert dialog.evaluate('d => d.scrollWidth <= d.clientWidth')
+    expect(select).to_have_value('')
+    select.select_option(saved['id'])
+    expect(dialog.get_by_text(saved['fingerprint'], exact=True)).to_be_visible()
+    # Hold a successful response across unmount/remount. The old picker must
+    # not replace the user's new, explicit selection with a late key ID.
+    pending = []
+    add.click()
+    dialog.get_by_label(m['addPersonalKey'], exact=True).select_option('generate')
+    dialog.get_by_label(m['privateKeyTitle']).fill('delayed-key')
+    page.route(url, lambda r: pending.append((r, r.fetch())), times=1)
+    with page.expect_request(url):
+        save.click()
+    method.select_option('password')
+    method.select_option('private_key')
+    select.select_option(saved['id'])
+    route, response = pending.pop()
+    assert response.status == 201
+    route.fulfill(response=response)
+    expect(select).to_have_value(saved['id'])
+    for row in (saved, response.json()):
+        result = page.evaluate('''async url => (await fetch(url, {method:'POST',
+            headers:{Authorization:'Bearer '+localStorage.getItem('jewel_token')}})).status''',
+                               url + '/' + row['id'] + '/remove')
+        assert result == 200
+    method.select_option('password')
+    method.select_option('private_key')
+    expect(select).to_be_enabled()
+    expect(select.locator('option')).to_have_count(1)
+    print('SSH vault: malformed list, lost write receipt, explicit selection and stale picker isolation OK')
 
 
 def check_git_keys(page, base, key):

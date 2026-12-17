@@ -68,6 +68,14 @@ export default function FormModal({
   const [identityError, setIdentityError] = useState<Error | null>(null);
   const [method, setMethod] = useState("password");
   const [keyId, setKeyId] = useState("");
+  const [vaultVersion, reloadVault] = useState(0);
+  const missingKey = type === "server" && error instanceof ApiError && error.code === "ssh_key_missing";
+  useLayoutEffect(() => {
+    if (missingKey) {
+      setKeyId("");
+      reloadVault((n) => n + 1);
+    }
+  }, [missingKey]);
   useEffect(() => {
     if (type === "server") void loadKeys().catch(() => {});
   }, [type]);
@@ -306,6 +314,7 @@ export default function FormModal({
                 onChange={(e) => {
                   setMethod(e.target.value);
                   setKeyId("");
+                  if (missingKey) clearError();
                 }}
                 disabled={saving || checking}
               >
@@ -317,8 +326,16 @@ export default function FormModal({
               <PageBoundary inline>
                 <Suspense fallback={<span role="status">{tr("loadingDetails")}</span>}>
                   <PersonalKeys
+                    key={vaultVersion}
                     api={api}
-                    selection={{ value: keyId, change: setKeyId, disabled: saving || checking }}
+                    selection={{
+                      value: keyId,
+                      change: (id) => {
+                        if (missingKey) clearError();
+                        setKeyId(id);
+                      },
+                      disabled: saving || checking,
+                    }}
                   />
                 </Suspense>
               </PageBoundary>

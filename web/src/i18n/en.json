@@ -975,6 +975,8 @@
   "applyNodeUpdate": "Install bundled version and check capabilities",
   "confirmNodeUpdate": "Back up jewel-node on {0}, replace it with the version bundled with Jewel and check capabilities? Existing sessions will continue using the original version.",
   "nodeInstalling": "Installing and checking…",
+  "nodeReceived": "Host confirmed {0} · {1} s elapsed",
+  "nodeVerifying": "Node installed. Checking capabilities…",
   "confirmNodeInstall": "Install jewel-node in ~/.jewel/bin on {0} over SSH and check capabilities? This requires a compatible Linux host. Existing files will not be overwritten.",
   "nodeDetected": "Detected",
   "nodeNotDetected": "Not detected",

@@ -269,6 +269,7 @@ function useJobHistory(api: Api, run: Run, initial: string) {
 }
 export type Server = {
   permissions?: Grant;
+  node_upload?: { updating: boolean; received: number; total: number; elapsed_seconds: number };
   id: string;
   name: string;
   host: string;
@@ -3470,6 +3471,7 @@ function Application() {
   const [runRetry, retryRun] = useState(0);
   const [formError, setFormError] = useState<Error | null>(null);
   const [saving, setSaving] = useState(false);
+  const [nodeTransfers, setNodeTransfers] = useState(0);
   const loadVersion = useRef(0);
   const runVersion = useRef(0);
   const prVersion = useRef(0);
@@ -3686,22 +3688,30 @@ function Application() {
   useEffect(() => {
     if (!token || !data.status || path !== "/servers") return;
     const controller = new AbortController();
-    const timer = window.setInterval(async () => {
-      if (document.hidden) return;
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
-      try {
-        const { items } = await api<{ items: Server[] }>("/api/v1/servers", { signal });
-        if (!signal.aborted)
-          setData((current) => (current.servers === data.servers ? { ...current, servers: items } : current));
-      } catch (error) {
-        if (!controller.signal.aborted) setApiError(asError(error));
-      }
-    }, 30000);
+    const uploading = nodeTransfers > 0 || data.servers.some((s) => s.node_upload);
+    let pending = false;
+    const timer = window.setInterval(
+      async () => {
+        if (document.hidden || pending) return;
+        pending = true;
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
+        try {
+          const { items } = await api<{ items: Server[] }>("/api/v1/servers", { signal });
+          if (!signal.aborted)
+            setData((current) => (current.servers === data.servers ? { ...current, servers: items } : current));
+        } catch (error) {
+          if (!controller.signal.aborted) setApiError(asError(error));
+        } finally {
+          pending = false;
+        }
+      },
+      uploading ? 5000 : 30000,
+    );
     return () => {
       controller.abort();
       window.clearInterval(timer);
     };
-  }, [api, path, token, !!data.status, data.servers]);
+  }, [api, path, token, !!data.status, data.servers, nodeTransfers]);
   useEffect(() => {
     if (token && data.status && path.startsWith("/run/")) {
       void loadPanels().catch(() => {});
@@ -4009,6 +4019,7 @@ function Application() {
         : action === "install"
           ? { confirm: true }
           : {};
+    if (action !== "probe") setNodeTransfers((n) => n + 1);
     try {
       type Checked = Probe & { server: Server };
       const result = await api<Checked | { status: number; body: Checked & { error?: string } }>(
@@ -4017,7 +4028,7 @@ function Application() {
           method: "POST",
           body: JSON.stringify(body),
           headers: action === "probe" ? undefined : { "X-Jewel-Node-Receipt": "1" },
-          signal: AbortSignal.timeout(action === "probe" ? 60000 : 600000),
+          signal: AbortSignal.timeout(action === "probe" ? 60000 : 1440000),
         },
       );
       if (
@@ -4038,6 +4049,7 @@ function Application() {
         throw new ApiError("node_receipt_unknown", 502);
       throw e;
     } finally {
+      if (action !== "probe") setNodeTransfers((n) => n - 1);
       await load();
     }
   };

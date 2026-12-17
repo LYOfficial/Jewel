@@ -444,8 +444,12 @@ async fn publish_node(
         if let Err(e) = store.append_audit(&record("started")).await {
             return store_error(e);
         }
+        let total = binary.len();
+        guard.uploading(previous.is_some(), total);
         let (status, code) = match installer
-            .install(&digest, binary, previous.as_deref())
+            .install_with_progress(&digest, binary, previous.as_deref(), |received| {
+                guard.received(received)
+            })
             .await
         {
             Ok(()) if previous.is_some() => (StatusCode::OK, "updated"),
@@ -462,6 +466,7 @@ async fn publish_node(
         if status != StatusCode::OK {
             return error(status, code);
         }
+        guard.received(total);
         probes::run(&store, guard, Some(&auth.user.id))
             .await
             .unwrap_or_else(store_error)

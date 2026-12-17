@@ -880,6 +880,8 @@ async fn bootstrap(
             users,
             organizations,
         )) => {
+            let servers =
+                probes::server_rows(servers, identity.as_ref().is_some_and(|a| a.is_superadmin));
             (
                 [(header::CACHE_CONTROL, "private, no-store")],
                 Json(
@@ -2259,9 +2261,9 @@ async fn list_servers(
     auth: server_access::Session,
 ) -> impl IntoResponse {
     match store.visible_servers(auth.as_deref()).await {
-        Ok(items) => (
+        Ok(servers) => (
             [(header::CACHE_CONTROL, "private, no-store")],
-            Json(json!({"items": items})),
+            Json(json!({"items": probes::server_rows(servers, auth.as_ref().is_some_and(|a| a.is_superadmin))})),
         )
             .into_response(),
         Err(error) => store_error(error),

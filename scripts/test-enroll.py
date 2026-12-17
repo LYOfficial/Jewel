@@ -37,6 +37,15 @@ def main(base, role, name, fingerprint):
                     # single leading byte can satisfy this socket timeout.
                     assert response.read(2) == b'\n\n'
                     assert post(path, body, 429)['error'] == 'probe_busy'
+                    for route, key in (('servers', 'items'), ('bootstrap', 'servers')):
+                        req = Request(base + '/api/v1/' + route, headers={'Authorization': 'Bearer ' + token})
+                        with urlopen(req, timeout=5) as view:
+                            rows = json.load(view)[key]
+                        uploads = [(row['id'], row['node_upload']) for row in rows if 'node_upload' in row]
+                        (server_id, progress), = uploads
+                        assert server_id == path.split('/')[1]
+                        assert progress['updating'] is False and progress['elapsed_seconds'] >= 9
+                        assert progress['received'] == 262144 < progress['total']
                 envelope = json.load(response)
                 assert envelope['status'] == expected, (role, envelope['status'], envelope['body'].get('error'))
                 assert not {'login', 'password', 'private_key'}.intersection(envelope['body'])
@@ -233,11 +242,12 @@ def main(base, role, name, fingerprint):
 
     before_upload = received() if role != 'deploy' else None
     if role == 'worker':
-        # Stall consumption past the SSH handshake deadline in this disposable
-        # fixture. Fill the SSH window without changing host networking.
+        # Pause after one confirmed block, past the handshake deadline. The
+        # other blocks queued by the controller must not count as received.
         wrapper = '/usr/local/bin/head'
         compose(host, 'sh', '-ec', 'set -C; cat > "$1"; chmod 755 "$1"', 'sh', wrapper,
-                data='#!/bin/sh\nif [ "$1" = -c ]; then touch "$HOME/.stalled"; sleep 17; fi\nexec /usr/bin/head "$@"\n')
+                data='#!/bin/sh\nif [ "$1" = -c ] && [ "$(stat -c %s .jewel-upload-v1)" = 262144 ]; then\n'
+                     '    touch "$HOME/.stalled"; sleep 17\nfi\nexec /usr/bin/head "$@"\n')
         try:
             probe = post(install, dict(confirm=True), 200, receipt=True)
             compose(host, 'test', '-e', '/home/jewel/.stalled')

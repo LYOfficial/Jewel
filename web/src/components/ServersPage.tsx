@@ -124,6 +124,29 @@ function WorkerChecks({ server, expanded }: { server: Server; expanded: boolean 
   );
 }
 
+function UploadProgress({ upload }: { upload: NonNullable<Server["node_upload"]> }) {
+  const { tr, locale } = useLanguage();
+  const { received, total, elapsed_seconds: elapsed } = upload;
+  const label = tr(upload.updating ? "nodeUpdating" : "nodeInstalling");
+  return (
+    <div className="space-y-2 rounded-lg bg-[var(--bg2)] p-3 text-xs tabular-nums">
+      <div className="flex justify-between gap-2 font-semibold">
+        <span>{received === total ? tr("nodeVerifying") : label}</span>
+        <span>{Math.floor((received * 100) / total)}%</span>
+      </div>
+      <progress
+        className="j-relay-progress block h-2 w-full overflow-hidden rounded-full"
+        aria-label={label}
+        max={total}
+        value={received}
+      />
+      <p>
+        {tr("nodeReceived", tr("handoffBytes", received.toLocaleString(locale), total.toLocaleString(locale)), elapsed)}
+      </p>
+    </div>
+  );
+}
+
 function ServerCard({
   api,
   refresh,
@@ -159,7 +182,9 @@ function ServerCard({
   const result = server.last_probe ?? latest;
   const gib = (value?: number | null) =>
     value == null ? "—" : `${(value / 2 ** 30).toLocaleString(locale, { maximumFractionDigits: 2 })} GiB`;
-  const [busy, setBusy] = useState<"probe" | "install" | "check" | "apply" | "key" | "offboard" | null>(null);
+  const [localBusy, setBusy] = useState<"probe" | "install" | "check" | "apply" | "key" | "offboard" | null>(null);
+  const upload = manage && server.node_upload;
+  const busy = localBusy ?? (upload && (upload.updating ? "apply" : "install"));
   const [update, setUpdate] = useState<NodeUpdate>();
   const [error, setError] = useFeedback();
   async function probe(action: ProbeAction | "check" = "probe") {
@@ -397,7 +422,8 @@ function ServerCard({
           )}
         </div>
       )}
-      {manage && !!server.host_key_confirmed && !result && server.status === "pending" && (
+      {upload && <UploadProgress upload={upload} />}
+      {manage && !!server.host_key_confirmed && !result && !busy && server.status === "pending" && (
         <p className="text-xs text-[var(--muted)]">{tr("nodeFirstInstall")}</p>
       )}
       <div className="grid grid-cols-2 gap-2 [&_.j-btn]:h-auto [&_.j-btn]:min-h-8 [&_.j-btn]:whitespace-normal [&_.j-btn]:py-1 max-[620px]:[&_.j-btn]:min-h-11">

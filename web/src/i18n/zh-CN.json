@@ -975,6 +975,8 @@
   "applyNodeUpdate": "更新至随附版本并探测",
   "confirmNodeUpdate": "在 {0} 备份现有的 jewel-node，替换为随 Jewel 提供的版本并重新探测？已有会话会继续使用原版本。",
   "nodeInstalling": "正在安装并探测…",
+  "nodeReceived": "远端已确认 {0} · 已用 {1} 秒",
+  "nodeVerifying": "程序已发布，正在探测能力…",
   "confirmNodeInstall": "将通过 SSH 在 {0} 的 ~/.jewel/bin 下安装 jewel-node 并探测能力。仅适用于兼容的 Linux 服务器，已有文件不会被覆盖。继续吗？",
   "nodeDetected": "已检测到",
   "nodeNotDetected": "未检测到",

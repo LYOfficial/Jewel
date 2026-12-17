@@ -344,6 +344,14 @@ Pre-admission errors, `action:check` and requests without the header retain thei
 original HTTP responses. A dropped connection does not cancel an admitted upload;
 check the installed digest and probe again before retrying. A busy host returns 429.
 
+While an admitted upload is active, `GET /api/v1/servers` and the `servers`
+array in `/api/v1/bootstrap` include `node_upload` for the host manager and
+superadmin. Example: `{"updating":false,"received":262144,"total":9666104,"elapsed_seconds":39}`.
+Byte counts refer to the original executable, not compressed traffic. Intermediate
+counts acknowledge complete 256 KiB blocks at the receiver. `received == total`
+means publication succeeded and probing is in progress. The field is absent
+after completion or process restart; absence alone does not imply success.
+
 ### Deployment history
 
 `GET /api/v1/deployments?limit=25` returns `{items,counts,older,newer,missing}` ordered by `(created_at,id)` descending. Pass the last ID as `before` for older results or the first ID as `after` for newer ones. Cursors are exclusive and mutually exclusive. `limit` defaults to 25 when a cursor is supplied and accepts 1–100. Empty or oversized cursors (over 128 bytes), invalid limits and unknown parameters return 400. Missing and inaccessible IDs both return the latest page with `missing:true`. Without any query parameters the legacy response is still `{items}` containing all visible deployments.

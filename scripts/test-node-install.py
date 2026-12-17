@@ -34,7 +34,8 @@ printf '%s\\n' '{"id":1,"result":{"pid":1,"status":"ok"}}'
             p.stdin.flush()
             assert p.stdout.readline() == (b'ready\n' if admitted else b'')
             payload = data if wire is None else wire
-            assert p.communicate(payload if admitted else None, timeout=40)[0] == b''
+            replies = p.communicate(payload if admitted else None, timeout=40)[0]
+            assert replies == (b'.' * min((len(data) - 1) // 262144, len(payload) // 262144) if admitted else b'')
             assert p.returncode == code, (p.returncode, code)
         if admitted or code == 76:
             assert not slot.exists() and not pin.exists()
@@ -50,7 +51,7 @@ if test -e "$HOME/drop"; then
         if test -s "$candidate"; then echo '262143 4096'; exit; fi
     done
 fi
-echo '262161 4096'
+echo '262400 4096'
 ''')
     stat.chmod(0o700)
     for condition in ('unknown', 'low', 'drop'):
@@ -62,6 +63,49 @@ echo '262161 4096'
     for broken in (old[:-1], old + b'x', b'x' * len(old)):
         install(old, 80, None, wire=broken)
         assert not binary.exists()
+    # Verify prefix acknowledgements and exact EOF on block boundaries. Keep
+    # stdin open until each response to detect a buffered/deadlocked receiver.
+    for length in (262144, 262145, 524288, 524289):
+        data = old + b'#' * (length - len(old))
+        for broken in (data[:262143], data[:-1], data + b'x', b'x' * length):
+            install(data, 80, None, wire=broken)
+            assert not binary.exists()
+        with subprocess.Popen(['sh', '-c', script], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+            p.stdin.write(f'{sha(data)}\n\n{length}\n'.encode())
+            p.stdin.flush()
+            assert p.stdout.readline() == b'ready\n'
+            while len(data) > 262144:
+                p.stdin.write(data[:262144])
+                p.stdin.flush()
+                assert p.stdout.read(1) == b'.'
+                data = data[262144:]
+            assert p.communicate(data, timeout=15)[0] == b'' and p.returncode == 0
+        assert binary.stat().st_size == length and not slot.exists() and not pin.exists()
+        binary.unlink()
+    print('Node install: received block acknowledgements, exact boundaries and interrupted tails OK')
+    # Shorten only the inner deadline. Leave the pipe open after a complete
+    # block, both while awaiting the next block and while awaiting final EOF.
+    timer = home / 'timeout'
+    timer.write_text('''#!/bin/sh
+if test "$1" = --foreground && test "$4" = 180; then
+    shift 4
+    exec /usr/bin/timeout --foreground -k 2 2 "$@"
+fi
+exec /usr/bin/timeout "$@"
+''')
+    timer.chmod(0o700)
+    for length in (262145, 524289):
+        with subprocess.Popen(['sh', '-c', script], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+            p.stdin.write(f'{sha(old)}\n\n{length}\n'.encode())
+            p.stdin.flush()
+            assert p.stdout.readline() == b'ready\n'
+            p.stdin.write(b'a' * min(length, 262145))
+            p.stdin.flush()
+            assert p.stdout.read(1) == b'.'
+            assert p.wait(timeout=10) == 80
+            assert not binary.exists() and not slot.exists() and not pin.exists()
+    timer.unlink()
+    print('Node install: stalled next block and missing final EOF release the lock and staging slot OK')
     install(old, 0, None)
     original = binary.stat().st_ino
     install(old, 73, None, admitted=False)

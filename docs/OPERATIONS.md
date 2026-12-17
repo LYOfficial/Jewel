@@ -914,13 +914,18 @@ or role, remove and re-enroll the host under the trust rules below.
 An initial SSH exit status 127 leaves the server pending. Choose **Install node**;
 checking for updates before installation returns 409 `node_not_installed`.
 The initial SSH and platform check has a 15-second deadline. Installation
-uses keepalives and a separate 480-second deadline, including up to 420 seconds
-for the host to receive the binary. Only the installer prefers delayed SSH
+uses keepalives and a separate 21-minute deadline. The receiver allows up to
+20 minutes overall and three minutes per 256 KiB block. The controller keeps at
+most two unconfirmed blocks in flight and stops after four minutes without a
+new acknowledgement or a final result. Only the installer prefers delayed SSH
 compression (`zlib@openssh.com`), with uncompressed fallback. The web client
 requests [a streamed receipt](API.md#long-running-node-installation-and-updates)
 to keep idle reverse proxies connected. An admitted upload keeps its slot and
 finishes independently of the HTTP connection, within the same server process.
-Avoid restarting the server while an upload is in progress.
+Avoid restarting the server while an upload is in progress. Managers can refresh
+the server pool to see bytes confirmed on the host, even after reconnecting.
+The last block counts only after the program is verified and installed. At 100%
+the capability check can still fail; check the final status before scheduling.
 A 502 `node_upload_incomplete` means the
 candidate failed transfer or verification. After `node_transfer_interrupted`
 the outcome is uncertain: check capabilities and the installed digest first.
@@ -997,7 +1002,8 @@ deadline; an unavailable link measurement alone does not mark the node down.
 Connection failures mark it offline; a missing or invalid previously working node marks it degraded.
 Successful checks restore readiness. The last successful snapshot is retained.
 Managers and operators can expand **Details** for the latest 96 checks, including
-manual failures. The visible pool refreshes every 30 seconds. Audit entries
+manual failures. The visible pool refreshes every 30 seconds, or every five
+seconds during a visible node upload. Audit entries
 are retained separately.
 
 The server card shows the last successful sample and its time, including

@@ -134,6 +134,19 @@ sha256sum jewel-node"#;
         binary: Vec<u8>,
         expected: Option<&str>,
     ) -> Result<(), SshClientError> {
+        self.install_with_progress(digest, binary, expected, |_| {})
+            .await
+    }
+
+    /// Only complete intermediate blocks are acknowledged. The last block
+    /// requires a successful digest, health check and publication as well.
+    pub async fn install_with_progress(
+        self,
+        digest: &str,
+        binary: Vec<u8>,
+        expected: Option<&str>,
+        mut progress: impl FnMut(usize),
+    ) -> Result<(), SshClientError> {
         if !valid_sha256(digest)
             || expected.is_some_and(|s| !valid_sha256(s) || s == digest)
             || !(1..=64 * 1024 * 1024).contains(&binary.len())
@@ -141,7 +154,7 @@ sha256sum jewel-node"#;
             return Err(SshClientError::ResponseMismatch);
         }
         const INSTALL: &[u8] = include_bytes!("install-node.sh");
-        tokio::time::timeout(Duration::from_secs(480), async {
+        tokio::time::timeout(Duration::from_secs(1260), async {
             let channel = self.session.channel_open_session().await?;
             channel.exec(true, INSTALL).await?;
             let (mut reader, writer) = channel.split();
@@ -155,8 +168,12 @@ sha256sum jewel-node"#;
             // Do not send the binary until the directory lock and capacity check
             // succeed. Otherwise a closed upload channel can hide a remote refusal.
             let mut ready = b"ready\n".as_slice();
+            let admission = tokio::time::Instant::now() + DEADLINE;
             while !ready.is_empty() {
-                match reader.wait().await {
+                match tokio::time::timeout_at(admission, reader.wait())
+                    .await
+                    .map_err(|_| SshClientError::Timeout)?
+                {
                     Some(ChannelMsg::Data { data }) => {
                         ready = ready
                             .strip_prefix(data.as_ref())
@@ -172,12 +189,62 @@ sha256sum jewel-node"#;
                     _ => {}
                 }
             }
+            // Keep at most two blocks ahead of the receiver. A slow TCP flush
+            // must not strand megabytes ahead of a remote timeout or refusal.
+            const BLOCK: usize = 256 * 1024;
+            let mut remaining = Bytes::from(binary);
+            let total = remaining.len();
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(2);
             let send = async {
-                writer.data_bytes(Bytes::from(binary)).await?;
+                let mut sent = 0;
+                while !remaining.is_empty() {
+                    if sent >= 2 * BLOCK {
+                        rx.recv().await.ok_or(SshClientError::ChannelClosed)?;
+                    }
+                    let block = remaining.split_to(remaining.len().min(BLOCK));
+                    sent += block.len();
+                    writer.data_bytes(block).await?;
+                }
                 writer.eof().await?;
                 Ok::<(), SshClientError>(())
             };
-            tokio::try_join!(send, exit_status(&mut reader))?;
+            let receive = async {
+                let mut received = 0;
+                let mut complete = Inspection::default();
+                // Allow for the final read, startup checks and possible rollback.
+                let next = || tokio::time::Instant::now() + Duration::from_secs(240);
+                let mut deadline = next();
+                while let Some(msg) = tokio::time::timeout_at(deadline, reader.wait())
+                    .await
+                    .map_err(|_| SshClientError::Timeout)?
+                {
+                    match msg {
+                        ChannelMsg::Data { data } if !complete.eof => {
+                            for byte in data {
+                                received += BLOCK;
+                                if byte != b'.' || received >= total {
+                                    return Err(SshClientError::ResponseMismatch);
+                                }
+                                progress(received);
+                                deadline = next();
+                                if total - received > BLOCK {
+                                    tx.try_send(())
+                                        .map_err(|_| SshClientError::ResponseMismatch)?;
+                                }
+                            }
+                        }
+                        other => {
+                            if complete.accept(other)? {
+                                return (total - received <= BLOCK)
+                                    .then_some(())
+                                    .ok_or(SshClientError::ResponseMismatch);
+                            }
+                        }
+                    }
+                }
+                Err(SshClientError::ChannelClosed)
+            };
+            tokio::try_join!(send, receive)?;
             Ok(())
         })
         .await

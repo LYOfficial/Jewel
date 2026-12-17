@@ -93,7 +93,19 @@ set +C
 ln -T "$stage" "$pin" || exit 78
 trap 'cleanup || exit 78' EXIT
 printf 'ready\n'
-timeout -k 2 420 head -c "$((size + 1))" >&7 || exit 80
+# Bound the entire receiver as well as each 256 KiB read. A dot acknowledges
+# bytes in the pinned file, not merely queued in the SSH or TCP send window.
+# Leave the final (possibly full) block for the EOF/overrun check below.
+timeout -k 2 1200 sh -ec '
+    received=0
+    while test "$(($1 - received))" -gt 262144; do
+        timeout --foreground -k 2 180 head -c 262144 >&7
+        received=$((received + 262144))
+        test "$(stat -c %s "$2")" = "$received"
+        printf .
+    done
+    timeout --foreground -k 2 180 head -c "$(($1 - received + 1))" >&7
+' sh "$size" "$stage" || exit 80
 exec 7>&-
 owned || exit 78
 test "$(stat -c %s "$stage")" = "$size" || exit 80

@@ -34,6 +34,7 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 - **首次提交**：可在空仓库[直接新建文件并提交](docs/OPERATIONS.md#first-commit-in-the-browser)，支持一次创建多个文件；首次提交后默认分支受保护
 - **分支与标签**：可按名称筛选分支，[浏览轻量和附注标签](docs/OPERATIONS.md#branches-and-tags)，复制对象编号并查看对应提交历史
 - **普通拉取请求**：个人仓库所有者和超级管理员可[编辑、关闭或重开](docs/OPERATIONS.md#ordinary-pull-request-changes)。修改后须重新审批，旧审校记录仍可查看
+- **合并方式**：人工合并普通拉取请求时，可保留两个分支的历史、压缩为一次提交，或[逐个变基](docs/API.md#merge-methods)并保留原作者和提交说明
 - **组织成员**：超级管理员可在管理页创建组织，按组织授予、调整或移除代码权限。组织所有者还可迁入仓库
 - **仓库成员**：在[仓库设置](docs/OPERATIONS.md#repository-members)中按用户名授予单仓库只读、读写或管理员权限，移除时可查看仍会保留的权限
 - **仓库可见性**：个人所有者和超级管理员可[切换私有、内部或公开](docs/OPERATIONS.md#repository-visibility)。内部和公开均允许本站所有登录成员读取和克隆代码

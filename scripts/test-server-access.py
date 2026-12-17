@@ -1247,6 +1247,15 @@ def check_path_approvals(directory, base, page, member, admin, user):
         member.get_by_role('button', name=m['terms']['approve'], exact=True).click()
     assert review.value.status == 201
     assert api(path + '/merge', dict(expected_revision=4), user, 409)['error'] == 'path_approval_required'
+    pins = dict(expected_revision=4, source_oid=diff['source_oid'], target_oid=before)
+    for method in ['squash', 'rebase']:
+        body = dict(pins, method=method)
+        api(path + '/merge', body, fixture['STATIC'], 403)
+        api(path + '/merge', dict(method=method, expected_revision=4), user, 409)
+        api(path + '/merge', dict(body, source_oid=before), user, 409)
+        api(path + '/merge', dict(body, target_oid=diff['source_oid']), user, 409)
+        assert api(path + '/merge', body, user, 409)['error'] == 'path_approval_required'
+    api(path + '/merge', dict(pins, method='unexpected'), user, 422)
     assert git('--git-dir=' + str(repo), 'rev-parse', 'main') == before
     page.goto(url)
     for lang in ('en', 'zh-TW', 'zh-CN'):
@@ -1254,20 +1263,29 @@ def check_path_approvals(directory, base, page, member, admin, user):
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
         expect(page.get_by_text(messages['awaitingSignature'], exact=True)).to_have_count(1)
         expect(page.get_by_text(messages['platformRule'], exact=True)).to_be_visible()
+        method = page.get_by_role('combobox', name=messages['mergeMethod'], exact=True)
+        for value in ['merge', 'rebase', 'squash']:
+            method.select_option(value)
+            expect(page.get_by_text(messages[value+'Hint'], exact=True)).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-    page.get_by_role('button', name=m['approveAndMerge']).click()
+    with page.expect_request(base + '/api/v1/' + path + '/merge') as sent:
+        page.get_by_role('button', name=m['approveAndMerge']).click()
+    assert sent.value.post_data_json == dict(pins, method='squash')
     expect(page.get_by_role('heading', name=m['reviewedChanges'] + ' 3', exact=True)).to_be_visible()
     expect(page.locator('.j-diff-file')).to_have_count(3)
     expect(page.locator('.j-diff-file h3').filter(has_text=m['binaryFile'])).to_have_count(2)
     expect(page.locator('.j-diff-line[data-side=target] code')).to_have_text('-unrelated/ @alice')
-    assert git('--git-dir=' + str(repo), 'rev-parse', 'main^1') == before
+    assert git('--git-dir=' + str(repo), 'show', '-s', '--format=%P %s', 'main') == before + ' Move protected files'
+    assert api(path + '/diff', token=user)['merge_method'] == 'squash'
+    expect(page.get_by_text(m['squashMerge'], exact=False)).to_be_visible()
     api(path, dict(action='close', expected_revision=4), admin, 409, method='PATCH')
     assert all(i['resource'] != pr for i in api('notifications', token=user)['items'])
     with closing(sqlite3.connect(directory / 'jewel.db')) as db:
         entry = json.loads(db.execute("SELECT event FROM audit_log WHERE event LIKE '%pull_request.merged%' ORDER BY id DESC LIMIT 1").fetchone()[0])
         assert entry['id'] == pr and entry['edit_revision'] == 4 and len(entry['path_approvals']) == 2
+        assert entry['method'] == 'squash'
         assert all(r['approved'] for r in entry['path_approvals'])
-    print('Mobile path approvals: binary rename, rule deletion, missing approval, two signatures and merge audit OK')
+    print('Mobile path approvals: trilingual merge methods, stale tips, binary rename, two signatures and squash audit OK')
 
 
 def check_repository_checks(directory, base, member, admin, user, manager, task, permissions, grant, alice):

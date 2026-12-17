@@ -1203,18 +1203,32 @@ changed this way. Audit events `pull_request.edited`, `pull_request.closed`
 and `pull_request.reopened` identify the actor and revision; they do not
 contain the replaced title or body.
 
+When you can approve and merge an ordinary request, choose **Merge method**
+above the approval buttons. **Merge commit** preserves both histories.
+**Squash and merge** uses the PR title for one new commit. **Rebase and merge**
+keeps the individual authors and messages on a linear history. Check the
+[replay limits](API.md#merge-methods) if an intermediate commit conflicts or
+changes paths outside the final diff. Review and merge are separate requests:
+an approval can succeed even when the merge fails. Refresh before retrying.
+
 ## Interrupted PR merges
 
 Before publication, Jewel saves a `merge_intents` row in SQLite. Each attempt
 has a private `refs/jewel/merges/<attempt>` receipt. The publishing Git
 transaction verifies the source and advances both the target and the receipt
 from the old target to the prepared merge. Successful receipts remain in the
-bare repository. Back up the database and repositories together.
+bare repository. Squash and rebase also create a private
+`refs/jewel/reviewed/<method>/<attempt>` pointing at the reviewed source in
+that transaction. Keep this ref even after deleting the source branch; the
+new history may not otherwise retain the original commits. Back up the
+database and repositories together. Resolve pending attempts before downgrading.
 
 `serve` reconciles pending attempts before accepting traffic or starting
 schedulers. The merge scheduler also checks attempts at least 30 seconds old.
 Recovery never repeats a branch update. It verifies the receipt, ordered
-parents, tree and reachability from the target, then commits the PR, Run
+parents, tree and reachability from the target. For linear methods it also
+checks the reviewed source pin; for rebase it compares both chains, including
+the original authors and messages. It then commits the PR, Run
 events, audit and any bound deployment together. An unpublished attempt is
 retired with `pull_request.merge_aborted`; the PR stays open. A temporary
 error during merge can therefore precede a successful recorded merge. Check

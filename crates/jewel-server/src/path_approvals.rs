@@ -102,10 +102,22 @@ pub(super) async fn merge(
     source: String,
     target: String,
     session: Option<&str>,
+    method: MergeMethod,
 ) -> Result<jewel_store::PullRequestRecord, StoreError> {
     // Compute once outside SQLite's write lock. Publish this same tree under
     // dual-ref CAS; conflicts must still enter the existing Run conflict flow.
-    let (pr, repo, source, target, tree, paths) = tokio::task::spawn_blocking(move || {
+    static REPLAYS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let slot = if method == MergeMethod::Rebase {
+        Some(
+            REPLAYS
+                .try_acquire()
+                .map_err(|_| StoreError::InvalidTransition("rebase_busy".into()))?,
+        )
+    } else {
+        None
+    };
+    let (pr, source, target, prepared, paths) = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         data_disk::journal(&repo)?;
         let tree = jewel_git::merge_tree(
             &repo,
@@ -124,7 +136,34 @@ pub(super) async fn merge(
             },
             Err(e) => return Err(StoreError::InvalidTransition(e.to_string())),
         };
-        Ok((pr, repo, source, target, tree, paths))
+        let prepared = match tree {
+            Err(GitError::MergeConflict(paths)) => Err(StoreError::MergeConflict(paths)),
+            Err(other) => return Err(StoreError::InvalidTransition(other.to_string())),
+            Ok(tree) if method == MergeMethod::Merge => {
+                merge_pool::prepare(&repo, &pr.title, &source, &target, &tree)
+            }
+            Ok(tree) => jewel_git::prepare_linear(
+                &repo,
+                method,
+                &source,
+                &target,
+                &tree,
+                &pr.title,
+                data_disk::publish,
+            )
+            .map(|merge_oid| jewel_store::PreparedMerge {
+                method,
+                tree_oid: tree,
+                merge_oid,
+            })
+            .map_err(|error| match error {
+                GitError::StorageFull => StoreError::GitStorageFull,
+                GitError::MergeConflict(paths) => StoreError::MergeConflict(paths),
+                GitError::RebaseUnavailable => StoreError::RebaseUnavailable,
+                other => StoreError::InvalidTransition(other.to_string()),
+            }),
+        };
+        Ok((pr, source, target, prepared, paths))
     })
     .await
     .map_err(|_| StoreError::Conflict)??;
@@ -135,13 +174,7 @@ pub(super) async fn merge(
             &target,
             None,
             &paths,
-            || {
-                let tree = tree.map_err(|err| match err {
-                    GitError::MergeConflict(paths) => StoreError::MergeConflict(paths),
-                    other => StoreError::InvalidTransition(other.to_string()),
-                })?;
-                merge_pool::prepare(&repo, &pr.title, &source, &target, &tree)
-            },
+            || prepared,
         )
         .await?;
     merge_pool::publish(store, &attempt).await?;

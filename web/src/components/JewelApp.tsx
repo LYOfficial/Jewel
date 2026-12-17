@@ -326,7 +326,11 @@ export type PullRequest = Origin & {
   created_at: string;
   updated_at: string;
 };
+const mergeLabels = { merge: "mergeCommit", squash: "squashMerge", rebase: "rebaseMerge" } as const;
+const mergeHints = { merge: "mergeHint", squash: "squashHint", rebase: "rebaseHint" } as const;
+type MergeMethod = keyof typeof mergeLabels;
 type DiffSummary = {
+  merge_method?: MergeMethod;
   path_approvals?: {
     invalid?: boolean;
     error?: string;
@@ -3096,7 +3100,7 @@ function PullRequestPage({
   username?: string;
   reload: (id: string) => Promise<void>;
   onReview: (pr: PullRequest, decision: string, body: string, revision: DiffSummary, anchor?: Anchor) => Promise<void>;
-  onMerge: (pr: PullRequest) => Promise<void>;
+  onMerge: (pr: PullRequest, diff: DiffSummary, method: MergeMethod) => Promise<void>;
   api: <T>(path: string, init?: RequestInit) => Promise<T>;
 }) {
   const { tr, term, diagnostic } = useLanguage();
@@ -3110,6 +3114,7 @@ function PullRequestPage({
   const [busy, setBusy] = useState(false);
   const [revision, refresh] = useState(0);
   const [comment, setComment] = useState("");
+  const [method, setMethod] = useState<MergeMethod>("merge");
   const pool = detail?.pool;
   const auto = !!pool?.run_id;
   const candidate = pool?.candidate;
@@ -3163,6 +3168,7 @@ function PullRequestPage({
   const requirements = gate?.items ?? [];
   const pending = requirements.filter((r) => !r.approved);
   const signatureOnly = auto || pending.some((r) => r.username !== username);
+  const chooseMethod = !signatureOnly && !publication && !pr.source_branch.startsWith("agent/");
   const canSign = pending.some((r) => r.username === username);
   const decide = async (decision: string, command?: string) => {
     if (!diff || busy || editing || changing) return;
@@ -3172,7 +3178,7 @@ function PullRequestPage({
       await onReview(pr, decision, command ?? comment, diff);
       if (!command) setComment("");
       if (decision === "approve") {
-        if (!signatureOnly) await onMerge(pr);
+        if (!signatureOnly) await onMerge(pr, diff, chooseMethod ? method : "merge");
         else refresh((n) => n + 1);
       }
     } catch (error) {
@@ -3313,7 +3319,7 @@ function PullRequestPage({
               )}
               {diff?.merge_oid && (
                 <p title={diff.merge_oid}>
-                  {tr("mergeCommit")} <code>{shortId(diff.merge_oid)}</code>
+                  {tr(mergeLabels[diff.merge_method ?? "merge"])} <code>{shortId(diff.merge_oid)}</code>
                 </p>
               )}
               {gate?.invalid && (
@@ -3450,6 +3456,25 @@ function PullRequestPage({
                 value={comment}
                 onChange={(event) => setComment(event.target.value)}
               />
+              {chooseMethod && (
+                <label className="grid min-w-0 gap-1 text-[13px]">
+                  {tr("mergeMethod")}
+                  <select
+                    className="j-input"
+                    aria-label={tr("mergeMethod")}
+                    value={method}
+                    disabled={editing || changing || busy || !diff}
+                    onChange={(e) => setMethod(e.target.value as MergeMethod)}
+                  >
+                    {Object.entries(mergeLabels).map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {tr(label)}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="text-xs text-[var(--muted)]">{tr(mergeHints[method])}</span>
+                </label>
+              )}
               <fieldset disabled={editing || changing} className="j-review-actions flex min-w-0 gap-2">
                 <button
                   className="j-btn j-btn-danger flex-1"
@@ -5521,10 +5546,14 @@ function Application() {
     });
     await loadPr(id);
   };
-  const merge = async ({ id, edit_revision }: PullRequest) => {
+  const merge = async (
+    { id, edit_revision }: PullRequest,
+    { source_oid, target_oid }: DiffSummary,
+    method: MergeMethod,
+  ) => {
     await api(`/api/v1/pull-requests/${encodeURIComponent(id)}/merge`, {
       method: "POST",
-      body: JSON.stringify({ expected_revision: edit_revision }),
+      body: JSON.stringify({ expected_revision: edit_revision, source_oid, target_oid, method }),
     });
     await load();
     await loadPr(id);

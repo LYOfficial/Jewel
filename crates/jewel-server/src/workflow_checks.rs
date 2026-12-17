@@ -47,7 +47,7 @@ impl Snapshot {
         let repo = browse_repository_path(&pr.repository_owner, &pr.repository_name)
             .map_err(IntoResponse::into_response)?;
         let (source, target, merged) = if pr.state == "merged" {
-            let (source, target, merged) = store
+            let (source, target, merged, _) = store
                 .merged_revisions(id)
                 .await
                 .map_err(store_error)?

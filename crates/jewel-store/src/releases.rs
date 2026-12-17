@@ -1945,6 +1945,7 @@ mod tests {
             if run == "first" {
                 let prepare = || {
                     Ok(crate::PreparedMerge {
+                        method: Default::default(),
                         tree_oid: "tree".into(),
                         merge_oid: run.into(),
                     })

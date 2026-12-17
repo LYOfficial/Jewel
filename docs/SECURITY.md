@@ -68,6 +68,13 @@ packages in the runtime image; Rust and Web dependencies require separate checks
   review decisions, including path signatures. A database trigger rejects
   older servers' revision-zero reservations for edited PRs. Use a matching
   backup and binary for downgrades: older clients can display obsolete reviews.
+* Squash and rebase require an ordinary PR, a human session and the two
+  reviewed tips. Agent and automated merges retain both parents. Replay
+  checks the final tree and rejects intermediate paths outside the reviewed
+  changes. Review individual commits before choosing rebase: a reviewed file
+  can have different intermediate contents. Rewritten commits retain the
+  original author information, not the original cryptographic signature.
+  The reviewed source is pinned privately in the same ref transaction.
 * The optional Git SSH listener accepts signed Ed25519 authentication as `git`.
   It stores unique SHA-256 fingerprints, audits changes, and rechecks key ownership
   and repository access before starting a single Git command. Removal does not

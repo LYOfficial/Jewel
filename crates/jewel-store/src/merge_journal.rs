@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Durable handoff between the final review decision and the Git ref transaction.
 use super::{with_request_actor, Store, StoreError};
-use jewel_core::RunState;
+use jewel_core::{MergeMethod, RunState};
 use serde_json::json;
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
@@ -17,6 +17,7 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
 }
 
 pub struct PreparedMerge {
+    pub method: MergeMethod,
     pub tree_oid: String,
     pub merge_oid: String,
 }
@@ -24,6 +25,8 @@ pub struct PreparedMerge {
 #[derive(sqlx::FromRow)]
 pub struct MergeIntent {
     pub attempt: String,
+    #[sqlx(try_from = "String")]
+    pub method: MergeMethod,
     edit_revision: i64,
     pub pr_id: String,
     pub owner: String,
@@ -119,8 +122,9 @@ impl Store {
             .bind(&m.pr_id)
             .execute(&mut *tx)
             .await?;
-            sqlx::query("INSERT INTO merge_revisions(pr_id,source_oid,target_oid,merge_oid) VALUES(?,?,?,?)")
-                .bind(&m.pr_id).bind(&m.source_oid).bind(&m.target_oid).bind(&m.merge_oid).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO merge_revisions(pr_id,source_oid,target_oid,merge_oid,method) VALUES(?,?,?,?,?)")
+                .bind(&m.pr_id).bind(&m.source_oid).bind(&m.target_oid).bind(&m.merge_oid)
+                .bind(m.method.as_str()).execute(&mut *tx).await?;
             if let Some(run) = &m.run_id {
                 sqlx::query("UPDATE merge_check_subscriptions SET attempt=?,pr_id=?,due=CURRENT_TIMESTAMP
                     WHERE run_id=? AND attempt IS NULL AND EXISTS (
@@ -137,7 +141,7 @@ impl Store {
         };
         sqlx::query("INSERT INTO audit_log(event) VALUES(?)").bind(json!({"event":event,"id":m.pr_id,
             "actor":m.actor,"attempt":attempt,"recovered":recovery,"edit_revision":m.edit_revision,"source_oid":m.source_oid,"target_oid":m.target_oid,
-            "tree_oid":m.tree_oid,"merge_oid":m.merge_oid,"path_approvals":m.approvals.0,"job_id":m.job_id}).to_string())
+            "tree_oid":m.tree_oid,"merge_oid":m.merge_oid,"method":m.method,"path_approvals":m.approvals.0,"job_id":m.job_id}).to_string())
             .execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(published)

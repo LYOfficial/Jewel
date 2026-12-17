@@ -236,6 +236,7 @@ pub(super) fn prepare(
 ) -> Result<jewel_store::PreparedMerge, StoreError> {
     data_disk::journal(dir)?;
     Ok(jewel_store::PreparedMerge {
+        method: MergeMethod::Merge,
         tree_oid: tree.into(),
         merge_oid: jewel_git::prepare_merge(dir, source, target, tree, title).map_err(git_error)?,
     })
@@ -244,7 +245,7 @@ pub(super) fn prepare(
 fn inspect(dir: &FsPath, m: &jewel_store::MergeIntent) -> Result<bool, StoreError> {
     jewel_git::reconcile_merge(
         dir,
-        &m.attempt,
+        (&m.attempt, m.method),
         &m.target_branch,
         &m.merge_oid,
         &m.tree_oid,
@@ -272,7 +273,7 @@ pub(super) async fn publish(store: &Store, attempt: &str) -> Result<(), StoreErr
                 &m.source_oid,
                 &m.target_oid,
                 &m.merge_oid,
-                Some(attempt),
+                Some((attempt, m.method)),
                 data_disk::publish,
             ) {
                 Ok(()) => Ok(true),

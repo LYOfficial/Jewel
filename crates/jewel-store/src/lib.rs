@@ -121,6 +121,8 @@ pub enum StoreError {
     PathApprovalRequired,
     #[error("pull_request_changed")]
     PullRequestChanged,
+    #[error("rebase_unavailable")]
+    RebaseUnavailable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
@@ -945,12 +947,13 @@ impl Store {
         if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='merge_revisions')")
             .fetch_one(&mut *tx).await? {
             sqlx::query("CREATE TABLE merge_revisions (pr_id TEXT PRIMARY KEY REFERENCES pull_requests(id),
-                source_oid TEXT NOT NULL, target_oid TEXT NOT NULL, merge_oid TEXT NOT NULL)")
+                source_oid TEXT NOT NULL, target_oid TEXT NOT NULL, merge_oid TEXT NOT NULL,
+                method TEXT NOT NULL DEFAULT 'merge' CHECK(method IN ('merge','squash','rebase')))")
                 .execute(&mut *tx).await?;
             sqlx::query("WITH audit AS MATERIALIZED (SELECT CASE WHEN json_valid(event) THEN event END AS e
                 FROM audit_log WHERE instr(event,'pull_request.merged')>0)
-                INSERT OR IGNORE INTO merge_revisions(pr_id,source_oid,target_oid,merge_oid)
-                SELECT p.id,e->>'$.source_oid',e->>'$.target_oid',e->>'$.merge_oid'
+                INSERT OR IGNORE INTO merge_revisions(pr_id,source_oid,target_oid,merge_oid,method)
+                SELECT p.id,e->>'$.source_oid',e->>'$.target_oid',e->>'$.merge_oid',coalesce(e->>'$.method','merge')
                 FROM audit JOIN pull_requests p ON p.id=e->>'$.id'
                 WHERE e->>'$.event'='pull_request.merged' AND p.state='merged'
                 AND NOT EXISTS (SELECT 1 FROM import_origins WHERE local_id=p.id)
@@ -958,6 +961,16 @@ impl Store {
                     WHERE r.pull_request_id=p.id AND r.decision='approve'
                     AND v.source_oid=e->>'$.source_oid' AND v.target_oid=e->>'$.target_oid')")
                 .execute(&mut *tx).await?;
+        }
+        for (table, migration) in [
+            ("merge_intents", "ALTER TABLE merge_intents ADD COLUMN method TEXT NOT NULL DEFAULT 'merge' CHECK(method IN ('merge','squash','rebase'))"),
+            ("merge_revisions", "ALTER TABLE merge_revisions ADD COLUMN method TEXT NOT NULL DEFAULT 'merge' CHECK(method IN ('merge','squash','rebase'))"),
+        ] {
+            if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name='method')")
+                .bind(table).fetch_one(&mut *tx).await? {
+                sqlx::query(migration)
+                    .execute(&mut *tx).await?;
+            }
         }
         tx.commit().await?;
         organization_members::migrate(&pool).await?;
@@ -2165,9 +2178,9 @@ impl Store {
     pub async fn merged_revisions(
         &self,
         id: &str,
-    ) -> Result<Option<(String, String, String)>, StoreError> {
+    ) -> Result<Option<(String, String, String, String)>, StoreError> {
         Ok(sqlx::query_as(
-            "SELECT source_oid,target_oid,merge_oid FROM merge_revisions WHERE pr_id=?",
+            "SELECT source_oid,target_oid,merge_oid,method FROM merge_revisions WHERE pr_id=?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -2205,6 +2218,7 @@ impl Store {
                 evidence,
                 || {
                     Ok(PreparedMerge {
+                        method: Default::default(),
                         tree_oid: tree.unwrap_or("manual").into(),
                         merge_oid: publish()?,
                     })
@@ -2334,13 +2348,19 @@ impl Store {
         if tree.is_some_and(|tested| tested != prepared.tree_oid) {
             return Err(StoreError::Conflict);
         }
+        if prepared.method != jewel_core::MergeMethod::Merge && (auto || run.is_some() || session.is_none()
+            || sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM agent_dispatch WHERE pr_id=?1)
+                OR EXISTS(SELECT 1 FROM pull_requests WHERE id=?1 AND source_branch GLOB 'agent/*')")
+                .bind(id).fetch_one(&mut *transaction).await?) {
+            return Err(StoreError::Forbidden);
+        }
         let attempt = uuid::Uuid::now_v7().to_string();
-        sqlx::query("INSERT INTO merge_intents(attempt,pr_id,repository_id,target_branch,run_id,actor,source_oid,target_oid,tree_oid,merge_oid,approvals,job_id,edit_revision)
-            SELECT ?,p.id,p.repository_id,p.target_branch,?,?,?,?,?,?,?,(SELECT job_id FROM merge_candidates WHERE pr_id=p.id),p.edit_revision
+        sqlx::query("INSERT INTO merge_intents(attempt,pr_id,repository_id,target_branch,run_id,actor,source_oid,target_oid,tree_oid,merge_oid,approvals,job_id,edit_revision,method)
+            SELECT ?,p.id,p.repository_id,p.target_branch,?,?,?,?,?,?,?,(SELECT job_id FROM merge_candidates WHERE pr_id=p.id),p.edit_revision,?
             FROM pull_requests p WHERE p.id=?")
             .bind(&attempt).bind(run.as_ref().map(|r| &r.id)).bind(audit_actor())
             .bind(source_oid).bind(target_oid).bind(prepared.tree_oid).bind(prepared.merge_oid)
-            .bind(serde_json::json!(approvals).to_string()).bind(id).execute(&mut *transaction).await?;
+            .bind(serde_json::json!(approvals).to_string()).bind(prepared.method.as_str()).bind(id).execute(&mut *transaction).await?;
         transaction.commit().await?;
         Ok(attempt)
     }
@@ -4703,12 +4723,41 @@ mod tests {
             .await
             .is_err());
         assert_eq!(store.reviews(id).await.unwrap().len(), 4);
-        let revisions = Some(("source".into(), "target".into(), "merged-oid".into()));
+        let revisions = Some((
+            "source".into(),
+            "target".into(),
+            "merged-oid".into(),
+            "merge".into(),
+        ));
         assert_eq!(store.merged_revisions(id).await.unwrap(), revisions);
-        sqlx::query("DROP TABLE merge_revisions")
-            .execute(store.pool())
+        // Upgrade an existing four-column history and an in-flight reservation
+        // made by the previous binary. Neither may acquire a linear method.
+        sqlx::raw_sql("ALTER TABLE merge_revisions DROP COLUMN method;
+            ALTER TABLE merge_intents DROP COLUMN method;
+            INSERT INTO pull_requests(id,repository_id,title,body,source_branch,target_branch)
+                SELECT 'legacy-pending',repository_id,'Pending','','next','main' FROM merge_revisions
+                JOIN pull_requests ON id=pr_id;
+            INSERT INTO merge_intents(attempt,pr_id,repository_id,target_branch,actor,source_oid,target_oid,tree_oid,merge_oid,approvals)
+                SELECT 'legacy',id,repository_id,target_branch,'owner','s','t','tree','merged','[]'
+                FROM pull_requests WHERE id='legacy-pending';")
+            .execute(store.pool()).await.unwrap();
+        store.pool().close().await;
+        let store = Store::connect(&path).await.unwrap();
+        assert_eq!(store.merged_revisions(id).await.unwrap(), revisions);
+        assert!(!store
+            .resolve_merge("legacy", true, |intent| {
+                assert_eq!(intent.method, jewel_core::MergeMethod::Merge);
+                Ok(false)
+            })
             .await
-            .unwrap();
+            .unwrap());
+        sqlx::raw_sql(
+            "DROP TABLE merge_revisions;
+            UPDATE audit_log SET event=json_remove(event,'$.method') WHERE json_valid(event);",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO audit_log(event) VALUES ('legacy pull_request.merged')")
             .execute(store.pool())
             .await
@@ -6485,6 +6534,7 @@ mod tests {
         let reserve = || {
             store.prepare_checked((&pr, 0, None), "source", "base", None, &paths, || {
                 Ok(PreparedMerge {
+                    method: Default::default(),
                     tree_oid: "tree".into(),
                     merge_oid: "merged".into(),
                 })

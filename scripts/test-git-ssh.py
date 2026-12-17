@@ -151,6 +151,20 @@ def web_seed(data, admin, session, role, http, remote, git):
         git('push', '--force', repo, 'HEAD:refs/heads/'+branch, fail=True)
     assert git('-C', bare, 'rev-parse', 'HEAD').decode().strip() == result['commit_id']
     print('Web seed: empty files, nested default, competing HTTP/SSH/web, locked revocation and protection OK')
+    move = dict(path='docs/[v2] note.md', previous_path='docs/new.md', content='updated')
+    remove = dict(path='empty', content=None)
+    batch = dict(branch='reorganize', create_from=branch, expected_head=result['commit_id'],
+                 message='move and delete', changes=[move, remove])
+    api(path+'commit', dict(batch, changes=[dict(move, path='empty')]), session, 409)
+    api(path+'commit', dict(batch, changes=[move, dict(remove, path='missing')]), session, 404)
+    api(path+'commit', dict(batch, changes=[move, dict(remove, path=move['previous_path'])]), session, 400)
+    git('-C', bare, 'show-ref', '--verify', '--quiet', 'refs/heads/reorganize', fail=True)
+    moved = api(path+'commit', batch, session, 201)['commit_id']
+    assert git('-C', bare, 'ls-tree', '-rz', '--name-only', moved) == move['path'].encode()+b'\0'
+    assert git('-C', bare, 'show', moved+':'+move['path']) == b'updated'
+    assert git('-C', bare, 'rev-parse', moved+'^').strip() == result['commit_id'].encode()
+    assert not (bare / 'index').exists()
+    print('Web bare index: rename and deletion, missing source, occupied target and atomic batch OK')
 
 
 def organization_push(data, admin, root, env, http, remote, git):

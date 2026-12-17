@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Safe foundations for bare Git repository management.
+use jewel_core::MergeMethod;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
 mod handoff;
+mod linear;
 mod review_diff;
 pub use handoff::{handoff_base, handoff_checkout, prepare_handoff, HandoffCommit};
+pub use linear::prepare_linear;
 pub use review_diff::{child_diff, DiffFile};
 #[derive(Debug, Error)]
 pub enum GitError {
@@ -28,6 +31,8 @@ pub enum GitError {
     AgentBranch,
     #[error("merge conflicts in {0:?}")]
     MergeConflict(Vec<String>),
+    #[error("rebase_unavailable")]
+    RebaseUnavailable,
     #[error("compare-and-swap update rejected")]
     CasRejected,
     #[error("invalid repository path")]
@@ -828,7 +833,7 @@ pub fn prepare_agent_publication(
     })
 }
 
-fn edit_mode(repo: &Path, head: &str, path: &str) -> Result<&'static str, GitError> {
+fn existing_mode(repo: &Path, head: &str, path: &str) -> Result<Option<&'static str>, GitError> {
     if path.is_empty() {
         return Err(GitError::InvalidPath);
     }
@@ -838,8 +843,9 @@ fn edit_mode(repo: &Path, head: &str, path: &str) -> Result<&'static str, GitErr
         None,
     )?;
     match entry.split(' ').next() {
-        Some("" | "100644") => Ok("100644"),
-        Some("100755") => Ok("100755"),
+        Some("") => Ok(None),
+        Some("100644") => Ok(Some("100644")),
+        Some("100755") => Ok(Some("100755")),
         _ => Err(GitError::NotText),
     }
 }
@@ -859,10 +865,17 @@ fn prepare_commit(
     {
         return Err(GitError::Operation("invalid commit input".into()));
     }
+    let mut touched = std::collections::BTreeSet::new();
     for change in changes {
         validate_relative_path(&change.path)?;
+        if change.path.is_empty() || !touched.insert(change.path.as_str()) {
+            return Err(GitError::InvalidPath);
+        }
         if let Some(previous_path) = &change.previous_path {
             validate_relative_path(previous_path)?;
+            if change.content.is_none() || !touched.insert(previous_path.as_str()) {
+                return Err(GitError::InvalidPath);
+            }
         }
         if let Some(content) = &change.content {
             if content.len() > 4 * 1024 * 1024 {
@@ -879,39 +892,34 @@ fn prepare_commit(
             Some((&index, "")),
         )?;
         for change in changes {
-            let mode = match parent {
-                Some(head) => edit_mode(
-                    repo,
-                    head,
-                    change.previous_path.as_deref().unwrap_or(&change.path),
-                )?,
-                None => "100644",
-            };
-            if let Some(previous_path) = &change.previous_path {
-                edit_mode(repo, parent.ok_or(GitError::InvalidPath)?, &change.path)?;
+            let old = change.previous_path.as_deref().unwrap_or(&change.path);
+            let mode = parent
+                .map(|head| existing_mode(repo, head, old))
+                .transpose()?
+                .flatten();
+            // --force-remove still requires a worktree on some Git versions.
+            // Mode zero removes a literal NUL-delimited path from the index.
+            if change.previous_path.is_some() || change.content.is_none() {
+                let head = parent.ok_or(GitError::InvalidPath)?;
+                mode.ok_or(GitError::NotFound)?;
+                if change.previous_path.is_some() {
+                    check_new_file(repo, head, &change.path)?;
+                }
+                let removal = format!("0 {}\t{old}\0", "0".repeat(head.len()));
                 run_git(
                     repo,
-                    &["update-index", "--force-remove", "--", previous_path],
-                    Some((&index, "")),
+                    &["update-index", "-z", "--index-info"],
+                    Some((&index, &removal)),
                 )?;
             }
-            match &change.content {
-                Some(content) => {
-                    let blob = hash_blob(repo, content)?;
-                    let cache_info = format!("{mode},{blob},{}", change.path);
-                    run_git(
-                        repo,
-                        &["update-index", "--add", "--cacheinfo", &cache_info],
-                        Some((&index, "")),
-                    )?;
-                }
-                None => {
-                    run_git(
-                        repo,
-                        &["update-index", "--force-remove", "--", &change.path],
-                        Some((&index, "")),
-                    )?;
-                }
+            if let Some(content) = &change.content {
+                let blob = hash_blob(repo, content)?;
+                let cache_info = format!("{},{blob},{}", mode.unwrap_or("100644"), change.path);
+                run_git(
+                    repo,
+                    &["update-index", "--add", "--cacheinfo", &cache_info],
+                    Some((&index, "")),
+                )?;
             }
         }
         let tree = run_git(repo, &["write-tree"], Some((&index, "")))?;
@@ -959,6 +967,15 @@ pub fn merge_tree(
     if source != expected_source || target != expected_target || source == target {
         return Err(GitError::CasRejected);
     }
+    let result = merge_objects(repo, &target, &source);
+    if matches!(result, Err(GitError::MergeConflict(_))) {
+        let verify = format!("verify {source_ref} {source}\nverify {target_ref} {target}\n");
+        publish_refs(repo, &verify, |_| Ok(()))?;
+    }
+    result
+}
+
+fn merge_objects(repo: &Path, target: &str, source: &str) -> Result<String, GitError> {
     let preview = Command::new("git")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .args([
@@ -967,8 +984,8 @@ pub fn merge_tree(
             "--name-only",
             "--no-messages",
             "-z",
-            &target,
-            &source,
+            target,
+            source,
         ])
         .current_dir(repo)
         .output()
@@ -987,8 +1004,6 @@ pub fn merge_tree(
         return Err(GitError::Operation("invalid merge-tree result".into()));
     }
     if !preview.status.success() {
-        let verify = format!("verify {source_ref} {source}\nverify {target_ref} {target}\n");
-        publish_refs(repo, &verify, |_| Ok(()))?;
         let paths = fields
             .take_while(|path| !path.is_empty())
             .take(64)
@@ -1038,18 +1053,20 @@ pub fn prepare_merge(
     for oid in [source, target, tree] {
         check_oid(oid)?;
     }
+    commit_tree(repo, tree, &[target, source], message)
+}
+
+fn commit_tree(
+    repo: &Path,
+    tree: &str,
+    parents: &[&str],
+    message: &str,
+) -> Result<String, GitError> {
     let commit = Command::new("git")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .args([
-            "commit-tree",
-            tree,
-            "-p",
-            target,
-            "-p",
-            source,
-            "-m",
-            message,
-        ])
+        .args(["commit-tree", tree])
+        .args(parents.iter().flat_map(|parent| ["-p", *parent]))
+        .args(["-m", message])
         .current_dir(repo)
         .env("GIT_AUTHOR_NAME", "Jewel")
         .env("GIT_AUTHOR_EMAIL", "jewel@localhost")
@@ -1094,7 +1111,7 @@ fn merge_receipt(repo: &Path, attempt: &str) -> Result<Option<String>, GitError>
 /// target requires operator inspection, never a new merge or deployment.
 pub fn reconcile_merge(
     repo: &Path,
-    attempt: &str,
+    (attempt, method): (&str, MergeMethod),
     branch: &str,
     commit: &str,
     tree: &str,
@@ -1113,6 +1130,12 @@ pub fn reconcile_merge(
         None => false,
         _ => return Err(GitError::CasRejected),
     };
+    if method != MergeMethod::Merge {
+        let pin = optional_ref(repo, &linear::source_ref(attempt, method)?)?;
+        if pin.as_deref() != published.then_some(source) {
+            return Err(GitError::CasRejected);
+        }
+    }
     let head = branch_head(repo, branch)?;
     if !published && head == target {
         return Ok(false);
@@ -1129,7 +1152,12 @@ pub fn reconcile_merge(
         ],
         None,
     )?;
-    if actual.trim() != format!("{tree} {target} {source}") {
+    let parents = match method {
+        MergeMethod::Merge => format!("{target} {source}"),
+        MergeMethod::Squash => target.to_owned(),
+        MergeMethod::Rebase => linear::verify_replay(repo, source, target, commit)?,
+    };
+    if actual.trim() != format!("{tree} {parents}") {
         return Err(GitError::CasRejected);
     }
     let contains = git_output(
@@ -1151,7 +1179,7 @@ pub fn publish_merge(
     source: &str,
     target: &str,
     new_oid: &str,
-    attempt: Option<&str>,
+    attempt: Option<(&str, MergeMethod)>,
     before_publish: impl FnOnce(&Path) -> Result<(), GitError>,
 ) -> Result<(), GitError> {
     validate_branch(source_branch)?;
@@ -1163,8 +1191,12 @@ pub fn publish_merge(
     let target_ref = format!("refs/heads/{target_branch}");
     let mut commands =
         format!("verify {source_ref} {source}\nupdate {target_ref} {new_oid} {target}\n");
-    if let Some(id) = attempt {
+    if let Some((id, method)) = attempt {
         commands.push_str(&format!("update {} {new_oid} {target}\n", receipt_ref(id)?));
+        if method != MergeMethod::Merge {
+            let pin = linear::source_ref(id, method)?;
+            commands.push_str(&format!("create {pin} {source}\n"));
+        }
     }
     publish_refs(repo, &commands, before_publish)
 }
@@ -1469,7 +1501,7 @@ pub fn read_edit_snapshot(
 ) -> Result<(&'static str, String), GitError> {
     check_oid(head)?;
     validate_relative_path(path)?;
-    let mode = edit_mode(repo, head, path)?;
+    let mode = existing_mode(repo, head, path)?.ok_or(GitError::NotFound)?;
     Ok((mode, read_blob(repo, head, path, max_bytes)?))
 }
 
@@ -1842,9 +1874,13 @@ fn run_git(repo: &Path, args: &[&str], index: Option<(&str, &str)>) -> Result<St
     if let Some((index_path, _)) = index {
         command.env("GIT_INDEX_FILE", index_path);
     }
-    let output = command
-        .output()
-        .map_err(|error| GitError::Operation(error.to_string()))?;
+    let output = if let Some((_, input)) = index.filter(|(_, input)| !input.is_empty()) {
+        with_input(&mut command, input)?
+    } else {
+        command
+            .output()
+            .map_err(|error| GitError::Operation(error.to_string()))?
+    };
     if !output.status.success() {
         return Err(GitError::Operation(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -1858,21 +1894,27 @@ fn git_with_input(
     args: &[&str],
     content: &str,
 ) -> Result<std::process::Output, GitError> {
-    Command::new("git")
-        .args(args)
-        .current_dir(repo)
+    with_input(
+        Command::new("git")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .args(args)
+            .current_dir(repo),
+        content,
+    )
+}
+
+fn with_input(command: &mut Command, content: &str) -> Result<std::process::Output, GitError> {
+    command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .and_then(|mut child| {
-            if let Some(mut stdin) = child.stdin.take() {
-                use std::io::Write;
-                stdin
-                    .write_all(content.as_bytes())
-                    .map_err(std::io::Error::other)?;
-            }
-            child.wait_with_output()
+            use std::io::Write;
+            let sent = child.stdin.take().unwrap().write_all(content.as_bytes());
+            let output = child.wait_with_output()?;
+            sent?;
+            Ok(output)
         })
         .map_err(|error| GitError::Operation(error.to_string()))
 }
@@ -2483,12 +2525,21 @@ mod tests {
                 source,
                 base,
                 &merged,
-                Some(attempt),
+                Some((attempt, MergeMethod::Merge)),
                 |_| Ok(()),
             )
         };
-        let recover =
-            |attempt: &str| reconcile_merge(&repo, attempt, "main", &merged, &tree, source, base);
+        let recover = |attempt: &str| {
+            reconcile_merge(
+                &repo,
+                (attempt, MergeMethod::Merge),
+                "main",
+                &merged,
+                &tree,
+                source,
+                base,
+            )
+        };
         assert!(!recover("never-armed").unwrap());
         let receipt = "refs/jewel/merges/alias";
         for target in ["refs/heads/main", "refs/heads/missing"] {
@@ -2522,7 +2573,7 @@ mod tests {
             source,
             base,
             &merged,
-            Some("held"),
+            Some(("held", MergeMethod::Merge)),
             |locked| {
                 for name in [
                     "refs/heads/agent/run-1",
@@ -2544,12 +2595,20 @@ mod tests {
         publish("next").unwrap();
         assert!(recover("next").unwrap());
         assert!(recover("no-proof").is_err());
-        assert!(reconcile_merge(&repo, "next", "main", &merged, &tree, base, source).is_err());
-        assert!(reconcile_merge(&repo, "next", "main", &merged, base, source, base).is_err());
-        assert!(reconcile_merge(&repo, "next", "parallel", &merged, &tree, source, base).is_err());
-        assert!(
-            !reconcile_merge(&repo, "no-proof", "parallel", &merged, &tree, source, base).unwrap()
-        );
+        let next = ("next", MergeMethod::Merge);
+        assert!(reconcile_merge(&repo, next, "main", &merged, &tree, base, source).is_err());
+        assert!(reconcile_merge(&repo, next, "main", &merged, base, source, base).is_err());
+        assert!(reconcile_merge(&repo, next, "parallel", &merged, &tree, source, base).is_err());
+        assert!(!reconcile_merge(
+            &repo,
+            ("no-proof", MergeMethod::Merge),
+            "parallel",
+            &merged,
+            &tree,
+            source,
+            base
+        )
+        .unwrap());
         assert_eq!(
             diff_revisions(
                 &repo,
@@ -2795,11 +2854,58 @@ mod tests {
             ));
         }
         check_new_file(&repo, &added, "docs/[v1]/another.md").unwrap();
+        let rename = |destination: &str| FileChange {
+            path: destination.into(),
+            previous_path: Some("run".into()),
+            content: Some("executable\n".into()),
+        };
+        let apply = |changes: &[FileChange]| {
+            commit_files_cas(
+                &repo,
+                "new-files",
+                &added,
+                "reorganize",
+                "User",
+                "user@localhost",
+                changes,
+            )
+        };
+        let delete = |file: &str| FileChange {
+            path: file.into(),
+            content: None,
+            previous_path: None,
+        };
+        assert!(matches!(
+            apply(&[rename(new_path)]),
+            Err(GitError::PathOccupied)
+        ));
+        assert!(matches!(
+            apply(&[rename("new"), delete("missing")]),
+            Err(GitError::NotFound)
+        ));
+        assert!(matches!(
+            apply(&[rename("new"), delete("run")]),
+            Err(GitError::InvalidPath)
+        ));
+        assert_eq!(branch_head(&repo, "new-files").unwrap(), added);
+        let dest = "bin/[run] 新";
+        let moved = apply(&[rename(dest), delete(new_path)]).unwrap().commit_id;
+        assert_eq!(
+            read_edit_snapshot(&repo, &moved, dest, 32).unwrap(),
+            ("100755", "executable\n".into())
+        );
+        for old in [new_path, "run"] {
+            assert_eq!(existing_mode(&repo, &moved, old).unwrap(), None);
+        }
+        assert!(!repo.join("index").exists());
         assert!(branch_head(&repo, "topic").is_err());
         let first = edit("topic", "run").unwrap();
         assert_eq!(branch_head(&repo, "main").unwrap(), base);
         assert_eq!(rev_parse(&repo, "refs/heads/topic^").unwrap(), base);
-        assert_eq!(edit_mode(&repo, &first.commit_id, "run").unwrap(), "100755");
+        assert_eq!(
+            existing_mode(&repo, &first.commit_id, "run").unwrap(),
+            Some("100755")
+        );
         assert_eq!(
             read_edit_snapshot(&repo, &first.commit_id, "run", 7).unwrap(),
             ("100755", "second\n".to_owned())

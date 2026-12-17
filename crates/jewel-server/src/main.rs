@@ -14,7 +14,7 @@ use axum::{
 use base64::Engine;
 use clap::{Parser, Subcommand};
 use jewel_actions::{build_job_plan, parse_deployment_config, parse_workflow, DeployCommandConfig};
-use jewel_core::{ExternalProvider, RunState};
+use jewel_core::{ExternalProvider, MergeMethod, RunState};
 use jewel_git::{
     append_checkpoint_checked, bare_repo_path, branch_head, branches, checkpoint_head,
     commit_edit_cas, commit_history, create_branch_cas, diff_branches, init_bare_with_branch,
@@ -370,7 +370,10 @@ async fn serve() -> Result<()> {
             "/api/v1/pull-requests/{id}/reviews",
             get(list_reviews).post(create_review),
         )
-        .route("/api/v1/pull-requests/{id}/merge", post(merge_pull_request))
+        .route(
+            "/api/v1/pull-requests/{id}/merge",
+            post(merge_pull_request).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/api/v1/pull-requests/{id}/merge-pool",
             get(merge_pool::status),
@@ -3002,7 +3005,7 @@ async fn pull_request_diff(
     match tokio::task::spawn_blocking(move || {
         let source = &pull_request.source_branch;
         let target = &pull_request.target_branch;
-        if let Some((before, base, merged)) = revisions {
+        if let Some((before, base, merged, method)) = revisions {
             let diff = jewel_git::diff_revisions(
                 &repository_path,
                 source,
@@ -3011,7 +3014,7 @@ async fn pull_request_diff(
                 base,
                 PR_DIFF_LIMIT,
             )?;
-            Ok((diff, Some(merged), repository_path))
+            Ok((diff, Some((merged, method)), repository_path))
         } else {
             diff_branches(&repository_path, source, target, PR_DIFF_LIMIT)
                 .map(|diff| (diff, None, repository_path))
@@ -3021,8 +3024,9 @@ async fn pull_request_diff(
     {
         Ok(Ok((diff, merged, repo))) => {
             let mut value = json!(diff);
-            if let Some(merged) = merged {
+            if let Some((merged, method)) = merged {
                 value["merge_oid"] = json!(merged);
+                value["merge_method"] = json!(method);
             } else {
                 value["path_approvals"] =
                     match path_approvals::preview(&store, &id, repo, &diff).await {
@@ -3146,9 +3150,12 @@ async fn pull_request_heads(
 }
 
 #[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
 struct MergeRequest {
-    #[serde(default)]
     expected_revision: i64,
+    method: MergeMethod,
+    source_oid: Option<String>,
+    target_oid: Option<String>,
 }
 
 async fn merge_pull_request(
@@ -3156,17 +3163,40 @@ async fn merge_pull_request(
     Path(id): Path<String>,
     auth: server_access::Session,
     headers: HeaderMap,
-    request: Option<Json<MergeRequest>>,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
+    // Only a genuinely empty POST selects legacy defaults. Never silently
+    // discard a requested method or pins due to a missing content type.
+    let request = if body.is_empty() {
+        MergeRequest::default()
+    } else {
+        match Json::<MergeRequest>::from_bytes(&body) {
+            Ok(Json(input)) => input,
+            Err(error) => return error.into_response(),
+        }
+    };
     let (pr, path, source, target) = match pull_request_heads(&store, &id).await {
         Ok(heads) => heads,
         Err(response) => return response,
     };
-    if pr.edit_revision != request.unwrap_or_default().0.expected_revision {
+    let pinned = match (&request.source_oid, &request.target_oid) {
+        (Some(s), Some(t)) => s == &source && t == &target,
+        (None, None) => request.method == MergeMethod::Merge,
+        _ => false,
+    };
+    if pr.edit_revision != request.expected_revision || !pinned {
         return pr_change_error(StoreError::Conflict);
     }
     let session = auth.map(|_| bearer_token(&headers).unwrap_or_default());
-    match path_approvals::merge(&store, pr, path, source, target, session).await {
+    if request.method != MergeMethod::Merge
+        && (session.is_none() || pr.source_branch.starts_with("agent/"))
+    {
+        return store_error(StoreError::Forbidden);
+    }
+    if pr.state != "open" {
+        return pr_change_error(StoreError::Conflict);
+    }
+    match path_approvals::merge(&store, pr, path, source, target, session, request.method).await {
         Ok(item) => (StatusCode::OK, Json(item)).into_response(),
         Err(error) => store_error(error),
     }
@@ -5683,6 +5713,7 @@ fn store_error(error: StoreError) -> Response {
         StoreError::NotFound => StatusCode::NOT_FOUND,
         StoreError::Conflict | StoreError::InvalidValue(_) => StatusCode::BAD_REQUEST,
         StoreError::InvalidTransition(_)
+        | StoreError::RebaseUnavailable
         | StoreError::PathApprovalRequired
         | StoreError::PullRequestChanged => StatusCode::CONFLICT,
         StoreError::MergeConflict(paths) => {

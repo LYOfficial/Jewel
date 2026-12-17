@@ -202,6 +202,7 @@ async fn revisions_fence_parallel_edits_old_clients_and_revoked_sessions() -> Re
                 &paths,
                 || {
                     Ok(PreparedMerge {
+                        method: Default::default(),
                         tree_oid: "tree".into(),
                         merge_oid: "merged".into(),
                     })

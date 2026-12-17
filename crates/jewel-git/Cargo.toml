@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+jewel-core = { path = "../jewel-core" }
 serde.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

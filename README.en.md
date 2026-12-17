@@ -32,6 +32,8 @@ Search issues by title and state, comment and link work in the same repository. 
 Personal repository owners and superadmins can [edit, close or reopen ordinary pull requests](docs/OPERATIONS.md#ordinary-pull-request-changes). Changes require fresh approvals and preserve the review history.
 
 Reviewers can post a comment without approving or requesting changes, and jump from a conflict to the file diff. The web approval and merge action stays disabled for ordinary pull requests while the preview reports conflicts.
+On added or deleted lines, reviewers can [assign a severity and suggest a change](docs/API.md#review-and-conflict-handling). These comments never apply edits or block a merge.
+
 When merging an ordinary pull request manually, choose a merge commit, squash the changes into one commit, or [rebase individual commits](docs/API.md#merge-methods) with their original authors and messages.
 
 Superadmins can create organizations and [manage organization-wide Git roles](docs/OPERATIONS.md#organization-membership) in the administration page. Organization owners can also import repositories.

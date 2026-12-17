@@ -3175,10 +3175,16 @@ async fn update_pull_request(
 }
 
 /// List review history including decisions on previous revisions.
-#[utoipa::path(get, path = "/api/v1/pull-requests/{id}/reviews", tag = "Pull requests", responses((status = 200, body = openapi::Items<jewel_store::ReviewRecord>)))]
+#[utoipa::path(get, path = "/api/v1/pull-requests/{id}/reviews", tag = "Pull requests", responses((status = 200, body = openapi::Items<reviewer::ReviewDetail>)))]
 async fn list_reviews(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
     match store.reviews(&id).await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Ok(items) => Json(openapi::Items {
+            items: items
+                .into_iter()
+                .map(reviewer::ReviewDetail::from)
+                .collect(),
+        })
+        .into_response(),
         Err(error) => store_error(error),
     }
 }
@@ -3261,6 +3267,7 @@ async fn pull_request_diff(
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct CreateReviewRequest {
     #[serde(default)]
     expected_revision: i64,
@@ -3271,11 +3278,13 @@ struct CreateReviewRequest {
     #[serde(default)]
     body: String,
     anchor: Option<jewel_store::ReviewAnchor>,
+    /// Requires an inline comment. File, line and message come from the verified anchor and body.
+    annotation: Option<jewel_store::ReviewAnnotation>,
 }
 
 /// Review both exact commits and the current revision as a human. Anchors require a nonempty comment.
 #[utoipa::path(post, path = "/api/v1/pull-requests/{id}/reviews", tag = "Pull requests", request_body = CreateReviewRequest,
-    responses((status = 201, body = jewel_store::ReviewRecord), (status = 409, description = "Pull request or commit changed"), (status = 422, description = "Invalid anchor")))]
+    responses((status = 201, body = reviewer::ReviewDetail), (status = 409, description = "Pull request or commit changed"), (status = 422, description = "Invalid anchor or annotation")))]
 async fn create_review(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -3302,6 +3311,13 @@ async fn create_review(
     };
     if request.source_oid != source || request.target_oid != target {
         return git_edit_error(GitError::CasRejected);
+    }
+    if request
+        .annotation
+        .as_ref()
+        .is_some_and(|note| request.anchor.is_none() || !note.valid())
+    {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     }
     if let Some(anchor) = request.anchor.clone() {
         if request.decision != "comment" || request.body.trim().is_empty() {
@@ -3346,13 +3362,23 @@ async fn create_review(
                 decision: &request.decision,
                 body: &request.body,
             },
-            request.anchor.as_ref(),
+            request
+                .anchor
+                .as_ref()
+                .map(|anchor| jewel_store::InlineReview {
+                    anchor,
+                    annotation: request.annotation.as_ref(),
+                }),
             request.expected_revision,
             bearer_token(&headers).unwrap_or_default(),
         )
         .await
     {
-        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Ok(item) => (
+            StatusCode::CREATED,
+            Json(reviewer::ReviewDetail::from(item)),
+        )
+            .into_response(),
         Err(error) => pr_change_error(error),
     }
 }

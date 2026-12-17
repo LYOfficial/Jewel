@@ -26,7 +26,7 @@ import { collectTools } from "./toolHistory";
 import type { GroupEventData } from "./GroupHistory";
 import type { TakeoverAction, TakeoverPreview } from "./TakeoverDialog";
 import type { Workspace } from "./WorkspaceEditor";
-import type { Anchor, Review } from "./ReviewDiff";
+import type { InlineReview, Review } from "./ReviewDiff";
 import { PageBoundary, PageSkeleton } from "./PageBoundary";
 import type { DiffSummary, MergeMethod, MergePool, PrDetailState } from "./PullRequestPage";
 import { InstallApp, useInstallApp } from "./InstallApp";
@@ -5034,11 +5034,11 @@ function Application() {
     decision: string,
     body: string,
     { source_oid, target_oid }: DiffSummary,
-    anchor?: Anchor,
+    inline?: InlineReview,
   ) => {
     await api(`/api/v1/pull-requests/${encodeURIComponent(id)}/reviews`, {
       method: "POST",
-      body: JSON.stringify({ source_oid, target_oid, decision, body, anchor, expected_revision: edit_revision }),
+      body: JSON.stringify({ source_oid, target_oid, decision, body, ...inline, expected_revision: edit_revision }),
     });
     await loadPr(id);
   };

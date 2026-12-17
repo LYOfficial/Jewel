@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Validate the exported contract against the actual server and disposable Git repositories."""
 import json
+from http.client import HTTPConnection
 import os
 from pathlib import Path
 import re
@@ -8,6 +9,7 @@ import runpy
 import secrets
 import subprocess
 import tempfile
+from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
 from openapi_spec_validator import validate
@@ -149,7 +151,27 @@ def exercise(spec, directory, admin):
     pins = dict(expected_revision=revision, source_oid=head, target_oid=base)
     call(pr + '/diff')
     anchor = dict(path='demo.txt', side='source', line=1)
-    call(pr + '/reviews', dict(pins, decision='comment', body='line', anchor=anchor), 201)
+    reviews = pr + '/reviews'
+    note = dict(pins, decision='comment', body='line', anchor=anchor)
+    plain = call(reviews, note, 201)
+    assert not {'findings', 'confidence', 'system_reviewer', 'annotation'} & plain.keys()
+    schema = root.evolve(schema=spec['components']['schemas']['CreateReviewRequest'])
+    annotation = dict(severity='critical', suggestion='界' * 666 + 'ok')
+    annotated = dict(note, annotation=annotation)
+    for invalid in (dict(annotated, findings=[]), dict(annotated, confidence=1),
+                    dict(annotated, annotation=dict(annotation, file='other')),
+                    dict(annotated, annotation=dict(annotation, severity='unknown'))):
+        assert not schema.is_valid(invalid)
+        api(reviews, invalid, admin, 422)
+    for invalid in (dict(annotated, anchor=None, body='/hold'), dict(annotated, decision='approve'),
+                    dict(annotated, annotation=dict(annotation, suggestion='界' * 667)),
+                    dict(annotated, annotation=dict(annotation, suggestion='a\0b'))):
+        call(reviews, invalid, 422)
+    call(reviews, dict(annotated, expected_revision=0), 409)
+    finding = call(reviews, annotated, 201)
+    assert finding['findings'] == [dict(annotation, file='demo.txt', line=1, message='line')]
+    assert 'confidence' not in finding and finding['anchor'] == anchor
+    assert call(reviews)['items'] == [plain, finding]
     call(pr + '/reviews', dict(pins, decision='approve'), 201)
     call(pr + '/reviews')
     call(pr + '/merge', method='POST', status=409)
@@ -209,9 +231,20 @@ def exercise(spec, directory, admin):
     call('runs/' + run['id'] + '/models')
     for route, size, method in [(code + 'search', 8192, 'POST'), (code + 'tags', 32768, 'POST'),
                                 (code + 'new-file', 8192, 'POST'), (members, 4096, 'POST'),
-                                (prefix + '/visibility', 4096, 'POST'), (code + 'commit', 2 * 1024 * 1024, 'POST'),
+                                 (prefix + '/visibility', 4096, 'POST'),
                                 (pr, 640 * 1024, 'PATCH'), (pr + '/merge', 4096, 'POST')]:
         api(route, dict(payload='x' * size), admin, 413, method=method)
+    # The outer limit rejects Content-Length before reading any body. Sending
+    # the entire 2 MiB can race the early close and hide the 413 on Windows.
+    server = urlsplit(api.__globals__['base'])
+    http = HTTPConnection(server.hostname, server.port, timeout=10)
+    try:
+        http.request('POST', '/api/v1/' + code + 'commit', headers={
+            'Authorization': 'Bearer ' + admin, 'Content-Type': 'application/json',
+            'Content-Length': str(2 * 1024 * 1024 + 1), 'Expect': '100-continue'})
+        assert http.getresponse().status == 413
+    finally:
+        http.close()
     file_schema = root.evolve(schema=spec['components']['schemas']['RepositoryFileChange'])
     assert file_schema.is_valid(dict(path='a', content=None)) and not file_schema.is_valid(dict(path='a'))
     for op in routes.values():

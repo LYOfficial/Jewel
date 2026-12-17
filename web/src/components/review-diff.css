@@ -106,6 +106,13 @@
   padding: 10px;
   scroll-margin-bottom: 200px;
 }
+.j-inline select {
+  width: auto;
+  max-width: 100%;
+}
+.j-inline .j-finding {
+  margin-top: 6px;
+}
 .j-anchor {
   display: block;
   font:

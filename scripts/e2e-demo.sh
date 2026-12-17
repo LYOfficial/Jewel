@@ -418,6 +418,7 @@ first_source=$(api_curl -fsS "$pr_api/reviews" | python3 -c 'import json,sys
 reviews=json.load(sys.stdin)["items"]
 assert [r["decision"] for r in reviews]==["request_changes","approve"]
 assert all(r["reviewer"]=="jewel[reviewer]" and r["target_oid"]==sys.argv[1] for r in reviews)
+assert all(r[key]==json.loads(r["body"])[key] for r in reviews for key in ("findings", "confidence"))
 assert json.loads(reviews[0]["body"])["findings"][0]["suggestion"]=="add a version test"
 assert reviews[1]["source_oid"]==sys.argv[2]
 print(reviews[0]["source_oid"])' "$base" "$source")

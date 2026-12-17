@@ -6,7 +6,7 @@ import { asError, useErrorText, useFeedback, useLanguage } from "../i18n";
 import { Icon } from "./Icon";
 import type { Api, PullRequest } from "./JewelApp";
 import { PageBoundary } from "./PageBoundary";
-import { ReviewBody, ReviewDiff, type Anchor, type DiffFile, type DiffJump, type Review } from "./ReviewDiff";
+import { ReviewBody, ReviewDiff, type InlineReview, type DiffFile, type DiffJump, type Review } from "./ReviewDiff";
 import { CardHead, Chip, Empty, shortId } from "./RunShared";
 
 const PullRequestActions = lazy(() => import("./PullRequestActions"));
@@ -67,7 +67,13 @@ export default function PullRequestPage({
   admin: boolean;
   username?: string;
   reload: (id: string) => Promise<void>;
-  onReview: (pr: PullRequest, decision: string, body: string, revision: DiffSummary, anchor?: Anchor) => Promise<void>;
+  onReview: (
+    pr: PullRequest,
+    decision: string,
+    body: string,
+    revision: DiffSummary,
+    inline?: InlineReview,
+  ) => Promise<void>;
   onMerge: (pr: PullRequest, diff: DiffSummary, method: MergeMethod) => Promise<void>;
   api: Api;
 }) {
@@ -261,10 +267,10 @@ export default function PullRequestPage({
               onEditing={setEditing}
               send={
                 open
-                  ? async (anchor, body) => {
+                  ? async (inline, body) => {
                       setBusy(true);
                       try {
-                        await onReview(pr, "comment", body, diff, anchor);
+                        await onReview(pr, "comment", body, diff, inline);
                       } finally {
                         setBusy(false);
                       }

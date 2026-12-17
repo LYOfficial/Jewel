@@ -25,7 +25,9 @@ use thiserror::Error;
 mod adaptation;
 mod agents;
 mod artifact_copies;
+mod audit;
 pub use artifact_copies::ArtifactCleanup;
+pub use audit::{AuditPage, AuditSearch};
 mod deployment_history;
 pub use deployment_history::{DeploymentCounts, DeploymentPage, DeploymentQuery};
 mod agent_git;
@@ -89,6 +91,8 @@ pub use server_rotation::ServerRotation;
 mod schedules;
 mod ssh_keys;
 mod task_runs;
+mod usage;
+pub use usage::UsageReport;
 pub mod webhooks;
 mod workflow_checks;
 pub mod workflow_values;
@@ -794,7 +798,7 @@ impl Store {
         sqlx::query("PRAGMA journal_mode = WAL")
             .execute(&pool)
             .await?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
+        audit::migrate(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'human', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         let user_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('users')")
@@ -902,6 +906,11 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS gateway_tokens (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, model_id TEXT NOT NULL REFERENCES model_profiles(id), run_id TEXT NOT NULL REFERENCES runs(id), expires_at TEXT NOT NULL, input_budget INTEGER NOT NULL, output_budget INTEGER NOT NULL, used_input INTEGER NOT NULL DEFAULT 0, used_output INTEGER NOT NULL DEFAULT 0, requests_per_minute INTEGER NOT NULL DEFAULT 60, request_count INTEGER NOT NULL DEFAULT 0, window_started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS gateway_usage (id TEXT PRIMARY KEY, token_id TEXT NOT NULL REFERENCES gateway_tokens(id) ON DELETE CASCADE, run_id TEXT NOT NULL, model_id TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE INDEX IF NOT EXISTS gateway_usage_by_token_time ON gateway_usage(token_id, created_at)").execute(&pool).await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS gateway_usage_by_time ON gateway_usage(created_at)",
+        )
+        .execute(&pool)
+        .await?;
         sqlx::query("CREATE TRIGGER IF NOT EXISTS revoke_run_tokens AFTER UPDATE OF state ON runs WHEN NEW.state IN ('Succeeded','RolledBack','Cancelled','NeedsHuman','Paused') BEGIN UPDATE gateway_tokens SET revoked = 1 WHERE run_id = NEW.id AND revoked = 0; END").execute(&pool).await?;
         sqlx::query("UPDATE gateway_tokens SET revoked = 1 WHERE revoked = 0 AND run_id IN (SELECT id FROM runs WHERE state IN ('Succeeded','RolledBack','Cancelled','NeedsHuman','Paused'))").execute(&pool).await?;
         let job_columns: Vec<String> =
@@ -4760,6 +4769,7 @@ mod tests {
             .unwrap());
         sqlx::raw_sql(
             "DROP TABLE merge_revisions;
+            DROP TRIGGER audit_no_update;
             UPDATE audit_log SET event=json_remove(event,'$.method') WHERE json_valid(event);",
         )
         .execute(store.pool())
@@ -4824,6 +4834,44 @@ mod tests {
             .issue_password_session("owner", "fixture")
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn admin_reports_require_the_original_live_human_session() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let session = issue_owner(&store).await;
+        sqlx::raw_sql("UPDATE users SET is_superadmin=1 WHERE id='owner';
+            INSERT INTO users(id,username,display_name,is_superadmin) VALUES('other','other','Other',1);")
+            .execute(store.pool()).await?;
+        store
+            .append_audit(r#"{"event":"test.admin","actor":"owner"}"#)
+            .await?;
+        let audit = || {
+            store.search_audit(
+                &session,
+                AuditSearch {
+                    q: None,
+                    before: None,
+                },
+            )
+        };
+        assert!(!with_request_actor("owner".into(), audit())
+            .await?
+            .items
+            .is_empty());
+        for (actor, change) in [
+            ("other", "SELECT 1"),
+            ("owner", "UPDATE users SET is_superadmin=0 WHERE id='owner'"),
+            ("owner", "UPDATE users SET is_superadmin=1,kind='agent' WHERE id='owner'"),
+            ("owner", "UPDATE users SET kind='human' WHERE id='owner'; UPDATE auth_accounts SET must_change_password=1 WHERE user_id='owner'"),
+            ("owner", "UPDATE auth_accounts SET must_change_password=0 WHERE user_id='owner'; DELETE FROM auth_sessions WHERE user_id='owner'"),
+        ] {
+            sqlx::raw_sql(change).execute(store.pool()).await?;
+            assert!(matches!(with_request_actor(actor.into(), audit()).await, Err(StoreError::Forbidden)));
+            assert!(matches!(with_request_actor(actor.into(), store.admin_usage(&session)).await, Err(StoreError::Forbidden)));
+        }
+        remove_fixture(store, path).await;
+        Ok(())
     }
 
     #[tokio::test]
@@ -9863,6 +9911,27 @@ mod tests {
         }
         let actual = store.model_usage(&model.id).await.unwrap();
         assert_eq!((actual[0].input_tokens, actual[0].output_tokens), (8, 2));
+        let session = issue_owner(&store).await;
+        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='owner'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let report = with_request_actor("owner".into(), store.admin_usage(&session))
+            .await
+            .unwrap();
+        assert_eq!(report.repositories[0].label, "acme/api");
+        assert_eq!(report.models[0].label, "mock");
+        assert_eq!(report.days.len(), 30);
+        for buckets in [&report.days, &report.repositories, &report.models] {
+            assert_eq!(buckets.iter().map(|b| b.requests).sum::<i64>(), 1);
+            assert_eq!(buckets.iter().map(|b| b.input_tokens).sum::<i64>(), 8);
+            assert_eq!(buckets.iter().map(|b| b.output_tokens).sum::<i64>(), 2);
+        }
+        store.revoke_session(&session).await.unwrap();
+        assert!(matches!(
+            with_request_actor("owner".into(), store.admin_usage(&session)).await,
+            Err(StoreError::Forbidden)
+        ));
         assert!(store
             .revoke_gateway_token("other", "token-1")
             .await

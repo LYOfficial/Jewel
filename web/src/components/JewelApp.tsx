@@ -49,13 +49,12 @@ const loadKeys = () => import("./PersonalKeys").then((m) => ({ default: m.Person
 const PersonalKeys = lazy(loadKeys);
 const GitKeys = lazy(() => import("./GitKeys"));
 const GitTokens = lazy(() => import("./GitTokens"));
-const OrganizationMembers = lazy(() => import("./OrganizationMembers"));
+const AdminPage = lazy(() => import("./AdminPage"));
 const RepositoryMembers = lazy(() => import("./RepositoryMembers"));
 const RepoSettings = lazy(() => import("./RepoSettings"));
 const RepoRefs = lazy(() => import("./RepoRefs"));
 const IssuesPage = lazy(() => import("./IssuesPage"));
 
-const OAuthAdmin = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthAdmin })));
 const OAuthButtons = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthButtons })));
 
 const WorkflowJobs = lazy(() => import("./WorkflowJobs"));
@@ -65,9 +64,6 @@ const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default:
 const KeyRotation = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.KeyRotation })));
 const OffboardServer = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.OffboardServer })));
 const ServerStorage = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ServerStorage })));
-const MemberForm = lazy(() => import("./ServerAccess").then((m) => ({ default: m.MemberForm })));
-const DataDisk = lazy(() => import("./ServerAccess").then((m) => ({ default: m.DataDisk })));
-const WorkflowValues = lazy(() => import("./WorkflowValues"));
 const ReleaseTarget = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ReleaseTarget })));
 const ServerAccess = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ServerAccess })));
 const WorkspaceEditor = lazy(() => import("./WorkspaceEditor"));
@@ -560,7 +556,9 @@ function Layout({
             ? "/deploys"
             : path.startsWith("/servers/")
               ? "/servers"
-              : path;
+              : path.startsWith("/admin/")
+                ? "/admin"
+                : path;
   return (
     <div className="grid min-h-screen grid-cols-[88px_minmax(0,1fr)] bg-[var(--bg)] max-[820px]:block">
       <aside
@@ -713,7 +711,7 @@ function Layout({
         <div id="view" className="mx-auto w-full max-w-[1520px] px-7 pb-16 pt-6 max-[820px]:px-4 max-[820px]:pb-36">
           {children}
         </div>
-        {showTask && (
+        {showTask && active !== "/admin" && (
           <button
             className="j-new-task fixed bottom-[76px] right-4 z-20 hidden h-12 w-12 place-items-center rounded-full bg-gradient-to-br from-[var(--brand)] to-[var(--brand2)] text-white shadow-xl max-[820px]:grid"
             onClick={onNewTask}
@@ -3339,63 +3337,6 @@ function ServerCard({
   );
 }
 
-type ModelProbeResult = {
-  result: string;
-  status?: number;
-  elapsed_ms: number;
-  usage?: { input_tokens: number; output_tokens: number };
-};
-function ModelProbe({ api, id }: { api: Api; id: string }) {
-  const { tr } = useLanguage();
-  const [result, setResult] = useState<ModelProbeResult>();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useFeedback();
-  async function probe() {
-    if (busy) return;
-    setBusy(true);
-    setResult(undefined);
-    setError("");
-    try {
-      setResult(await api<ModelProbeResult>(`/api/v1/models/${encodeURIComponent(id)}/probe`, { method: "POST" }));
-    } catch (e) {
-      setError(e instanceof ApiError && e.status === 429 ? "tooManyTestsTryAgainInSeconds" : asError(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-  const messages: Record<string, string> = {
-    tool_call: tr("connectedValidToolCallReceived"),
-    text_only: tr("connectedTextOnly"),
-    truncated: tr("outputLimitReachedToolCallUnconfirmed"),
-    rejected: tr("providerRejected", result?.status),
-    invalid_response: tr("noValidToolCallOrTextReceived"),
-    unavailable: tr("cannotReachTheModelServiceCheckThe"),
-    timeout: tr("noResponseWithinSeconds"),
-    oversized: tr("responseExceedsKib"),
-  };
-  return (
-    <div className="space-y-2 text-xs text-[var(--muted)]">
-      <button className="j-btn j-btn-sm w-full" disabled={busy} onClick={probe}>
-        {busy ? tr("testing") : tr("testConnectionAndToolCalls")}
-      </button>
-      <p>{tr("sendsOneFixedRequestWithUpTo")}</p>
-      <div role="status" aria-live="polite">
-        {error && <p className="text-[var(--bad)]">{error}</p>}
-        {result && (
-          <>
-            <p className={result.result === "tool_call" ? "text-[var(--ok)]" : "text-[var(--warn)]"}>
-              {messages[result.result] ?? tr("unknownResponse")}
-            </p>
-            <p>
-              {result.elapsed_ms} {tr("ms")}
-              {result.usage && tr("tokenUsage", result.usage.input_tokens, result.usage.output_tokens)}
-            </p>
-          </>
-        )}
-      </div>
-    </div>
-  );
-}
 function ModelsPage({
   api,
   data,
@@ -3469,7 +3410,6 @@ function ModelsPage({
                       <b>•••• {model.api_key_last4 || tr("notSet")}</b>
                     </div>
                   )}
-                  {data.identity?.is_superadmin && <ModelProbe api={api} id={model.id} />}
                   {manage && (
                     <HarnessPanel
                       setup={setup === model.id}
@@ -3683,86 +3623,6 @@ function DeploymentHistory({ servers, api }: { servers: Server[]; api: Api }) {
           </nav>
         )}
       </div>
-    </>
-  );
-}
-
-function AdminPage({ data, api, refresh }: { data: DataState; api: Api; refresh: () => Promise<void> }) {
-  const { tr, term } = useLanguage();
-  return (
-    <>
-      <PageHead title={tr("admin")} description={tr("instanceSummary", data.status?.version)} />
-      <div className="mb-4 grid grid-cols-4 gap-3.5 max-[820px]:grid-cols-2">
-        <Metric icon="users" value={String(data.users.length)} label={tr("users")} delta={tr("stored")} />
-        <Metric
-          icon="book"
-          value={String(data.repositories.length)}
-          label={tr("repositories")}
-          delta={tr("instance")}
-          kind="ok"
-        />
-        <Metric
-          icon="users"
-          value={String(data.organizations.length)}
-          label={tr("organizations")}
-          delta=""
-          kind="warn"
-        />
-        <Metric icon="shield" value="GPL" label={tr("license")} delta="v3-or-later" />
-      </div>
-      {data.identity?.is_superadmin && <DataDisk api={api} />}
-      {data.identity?.is_superadmin && <MemberForm api={api} refresh={refresh} />}
-      {data.identity?.is_superadmin && (
-        <div className="mb-4">
-          <PageBoundary inline>
-            <GitTokens api={api} repositories={data.repositories} identity={{ refresh }} />
-          </PageBoundary>
-        </div>
-      )}
-      {data.identity?.is_superadmin && (
-        <WorkflowValues api={api} repositories={data.repositories} organizations={data.organizations} />
-      )}
-      <div className="grid grid-cols-2 gap-4 max-[820px]:grid-cols-1">
-        <div className="j-card">
-          <CardHead title={tr("users")} />
-          <div className="p-[18px] text-sm">
-            {data.users.length ? (
-              data.users.map((user) => (
-                <div
-                  className="flex items-center gap-3 border-b py-3 last:border-0"
-                  style={{ borderColor: "var(--line2)" }}
-                  key={user.id}
-                >
-                  <span className="grid h-8 w-8 place-items-center rounded-full bg-[var(--brand-soft)] text-[var(--brand)]">
-                    <Icon name="users" size={16} />
-                  </span>
-                  <span className="flex-1">
-                    <b className="block">{user.display_name || user.username}</b>
-                    <small className="text-xs text-[var(--muted)]">
-                      @{user.username} · {term(user.kind)}
-                    </small>
-                  </span>
-                </div>
-              ))
-            ) : (
-              <Empty title={tr("noUsers")} />
-            )}
-          </div>
-        </div>
-        <PageBoundary inline>
-          <OrganizationMembers
-            api={api}
-            organizations={data.organizations}
-            refresh={refresh}
-            manage={!!data.identity?.is_superadmin}
-          />
-        </PageBoundary>
-      </div>
-      {data.identity?.is_superadmin && (
-        <PageBoundary inline>
-          <OAuthAdmin api={api} />
-        </PageBoundary>
-      )}
     </>
   );
 }
@@ -5186,12 +5046,15 @@ function Application() {
     );
   else if (path === "/deploys" || path.startsWith("/deploys/"))
     content = <DeploymentsPage data={data} api={api} id={path.split("/")[2]} />;
-  else if (path === "/admin")
+  else if (["/admin", "/admin/users", "/admin/usage"].includes(path))
     content =
       data.identity?.is_superadmin === false ? (
         <Empty title={tr("superAdministratorAccessRequired")} />
       ) : (
-        <AdminPage api={api} data={data} refresh={load} />
+        <>
+          <PageHead title={tr("admin")} description={tr("instanceSummary", data.status?.version)} />
+          <AdminPage key={data.identity?.user.id} path={path} api={api} data={data} refresh={load} />
+        </>
       );
   else if (path === "/settings" || path === "/login") content = settings;
   else if (path === "/setup") content = <SetupPage onToken={() => setModal("token")} />;

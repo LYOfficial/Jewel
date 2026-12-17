@@ -29,6 +29,8 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         .routes(routes!(git_tokens::revoke_agent))
         .routes(routes!(list_users, create_user))
         .routes(routes!(server_access::invite))
+        .routes(routes!(server_access::search_audit).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(server_access::admin_usage))
         .routes(routes!(list_organizations, create_organization))
         .routes(routes!(server_access::roster, server_access::set_role))
         .routes(routes!(list_repositories, create_repository))

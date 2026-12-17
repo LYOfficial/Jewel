@@ -14,6 +14,41 @@ pub(super) fn admin<'a>(auth: &Session, headers: &'a HeaderMap) -> Result<&'a st
         .ok_or_else(|| store_error(StoreError::Forbidden))
 }
 
+/// Search audit metadata as a human superadmin. At most 25 results per 256 scanned rows.
+#[utoipa::path(post, path = "/api/v1/admin/audit/search", tag = "Administration",
+    request_body = jewel_store::AuditSearch,
+    responses((status = 200, body = jewel_store::AuditPage),
+              (status = 400, description = "Invalid cursor or search text"),
+              (status = 413, description = "Body exceeds 4096 bytes"),
+              (status = 422, description = "Invalid request fields")))]
+pub(super) async fn search_audit(
+    State(store): State<Store>,
+    auth: Session,
+    headers: HeaderMap,
+    Json(request): Json<jewel_store::AuditSearch>,
+) -> Result<Json<jewel_store::AuditPage>, Response> {
+    store
+        .search_audit(admin(&auth, &headers)?, request)
+        .await
+        .map(Json)
+        .map_err(store_error)
+}
+
+/// Last 30 UTC days of gateway usage and top ten repositories and models by token count.
+#[utoipa::path(get, path = "/api/v1/admin/usage", tag = "Administration",
+    responses((status = 200, body = jewel_store::UsageReport)))]
+pub(super) async fn admin_usage(
+    State(store): State<Store>,
+    auth: Session,
+    headers: HeaderMap,
+) -> Result<Json<jewel_store::UsageReport>, Response> {
+    store
+        .admin_usage(admin(&auth, &headers)?)
+        .await
+        .map(Json)
+        .map_err(store_error)
+}
+
 /// List organization role candidates and their current revision as a superadmin.
 #[utoipa::path(get, path = "/api/v1/admin/organizations/{id}/members", tag = "Administration", responses((status = 200, body = jewel_store::Roster)))]
 pub(super) async fn roster(

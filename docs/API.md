@@ -25,7 +25,8 @@ document does not grant access to the operations it describes.
 The Forge subset covers password sessions, identities, organization and
 repository membership, visibility, Git keys and tokens, code browsing and
 editing, branches, tags, issues, pull requests, reviews, path approvals,
-merge, webhooks, repository model selection and basic task and run operations.
+merge, webhooks, repository model selection, basic task and run operations,
+audit search and gateway usage reports.
 The handlers and document share route registrations. Other endpoints,
 including OAuth, Git transport, live events, job execution, server management
 and delivery, are described separately below. Error bodies vary by endpoint;
@@ -204,6 +205,8 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/admin/members` | Superadmin session: `{username}` creates a personal login. Returns 201 `{user,initial_password}` once, with `Cache-Control: no-store`. Occupied namespace: 409. |
 | GET | `/api/v1/admin/storage` | Human superadmin session only, `no-store`. Current data volume: `{disk_available_bytes,disk_total_bytes,reserve_bytes}`. Unavailable measurements are `null`; no host path is returned. |
 | POST | `/api/v1/audit` | Append a `client.submitted` event; the supplied JSON is nested under `payload` |
+| POST | `/api/v1/admin/audit/search` | Human superadmin session: `{q?,before?}` → `{items,next}`. Metadata only, newest first, at most 25 records. |
+| GET | `/api/v1/admin/usage` | Human superadmin session: `{days,repositories,models}`. Current UTC day and 29 previous days of model gateway usage. |
 | GET/POST | `/api/v1/users` | List or create local user records |
 | GET | `/api/v1/oauth/providers` | Enabled login providers, `items` of `github` or `gitee` |
 | GET | `/api/v1/admin/oauth` | Superadmin: callback addresses and client IDs |
@@ -383,6 +386,37 @@ POST `{"hostname":"api.apps.example.org","port":8080,"deployment_id":"…","sour
 For subsequent changes POST `{"generation":"…","action":"disable"}` using the current `generation`. Actions: `enable`, `disable`, `delete`. On 409, refresh before deciding whether to retry. Deletion removes the stored certificate for this host. See [operations](OPERATIONS.md#application-domains).
 
 While a deployment owns the target, approval and re-enabling return 409. Disabling and deletion remain available. Managed releases with enabled routes require `node.info.proxy_verify: 1`. After local health succeeds, `POST /api/v1/deployments/{id}/status` can show `node.pending_action: {"phase":"verify_proxy"}`. A successful check is recorded as `node.proxy_verified: true` with the terminal journal. The verdict is internal to the original SSH channel; the HTTP API cannot submit it. A negative verdict produces `failure_phase: "verify"` and starts the original rollback plan. A missing success receipt on a gated deployment requires inspection.
+
+### Audit search and gateway usage
+
+Both reads require the original human superadmin session after the initial
+password change. Authorization is checked again on a fresh database snapshot
+before returning data. Responses use `Cache-Control: no-store`.
+
+Send `{}` to search from the newest event. The JSON body is limited to 4096
+bytes (413); unknown keys or incorrect field types return 422. `q` is a
+literal substring of the event code, actor ID, current username or resource
+UUID. It is trimmed and ignores ASCII case. Control characters and strings
+longer than 128 characters return 400. Each item contains `id` (decimal
+string), `created_at` (UTC), `event`, and nullable `actor`, `username` and
+`resource_id`. Unknown or oversized legacy records can appear as
+`unclassified`. Raw event bodies and client payloads are neither returned
+nor searched. Client events always appear under `client.submitted` when
+classified and have no resource ID.
+
+Pass `next` as `before` with the same filter. This exclusive cursor must be
+a positive decimal string without leading zeroes in the signed 64-bit range
+(400 otherwise). Each request examines at most 256 records plus one lookahead.
+**An empty page can still have a cursor.** Stop only when `next` is null.
+New inserts do not displace older rows during forward paging.
+
+Usage buckets have `label`, `requests`, `input_tokens` and `output_tokens`.
+`days` contains 30 ascending `YYYY-MM-DD` labels including zero-use dates.
+`repositories` (owner/name) and `models` (profile name) each contain up to
+ten entries ordered by combined token count, then label. Sum `days` for
+instance totals. Requests count gateway reservations; settlement adjusts
+the token counts on the reservation date. Outstanding reservations are
+included. Standalone evaluations use separate accounting.
 
 ### Organization membership
 

@@ -117,7 +117,7 @@ def api(path, data=None, token=None, status=200, *, method=None):
     with response:
         raw = response.read()
         assert response.status == status, (path, response.status, status)
-        if path.startswith('auth/'):
+        if path.startswith('auth/') or path in ('admin/audit/search', 'admin/usage'):
             assert 'no-store' in response.headers['Cache-Control']
             assert response.headers['X-Frame-Options'] == 'DENY'
             assert response.headers['X-Content-Type-Options'] == 'nosniff'

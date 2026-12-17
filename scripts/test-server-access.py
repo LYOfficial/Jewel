@@ -276,7 +276,7 @@ def check_issues(directory, base, member, admin, user):
 
 def check_repository_visibility(directory, base, member, admin, user, alice, page):
     page.set_viewport_size(dict(width=375, height=812))
-    page.goto(base + '/#/admin')
+    page.goto(base + '/#/admin/users')
     page.locator('select:has(option[value="zh-TW"])').first.select_option('zh-CN')
     panel = page.get_by_role('region', name=m['organizations'], exact=True)
     panel.get_by_role('button', name=m['orgCreate']).click()
@@ -2927,11 +2927,12 @@ def check_delivery_inbox(base, member, admin, user, manager, run, target, grant,
     print('Deployment inbox: replacement, rollback, operator scope, mobile paging, three locales and revocation OK')
 
 
-def check_workflow_values(directory, page, admin, user, repo):
+def check_workflow_values(directory, page, admin, user, repo, extra_secrets):
     root = 'admin/workflow-values/'
     org = api('organizations', dict(name='Workflow', slug='workflow'), admin, 201)['id']
     scopes = ['repository:' + repo, 'organization:' + org, 'instance']
     values = [secrets.token_hex(32) for _ in range(6)]
+    extra_secrets.extend(values)
     entry = dict(kind='secret', name='RELEASE_TOKEN', value=values[0])
     for actor in (user, fixture['STATIC']):
         api(root + 'instance', token=actor, status=403)
@@ -2990,7 +2991,8 @@ def check_workflow_values(directory, page, admin, user, repo):
     with closing(sqlite3.connect(directory / 'jewel.db')) as db:
         assert db.execute('SELECT count(DISTINCT wrapped_key) FROM workflow_values').fetchone() == (3,)
         assert db.execute("SELECT count(*) FROM audit_log WHERE event LIKE '%workflow_value.%'").fetchone() == (12,)
-    for file in (directory / 'server.log', *directory.glob('jewel.db*')):
+    # Windows locks the live shared-memory file. instance() checks all sidecars after shutdown.
+    for file in (directory / 'server.log', directory / 'jewel.db', *directory.glob('jewel.db-wal')):
         content = file.read_bytes()
         assert not any(v.encode() in content for v in values)
     print('Workflow vault: three scopes, three locales, write-only values, stale edits, revocation and audit OK')
@@ -3082,7 +3084,7 @@ def check_git_tokens(member, base, repository, user, manager):
     print('Personal Git tokens: mobile, three locales, one-time display, owner isolation, cancel and revoke OK')
 
 
-def exercise(directory, admin, password, browser):
+def exercise(directory, admin, password, browser, extra_secrets):
     base = api.__globals__['base']
     static = fixture['STATIC']
     worker, target = [api('servers', dict(name=role, role=role, host='localhost', user='demo', region=region), admin, 201)['id']
@@ -3104,6 +3106,7 @@ def exercise(directory, admin, password, browser):
     page = login('admin', password)
     page.locator('aside nav').wait_for(state='attached')
     page.goto(base + '/#/admin')
+    page.get_by_role('link', name=m['adminUsers'], exact=True).click()
     page.get_by_label(m['username'], exact=True).fill('alice')
     with page.expect_response(base + '/api/v1/admin/members') as created:
         page.get_by_role('button', name=m['createMember']).click()
@@ -3124,6 +3127,10 @@ def exercise(directory, admin, password, browser):
     member.get_by_role('button', name=m['saveNewCredentials']).click()
     member.locator('aside nav').wait_for(state='attached')
     expect(member.locator('a[href="#/admin"]')).to_have_count(0)
+    for tab in ('admin', 'admin/usage', 'admin/users'):
+        member.goto(base + '/#/' + tab)
+        expect(member.get_by_text(m['superAdministratorAccessRequired'], exact=True)).to_be_visible()
+    member.goto(base + '/#/')
     api('auth/me', token=old, status=401)
     user = api('auth/login', dict(username='alice', password=secret))['token']
     for actor in (user, static):
@@ -3160,7 +3167,7 @@ def exercise(directory, admin, password, browser):
     assert [r['owner'] for r in snapshot['repositories']] == ['alice']
     check_git_tokens(member, base, snapshot['repositories'][0]['id'], user, manager)
     check_agent_tokens(page, base, snapshot['repositories'][0]['id'], admin, user)
-    check_workflow_values(directory, page, admin, user, snapshot['repositories'][0]['id'])
+    check_workflow_values(directory, page, admin, user, snapshot['repositories'][0]['id'], extra_secrets)
     with urlopen(Request(base + '/api/v1/repositories/alice/demo/models', json.dumps(dict(coder=model)).encode(),
                          {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + admin}, method='PUT')) as r:
         assert r.status == 200
@@ -3747,9 +3754,10 @@ def exercise(directory, admin, password, browser):
 
 
 if __name__ == '__main__':
-    with fixture['instance']() as instance, sync_playwright() as playwright:
+    extra_secrets = []
+    with fixture['instance'](extra_secrets=extra_secrets) as instance, sync_playwright() as playwright:
         chrome = playwright.chromium.launch(channel='chrome')
         try:
-            exercise(*instance, chrome)
+            exercise(*instance, chrome, extra_secrets)
         finally:
             chrome.close()

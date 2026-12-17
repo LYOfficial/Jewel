@@ -271,6 +271,105 @@ def check_webhooks(page):
     print('Webhooks: three locales at 360px, rejected destination, one-time key, signed ping queue and removal OK')
 
 
+def check_administration(page, directory, admin):
+    api = fixture['api']
+    base = api.__globals__['base']
+    url = base + '/api/v1/admin/audit/search'
+    actor = api('auth/me', token=admin)['identity']['user']['id']
+    api('repositories', dict(owner='admin', name='accounting'), admin, 201)
+    model = api('models', dict(name='usage-fixture', model='demo', base_url='https://fixture.invalid/v1',
+                               api_key=os.urandom(16).hex()), admin, 201)['id']
+    api('repositories/admin/accounting/models', dict(coder=model), admin, method='PUT')
+    task = api('tasks', dict(owner='admin', repository='accounting', title='Usage'), admin, 201)['id']
+    run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    token = api(f'models/{model}/tokens', dict(run_id=run), admin, 201)['token_id']
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute('''INSERT INTO gateway_usage(id,token_id,model_id,run_id,input_tokens,output_tokens)
+                      VALUES('ui-fixture',?,?,?,1500,62)''', (token, model, run))
+        event = json.dumps(dict(event='test.admin_panel', actor=actor, repository_id=actor, note='private-audit-text'))
+        db.executemany('INSERT INTO audit_log(event) VALUES(?)', [(event,)] * 26)
+    api('audit', dict(event='forged.event', actor='service'), admin, 202)
+    page.set_viewport_size(dict(width=360, height=812))
+    page.goto(base + '/#/admin')
+    m = messages['zh-CN']
+    audit = page.get_by_role('region', name=m['auditLog'])
+    expect(audit.locator('tbody tr')).to_have_count(25)
+    expect(audit.locator('tbody tr').first).to_contain_text('client.submitted')
+    assert all(s not in audit.inner_text() for s in ('private-audit-text', 'forged.event'))
+    field = audit.get_by_role('searchbox')
+    field.fill('TEST.admin_panel')
+    with page.expect_response(url) as first:
+        field.press('Enter')
+    assert first.value.headers['cache-control'] == 'no-store'
+    expect(audit.get_by_text('test.admin_panel', exact=True)).to_have_count(25)
+    expect(page.locator('.j-new-task')).to_have_count(0)
+    detail = audit.get_by_role('button', name='test.admin_panel').first
+    detail.click()
+    expect(audit.locator('td[colspan] code')).to_have_text([actor, actor])
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    detail.click()
+    assert 'test.admin_panel' not in page.url.lower()
+    page.route(url, lambda r: r.fulfill(status=503, json={}), times=1)
+    audit.get_by_role('button', name=m['inboxNext']).click()
+    expect(audit.get_by_role('alert')).to_be_visible()
+    expect(audit.locator('tbody')).to_have_count(0)
+    with page.expect_response(url) as second:
+        audit.get_by_role('button', name=m['retry']).click()
+    assert second.value.request.post_data_json['before'] == first.value.json()['next']
+    expect(audit.locator('tbody tr')).to_have_count(1)
+    expect(audit.get_by_role('button', name=m['inboxNext'])).to_be_disabled()
+    audit.get_by_role('button', name=m['inboxPrevious']).click()
+    expect(audit.locator('tbody tr')).to_have_count(25)
+    picker = page.locator('select:has(option[value="zh-TW"])').first
+    for locale, width in [('en', 360), ('zh-TW', 1440), ('zh-CN', 375)]:
+        page.set_viewport_size(dict(width=width, height=812))
+        picker.select_option(locale)
+        t = messages[locale]
+        region = page.get_by_role('region', name=t['auditLog'])
+        expect(region.get_by_role('columnheader', name=t['auditActor'])).to_be_visible()
+        expect(region.get_by_role('searchbox')).to_have_value('TEST.admin_panel')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.executemany('INSERT INTO audit_log(event) VALUES(?)', [('{"event":"other.event"}',)] * 256)
+    audit.get_by_role('button', name=m['refresh']).click()
+    expect(audit.get_by_text(m['auditContinue'])).to_be_visible()
+    audit.get_by_role('button', name=m['inboxNext']).click()
+    expect(audit.get_by_text('test.admin_panel', exact=True)).to_have_count(25)
+    page.route(url, lambda r: r.fulfill(status=403, json={}), times=1)
+    audit.get_by_role('button', name=m['refresh']).click()
+    expect(audit.get_by_role('alert')).to_have_text(m['superAdministratorAccessRequired'])
+    expect(audit.locator('table')).to_have_count(0)
+    page.get_by_role('link', name=m['adminUsage'], exact=True).click()
+    page.wait_for_url(base + '/#/admin/usage')
+    page.reload()
+    for locale, width in [('en', 360), ('zh-TW', 1440), ('zh-CN', 375)]:
+        page.set_viewport_size(dict(width=width, height=812))
+        picker.select_option(locale)
+        t = messages[locale]
+        region = page.get_by_role('region', name=t['adminUsage'], exact=True)
+        days = region.locator('button[aria-pressed]')
+        expect(days).to_have_count(30)
+        expect(region.locator('dd')).to_have_text(['1', '1,500', '62'])
+        for label in ('usage-fixture', 'admin/accounting'):
+            expect(region.get_by_text(label, exact=True)).to_be_visible()
+        days.nth(3).focus()
+        expect(region.get_by_role('status')).to_have_text(days.nth(3).get_attribute('aria-label'))
+        days.nth(3).press('ArrowRight')
+        expect(days.nth(4)).to_be_focused()
+        days.nth(4).press('End')
+        expect(days.last).to_be_focused()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.route(base + '/api/v1/admin/usage', lambda r: r.fulfill(status=403, json={}), times=1)
+    region.get_by_role('button', name=m['refresh']).click()
+    expect(page.get_by_role('alert').filter(has_text=m['superAdministratorAccessRequired'])).to_be_visible()
+    expect(page.get_by_text('usage-fixture', exact=True)).to_have_count(0)
+    page.goto(base + '/#/models')
+    page.route(base + f'/api/v1/models/{model}/probe', lambda r: r.fulfill(status=429, json={}), times=1)
+    page.get_by_role('button', name=m['testConnectionAndToolCalls']).click()
+    expect(page.get_by_text(m['tooManyTestsTryAgainInSeconds'])).to_be_visible()
+    print('Admin: three locales, audit pagination, failed request retry, revoked view and 30 keyboard-readable days OK')
+
+
 def check_lazy_routes(page):
     base = fixture['api'].__globals__['base']
     m = messages['zh-CN']
@@ -2202,6 +2301,7 @@ if __name__ == '__main__':
             check_code_search(page, directory, admin)
             check_review(page, directory, admin)
             check_webhooks(page)
+            check_administration(page, directory, admin)
             check_lazy_routes(page)
             check_offline_app(page)
             check_logout(page, admin)

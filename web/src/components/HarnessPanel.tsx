@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { asError, useFeedback, useLanguage } from "../i18n";
+import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
 import { useEffect, useState } from "react";
 import { Icon } from "./Icon";
 
@@ -142,6 +142,64 @@ type Props = {
   reload: () => Promise<void>;
   time: (date: string) => string;
 };
+type ModelProbeResult = {
+  result: string;
+  status?: number;
+  elapsed_ms: number;
+  usage?: { input_tokens: number; output_tokens: number };
+};
+function ModelProbe({ api, base }: { api: Props["api"]; base: string }) {
+  const { tr } = useLanguage();
+  const [result, setResult] = useState<ModelProbeResult>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useFeedback();
+  async function probe() {
+    if (busy) return;
+    setBusy(true);
+    setResult(undefined);
+    setError("");
+    try {
+      setResult(await api<ModelProbeResult>(`${base}/probe`, { method: "POST" }));
+    } catch (e) {
+      setError(e instanceof ApiError && e.status === 429 ? "tooManyTestsTryAgainInSeconds" : asError(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  const messages: Record<string, string> = {
+    tool_call: tr("connectedValidToolCallReceived"),
+    text_only: tr("connectedTextOnly"),
+    truncated: tr("outputLimitReachedToolCallUnconfirmed"),
+    rejected: tr("providerRejected", result?.status),
+    invalid_response: tr("noValidToolCallOrTextReceived"),
+    unavailable: tr("cannotReachTheModelServiceCheckThe"),
+    timeout: tr("noResponseWithinSeconds"),
+    oversized: tr("responseExceedsKib"),
+  };
+  return (
+    <div className="space-y-2 text-xs text-[var(--muted)]">
+      <button className="j-btn j-btn-sm w-full" disabled={busy} onClick={probe}>
+        {busy ? tr("testing") : tr("testConnectionAndToolCalls")}
+      </button>
+      <p>{tr("sendsOneFixedRequestWithUpTo")}</p>
+      <div role="status" aria-live="polite">
+        {error && <p className="text-[var(--bad)]">{error}</p>}
+        {result && (
+          <>
+            <p className={result.result === "tool_call" ? "text-[var(--ok)]" : "text-[var(--warn)]"}>
+              {messages[result.result] ?? tr("unknownResponse")}
+            </p>
+            <p>
+              {result.elapsed_ms} {tr("ms")}
+              {result.usage && tr("tokenUsage", result.usage.input_tokens, result.usage.output_tokens)}
+            </p>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function HarnessPanel({ model, admin, available, api, reload, time, setup }: Props) {
   const { tr } = useLanguage();
   const base = `/api/v1/models/${encodeURIComponent(model.id)}`;
@@ -232,6 +290,7 @@ export function HarnessPanel({ model, admin, available, api, reload, time, setup
   const over = estimate > Number(cap);
   return (
     <div className="flex flex-col gap-2 text-xs">
+      {admin && <ModelProbe api={api} base={base} />}
       {setup && !latest && (
         <p className="font-semibold text-[var(--brand)]">{tr("modelSavedStepChooseAnEvaluationPlan")}</p>
       )}

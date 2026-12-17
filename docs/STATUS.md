@@ -7,6 +7,7 @@
 - **未实现与已知问题**：SSH 端点、账号和角色仍须重新纳管。上传或保存回执丢失须先核查；两台公网工作机待新版发布后实测。首次未安装时探测接口仍返回 502，状态为 `pending`。
 - **测试结果**：工作区构建、Clippy、fmt、Ruff、TypeScript、三语各 1814 条、生产构建、Prettier、许可头通过；首屏 9 个脚本 gzip 295373 字节。OpenAPI 57 条路径、79 个实测操作、144 个模型，覆盖身份字段拒绝、容量冲突、并发修改、轮换和撤销阻断、审计回滚。Linux 安装脚本验证短传、超长和等长摘要不符、强杀恢复与回滚。上一版 `aa44ea1` CI 和 Compose 16/16 通过，运行镜像零高危或严重发现。
 - **回归结果**：工作区 252 项 Rust 测试通过。Chrome 已验证三语编辑、重名焦点、标签去重、委派管理、仅操作成员不可编辑和旧值冲突保护。
+- **焦点修复**：`bff3132` 本机完整权限和弱网回归通过，但 Linux CI 发现并发改名触发卡片重排后，关闭弹窗未归还焦点。改用位于排序列表之外的原生弹窗，刷新完成后再归还焦点。补充保存成功、冲突提示焦点和模态检查；375px Chrome 连续三轮改名与冲突重排通过，构建、类型、格式与首屏预算（295374 字节）通过。
 - **演示命令**：`python scripts/test-openapi.py`、`python scripts/test-server-access.py`、Linux `python3 scripts/test-node-install.py crates/jewel-ssh/src/install-node.sh`、`bash scripts/e2e-demo.sh`。
 
 ## 2026-12-17 M2/M6 · 服务器名称预检与注册回执

@@ -2,6 +2,7 @@
 "use client";
 
 import { lazy, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ApiError, asError, useErrorText, useFeedback, useLanguage } from "../i18n";
 import { CreateDialog } from "./JewelApp";
 import { Icon } from "./Icon";
@@ -113,6 +114,14 @@ function ServerCard({
   const operate = !pending && (admin || server.permissions?.operate);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [editing, setEditing] = useState<Server>();
+  const editButton = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (!editing && restoreFocus.current) {
+      restoreFocus.current = false;
+      editButton.current?.focus();
+    }
+  }, [editing]);
   const [saved, setSaved] = useState(false);
   const [expanded, setExpanded] = useState(pending);
   const [latest, setLatest] = useState<Probe | null>(null);
@@ -160,6 +169,7 @@ function ServerCard({
           <Chip value={server.status || "pending"} />
           {manage && (
             <button
+              ref={editButton}
               className="j-btn j-btn-sm"
               aria-haspopup="dialog"
               disabled={!!busy}
@@ -174,17 +184,22 @@ function ServerCard({
           )}
         </div>
       </div>
-      {editing && manage && (
-        <EditServer
-          api={api}
-          server={editing}
-          refresh={refresh}
-          close={(done) => {
-            setSaved(done);
-            setEditing(undefined);
-          }}
-        />
-      )}
+      {/* A rename can move the card in the sorted list. Moving an open native dialog breaks modality. */}
+      {editing &&
+        manage &&
+        createPortal(
+          <EditServer
+            api={api}
+            server={editing}
+            refresh={refresh}
+            close={(done) => {
+              restoreFocus.current = true;
+              setSaved(done);
+              setEditing(undefined);
+            }}
+          />,
+          document.body,
+        )}
       {saved && (
         <p className="text-xs text-[var(--ok)]" role="status">
           {tr("serverSaved")}
@@ -464,13 +479,13 @@ function EditServer({
         JSON.stringify(reply.labels) !== JSON.stringify(settings.labels)
       )
         throw new ApiError("server_edit_unknown", 0);
+      await refresh();
       close(true);
-      void refresh();
     } catch (e) {
       const failure =
         e instanceof ApiError && (!e.status || e.status >= 500) ? new ApiError("server_edit_unknown", 0) : asError(e);
+      if (failure.message === "server_settings_changed" || failure.message === "server_edit_unknown") await refresh();
       setError(failure);
-      if (failure.message === "server_settings_changed" || failure.message === "server_edit_unknown") void refresh();
       setSaving(false);
     }
   }

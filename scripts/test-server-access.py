@@ -3451,12 +3451,15 @@ def exercise(directory, admin, password, browser, extra_secrets):
     assert saved.value.status == 200 and saved.value.request.post_data_json == edit
     expect(page.get_by_text(m['serverSaved'])).to_be_visible()
     changed_card = page.locator('.j-card').filter(has=page.get_by_role('heading', name='builder', exact=True))
+    expect(changed_card.get_by_role('button', name=m['editServer'])).to_be_focused()
     changed_card.get_by_role('button', name=m['editServer']).click()
     expect(dialog.get_by_label(m['serverLabels'])).to_have_value('linux, x86_64')
     assert api(settings_path, dict(expected=new_settings, settings=old_settings), manager, method='PUT') == old_settings
     dialog.get_by_label(m['region'], exact=True).fill('stale')
     dialog.get_by_role('button', name=m['saveChanges']).click()
     expect(dialog.get_by_role('alert')).to_have_text(m['errors']['server_settings_changed'])
+    expect(dialog.get_by_role('alert')).to_be_focused()
+    assert dialog.evaluate('el => el.matches(":modal")')
     expect(dialog.get_by_role('button', name=m['saveChanges'])).to_be_disabled()
     page.keyboard.press('Escape')
     expect(edit_button).to_be_focused()

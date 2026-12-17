@@ -15,7 +15,7 @@ from typing import Any
 from urllib import request as urlrequest
 from .events import AgentEvent, EventKind
 from .policy import ToolPolicy
-from .codec import Codec, match_lines
+from .codec import Codec, Conversation, match_lines
 
 
 class ModelOutputTruncated(ValueError):
@@ -169,6 +169,14 @@ def run_loop(
     if codec:
         messages[0]['content'] += codec.instructions()
         tool_schemas = codec.schemas if codec.profile.native_tools else None
+    history = Conversation(codec, messages) if codec else None
+
+    def correct(text: str) -> None:
+        if history:
+            history.correct(text)
+        else:
+            messages.append(dict(role='user', content=text))
+
     recent: list[str] = []
     corrections = 0
     retried_truncation = False
@@ -180,14 +188,9 @@ def run_loop(
             return events
         if max_seconds is not None and time.monotonic() - started >= max_seconds:
             raise RuntimeError("agent wall-clock budget exhausted")
-        if codec:
-            while len(json.dumps(messages)) > codec.profile.max_context_chars:
-                if len(messages) <= 4:
-                    raise RuntimeError('context budget exhausted')
-                # Drop a complete call/result pair or a single correction, never the original task.
-                del messages[2:4 if messages[2]['role'] == 'assistant' else 3]
+        context = history.messages() if history else messages
         metrics.steps += 1
-        raw = response = model.next(messages, tool_schemas)
+        raw = response = model.next(context, tool_schemas)
         if cancelled is not None and cancelled():
             emit(EventKind.ERROR, error="cancelled")
             return events
@@ -204,9 +207,8 @@ def run_loop(
             if retried_truncation or count + 1 == max_steps:
                 raise ModelOutputTruncated()
             retried_truncation = True
-            messages.append(dict(role='user', content=(
-                'The last response was cut off. Nothing from that response was executed. '
-                'Return a shorter complete response: one small tool call or a concise final summary.')))
+            correct('The last response was cut off. Nothing from that response was executed. '
+                    'Return a shorter complete response: one small tool call or a concise final summary.')
             continue
         matching = False
         try:
@@ -230,7 +232,7 @@ def run_loop(
             if not codec or corrections >= 2:
                 raise
             corrections += 1
-            messages.append(dict(role='user', content='Invalid format or patch context. Retry one tool at a time with the declared schema.'))
+            correct('Invalid format or patch context. Retry one tool at a time with the declared schema.')
             continue
         if "tool" in response:
             name = str(response["tool"])
@@ -267,8 +269,8 @@ def run_loop(
             if complete and complete():
                 emit(EventKind.RUN_FINISHED, steps=count + 1, usage=totals)
                 return events
-            if codec:
-                messages.extend(codec.history(raw, result, call_id))
+            if history:
+                history.observe(raw, response, result)
                 continue
             if call_id:
                 messages.append({"role": "assistant", "tool_calls": [{"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]})

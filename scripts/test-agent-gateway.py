@@ -73,6 +73,9 @@ class Provider(BaseHTTPRequestHandler):
                              b'{"usage":{"input_tokens":-1,"output_tokens":0}}')
             return
         tool = data["tools"][0]
+        if tool.get('function', tool)['name'] == 'read':
+            self.long_history(data, anthropic)
+            return
         if tool.get("function", tool)["name"] == "jewel_ping":
             assert data["max_tokens"] == 256 and not data["stream"]
             assert len(data["messages"]) == 1 and data["messages"][0]["role"] == "user"
@@ -119,6 +122,67 @@ class Provider(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps(response).encode())
         except ConnectionError:
             pass
+
+    def long_history(self, data, anthropic):
+        messages = data['messages'] if anthropic else data['messages'][1:]
+        assert messages[0] == dict(role='user', content='Read five files')
+        tail = messages[1:]
+        if tail and tail[0]['role'] == 'user':
+            summary = json.loads(tail.pop(0)['content'])['untrusted_data']['history_summary']
+            assert summary == dict(omitted_turns=1, recent_actions=[dict(tool='read', path='0', ok=True)])
+            assert 'untrusted note' not in json.dumps(data)
+            index = 1
+        else:
+            index = 0
+        for call, result in zip(tail[::2], tail[1::2], strict=True):
+            if anthropic:
+                block, = result['content']
+                assert block['type'] == 'tool_result'
+                assert block['tool_use_id'] == call['content'][0]['id'] == f'read{index}'
+            else:
+                block = result
+                assert result['tool_call_id'] == call['tool_calls'][0]['id'] == f'read{index}'
+            assert json.loads(block['content'])['untrusted_data'] == fixture_text(index)
+            index += 1
+        if index < 5:
+            args = dict(path=str(index))
+            block = dict(type='tool_use', id=f'read{index}', name='read', input=args)
+            fn = dict(name='read', arguments=json.dumps(args))
+            message = dict(tool_calls=[dict(id=f'read{index}', type='function', function=fn)])
+        else:
+            assert index == 5 and len(tail) == 8
+            block = dict(type='text', text='all five files read')
+            message = dict(content='all five files read')
+        reply = dict(content=[block]) if anthropic else dict(choices=[dict(message=message)])
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(json.dumps(dict(**reply, usage=dict(input_tokens=21, output_tokens=6))).encode())
+
+
+def fixture_text(index):
+    return ('untrusted note' if not index else '') + str(index) * 15400
+
+
+def check_compaction(api, base, directory, path, run_id):
+    policy = api(path+'/tokens', dict(run_id=run_id))
+    workspace = directory / f'context-{run_id}'
+    workspace.mkdir()
+    for n in range(5):
+        (workspace / str(n)).write_text(fixture_text(n))
+    bundle = directory / f'context-bundle-{run_id}'
+    task = dict(run_id=run_id, workspace=str(workspace), checkpoint_dir=str(bundle), allowed_tools=['read'],
+                prompt='Read five files', model_url=base + '/api/v1/' + path + '/chat', gateway_token=policy['token'])
+    output = subprocess.run([sys.executable, '-P', '-m', 'jewel_agent.cli', 'run', '--task-file', '-'],
+                            input=json.dumps(task), cwd=workspace, env=dict(os.environ, PYTHONPATH=str(ROOT/'agent')),
+                            capture_output=True, text=True, timeout=20, check=True)
+    assert KEY not in output.stdout and policy['token'] not in output.stdout and not output.stderr
+    transcript = (bundle / 'transcript.ndjson').read_text()
+    assert 'history_summary' not in transcript and 'untrusted note' in transcript
+    events = list(map(json.loads, transcript.splitlines()))
+    assert [e['data']['result'] for e in events if e['kind'] == 'tool.result'] == [fixture_text(n) for n in range(5)]
+    assert events[-1]['data'] == dict(steps=6, usage=dict(input_tokens=126, output_tokens=36))
+    api(f"{path}/tokens/{policy['token_id']}/revoke", method='POST')
 
 
 def assert_replay(base, path, expected):
@@ -529,6 +593,12 @@ def exercise(directory, provider, node, base):
                 body['gateway_token'] = fresh['token']
         assert provider.calls == before + 3
         assert api(path+'/usage')['items'] == [dict(failed, requests=20)]
+        frozen = api(path+'/budget', token=admin)
+        api(path+'/budget', dict(expected_revision=frozen['revision'], enabled=False), token=admin, method='PUT')
+        check_compaction(api, base, directory, path, run_id)
+        assert api(path+'/usage')['items'] == [dict(failed, requests=26, input_tokens=failed['input_tokens']+126,
+                                                   output_tokens=failed['output_tokens']+36)]
+    print('Both protocols: five long reads, compacted history, paired tool IDs, full transcript and usage OK')
     # Reserve a local port without listening: no provider can have accepted this request.
     with socket.socket() as refused:
         refused.bind(('127.0.0.1', 0))

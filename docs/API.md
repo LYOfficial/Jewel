@@ -24,12 +24,12 @@ document does not grant access to the operations it describes.
 
 The Forge subset covers password sessions, identities, organization and
 repository membership, visibility, Git keys and tokens, the personal SSH vault,
-server settings and permissions, code browsing and
+server listing, SSH identity discovery, registration, settings, permissions and probe history, code browsing and
 editing, branches, tags, issues, pull requests, reviews, path approvals,
 merge, webhooks, repository model selection, capability probes, basic task and run operations,
 audit search, gateway spending limits, credential issuance and revocation, and usage reports.
 The handlers and document share route registrations. Other endpoints,
-including OAuth, Git transport, live events, job execution, server management
+including OAuth, Git transport, live events, job execution, remote node operations
 and delivery, are described separately below. Error bodies vary by endpoint;
 check HTTP status and content type before decoding them.
 
@@ -337,6 +337,16 @@ normal protected-branch policy, including for an empty `expected_head`.
 
 ### SSH enrollment and uncertain responses
 
+`POST /api/v1/servers/identity` accepts up to 4096 bytes. Registration and
+`POST /api/v1/ssh-keys` each accept up to 128 KiB of JSON. These requests
+reject unknown fields. JSON extraction errors return `invalid_ssh_request`
+without quoting input: 400 for malformed JSON, 413 for an oversized body,
+415 for an unsupported media type, 422 for invalid fields. Only **omitting**
+`login` selects legacy file-key registration. Explicit `null` returns 422.
+The server list returns `labels` as a JSON-encoded string, while registration
+and settings take an array. Delegated entries include `permissions` with the
+member ID and all four Boolean rights.
+
 `POST /api/v1/servers` requires a current human superadmin session. Managed
 enrollment admits eight concurrent attempts per process (429 when busy).
 Jewel verifies the original session and any selected vault key again when
@@ -361,6 +371,9 @@ the SSH checks and before upload admission. If access is lost before admission,
 the request can return 403 without uploading. If access is lost **after**
 admission, the final receipt can report 403 even though installation succeeded.
 Use a fresh authorized session to check the digest before any further write.
+The web client requires an `x86_64` or `aarch64` comparison and two full
+lowercase SHA-256 digests. A different architecture in the update receipt
+requires a new check, even if the enclosed status is 200.
 
 While an admitted upload is active, `GET /api/v1/servers` and the `servers`
 array in `/api/v1/bootstrap` include `node_upload` for the host manager and

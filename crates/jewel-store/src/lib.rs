@@ -356,7 +356,7 @@ pub struct ReviewRecord {
     pub system_reviewer: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct ServerRecord {
     pub id: String,
     pub name: String,
@@ -368,6 +368,7 @@ pub struct ServerRecord {
     pub status: String,
     pub host_key_confirmed: i64,
     pub host_key_fingerprint: String,
+    /// JSON-encoded array of label strings.
     pub labels: String,
     pub capacity: i64,
     #[sqlx(default, json(nullable))]
@@ -376,7 +377,7 @@ pub struct ServerRecord {
     pub probed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[sqlx(default, json(nullable))]
-    pub permissions: Option<serde_json::Value>,
+    pub permissions: Option<ServerGrant>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
@@ -7016,12 +7017,12 @@ mod tests {
         store.enqueue_agent_for("run", "acme", true).await?;
         store.pool.close().await;
         let store = Store::connect(&path).await?;
-        assert_eq!(
+        assert!(
             store.visible_servers(Some(&member)).await?[0]
                 .permissions
                 .as_ref()
-                .unwrap()["can_use"],
-            true
+                .unwrap()
+                .can_use
         );
         assert_eq!(store.queued_jobs(1).await?.len(), 1);
         assign(&store, "b", &none).await?;

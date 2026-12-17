@@ -3946,6 +3946,14 @@ def exercise(directory, admin, password, browser, extra_secrets):
     hashes = dict(installed_sha256='a' * 64, bundled_sha256='b' * 64)
     calls = []
     refusal = (409, 'node_update_changed')
+    apply = card.get_by_role('button', name=m['applyNodeUpdate'])
+    for invalid in (hashes, dict(hashes, arch='other'), dict(hashes, arch='x86_64', installed_sha256='a' * 63),
+                    dict(hashes, arch='aarch64', bundled_sha256=['b' * 64])):
+        page.route(url, lambda route, _request, body=invalid: route.fulfill(json=body), times=1)
+        with page.expect_response(url):
+            card.get_by_role('button', name=m['checkNodeUpdate']).click()
+        expect(card.get_by_role('alert')).to_have_text(m['errors']['node_check_invalid'])
+        expect(apply).to_have_count(0)
 
     def update_response(route):
         calls.append(route.request.post_data_json)
@@ -3959,6 +3967,11 @@ def exercise(directory, admin, password, browser, extra_secrets):
                 route.fulfill(status=504, body='Gateway Timeout')
             elif refusal[0] == 202:
                 route.fulfill(status=202, body='\n\n{"status":200,"body":')
+            elif refusal[0] == 200:
+                route.fulfill(status=202, json=dict(status=200, body=dict(server=dict(id=host, status='ready'),
+                                                                         node=dict(arch='aarch64', version='1'))))
+            elif refusal[0] == 403:
+                route.fulfill(status=202, json=dict(status=403, body=dict(error='forbidden')))
             else:
                 route.fulfill(status=202, json=dict(status=refusal[0], body=dict(error=refusal[1])))
 
@@ -3967,7 +3980,6 @@ def exercise(directory, admin, password, browser, extra_secrets):
     expect(card.get_by_text(hashes['installed_sha256'])).to_be_visible()
     expect(card.get_by_text(hashes['bundled_sha256'])).to_be_visible()
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-    apply = card.get_by_role('button', name=m['applyNodeUpdate'])
     page.once('dialog', lambda dialog: dialog.dismiss())
     apply.click()
     assert calls == [dict(action='check')]
@@ -3978,7 +3990,8 @@ def exercise(directory, admin, password, browser, extra_secrets):
     assert calls == [dict(action='check'), dict(action='apply', confirm=True, **hashes)]
     for refusal in ((507, 'node_storage_full'), (502, 'node_update_rolled_back'), (409, 'node_update_inspection'),
                     (502, 'node_transfer_interrupted'), (502, 'node_upload_incomplete'),
-                    (504, 'node_receipt_unknown'), (202, 'node_receipt_unknown')):
+                    (504, 'node_receipt_unknown'), (202, 'node_receipt_unknown'),
+                    (200, 'node_receipt_unknown'), (403, 'node_receipt_denied')):
         card.get_by_role('button', name=m['checkNodeUpdate']).click()
         page.once('dialog', lambda dialog: dialog.accept())
         apply.click()

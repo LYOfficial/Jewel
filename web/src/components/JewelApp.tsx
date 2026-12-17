@@ -106,7 +106,7 @@ declare global {
   }
 }
 export type ModelSelection = { role: string; model_id: string; model: string; protocol: string; harness: string };
-export type NodeUpdate = { installed_sha256: string; bundled_sha256: string };
+export type NodeUpdate = { arch: "x86_64" | "aarch64"; installed_sha256: string; bundled_sha256: string };
 export type ProbeAction = "probe" | "install" | NodeUpdate;
 export type Probe = {
   node: DiskSample & {
@@ -4041,17 +4041,27 @@ function Application() {
           signal: AbortSignal.timeout(action === "probe" ? 60000 : 1440000),
         },
       );
+      if (!result || typeof result !== "object")
+        throw new ApiError(action === "probe" ? "node_invalid_capabilities" : "node_receipt_unknown", 502);
       if (
-        result &&
         "status" in result &&
         Number.isInteger(result.status) &&
         result.status >= 400 &&
         result.status <= 599 &&
-        result.body?.error
-      )
+        typeof result.body?.error === "string" &&
+        result.body.error
+      ) {
+        if (result.status === 403 && action !== "probe") throw new ApiError("node_receipt_denied", 403);
         throw new ApiError(result.body.error, result.status);
-      const receipt = result && "status" in result ? (result.status === 200 ? result.body : undefined) : result;
-      if (receipt?.server?.id !== id || receipt.server.status !== "ready" || !receipt.node?.version)
+      }
+      const receipt = "status" in result ? (result.status === 200 ? result.body : undefined) : result;
+      if (
+        receipt?.server?.id !== id ||
+        receipt.server.status !== "ready" ||
+        typeof receipt.node?.version !== "string" ||
+        !receipt.node.version.trim() ||
+        (typeof action === "object" && receipt.node.arch !== action.arch)
+      )
         throw new ApiError(action === "probe" ? "node_invalid_capabilities" : "node_receipt_unknown", 502);
       return receipt;
     } catch (e) {

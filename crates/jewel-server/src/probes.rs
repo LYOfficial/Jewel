@@ -45,10 +45,28 @@ impl Guard {
     }
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+pub(super) struct ServerView {
+    #[serde(flatten)]
+    server: jewel_store::ServerRecord,
+    /// Only present while uploading or verifying, for managers and superadmins.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_upload: Option<NodeUpload>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct NodeUpload {
+    updating: bool,
+    /// Confirmed bytes. A full transfer can still be awaiting a probe.
+    received: usize,
+    total: usize,
+    elapsed_seconds: u64,
+}
+
 // Both initial rendering and refresh use the same live, manager-only summary.
 // Guard ownership ties its lifetime to the operation even after disconnect.
-pub(super) fn server_rows(servers: Vec<jewel_store::ServerRecord>, admin: bool) -> Vec<Value> {
-    let uploads: HashMap<_, _> = ACTIVE
+pub(super) fn server_rows(servers: Vec<jewel_store::ServerRecord>, admin: bool) -> Vec<ServerView> {
+    let mut uploads: HashMap<_, _> = ACTIVE
         .lock()
         .unwrap()
         .iter()
@@ -56,25 +74,27 @@ pub(super) fn server_rows(servers: Vec<jewel_store::ServerRecord>, admin: bool) 
             let u = slot.as_ref()?;
             Some((
                 id.clone(),
-                json!({
-                    "updating": u.updating,
-                    "received": u.received,
-                    "total": u.total,
-                    "elapsed_seconds": u.started.elapsed().as_secs()
-                }),
+                NodeUpload {
+                    updating: u.updating,
+                    received: u.received,
+                    total: u.total,
+                    elapsed_seconds: u.started.elapsed().as_secs(),
+                },
             ))
         })
         .collect();
     servers
         .into_iter()
         .map(|server| {
-            let mut row = json!(server);
-            if admin || row["permissions"]["manage"] == true {
-                if let Some(upload) = uploads.get(&server.id) {
-                    row["node_upload"] = upload.clone();
-                }
+            let node_upload = if admin || server.permissions.as_ref().is_some_and(|p| p.manage) {
+                uploads.remove(&server.id)
+            } else {
+                None
+            };
+            ServerView {
+                server,
+                node_upload,
             }
-            row
         })
         .collect()
 }
@@ -95,8 +115,12 @@ fn upload_visibility_follows_management_and_guard_lifetime() {
     .unwrap();
     let view = |admin, manage| {
         let mut row = server.clone();
-        row.permissions = Some(json!({"operate":true, "manage":manage}));
-        server_rows(vec![row], admin).pop().unwrap()
+        row.permissions = Some(jewel_store::ServerGrant {
+            manage,
+            operate: true,
+            ..Default::default()
+        });
+        json!(server_rows(vec![row], admin).pop().unwrap())
     };
     let guard = Guard::acquire(&server.id).unwrap();
     assert!(view(true, false).get("node_upload").is_none());
@@ -112,6 +136,17 @@ fn upload_visibility_follows_management_and_guard_lifetime() {
     assert!(view(false, true).get("node_upload").is_none());
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct ProbeHistory {
+    #[schema(max_items = 96)]
+    items: Vec<jewel_store::ProbeSample>,
+    /// Zero when automatic probing is disabled or unavailable for this server.
+    interval_seconds: u32,
+}
+
+/// Latest checks first. Requires management or operator access.
+#[utoipa::path(get, path = "/api/v1/servers/{id}/probe-history", operation_id = "server_probe_history", tag = "Servers",
+    responses((status = 200, body = ProbeHistory), (status = 404, description = "Unknown server")))]
 pub(super) async fn history(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -150,7 +185,10 @@ pub(super) async fn history(
     match result {
         Ok(items) => (
             [(header::CACHE_CONTROL, "private, no-store")],
-            Json(json!({"items":items,"interval_seconds":interval})),
+            Json(ProbeHistory {
+                items,
+                interval_seconds: interval,
+            }),
         )
             .into_response(),
         Err(e) => store_error(e),

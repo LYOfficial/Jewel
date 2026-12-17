@@ -955,6 +955,11 @@ the capability check can still fail; check the final status before scheduling.
 A 502 `node_upload_incomplete` means the
 candidate failed transfer or verification. After `node_transfer_interrupted`
 the outcome is uncertain: check capabilities and the installed digest first.
+The browser allows 45 seconds for the read-only digest comparison. If the
+architecture or either digest is invalid, it hides the update action. Repeat
+the comparison rather than entering a digest by hand. If the final receipt
+reports lost access after admission, use a manager session to verify the
+installed version before retrying.
 
 Enrollment and key rotation require `flock`, `awk`, GNU `find`, `sed` and
 coreutils on the SSH host. Jewel locks the `.ssh` directory, checks ownership

@@ -211,12 +211,19 @@ function ServerCard({
     setExpanded(true);
     try {
       if (action === "check") {
-        setUpdate(
-          await api<NodeUpdate>(`/api/v1/servers/${encodeURIComponent(server.id)}/node-update`, {
-            method: "POST",
-            body: JSON.stringify({ action: "check" }),
-          }),
-        );
+        const next = await api<NodeUpdate>(`/api/v1/servers/${encodeURIComponent(server.id)}/node-update`, {
+          method: "POST",
+          body: JSON.stringify({ action: "check" }),
+          signal: AbortSignal.timeout(45000),
+        });
+        if (
+          (next?.arch !== "x86_64" && next?.arch !== "aarch64") ||
+          ![next.installed_sha256, next.bundled_sha256].every(
+            (hash) => typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash),
+          )
+        )
+          throw new ApiError("node_check_invalid", 502);
+        setUpdate(next);
       } else {
         setLatest(await onProbe(action));
         if (typeof action === "object") setUpdate({ ...action, installed_sha256: action.bundled_sha256 });

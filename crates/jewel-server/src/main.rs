@@ -389,8 +389,6 @@ async fn serve() -> Result<()> {
             get(download_job_artifact),
         )
         .route("/api/v1/jobs/{id}/execute", post(execute_job))
-        .route("/api/v1/servers", get(list_servers).post(create_server))
-        .route("/api/v1/servers/identity", post(enrollment::identity))
         .route("/api/v1/servers/{id}/probe", post(probes::manual))
         .route(
             "/api/v1/servers/{id}/revoke",
@@ -400,7 +398,6 @@ async fn serve() -> Result<()> {
             "/api/v1/servers/{id}/key-rotation",
             post(server_rotation::handle),
         )
-        .route("/api/v1/servers/{id}/probe-history", get(probes::history))
         .route(
             "/api/v1/servers/{id}/install-node",
             post(enrollment::install_node),
@@ -2180,15 +2177,21 @@ async fn create_issue_comment(
         .map_err(store_error)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct CreateServerRequest {
+    /// Omit for legacy file-key registration. A null or invalid login must never select that fallback.
+    #[serde(default, deserialize_with = "provided_login")]
+    #[schema(value_type = enrollment::Login, required = false, write_only)]
     login: Option<enrollment::Login>,
     name: String,
     host: String,
     #[serde(default = "default_ssh_port")]
+    #[schema(default = 22, minimum = 1, maximum = 65535)]
     port: u16,
     user: String,
     #[serde(default = "default_server_role")]
+    #[schema(default = "worker", pattern = "^(worker|deploy|trusted)$")]
     role: String,
     #[serde(default)]
     region: String,
@@ -2199,7 +2202,14 @@ struct CreateServerRequest {
     #[serde(default)]
     labels: Vec<String>,
     #[serde(default = "default_server_capacity")]
+    #[schema(default = 1, minimum = 1, maximum = 1024)]
     capacity: i64,
+}
+
+fn provided_login<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<enrollment::Login>, D::Error> {
+    enrollment::Login::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2247,6 +2257,9 @@ fn default_server_capacity() -> i64 {
     1
 }
 
+/// List visible servers. Only managers and superadmins see live upload progress.
+#[utoipa::path(get, path = "/api/v1/servers", tag = "Servers",
+    responses((status = 200, body = openapi::Items<probes::ServerView>)))]
 async fn list_servers(
     State(store): State<Store>,
     auth: server_access::Session,
@@ -2254,7 +2267,9 @@ async fn list_servers(
     match store.visible_servers(auth.as_deref()).await {
         Ok(servers) => (
             [(header::CACHE_CONTROL, "private, no-store")],
-            Json(json!({"items": probes::server_rows(servers, auth.as_ref().is_some_and(|a| a.is_superadmin))})),
+            Json(openapi::Items {
+                items: probes::server_rows(servers, auth.as_ref().is_some_and(|a| a.is_superadmin)),
+            }),
         )
             .into_response(),
         Err(error) => store_error(error),
@@ -2278,15 +2293,26 @@ impl CreateServerRequest {
     }
 }
 
+/// Register a server as a human superadmin. Verify registration before retrying an uncertain SSH write.
+#[utoipa::path(post, path = "/api/v1/servers", tag = "Servers", request_body = CreateServerRequest,
+    responses((status = 201, body = jewel_store::ServerRecord), (status = 400, description = "Invalid server or login"),
+        (status = 404, description = "Saved key unavailable"), (status = 409, description = "Name, host identity or trust conflict"),
+        (status = 413, description = "Body exceeds 128 KiB"), (status = 422, description = "Invalid request fields"),
+        (status = 429, description = "Enrollment or key parser busy"), (status = 502, description = "SSH failure or uncertain registration"),
+        (status = 503, description = "Master key unavailable")))]
 async fn create_server(
     State(store): State<Store>,
     auth: server_access::Session,
     headers: HeaderMap,
-    Json(mut request): Json<CreateServerRequest>,
+    body: Result<Json<CreateServerRequest>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     let session = match server_access::admin(&auth, &headers) {
         Ok(session) => session,
         Err(response) => return response,
+    };
+    let Json(mut request) = match body {
+        Ok(request) => request,
+        Err(e) => return enrollment::invalid_body(e),
     };
     let id = uuid::Uuid::now_v7().to_string();
     if let Some(login) = request.login.take() {

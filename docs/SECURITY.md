@@ -9,6 +9,11 @@ keys in the personal vault are separately encrypted using the master key,
 with the owner and key IDs as authenticated data. Only the owner can select
 or remove a key; the API never exports private material. Removing it does
 not remove remote public keys or affect existing dedicated connections.
+Identity discovery, registration and key import reject unexpected fields
+and suppress JSON parser diagnostics in responses: even a field name or
+invalid login method can contain a misplaced credential. An explicit null
+login cannot fall back to registration with a local key file.
+
 Vault operations bind the original request actor to the exact unexpired
 human session inside the transaction. Decryption for enrollment also requires
 current superadmin rights. A key-use audit records access to the bootstrap

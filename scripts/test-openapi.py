@@ -362,8 +362,64 @@ def check_budget(call, directory, admin, alice, model, run, extra_secrets):
     print('Gateway pricing: session checks, stale writes, audit rollback, token limit and revocation OK')
 
 
+def check_enrollment(call, spec, admin, alice, extra_secrets):
+    schemas = spec['components']['schemas']
+    assert schemas['CreateServerRequest']['additionalProperties'] is False
+    schema = Draft202012Validator(spec).evolve(schema=schemas['CreateServerRequest'])
+    assert schemas['CreateServerRequest']['properties']['login']['writeOnly']
+    variants = schemas['EnrollmentLogin']['oneOf']
+    assert all(item['additionalProperties'] is False for item in variants)
+    for field in ('private_key', 'passphrase', 'password'):
+        prop, = [v['properties'][field] for v in variants if field in v['properties']]
+        assert prop['writeOnly']
+    endpoint = api('status', token=admin)['git_ssh']
+    target = dict(host='127.0.0.1', port=endpoint['port'], name='loopback')
+    identity = 'servers/identity'
+    assert call(identity, target) == dict(fingerprint=endpoint['fingerprint'])
+    draft = dict(target, user='demo', host_key_confirmed=True, host_key_fingerprint=endpoint['fingerprint'])
+    assert schema.is_valid(draft) and not schema.is_valid(dict(draft, login=None))
+    for token, status in [(None, 401), (fixture['STATIC'], 403), (alice, 403)]:
+        call(identity, target, status, token=token)
+        call('servers', draft, status, token=token)
+    secret = secrets.token_hex(24)
+    extra_secrets.append(secret)
+    for path, body in [(identity, {**target, secret: True}), ('servers', dict(draft, password=secret)),
+                       ('servers', dict(draft, login=None)),
+                       ('servers', dict(draft, login=dict(method=secret))), ('ssh-keys', dict(method=secret)),
+                       ('servers', dict(draft, login=dict(method='saved_key', key_id='missing', password=secret)))]:
+        assert api(path, body, admin, 422) == {'error': 'invalid_ssh_request'}
+    for path, body, size in [(identity, target, 4096), ('servers', draft, 128 * 1024)]:
+        assert api(path, dict(body, name='x' * size), admin, 413) == {'error': 'invalid_ssh_request'}
+    for path in (identity, 'servers', 'ssh-keys'):
+        for mime, status in [('text/plain', 415), ('application/json', 400)]:
+            req = Request(api.__globals__['base'] + '/api/v1/' + path, ('{"' + secret).encode(),
+                          {'Authorization': 'Bearer ' + admin, 'Content-Type': mime})
+            try:
+                with urlopen(req, timeout=5):
+                    raise AssertionError('invalid SSH request accepted')
+            except HTTPError as exc:
+                with exc:
+                    assert exc.code == status and json.load(exc) == {'error': 'invalid_ssh_request'}
+    # The disposable Git SSH listener only supports public-key authentication.
+    # Use a changed pin to reject the connection before sending any password.
+    call('servers', dict(draft, host_key_fingerprint='SHA256:changed', login=dict(method='password', password=secret)), 409)
+    call('servers', dict(draft, login=dict(method='private_key', private_key=secret, passphrase=secret)), 400)
+    assert call('servers', dict(draft, login=dict(method='saved_key', key_id='missing')), 404)['error'] == 'ssh_key_missing'
+    assert call('servers') == {'items': []}
+    print('SSH registration: real host pin, roles, strict login fields, redacted errors and body limits OK')
+
+
 def check_server_permissions(call, directory, admin, alice, server):
     path = 'servers/' + server + '/permissions'
+    history = 'servers/' + server + '/probe-history'
+    assert call(history) == {'items': [], 'interval_seconds': 0}
+    call('servers/missing/probe-history', status=404)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.executemany('INSERT INTO probe_history(server_id,automatic,status,error,rtt_us) VALUES(?,1,?,?,?)',
+                       [(server, 'offline', 'probe_timeout', i) for i in range(98)])
+    samples = call(history)['items']
+    assert [s['rtt_us'] for s in samples] == list(range(97, 1, -1))
+    assert all(s['automatic'] and s['error'] == 'probe_timeout' and s['disk_total_bytes'] is None for s in samples)
     roster = call(path)
     assert not roster['items']
     uid, = [u['id'] for u in roster['users'] if u['username'] == 'alice']
@@ -373,6 +429,8 @@ def check_server_permissions(call, directory, admin, alice, server):
     use = dict(empty, can_use=True)
     change = dict(expected=empty, grant=use)
     for token in (alice, fixture['STATIC']):
+        assert not call('servers', token=token)['items']
+        call(history, status=403, token=token)
         call(path, token=token, status=403)
         call(path, read, 403, token=token)
         call(path, change, 403, method='PUT', token=token)
@@ -381,6 +439,9 @@ def check_server_permissions(call, directory, admin, alice, server):
         api(path, dict(body, extra='z' * 4096), admin, 413, method=method)
     call(path, dict(change, grant=dict(use, deploy=True)), 400, method='PUT')
     assert call(path, read) == read
+    assert call(history, token=alice)['items'] == samples
+    visible, = call('servers', token=alice)['items']
+    assert visible['permissions'] == read and visible['id'] == server and 'node_upload' not in visible
     assert call(path, change, 409, method='PUT')['error'] == 'server_grant_changed'
     call(path, dict(change, expected=dict(read, user_id='wrong')), 409, method='PUT')
     assert call(path)['items'] == [read]
@@ -394,9 +455,11 @@ def check_server_permissions(call, directory, admin, alice, server):
         finally:
             db.execute('DROP TRIGGER fail_grant')
     assert call(path, edit, method='PUT') == use
+    call(history, status=403, token=alice)
     call(path, dict(expected=read, grant=empty), 409, method='PUT')
     assert call(path)['items'] == [use]
     assert call(path, dict(expected=use, grant=empty), method='PUT') == empty
+    assert not call('servers', token=alice)['items']
     assert not call(path)['items']
     assert len(call('admin/audit/search', dict(q='server.grant'))['items']) == 3
     print('Server grants: live roster, scoped replacement, stale edits, revocation and audit rollback OK')
@@ -404,7 +467,12 @@ def check_server_permissions(call, directory, admin, alice, server):
 
 def check_server_settings(call, directory, admin, alice):
     original = dict(name='worker-a', region='west', labels=['linux'], capacity=3)
-    row = api('servers', dict(original, host='localhost', user='demo'), admin, 201)
+    draft = dict(original, host='localhost', user='demo')
+    row = call('servers', draft, 201)
+    assert row['port'] == 22 and row['role'] == 'worker' and row['status'] == 'pending'
+    assert call('servers')['items'] == [row] and 'permissions' not in row
+    assert call('servers', draft, 409)['error'] == 'server_name_taken'
+    assert call('servers/identity', dict(host='unused.invalid', name=row['name'], port=22), 409)['error'] == 'server_name_taken'
     check_server_permissions(call, directory, admin, alice, row['id'])
     path = 'servers/' + row['id'] + '/settings'
     changed = dict(name='worker-b', region='east', labels=['gpu', 'linux'], capacity=2)
@@ -881,6 +949,7 @@ def exercise(spec, directory, admin, extra_secrets):
             assert not body.get('required')
             schema = root.evolve(schema=body['content']['application/json']['schema'])
             assert schema.is_valid({}) and not schema.is_valid(None)
+    check_enrollment(call, spec, admin, fresh, extra_secrets)
     check_server_settings(call, directory, admin, fresh)
     check_creation(directory, admin, fresh, invite['user']['id'])
     check_audit(call, directory, admin)
@@ -892,5 +961,8 @@ def exercise(spec, directory, admin, extra_secrets):
 if __name__ == '__main__':
     contract = export()
     extra_secrets = []
-    with fixture['instance'](extra_secrets=extra_secrets) as (directory, admin, _):
-        exercise(contract, directory, admin, extra_secrets)
+    with tempfile.TemporaryDirectory() as tmp:
+        host = Path(tmp) / 'host'
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', host], check=True, timeout=10)
+        with fixture['instance'](git_host_key=host, extra_secrets=extra_secrets) as (directory, admin, _):
+            exercise(contract, directory, admin, extra_secrets)

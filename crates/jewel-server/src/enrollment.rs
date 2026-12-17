@@ -5,14 +5,18 @@ use russh::keys::{self, ssh_key::LineEnding, Algorithm, PrivateKey};
 use sha2::{Digest, Sha256};
 use std::{future::Future, sync::Arc};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = EnrollmentLogin)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Login {
     Password {
+        #[schema(write_only)]
         password: String,
     },
     PrivateKey {
+        #[schema(write_only)]
         private_key: String,
+        #[schema(write_only)]
         passphrase: Option<String>,
     },
     SavedKey {
@@ -125,10 +129,14 @@ pub(super) async fn save_key(
     State(store): State<Store>,
     auth: server_access::Session,
     headers: HeaderMap,
-    Json(input): Json<KeyInput>,
+    body: Result<Json<KeyInput>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let Ok(session) = server_access::member_session(&auth, &headers) else {
         return error(StatusCode::FORBIDDEN, "ssh_key_session");
+    };
+    let Json(input) = match body {
+        Ok(input) => input,
+        Err(e) => return invalid_body(e),
     };
     let Ok(master) = configured_master_key() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "ssh_key_master");
@@ -179,16 +187,30 @@ pub(super) async fn save_key(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = ServerIdentityRequest)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Target {
     host: String,
+    #[schema(minimum = 1, maximum = 65535)]
     port: u16,
+    /// Also check name availability. Does not reserve the name.
     name: Option<String>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct ServerIdentity {
+    fingerprint: String,
 }
 
 fn error(status: StatusCode, text: &str) -> Response {
     (status, Json(json!({"error": text}))).into_response()
+}
+
+// Serde diagnostics can quote a supplied secret, including an invalid enum
+// tag or a misplaced field name. Retain the extractor status only.
+pub(super) fn invalid_body(rejection: axum::extract::rejection::JsonRejection) -> Response {
+    error(rejection.status(), "invalid_ssh_request")
 }
 
 #[derive(Deserialize)]
@@ -548,12 +570,21 @@ fn valid(host: &str, port: u16) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b".-_:".contains(&b))
 }
 
+/// Discover an SSH host key without sending credentials. Human superadmin only.
+#[utoipa::path(post, path = "/api/v1/servers/identity", operation_id = "server_identity", tag = "Servers", request_body = Target,
+    responses((status = 200, body = ServerIdentity), (status = 400, description = "Invalid address or name"),
+        (status = 409, description = "Name taken"), (status = 413, description = "Body exceeds 4096 bytes"),
+        (status = 422, description = "Invalid request fields"), (status = 502, description = "SSH host key unavailable")))]
 pub(super) async fn identity(
     State(store): State<Store>,
     auth: server_access::Session,
     headers: HeaderMap,
-    Json(target): Json<Target>,
+    body: Result<Json<Target>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    let Json(target) = match body {
+        Ok(target) => target,
+        Err(e) => return invalid_body(e),
+    };
     if !valid(&target.host, target.port) {
         return error(StatusCode::BAD_REQUEST, "SSH 地址或端口无效。");
     }
@@ -572,7 +603,7 @@ pub(super) async fn identity(
             .check_server_identity(token, target.name.as_deref())
             .await
         {
-            Ok(()) => Json(json!({"fingerprint": fingerprint})).into_response(),
+            Ok(()) => Json(ServerIdentity { fingerprint }).into_response(),
             Err(e) => store_error(e),
         },
         Err(_) => error(

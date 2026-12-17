@@ -280,19 +280,6 @@ async fn serve() -> Result<()> {
             get(merge_pool::configuration).post(merge_pool::confirm),
         )
         .route(
-            "/api/v1/runs/{id}/pushes",
-            get(pushes::list).post(pushes::start),
-        )
-        .route("/api/v1/runs/{id}/pushes/{grant}/stop", post(pushes::stop))
-        .route(
-            "/api/v1/runs/{id}/schedules",
-            get(schedules::list).post(schedules::start),
-        )
-        .route(
-            "/api/v1/runs/{id}/schedules/{schedule}/stop",
-            post(schedules::stop),
-        )
-        .route(
             "/api/v1/runs/{id}/guidance",
             post(agents::guide).layer(axum::extract::DefaultBodyLimit::max(8192)),
         )

@@ -663,6 +663,59 @@ def check_vault(call, spec, alice, key, extra_secrets):
     print('SSH vault: ownership, import, generation, audit rollback and redaction OK')
 
 
+def check_workflow_triggers(call, directory, admin, member):
+    call('repositories', dict(owner='admin', name='triggers'), 201)
+    task = call('tasks', dict(owner='admin', repository='triggers', title='Authorize triggers'), 201)['id']
+    run = call('tasks/'+task+'/runs', {}, 201)['id']
+    root = 'runs/'+run+'/'
+    path = '.jewel/workflows/trigger.yml'
+    cron = '13 04 * * *'
+    definition = (f"on:\n  push:\n  schedule:\n    - cron: '{cron}'\n"
+                  'jobs:\n  verify:\n    steps:\n      - run: echo ok\n')
+    bad = '.jewel/workflows/bad.yml'
+    change = dict(branch='main', expected_head='', initialize=True, message='Verify triggers',
+                  changes=[dict(path=path, content=definition, create_only=True),
+                           dict(path=bad, content='jobs: [', create_only=True)])
+    oid = call('repositories/admin/triggers/commit', change, 201)['commit_id']
+    repo = directory/'repos'/'admin'/'triggers.git'
+    target = dict(branch='main', revision=oid, path=path)
+    for name, key, request in [('schedules', 'schedules', target), ('pushes', 'grants', dict(target, watch='topic'))]:
+        url = root + name
+        call('runs/missing/'+name, status=404)
+        preview = call(url)
+        assert preview[key] == [] and preview['revision'] == oid
+        invalid, valid = sorted(preview['items'], key=lambda row: row['path'])
+        assert invalid['path'] == bad and invalid['reason']
+        assert valid == dict(path=path, jobs=1, **({'cron': cron} if name == 'schedules' else {}))
+        call(url, dict(request, path=bad), 400)
+        call(url, dict(request, path='missing'), 404)
+        call(url, dict(request, revision='0'*40), 409)
+        call(url, dict(request, branch='a'*16384), 413)
+        api(url, dict(request, actor='forged'), admin, 422)
+        if name == 'pushes':
+            call(url, dict(request, watch='main'), 400)
+        saved = call(url, request, 201)
+        assert saved['run_id'] == run and all(saved[k] == v for k, v in request.items())
+        assert call(url)[key] == [saved]
+        call(url, request, 409)
+        stop = url+'/'+saved['id']+'/stop'
+        for token, status in ((None, 401), (member, 403), (fixture['STATIC'], 403)):
+            call(url, token=token, status=status)
+            call(url, request, status, token=token)
+            call(stop, method='POST', status=status, token=token)
+        # A disappeared default ref must never prevent stopping an existing trigger.
+        ref = ['git', '-C', repo, 'update-ref']
+        subprocess.run([*ref, '-d', 'refs/heads/main', oid], check=True, timeout=10)
+        try:
+            assert call(url) == {'items': [], 'unavailable': True, key: [saved]}
+            assert call(stop, method='POST') == {'stopped': True}
+            call(stop, method='POST', status=404)
+        finally:
+            subprocess.run([*ref, 'refs/heads/main', oid, '0'*40], check=True, timeout=10)
+        assert call(url) == preview
+    print('Workflow triggers: exact revisions, UTC timers, push grants, unavailable Git and stop receipts OK')
+
+
 def check_workflow_values(call, spec, admin, member, org, model, extra_secrets):
     repo = call('repositories', dict(owner='admin', name='workflow'), 201)['repository']['id']
     schema = spec['components']['schemas']['WorkflowValueWrite']
@@ -1028,6 +1081,7 @@ def exercise(spec, directory, admin, extra_secrets):
     call(action, dict(action='test'), 404)
     assert not call(hooks)['items']
     check_workflow_values(call, spec, admin, fresh, org['id'], model, extra_secrets)
+    check_workflow_triggers(call, directory, admin, fresh)
     check_model_choices(call, admin, fresh, invite['user']['id'], model, directory, extra_secrets)
     for key, field in [('RepositoryBranchRequest', 'from_branch'), ('CreatePullRequestRequest', 'target_branch')]:
         model = spec['components']['schemas'][key]

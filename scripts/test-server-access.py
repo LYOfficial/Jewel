@@ -2543,6 +2543,34 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
         expect(panel.get_by_role('button', name=messages['enableSchedule'].format(3))).to_be_enabled()
         expect(panel).to_contain_text(cron)
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    def corrupt_trigger(route):
+        result = route.fetch()
+        assert result.status == 201
+        data = result.json()
+        if 'watch' in data:
+            data['watch'] = 'different'
+        else:
+            data['revision'] = '0'*40
+        route.fulfill(status=201, json=data)
+
+    def corrupt_stop(route):
+        assert route.fetch().json() == {'stopped': True}
+        route.fulfill(json={'stopped': False})
+
+    def invalid_preview(url, rows, key, bad):
+        data = api(url, token=admin)
+        data[key] = rows
+        refresh = panel.get_by_role('button', name=m['refresh'])
+        page.route(base + '/api/v1/' + url, lambda r: r.fulfill(json=data), times=1)
+        refresh.click()
+        expect(panel.get_by_role('alert')).to_have_text(m['couldNotLoadDataTryAgain'])
+        expect(panel.get_by_role('button', name=m['remove'])).to_have_count(0)
+        expect(panel.get_by_role('button', name=bad)).to_have_count(0)
+        with page.expect_response(base + '/api/v1/' + url) as restored:
+            refresh.click()
+        assert restored.value.headers['cache-control'] == 'no-store'
+        expect(panel.get_by_role('button', name=m['remove'])).to_be_visible()
+
     start = panel.get_by_role('button', name=m['enableSchedule'].format(3))
     page.once('dialog', lambda d: d.dismiss())
     start.click()
@@ -2552,11 +2580,15 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
     start.click()
     expect(panel.get_by_role('alert')).to_have_text(m['scheduleConflict'])
     expect(panel).to_contain_text(body['revision'])
+    page.route(base + '/api/v1/' + schedules, corrupt_trigger, times=1)
     start.click()
+    expect(panel.get_by_role('alert')).to_have_text(m['scheduleUnconfirmed'])
     remove = panel.get_by_role('button', name=m['remove'])
     expect(remove).to_be_visible()
     entry, = api(schedules, token=admin)['schedules']
     assert entry['due'] % 86400 == 4*3600 + 13*60
+    for rows in ([dict(entry, due=10**15)], [entry, entry], [dict(entry, run_id='another')]):
+        invalid_preview(schedules, rows, 'schedules', m['enableSchedule'].format(3))
     stop = '/' + entry['id'] + '/stop'
     api(schedules + stop, {}, user, 403)
     api(initial + '/schedules' + stop, {}, admin, 404)
@@ -2591,7 +2623,9 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
         api('jobs/' + j['id'] + '/execute', dict(argv=['true']), admin, 409)
     panel.get_by_role('button', name=m['refresh']).click()
     expect(panel).to_contain_text(m['schedulePaused'])
+    page.route(base + '/api/v1/' + schedules + stop, corrupt_stop, times=1)
     remove.click()
+    expect(panel.get_by_role('alert')).to_have_text(m['scheduleUnconfirmed'])
     expect(start).to_be_enabled()
     api(schedules + stop, {}, admin, 404)
     page.reload()
@@ -2631,10 +2665,14 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
     start.click()
     expect(panel.get_by_role('alert')).to_have_text(m['pushConflict'])
     expect(panel).to_contain_text(body['revision'])
+    page.route(base + '/api/v1/' + endpoint, corrupt_trigger, times=1)
     start.click()
+    expect(panel.get_by_role('alert')).to_have_text(m['pushUnconfirmed'])
     expect(panel).to_contain_text(m['pushWaiting'])
     entry, = api(endpoint, token=admin)['grants']
     assert all(entry[k] == v for k, v in body.items())
+    for rows in ([dict(entry, retrying=1)], [dict(entry, id='..')], [dict(entry, last_oid=1)]):
+        invalid_preview(endpoint, rows, 'grants', m['enablePush'].format(3))
     stop = endpoint + '/' + entry['id'] + '/stop'
     api(stop, {}, user, 403)
     api(initial + '/pushes', body, admin, 409)
@@ -2675,7 +2713,9 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
     expect(panel).to_contain_text(m['scheduleQueued'])
     expect(panel).not_to_contain_text(m['pushPending'].format(1))
     expect(panel).to_contain_text(tip[:8])
+    page.route(base + '/api/v1/' + stop, corrupt_stop, times=1)
     panel.get_by_role('button', name=m['remove']).click()
+    expect(panel.get_by_role('alert')).to_have_text(m['pushUnconfirmed'])
     expect(start).to_be_enabled()
     api(stop, {}, admin, 404)
     page.reload()

@@ -53,6 +53,10 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         .routes(routes!(workflow_values::remove))
         .routes(routes!(workflow_values::preview))
         .routes(routes!(workflow_values::revoke))
+        .routes(routes!(schedules::list, schedules::start).layer(DefaultBodyLimit::max(16384)))
+        .routes(routes!(schedules::stop))
+        .routes(routes!(pushes::list, pushes::start).layer(DefaultBodyLimit::max(16384)))
+        .routes(routes!(pushes::stop))
         .routes(routes!(agents::dispatch))
         .routes(routes!(server_access::edit_server).layer(DefaultBodyLimit::max(16 * 1024)))
         .routes(

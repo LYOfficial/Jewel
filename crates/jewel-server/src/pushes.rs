@@ -2,14 +2,14 @@
 //! Explicit, writer-scoped push workflows. Only receive-pack receives this
 //! hook; imports, internal refs and ordinary Git commands never install it.
 use super::*;
-use jewel_store::pushes::{self as receipts, Outcome, Pending, Phase, Reservation};
+use jewel_store::pushes::{self as receipts, Grant, Outcome, Pending, Phase, Reservation};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     io::{BufRead, Read},
     sync::OnceLock,
 };
-use workflow_dispatch::Target;
+use workflow_dispatch::{Target, WorkflowStopped};
 
 static HOOKS: OnceLock<PathBuf> = OnceLock::new();
 
@@ -503,7 +503,8 @@ async fn reconcile(store: &Store, event: Reservation) -> Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = PushGrantRequest)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RequestBody {
     branch: String,
@@ -537,46 +538,91 @@ fn plan(
     workflow_rows(workflow, path, &[], Some((&batch, branch, oid)))
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+enum PushCandidate {
+    Ready { path: String, jobs: usize },
+    Invalid { path: String, reason: String },
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+enum PushPreview {
+    Available {
+        branch: String,
+        revision: String,
+        items: Vec<PushCandidate>,
+        grants: Vec<Grant>,
+    },
+    Unavailable {
+        unavailable: bool,
+        items: Vec<PushCandidate>,
+        grants: Vec<Grant>,
+    },
+}
+
+/// Preview push workflows and list outstanding deliveries for this Run.
+#[utoipa::path(get, path = "/api/v1/runs/{id}/pushes", operation_id = "list_push_grants", tag = "Workflows",
+    responses((status = 200, body = PushPreview), (status = 404, description = "Unknown Run")))]
 pub(super) async fn list(
     State(store): State<Store>,
     Path(run): Path<String>,
     auth: server_access::Session,
-) -> Result<Json<serde_json::Value>, Response> {
-    if !schedules::authorized(&auth) {
-        return Err(store_error(StoreError::Forbidden));
-    }
-    store.run(&run).await.map_err(store_error)?;
-    let grants = store.push_grants(&run).await.map_err(store_error)?;
-    let Ok(target) = Target::load(&store, &run).await else {
-        return Ok(Json(json!({"items":[],"grants":grants,"unavailable":true})));
-    };
-    tokio::task::spawn_blocking(move || {
-        let mut items = Vec::new();
-        for path in &target.files {
-            let preview = definition(&target, path).and_then(|def| {
-                def.map(|(w, _)| plan(&w, path, &target.branch, &target.revision)).transpose()
-            });
-            match preview {
-                Ok(Some(rows)) => items.push(json!({"path":path,"jobs":rows.len()})),
-                Ok(None) => (),
-                Err(reason) => items.push(json!({"path":path,"reason":reason})),
-            }
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let session = server_access::admin(&auth, &headers)?;
+    let found = Target::discover(&store, &run, |target, path| {
+        let preview = definition(target, path).and_then(|def| {
+            def.map(|(w, _)| plan(&w, path, &target.branch, &target.revision))
+                .transpose()
+        });
+        match preview {
+            Ok(Some(rows)) => Some(PushCandidate::Ready {
+                path: path.into(),
+                jobs: rows.len(),
+            }),
+            Ok(None) => None,
+            Err(reason) => Some(PushCandidate::Invalid {
+                path: path.into(),
+                reason,
+            }),
         }
-        Json(json!({"branch":target.branch,"revision":target.revision,"items":items,"grants":grants}))
     })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    .await?;
+    let grants = store
+        .push_grants(&run, session)
+        .await
+        .map_err(store_error)?;
+    let preview = match found {
+        Some((target, items)) => PushPreview::Available {
+            branch: target.branch,
+            revision: target.revision,
+            items,
+            grants,
+        },
+        None => PushPreview::Unavailable {
+            unavailable: true,
+            items: vec![],
+            grants,
+        },
+    };
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(preview)))
 }
 
+/// Authorize the current administrator's pushes to one feature branch.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/pushes", operation_id = "enable_push_grant", tag = "Workflows",
+    request_body = RequestBody, responses((status = 201, body = Grant),
+        (status = 400, description = "Invalid workflow, event or watched branch"), (status = 404, description = "Run, branch or file missing"),
+        (status = 409, description = "Stale revision, duplicate or grant limit"), (status = 413, description = "Request or workflow limit exceeded"),
+        (status = 422, description = "Invalid fields or Git read failed")))]
 pub(super) async fn start(
     State(store): State<Store>,
     Path(run): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(body): Json<RequestBody>,
 ) -> Result<impl IntoResponse, Response> {
-    if !schedules::authorized(&auth) {
-        return Err(store_error(StoreError::Forbidden));
-    }
+    let session = server_access::admin(&auth, &headers)?;
     let target = Target::load(&store, &run).await?;
     if target.branch != body.branch || target.revision != body.revision {
         return Err(git_edit_error(GitError::CasRejected));
@@ -611,10 +657,13 @@ pub(super) async fn start(
     let grant = store
         .enable_push(
             &run,
-            &body.branch,
-            &body.revision,
-            &body.path,
-            &digest,
+            session,
+            jewel_store::WorkflowPin {
+                branch: &body.branch,
+                revision: &body.revision,
+                path: &body.path,
+                digest: &digest,
+            },
             &body.watch,
         )
         .await
@@ -622,16 +671,21 @@ pub(super) async fn start(
     Ok((StatusCode::CREATED, Json(grant)))
 }
 
+/// Stop one push grant by its immutable ID.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/pushes/{grant}/stop", operation_id = "stop_push_grant", tag = "Workflows",
+    responses((status = 200, body = WorkflowStopped), (status = 404, description = "Unknown grant for this Run")))]
 pub(super) async fn stop(
     State(store): State<Store>,
     Path((run, id)): Path<(String, String)>,
     auth: server_access::Session,
-) -> Result<Json<serde_json::Value>, Response> {
-    if !schedules::authorized(&auth) {
-        return Err(store_error(StoreError::Forbidden));
-    }
-    store.stop_push(&run, &id).await.map_err(store_error)?;
-    Ok(Json(json!({"stopped":true})))
+    headers: HeaderMap,
+) -> Result<Json<WorkflowStopped>, Response> {
+    let session = server_access::admin(&auth, &headers)?;
+    store
+        .stop_push(&run, session, &id)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(WorkflowStopped { stopped: true }))
 }
 
 fn prepare(target: Target, event: &Pending) -> Result<Vec<WorkflowRow>, Outcome<'static>> {

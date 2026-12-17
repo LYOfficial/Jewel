@@ -2,7 +2,14 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { ApiError, type Message, type Translator, useFeedback, useLanguage } from "../i18n";
 import { Icon } from "./Icon";
-import type { Api, Job, JobHistory, JobList, JobPage, WorkflowPreview, WorkflowTarget } from "./JewelApp";
+import type { Api, Job, JobHistory, JobList, JobPage, WorkflowPreview } from "./JewelApp";
+import {
+  matchesTrigger,
+  validPushes,
+  validSchedules,
+  type PushPreview,
+  type SchedulePreview,
+} from "./workflowTriggers";
 import { CardHead, Chip, Empty, IconBox, shortId, statusKind, StreamNotice } from "./RunShared";
 import { subscribe, type ReplayState } from "./replay";
 import { requestId } from "./requestId";
@@ -42,19 +49,6 @@ function jobMeta(job: Job, { tr, term }: Translator) {
   }
 }
 
-type SchedulePreview = WorkflowTarget & {
-  unavailable?: boolean;
-  items: { path: string; jobs?: number; reason?: string; cron?: string }[];
-  schedules: {
-    id: string;
-    path: string;
-    cron: string;
-    due: number | null;
-    last_at: number | null;
-    outcome: string | null;
-  }[];
-};
-
 function WorkflowSchedules({ api, run }: { api: Api; run: string }) {
   const { tr, time, diagnostic } = useLanguage();
   const [open, setOpen] = useState(false);
@@ -62,7 +56,9 @@ function WorkflowSchedules({ api, run }: { api: Api; run: string }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useFeedback();
   const url = `/api/v1/runs/${encodeURIComponent(run)}/schedules`;
-  const { value, error: readError } = useResource<SchedulePreview>(api, open ? url : undefined, version);
+  const read = useResource<SchedulePreview>(api, open ? url : undefined, version, 15000);
+  const value = read.value && validSchedules(read.value, run) ? read.value : undefined;
+  const readError = "value" in read && !value ? tr("couldNotLoadDataTryAgain") : read.error;
   const date = (n: number) => time(new Date(n * 1000).toISOString());
   const button = "j-btn j-btn-sm max-[820px]:min-h-11";
   const next = value?.schedules.reduce((n, s) => Math.min(n, s.due ?? Infinity), Infinity);
@@ -79,11 +75,14 @@ function WorkflowSchedules({ api, run }: { api: Api; run: string }) {
     setBusy(true);
     setError(null);
     try {
-      await api(id ? `${url}/${encodeURIComponent(id)}/stop` : url, {
+      const signal = AbortSignal.timeout(30000);
+      const result = await api<{ stopped?: boolean }>(id ? `${url}/${encodeURIComponent(id)}/stop` : url, {
         method: "POST",
         body: id ? undefined : JSON.stringify({ branch: value.branch, revision: value.revision, path }),
-        signal: AbortSignal.timeout(30000),
+        signal,
       });
+      signal.throwIfAborted();
+      if (id ? result?.stopped !== true : !matchesTrigger(result, run, value, path)) throw new Error();
     } catch (e) {
       setError(
         e instanceof ApiError && e.status === 409
@@ -194,21 +193,6 @@ function WorkflowSchedules({ api, run }: { api: Api; run: string }) {
   );
 }
 
-type PushPreview = WorkflowPreview & {
-  unavailable?: boolean;
-  grants: {
-    id: string;
-    path: string;
-    watch: string;
-    paused: boolean;
-    pending: number;
-    unconfirmed: number;
-    retrying: number;
-    last_oid: string | null;
-    outcome: string | null;
-  }[];
-};
-
 const pushOutcomes = new Map<string, Message>([
   ["queued", "scheduleQueued"],
   ["filtered", "pushFiltered"],
@@ -225,7 +209,9 @@ function PushWorkflows({ api, run }: { api: Api; run: string }) {
   const [watch, setWatch] = useState("");
   const [error, setError] = useFeedback();
   const url = `/api/v1/runs/${encodeURIComponent(run)}/pushes`;
-  const { value, error: readError } = useResource<PushPreview>(api, open ? url : undefined, version);
+  const read = useResource<PushPreview>(api, open ? url : undefined, version, 15000);
+  const value = read.value && validPushes(read.value, run) ? read.value : undefined;
+  const readError = "value" in read && !value ? tr("couldNotLoadDataTryAgain") : read.error;
   const button = "j-btn j-btn-sm max-[820px]:min-h-11";
   function refresh() {
     setError(null);
@@ -236,11 +222,14 @@ function PushWorkflows({ api, run }: { api: Api; run: string }) {
     setBusy(true);
     setError(null);
     try {
-      await api(id ? `${url}/${encodeURIComponent(id)}/stop` : url, {
+      const signal = AbortSignal.timeout(30000);
+      const result = await api<{ stopped?: boolean }>(id ? `${url}/${encodeURIComponent(id)}/stop` : url, {
         method: "POST",
         body: id ? undefined : JSON.stringify({ branch: value.branch, revision: value.revision, path, watch: branch }),
-        signal: AbortSignal.timeout(30000),
+        signal,
       });
+      signal.throwIfAborted();
+      if (id ? result?.stopped !== true : !matchesTrigger(result, run, value, path, branch)) throw new Error();
     } catch (e) {
       const status = e instanceof ApiError ? e.status : 0;
       setError(

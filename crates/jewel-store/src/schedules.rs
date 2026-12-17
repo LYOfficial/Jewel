@@ -39,7 +39,7 @@ pub(super) async fn migrate(pool: &SqlitePool, columns: &[String]) -> Result<(),
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, sqlx::FromRow, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, sqlx::FromRow, PartialEq, Eq, utoipa::ToSchema)]
 pub struct WorkflowSchedule {
     pub id: String,
     pub run_id: String,
@@ -49,9 +49,20 @@ pub struct WorkflowSchedule {
     pub cron: String,
     pub digest: String,
     pub revision: String,
+    #[schema(required = true)]
     pub due: Option<i64>,
+    #[schema(required = true)]
     pub last_at: Option<i64>,
+    #[schema(required = true)]
     pub outcome: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub struct WorkflowPin<'a> {
+    pub branch: &'a str,
+    pub revision: &'a str,
+    pub path: &'a str,
+    pub digest: &'a str,
 }
 
 type ScheduledPlan<'a> = (&'a str, &'a [(&'a str, CreateJobInput<'a>)]);
@@ -82,13 +93,20 @@ pub(super) async fn audit(
 }
 
 impl Store {
-    pub async fn schedules(&self, run: &str) -> Result<Vec<WorkflowSchedule>, StoreError> {
-        Ok(
+    pub async fn schedules(
+        &self,
+        run: &str,
+        session: &str,
+    ) -> Result<Vec<WorkflowSchedule>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        super::admin_session(&mut tx, session).await?;
+        let timers =
             sqlx::query_as("SELECT * FROM workflow_schedules WHERE run_id=? ORDER BY path")
                 .bind(run)
-                .fetch_all(&self.pool)
-                .await?,
-        )
+                .fetch_all(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok(timers)
     }
 
     pub async fn due_schedules(&self) -> Result<Vec<WorkflowSchedule>, StoreError> {
@@ -102,15 +120,19 @@ impl Store {
     pub async fn start_schedule(
         &self,
         run: &str,
-        branch: &str,
-        revision: &str,
-        path: &str,
+        session: &str,
+        pin: WorkflowPin<'_>,
         cron: &str,
-        digest: &str,
     ) -> Result<WorkflowSchedule, StoreError> {
+        let WorkflowPin {
+            branch,
+            revision,
+            path,
+            digest,
+        } = pin;
         let timer = Schedule::parse(cron).ok_or_else(|| StoreError::InvalidValue("cron".into()))?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let actor = admin(&mut tx).await?;
+        let actor = super::admin_session(&mut tx, session).await?;
         let now = sqlx::query_scalar("SELECT unixepoch()")
             .fetch_one(&mut *tx)
             .await?;
@@ -125,9 +147,14 @@ impl Store {
         Ok(row)
     }
 
-    pub async fn stop_schedule(&self, run: &str, id: &str) -> Result<(), StoreError> {
+    pub async fn stop_schedule(
+        &self,
+        run: &str,
+        session: &str,
+        id: &str,
+    ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let actor = admin(&mut tx).await?;
+        let actor = super::admin_session(&mut tx, session).await?;
         let row: WorkflowSchedule =
             sqlx::query_as("DELETE FROM workflow_schedules WHERE run_id=? AND id=? RETURNING *")
                 .bind(run)

@@ -29,7 +29,7 @@ probes and history, node installation and updates, managed key rotation,
 offboarding, control-plane storage, the Docker action envelope, code browsing and
 editing, branches, tags, issues, pull requests, reviews, path approvals,
 merge, webhooks, repository model selection, capability probes, basic task and run operations,
-agent dispatch, workflow values, post-merge grant preview and revocation,
+agent dispatch, workflow values, post-merge grant preview and revocation, UTC timers and push checks,
 audit search, gateway spending limits, credential issuance and revocation, and usage reports.
 The handlers and document share route registrations. Other endpoints,
 including OAuth, Git transport, live events, job execution
@@ -771,6 +771,8 @@ The first scan is due immediately, subsequent ones about 15 seconds after proces
 ### Push checks
 
 Only signed-in human superadmins can manage these subscriptions. They are disabled by default. A Run holds the results even after it ends.
+
+For both push checks and UTC timers, GET reads current subscriptions and verifies the original session in one transaction after Git discovery. Responses use `Cache-Control: no-store`. Enabling and stopping verify that same session under the database writer lock. Enable requests are limited to 16 KiB of JSON (413 if larger). If an acknowledgement is missing or inconsistent, read the list before acting again. Logging out does not cancel a committed subscription.
 
 - `GET /api/v1/runs/{id}/pushes` returns `{branch,revision,items,grants}`. Preview entries contain `{path,jobs}` or `{path,reason}` from the default branch. Each grant includes `pending` (all outstanding receipts), `unconfirmed` (waiting for proof of a Git update) and `retrying` (waiting after a read failure). The last two are subsets of `pending`. If discovery fails, `unavailable:true` replaces the branch and revision; existing grants remain removable.
 - `POST /api/v1/runs/{id}/pushes` with exactly `{branch,revision,path,watch}` creates a grant (201). Use the preview values and one exact short branch name in `watch` (up to 255 UTF-8 bytes, no leading dash, excluding the default branch and `main`). Branch creation is supported. A stale preview, duplicate repository/branch/path or a 33rd grant on the repository returns 409. The definition's SHA-256, actor and preview version are recorded.

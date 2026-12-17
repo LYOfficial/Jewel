@@ -33,7 +33,41 @@ pub(super) struct Target {
     pub files: Vec<String>,
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+pub(super) struct WorkflowStopped {
+    pub stopped: bool,
+}
+
 impl Target {
+    // A missing default branch must not prevent removing existing triggers.
+    // Read current grants and revalidate the session only after Git discovery.
+    pub(super) async fn discover<T: Send + 'static>(
+        store: &Store,
+        run: &str,
+        inspect: fn(&Target, &str) -> Option<T>,
+    ) -> Result<Option<(RunTarget, Vec<T>)>, Response> {
+        store.run(run).await.map_err(store_error)?;
+        let Ok(target) = Self::load(store, run).await else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || {
+            let items = target
+                .files
+                .iter()
+                .filter_map(|path| inspect(&target, path))
+                .collect();
+            Some((
+                RunTarget {
+                    branch: target.branch,
+                    revision: target.revision,
+                },
+                items,
+            ))
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    }
+
     pub(super) async fn load(store: &Store, run: &str) -> Result<Self, Response> {
         let task = store.task_for_run(run).await.map_err(store_error)?;
         let repository = store

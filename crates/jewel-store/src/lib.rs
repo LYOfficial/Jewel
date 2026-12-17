@@ -101,7 +101,7 @@ pub mod webhooks;
 mod workflow_checks;
 pub mod workflow_values;
 pub use reviewer::ReviewClaim;
-pub use schedules::WorkflowSchedule;
+pub use schedules::{WorkflowPin, WorkflowSchedule};
 pub use ssh_keys::PersonalKey;
 pub use task_runs::{RoleHarnesses, RunOptions, TaskPreview};
 pub use workflow_checks::{
@@ -9195,13 +9195,83 @@ mod tests {
         Ok(())
     }
 
+    async fn trigger_admin(store: &Store) -> Result<String, StoreError> {
+        sqlx::raw_sql("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1);
+            INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('admin','unused',0);")
+            .execute(store.pool()).await?;
+        store.issue_password_session("admin", "unused").await
+    }
+
+    #[tokio::test]
+    async fn trigger_changes_require_the_original_admin_session() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("run", "task").await?;
+        let expired = trigger_admin(&store).await?;
+        let live = store.issue_password_session("admin", "unused").await?;
+        let pin = WorkflowPin {
+            branch: "main",
+            revision: &"a".repeat(40),
+            path: "ci.yml",
+            digest: &"b".repeat(64),
+        };
+        with_request_actor("admin".into(), async {
+            let timer = store
+                .start_schedule("run", &expired, pin, "*/5 * * * *")
+                .await?;
+            let grant = store.enable_push("run", &expired, pin, "topic").await?;
+            store.revoke_session(&expired).await?;
+            assert!(matches!(
+                store.schedules("run", &expired).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.push_grants("run", &expired).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store
+                    .start_schedule(
+                        "run",
+                        &expired,
+                        WorkflowPin {
+                            path: "second.yml",
+                            ..pin
+                        },
+                        "*/5 * * * *"
+                    )
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.enable_push("run", &expired, pin, "second").await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.stop_schedule("run", &expired, &timer.id).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.stop_push("run", &expired, &grant.id).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert_eq!(store.schedules("run", &live).await?, [timer]);
+            let grants = store.push_grants("run", &live).await?;
+            assert_eq!(grants.len(), 1);
+            assert_eq!(grants[0].id, grant.id);
+            Ok::<_, StoreError>(())
+        })
+        .await?;
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn push_reservations_block_only_until_confirmed_aborted_or_expired(
     ) -> Result<(), StoreError> {
         use pushes::{record, Outcome, Phase::*};
         let (store, path) = dispatch_fixture().await?;
         store.create_run("run", "task").await?;
-        sqlx::query("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1)").execute(store.pool()).await?;
+        let session = trigger_admin(&store).await?;
         let rev = "a".repeat(40);
         let tip = "b".repeat(40);
         let mut ids = Vec::new();
@@ -9209,7 +9279,17 @@ mod tests {
             ids.push(
                 with_request_actor(
                     "admin".into(),
-                    store.enable_push("run", "main", &rev, name, &"a".repeat(64), "topic"),
+                    store.enable_push(
+                        "run",
+                        &session,
+                        WorkflowPin {
+                            branch: "main",
+                            revision: &rev,
+                            path: name,
+                            digest: &"a".repeat(64),
+                        },
+                        "topic",
+                    ),
                 )
                 .await?
                 .id,
@@ -9271,7 +9351,11 @@ mod tests {
             .execute(store.pool())
             .await?;
         let stale = &store.push_reservations().await?[0];
-        with_request_actor("admin".into(), store.stop_push("run", &stale.grant_id)).await?;
+        with_request_actor(
+            "admin".into(),
+            store.stop_push("run", &session, &stale.grant_id),
+        )
+        .await?;
         assert!(!store.reconcile_push(stale, true).await?);
         sqlx::query("UPDATE users SET is_superadmin=0")
             .execute(store.pool())
@@ -9289,13 +9373,23 @@ mod tests {
         use pushes::{record, Outcome, Phase};
         let (store, path) = dispatch_fixture().await?;
         store.create_run("run", "task").await?;
-        sqlx::query("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1)").execute(store.pool()).await?;
+        let session = trigger_admin(&store).await?;
         let rev = "a".repeat(40);
         let tip = "b".repeat(40);
         let digest = "a".repeat(64);
         let grant = with_request_actor(
             "admin".into(),
-            store.enable_push("run", "main", &rev, "ci.yml", &digest, "topic"),
+            store.enable_push(
+                "run",
+                &session,
+                WorkflowPin {
+                    branch: "main",
+                    revision: &rev,
+                    path: "ci.yml",
+                    digest: &digest,
+                },
+                "topic",
+            ),
         )
         .await?;
         assert!(store.push_watches("acme", "api", "other").await?.is_empty());
@@ -9356,7 +9450,17 @@ mod tests {
         receive("later").await?;
         let other = with_request_actor(
             "admin".into(),
-            store.enable_push("run", "main", &tip, "ci.yml", &digest, "other"),
+            store.enable_push(
+                "run",
+                &session,
+                WorkflowPin {
+                    branch: "main",
+                    revision: &tip,
+                    path: "ci.yml",
+                    digest: &digest,
+                },
+                "other",
+            ),
         )
         .await?;
         let other_updates =
@@ -9395,8 +9499,7 @@ mod tests {
             store.finish_push(&next[0], Outcome::Unavailable).await?;
         }
         assert_eq!(
-            store
-                .push_grants("run")
+            with_request_actor("admin".into(), store.push_grants("run", &session))
                 .await?
                 .iter()
                 .find(|g| g.watch == "topic")
@@ -9414,7 +9517,9 @@ mod tests {
         receive("three").await?;
         assert!(store.pending_pushes().await?.is_empty());
         assert_eq!(
-            store.push_grants("run").await?[0].outcome.as_deref(),
+            with_request_actor("admin".into(), store.push_grants("run", &session)).await?[0]
+                .outcome
+                .as_deref(),
             Some("revoked")
         );
         store.pool.close().await;
@@ -9428,10 +9533,16 @@ mod tests {
         let (store, path) = dispatch_fixture().await?;
         store.create_run("run", "task").await?;
         store.create_run("other", "task").await?;
-        sqlx::query("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('admin','admin','Admin',1)").execute(store.pool()).await?;
+        let session = trigger_admin(&store).await?;
         let rev = "1".repeat(40);
         let digest = "a".repeat(64);
-        let start = |run| store.start_schedule(run, "main", &rev, "ci.yml", "*/5 * * * *", &digest);
+        let pin = WorkflowPin {
+            branch: "main",
+            revision: &rev,
+            path: "ci.yml",
+            digest: &digest,
+        };
+        let start = |run| store.start_schedule(run, &session, pin, "*/5 * * * *");
         assert!(matches!(start("run").await, Err(StoreError::Forbidden)));
         let timer = with_request_actor("admin".into(), start("run")).await?;
         assert_eq!(timer.due.unwrap() % 300, 0);
@@ -9493,26 +9604,28 @@ mod tests {
             .await?;
         let second = &store.due_schedules().await?[0];
         store.fire_schedule(second, Some((&tip, &left))).await?;
-        assert_eq!(
-            store.schedules("run").await?[0].outcome.as_deref(),
-            Some("busy")
-        );
+        let timers = || with_request_actor("admin".into(), store.schedules("run", &session));
+        assert_eq!(timers().await?[0].outcome.as_deref(), Some("busy"));
         sqlx::query("UPDATE workflow_schedules SET due=900")
             .execute(store.pool())
             .await?;
         let third = &store.due_schedules().await?[0];
-        with_request_actor("admin".into(), store.stop_schedule("run", &slot.id)).await?;
+        with_request_actor(
+            "admin".into(),
+            store.stop_schedule("run", &session, &slot.id),
+        )
+        .await?;
         let replacement = with_request_actor(
             "admin".into(),
-            store.start_schedule("run", "main", &rev, "ci.yml", "*/5 * * * *", &digest),
+            store.start_schedule("run", &session, pin, "*/5 * * * *"),
         )
         .await?;
         store.fire_schedule(third, None).await?;
-        assert_eq!(store.schedules("run").await?, [replacement]);
+        assert_eq!(timers().await?, [replacement]);
         sqlx::raw_sql("UPDATE users SET is_superadmin=0; UPDATE users SET is_superadmin=1;")
             .execute(store.pool())
             .await?;
-        let revoked = &store.schedules("run").await?[0];
+        let revoked = &timers().await?[0];
         assert_eq!(revoked.outcome.as_deref(), Some("revoked"));
         assert!(revoked.due.is_none());
         assert_eq!(

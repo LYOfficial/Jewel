@@ -110,6 +110,15 @@ default branch. The same default applies to omitted `from_branch` on branch
 creation and `target_branch` on PR creation. Explicit `main` still means that
 branch. Empty strings and explicit JSON nulls are invalid.
 
+`POST /api/v1/repositories` reserves the owner and name together, ignoring
+ASCII case for collisions with existing repositories and pending creations
+or imports (400). The server rechecks the original session, password-change
+requirement and namespace permission before publication (403). The static
+API token is also supported. The repository row and `repository.created`
+audit event commit together. If the response is lost or you receive 500
+`repository_publication_failed`, refresh the repository list before retrying:
+the commit may already have succeeded. See [recovery](OPERATIONS.md#repository-creation-recovery).
+
 For `tree`, `blob` and `commits`, use a branch name, `refs/heads/<name>`,
 `refs/tags/<name>` pointing to a commit, or a full commit ID reachable from
 a direct branch or tag. Short names select branches, even if a tag has the

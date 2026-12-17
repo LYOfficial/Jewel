@@ -337,6 +337,9 @@ def check_grants(directory, admin, plan):
         stage = directory / 'imports' / paused['job']['id']
         assert stage.is_dir()
         if mode == 'cancel':
+            # The import owns this name even before it renames the bare repository.
+            api('repositories', dict(owner='team', name='Grant'), admin, 400)
+            assert not dest.exists() and not dest.with_name('Grant.git').exists()
             api(path + '/cancel', {}, token, 204)
             Forge.restart()
             assert api(path, token=token)['job']['state'] == 'cancelled'

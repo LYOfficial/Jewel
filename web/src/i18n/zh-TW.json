@@ -1558,6 +1558,7 @@
     "git operation failed: commit history too large": "提交歷史過大，無法顯示。請嘗試縮小路徑範圍。",
     "server_access_denied": "沒有權限執行此操作，請聯絡管理員。",
     "git_storage_full": "無法確認儲存庫有足夠的可用空間。請聯絡管理員檢查磁碟後再試。",
+    "repository_publication_failed": "無法確認儲存庫是否已建立。請先重新整理儲存庫清單，確認後再試。",
     "worker access revoked": "工作機使用權限已撤銷。",
     "job has no commands": "此作業沒有儲存執行命令，請從工作流程重新建立。",
     "job timeout": "本次作業已逾時，已停止自動重試。",

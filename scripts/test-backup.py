@@ -217,6 +217,11 @@ def exercise(root):
     cli('backup', '--output', backup, error='pending import marker')
     assert not backup.exists() and marker.read_text() == 'interrupted'
     marker.unlink()
+    stage = repo.parent / ('.jewel-create-' + secrets.token_hex(32))
+    stage.mkdir()
+    cli('backup', '--output', backup, error='pending repository creation')
+    assert not backup.exists() and stage.is_dir()
+    stage.rmdir()
     cli('backup', '--output', backup)
     cli('backup', '--output', backup, error='already exists')
     cli('restore', '--input', backup, error='empty data directory')

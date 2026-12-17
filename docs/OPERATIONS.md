@@ -357,6 +357,33 @@ If another user starts a push or initializes the repository, copy any drafts
 before refreshing. Check the new branch before trying again. You can also
 initialize the default branch by pushing with Git.
 
+## Repository creation recovery
+
+The repository volume must support hard links and atomic, same-filesystem
+directory renames that refuse to replace existing targets (Linux `RENAME_NOREPLACE`).
+Jewel initializes an empty bare repository without host Git templates
+in `repos/<owner>/.jewel-create-<nonce>/repo`. The sibling `jewel-import-id`
+is a private hard link to the repository marker. Git HTTP, SSH and code
+browsing reject marked directories. Offline backup and restore refuse a
+staging directory or pending marker.
+
+After a disconnect or process exit, check the repository list and
+`jewel_repository_creations_pending`. Jewel reconciles each recorded intent
+before serving requests and retries during the import scheduler's idle cycles
+after a minute. It waits for any SQLite writer to finish. A committed
+repository is retained; an uncommitted installation is moved back into
+private staging only with matching identity, branch and hard-link evidence.
+The service only removes the known empty Git layout from private staging
+before clearing the intent. Unexpected files, objects or refs block cleanup.
+
+If the gauge persists, check the `repository creation needs inspection` log
+for the repository ID. Stop Jewel and preserve the database with its WAL
+and the repository volume, including hard links. Compare the corresponding
+`repository_creations` and `repositories` rows with the directory, symbolic
+`HEAD` and marker file identities. A copied marker is insufficient. Do not
+recreate links or delete a repository based on its name. Restore a known
+consistent snapshot if ownership cannot be established.
+
 ## Moving and deleting files in the browser
 
 Open an editable text file and choose **Edit**. **Rename file** takes a path
@@ -1470,6 +1497,9 @@ Except for the gateway histogram, proxy counters and data volume, samples come f
 - `jewel_import_installs_unresolved` counts outstanding installation intents
   for expired jobs or jobs no longer in the queue. Investigate a persistent
   nonzero value using the [import recovery procedure](#one-time-repository-imports).
+- `jewel_repository_creations_pending` includes active creations and interrupted
+  installations. See [repository creation recovery](#repository-creation-recovery)
+  if the gauge stays nonzero after the next idle recovery cycle.
 - `jewel_data_disk_unknown`, `jewel_data_disk_low` and
   `jewel_data_disk_below_reserve` are 0/1 gauges sampled from `data.dir` at
   scrape time. Low means below 2 GiB, 10% or the configured reserve. Alert

@@ -310,7 +310,11 @@ impl Store {
         let inserted = sqlx::query(
             "INSERT INTO import_installs(item_id,nonce)
             SELECT i.id,? FROM import_items i JOIN import_queue q ON q.job_id=i.job_id
-            WHERE i.id=? AND i.state='running' AND q.deadline>unixepoch()",
+            WHERE i.id=? AND i.state='running' AND q.deadline>unixepoch()
+            AND NOT EXISTS(SELECT 1 FROM repository_creations c WHERE c.owner=i.target_owner COLLATE NOCASE
+                AND c.name=i.target_name COLLATE NOCASE)
+            AND NOT EXISTS(SELECT 1 FROM repositories r WHERE r.owner=i.target_owner COLLATE NOCASE
+                AND r.name=i.target_name COLLATE NOCASE)",
         )
         .bind(nonce)
         .bind(item)
@@ -412,7 +416,9 @@ impl Store {
             "SELECT j.provider,j.user_id FROM import_jobs j JOIN import_queue q ON j.id=q.job_id
              JOIN import_items i ON j.id=i.job_id JOIN import_installs p ON p.item_id=i.id
              WHERE i.id=? AND p.nonce=? AND p.prepared=1 AND i.target_owner=? AND i.target_name=?
-             AND i.source_url=? AND j.id=? AND j.state='running' AND i.state='running' AND q.deadline>unixepoch()",
+             AND i.source_url=? AND j.id=? AND j.state='running' AND i.state='running' AND q.deadline>unixepoch()
+             AND NOT EXISTS(SELECT 1 FROM repository_creations c WHERE c.owner=i.target_owner COLLATE NOCASE
+                 AND c.name=i.target_name COLLATE NOCASE)",
         ).bind(&item.id).bind(nonce).bind(&item.target_owner).bind(&item.target_name)
             .bind(&item.source_url).bind(&item.job_id).fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
         if !owners(&mut tx, &actor).await?.contains(&item.target_owner) {

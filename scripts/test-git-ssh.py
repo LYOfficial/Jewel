@@ -71,6 +71,7 @@ def revoke_upload(http, token, revoke, body=None):
 def locked_web_write(bare, endpoint, body, session, revoke):
     # Pause Git after it has prepared the exact transaction in this disposable repo.
     hook = bare / 'hooks/reference-transaction'
+    hook.parent.mkdir(exist_ok=True)  # Fresh repositories omit host Git templates.
     marker = bare / 'editor-waiting'
     assert not hook.exists() and not marker.exists()
     hook.write_bytes(b'''#!/bin/sh

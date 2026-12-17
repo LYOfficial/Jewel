@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Validate the exported contract against the actual server and disposable Git repositories."""
 import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from http.client import HTTPConnection
 import os
 from pathlib import Path
@@ -11,6 +13,8 @@ import sqlite3
 import subprocess
 import tempfile
 from urllib.parse import urlsplit
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from jsonschema import Draft202012Validator
 from openapi_spec_validator import validate
@@ -35,7 +39,152 @@ def export():
     return document
 
 
-def exercise(spec, directory, admin):
+def check_creation(directory, admin, alice, actor):
+    database = directory / 'jewel.db'
+    parent = directory / 'repos' / 'alice'
+    draft = dict(owner='alice', name='publication', default_branch='next/start')
+    target = parent / 'publication.git'
+    with closing(sqlite3.connect(database)) as db:
+        def clean():
+            assert not target.exists() and not list(parent.glob('.jewel-create-*'))
+            assert not db.execute('SELECT id FROM repository_creations').fetchall()
+            assert not db.execute("SELECT id FROM repositories WHERE owner='alice' AND name='publication'").fetchall()
+            assert not db.execute("SELECT id FROM audit_log WHERE event->>'$.name'='publication'").fetchall()
+
+        # Revoke after the request and reservation checks, before the final writer transaction.
+        for change, undo in [
+            ("INSERT INTO organizations(id,name,slug) VALUES('shadow','Shadow','alice')",
+             "DELETE FROM organizations WHERE id='shadow'"),
+            ("UPDATE auth_accounts SET must_change_password=1 WHERE user_id=(SELECT id FROM users WHERE username='alice')",
+             'UPDATE auth_accounts SET must_change_password=0 WHERE user_id=?'),
+        ]:
+            db.executescript(f'CREATE TRIGGER deny_creation AFTER INSERT ON repository_creations BEGIN {change}; END;')
+            api('repositories', draft, alice, 403)
+            clean()
+            db.execute('DROP TRIGGER deny_creation')
+            db.execute(undo, (actor,) if '?' in undo else ())
+            db.commit()
+        db.executescript('''CREATE TRIGGER demote_creation AFTER INSERT ON repository_creations BEGIN
+            UPDATE users SET is_superadmin=0 WHERE username='admin'; END;''')
+        api('repositories', draft, admin, 403)
+        clean()
+        db.executescript("DROP TRIGGER demote_creation; UPDATE users SET is_superadmin=1 WHERE username='admin';")
+        db.executescript('''CREATE TRIGGER reject_repo_audit BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.event'='repository.created' BEGIN SELECT RAISE(ABORT,'no audit'); END;''')
+        api('repositories', draft, alice, 500)
+        clean()
+        db.executescript('''DROP TRIGGER reject_repo_audit;
+            CREATE TABLE fail_commit(id TEXT REFERENCES repositories(id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER fail_publish AFTER INSERT ON repositories BEGIN INSERT INTO fail_commit VALUES('missing'); END;''')
+        api('repositories', draft, alice, 500)
+        clean()
+        db.executescript('''DROP TRIGGER fail_publish; DROP TABLE fail_commit;
+            CREATE TRIGGER revoke_creation AFTER INSERT ON repository_creations BEGIN
+            DELETE FROM auth_sessions WHERE user_id=(SELECT id FROM users WHERE username='alice'); END;''')
+        api('repositories', draft, alice, 403)
+        clean()
+        db.execute('DROP TRIGGER revoke_creation')
+        db.commit()
+        api('auth/me', token=alice, status=401)
+        repo = api('repositories', draft, fixture['STATIC'], 201)['repository']
+        api('repositories', draft, admin, 400)
+        api('repositories', dict(draft, name='Publication'), admin, 400)
+        event, = db.execute("SELECT event FROM audit_log WHERE event->>'$.repository_id'=?", (repo['id'],)).fetchall()
+        assert json.loads(event[0]) == dict(draft, event='repository.created', actor='api-token',
+                                            repository_id=repo['id'], visibility='private')
+        assert not list(parent.glob('.jewel-create-*'))
+        marker = 'jewel-import-id'
+        original = (target / 'HEAD').read_bytes()
+        assert original.rstrip() == b'ref: refs/heads/next/start' and not (target / marker).exists()
+
+        def race(branch):
+            req = Request(api.__globals__['base'] + '/api/v1/repositories',
+                          json.dumps(dict(draft, name='raced', default_branch=branch)).encode(),
+                          {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + admin})
+            try:
+                with urlopen(req, timeout=10) as response:
+                    assert response.status == 201 and json.load(response)['repository']['default_branch'] == branch
+                    return branch
+            except HTTPError as e:
+                with e:
+                    assert e.code == 400
+        with ThreadPoolExecutor(2) as pool:
+            winner, = filter(None, pool.map(race, ['one', 'two']))
+        assert (parent / 'raced.git/HEAD').read_text().rstrip() == 'ref: refs/heads/' + winner
+        assert db.execute("SELECT default_branch FROM repositories WHERE name='raced'").fetchall() == [(winner,)]
+        assert db.execute("SELECT event->>'$.default_branch' FROM audit_log WHERE event->>'$.name'='raced'").fetchall() == [(winner,)]
+        assert not list(parent.glob('.jewel-create-*'))
+
+        occupied = parent / 'occupied.git'
+        occupied.mkdir()
+        for empty in [True, False]:
+            if not empty:
+                (occupied / 'original').write_bytes(b'preserve')
+            api('repositories', dict(draft, name='occupied'), admin, 400)
+            assert occupied.is_dir() and not (occupied / 'HEAD').exists()
+        assert (occupied / 'original').read_bytes() == b'preserve'
+        assert not db.execute("SELECT id FROM repositories WHERE name='occupied'").fetchall()
+
+        def reserve(key, name):
+            nonce = secrets.token_hex(32)
+            db.execute("INSERT INTO repository_creations VALUES(?,'alice',?,'next/start','private',?)", (key, name, nonce))
+            stage = parent / ('.jewel-create-' + nonce)
+            stage.mkdir()
+            witness = stage / marker
+            witness.write_text(nonce)
+            return witness
+
+        # Both sides of the rename/COMMIT boundary, and a partial Git init.
+        committed = reserve(repo['id'], 'publication')
+        os.link(committed, target / marker)
+        partial = reserve('partial', 'partial')
+        (partial.parent / 'repo').mkdir()
+        witness = reserve('failed', 'failed')
+        failed = parent / 'failed.git'
+        subprocess.run(['git', 'init', '-q', '--bare', '--template=', '-b', 'next/start', failed], check=True, timeout=10)
+        (failed / marker).write_bytes(witness.read_bytes())
+        stray = reserve('stray', 'stray').parent / 'unexpected'
+        stray.write_bytes(b'private')
+        nested = reserve('nested', 'nested').parent / 'repo/objects/pack/keep.pack'
+        nested.parent.mkdir(parents=True)
+        nested.write_bytes(b'pack')
+        other = reserve('other', 'other')
+        changed = parent / 'other.git'
+        subprocess.run(['git', 'init', '-q', '--bare', '--template=', '-b', 'next/start', changed], check=True, timeout=10)
+        os.link(other, changed / marker)
+        data = changed / 'refs/heads/unexpected'
+        data.write_bytes(b'preserve')
+        db.commit()
+    fixture['Provider'].restart()
+    assert not committed.parent.exists() and not partial.parent.exists()
+    assert (target / 'HEAD').read_bytes() == original and not (target / marker).exists()
+    assert api('repositories/alice/publication/tree', token=admin)['empty_repository']
+    assert witness.exists() and (failed / marker).read_bytes() == witness.read_bytes()
+    api('repositories/alice/failed/tree', token=fixture['STATIC'], status=404)
+    url = api.__globals__['base'] + '/git/alice/failed.git/info/refs?service=git-upload-pack'
+    try:
+        with urlopen(Request(url, headers={'Authorization': 'Bearer ' + fixture['STATIC']}), timeout=5):
+            raise AssertionError('unpublished repository visible over Git')
+    except HTTPError as e:
+        with e:
+            assert e.code == 404
+    with urlopen(api.__globals__['base'] + '/metrics', timeout=5) as response:
+        assert 'jewel_repository_creations_pending 4' in response.read().decode().splitlines()
+    assert stray.read_bytes() == b'private' and nested.read_bytes() == b'pack'
+    assert data.read_bytes() == b'preserve' and (changed / marker).samefile(other)
+    for path in (stray, nested, data):
+        path.unlink()
+    (failed / marker).unlink()
+    os.link(witness, failed / marker)
+    fixture['Provider'].restart()
+    assert not failed.exists() and not changed.exists() and not list(parent.glob('.jewel-create-*'))
+    with closing(sqlite3.connect(database)) as db:
+        assert not db.execute('SELECT id FROM repository_creations').fetchall()
+    assert (target / 'HEAD').read_bytes() == original
+    print('Repository creation: live permissions, race, audit, deferred COMMIT, copied marker, unknown files and two restarts OK')
+
+
+def exercise(spec, directory, admin, extra_secrets):
     api('openapi.json', status=401)
     assert api('openapi.json', token=admin) == spec
     assert api('openapi.json', token=fixture['STATIC']) == spec
@@ -85,7 +234,8 @@ def exercise(spec, directory, admin):
     invite = call('admin/members', dict(username='alice'), 201)
     alice = call('auth/login', dict(username='alice', password=invite['initial_password']), token=None)['token']
     api('openapi.json', token=alice, status=403)
-    call('auth/change-password', dict(username='alice', password=secrets.token_hex(20)), token=alice)
+    alice_password = secrets.token_hex(20)
+    call('auth/change-password', dict(username='alice', password=alice_password), token=alice)
     assert api('openapi.json', token=alice) == spec
     identity = dict(username='author', display_name='Author')
     call('users', identity, 201)
@@ -268,8 +418,13 @@ def exercise(spec, directory, admin):
         db.commit()
         assert rows[0] == ('ping', '{}') and sum(json.loads(p).get('id') == run['id'] for _, p in rows) == 1
         assert all('body' not in json.loads(p) and 'suggestion' not in json.loads(p) for _, p in rows)
-        assert not any(v in json.dumps(result) or any(v.encode() in f.read_bytes() for f in directory.glob('jewel.db*'))
-                       for v in [hook['secret'], target.split('/')[-1]])
+        # Windows locks bytes in the live WAL index. Inspect the live database
+        # and WAL now, and all files (including -shm) after server shutdown.
+        extra_secrets.extend([hook['secret'], target.split('/')[-1]])
+        assert not any(v in json.dumps(result) for v in extra_secrets)
+        for name in ('jewel.db', 'jewel.db-wal'):
+            data = (directory / name).read_bytes()
+            assert not any(v.encode() in data for v in extra_secrets), name
     finally:
         db.close()
     call(action, dict(action='remove'), 204)
@@ -322,11 +477,14 @@ def exercise(spec, directory, admin):
             schema = root.evolve(schema=body['content']['application/json']['schema'])
             assert schema.is_valid({}) and not schema.is_valid(None)
     assert len(seen) == len(routes), {op['operationId'] for op in routes.values()} - seen
+    fresh = call('auth/login', dict(username='alice', password=alice_password), token=None)['token']
+    check_creation(directory, admin, fresh, invite['user']['id'])
     print(f"OpenAPI {spec['openapi']}: {len(spec['paths'])} paths, {len(seen)} live operations, "
           f"{len(spec['components']['schemas'])} schemas; CLI/HTTP, roles, body limits and revisions OK")
 
 
 if __name__ == '__main__':
     contract = export()
-    with fixture['instance']() as (directory, admin, _):
-        exercise(contract, directory, admin)
+    extra_secrets = []
+    with fixture['instance'](extra_secrets=extra_secrets) as (directory, admin, _):
+        exercise(contract, directory, admin, extra_secrets)

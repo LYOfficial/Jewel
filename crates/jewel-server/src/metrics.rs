@@ -107,6 +107,11 @@ pub(super) async fn scrape(
         ("webhook_failed", "gauge", s.webhook_failed),
         ("webhook_dropped", "gauge", s.webhook_dropped),
         (
+            "repository_creations_pending",
+            "gauge",
+            s.pending_repository_creations,
+        ),
+        (
             "import_installs_unresolved",
             "gauge",
             s.unresolved_import_installs,

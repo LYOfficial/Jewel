@@ -75,6 +75,8 @@ mod release_archives;
 pub use release_archives::ReleaseArchive;
 mod releases;
 pub use releases::{ManagedRelease, PortReport, RelayUpdate, ReleaseOutcome, ReleasePolicy};
+mod repository_creation;
+pub use repository_creation::RepositoryCreation;
 mod repository_members;
 pub use repository_members::{RepositoryRoleChange, RepositoryRoster, VisibilityChange};
 mod reviewer;
@@ -416,6 +418,7 @@ pub struct ActivityCounts {
     pub overdue_artifact_uploads: i64,
     pub release_archive_receipts: i64,
     pub unresolved_import_installs: i64,
+    pub pending_repository_creations: i64,
     pub pending_pushes: i64,
     pub unconfirmed_pushes: i64,
     pub retrying_pushes: i64,
@@ -1046,6 +1049,7 @@ impl Store {
         tx.commit().await?;
         organization_members::migrate(&pool).await?;
         git_access::migrate(&pool).await?;
+        repository_creation::migrate(&pool).await?;
         repository_members::migrate(&pool).await?;
         git_tokens::migrate(&pool).await?;
         ssh_keys::migrate(&pool).await?;
@@ -1195,6 +1199,7 @@ impl Store {
              CROSS JOIN (SELECT count(*) pending_artifact_uploads,
                          count(*) FILTER (WHERE due<=unixepoch()) overdue_artifact_uploads FROM artifact_uploads)
              CROSS JOIN (SELECT count(receipt) release_archive_receipts FROM release_archives)
+             CROSS JOIN (SELECT count(*) pending_repository_creations FROM repository_creations)
              CROSS JOIN (SELECT count(*) unresolved_import_installs FROM import_installs p
                          JOIN import_items i ON p.item_id=i.id LEFT JOIN import_queue q ON i.job_id=q.job_id
                          WHERE q.job_id IS NULL OR q.deadline<=unixepoch())
@@ -1783,36 +1788,6 @@ impl Store {
                 .fetch_all(&self.pool)
                 .await?,
         )
-    }
-
-    pub async fn create_repository(
-        &self,
-        id: &str,
-        owner: &str,
-        name: &str,
-        default_branch: &str,
-        visibility: &str,
-    ) -> Result<RepositoryRecord, StoreError> {
-        validate_name(owner, "owner")?;
-        validate_name(name, "repository name")?;
-        if default_branch.is_empty() || default_branch.contains(' ') {
-            return Err(StoreError::InvalidValue("default branch".into()));
-        }
-        repository_members::validate_visibility(visibility)?;
-        let result = sqlx::query("INSERT INTO repositories (id, owner, name, default_branch, visibility) SELECT ?1, ?2, ?3, ?4, ?5
-            WHERE NOT EXISTS(SELECT 1 FROM users WHERE username=?2 COLLATE NOCASE AND kind='agent')")
-            .bind(id).bind(owner).bind(name).bind(default_branch).bind(visibility)
-            .execute(&self.pool).await;
-        match result {
-            Ok(result) if result.rows_affected() != 1 => Err(StoreError::Conflict),
-            Ok(_) => self.repository(id).await,
-            Err(sqlx::Error::Database(error))
-                if error.message().to_ascii_lowercase().contains("unique") =>
-            {
-                Err(StoreError::Conflict)
-            }
-            Err(error) => Err(StoreError::Database(error)),
-        }
     }
 
     pub async fn repository(&self, id: &str) -> Result<RepositoryRecord, StoreError> {

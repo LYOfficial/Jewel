@@ -1089,6 +1089,42 @@ def check_first_commit(page, directory, admin):
         expect(form.get_by_label(m['defaultBranchLabel'], exact=True)).to_have_value('agent/reserved')
         assert form.evaluate('el => el.scrollWidth <= el.clientWidth')
     default.fill(branch)
+    # Drop the reply after a real commit. The browser cannot infer failure or safely retry.
+    endpoint = base + '/api/v1/repositories'
+    name = form.get_by_label(m['repositoryName'], exact=True)
+    name.fill('lost-reply')
+
+    def disconnect(route):
+        response = route.fetch()
+        assert response.status == 201
+        response.dispose()
+        route.abort('connectionreset')
+
+    page.route(endpoint, disconnect, times=1)
+    form.locator('[type=submit]').click()
+    expect(form.get_by_role('alert')).to_have_text(m['errors']['repository_publication_failed'])
+    expect(name).to_have_value('lost-reply')
+    assert (directory / 'repos/admin/lost-reply.git/HEAD').is_file()
+    name.fill('initial')
+    page.route(endpoint, lambda route: route.fulfill(status=201, body='{'), times=1)
+    with page.expect_response(endpoint) as broken:
+        form.locator('[type=submit]').click()
+    assert broken.value.status == 201
+    expect(form.get_by_role('alert')).to_have_text(m['errors']['repository_publication_failed'])
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        db.executescript('''CREATE TRIGGER reject_publication BEFORE INSERT ON audit_log
+            WHEN NEW.event LIKE '%repository.created%' BEGIN SELECT RAISE(ABORT,'interrupt'); END;''')
+        with page.expect_response(base + '/api/v1/repositories') as failed:
+            form.locator('[type=submit]').click()
+        assert failed.value.status == 500 and not (directory / 'repos/admin/initial.git').exists()
+        db.execute('DROP TRIGGER reject_publication')
+    for lang in ['en', 'zh-TW', 'zh-CN']:
+        picker.select_option(lang, force=True)
+        m = messages[lang]
+        expect(form.get_by_role('alert')).to_have_text(m['errors']['repository_publication_failed'])
+        expect(form.get_by_label(m['defaultBranchLabel'], exact=True)).to_have_value(branch)
+        expect(form.get_by_label(m['repositoryName'], exact=True)).to_have_value('initial')
+        assert form.evaluate('el => el.scrollWidth <= el.clientWidth')
     with page.expect_response(base + '/api/v1/repositories') as created:
         form.locator('[type=submit]').click()
     assert created.value.status == 201 and created.value.json()['repository']['default_branch'] == branch

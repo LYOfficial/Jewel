@@ -93,6 +93,10 @@ fn copy_tree(
         .to_str()
         .context("expected UTF-8 repository path")?
         .replace(std::path::MAIN_SEPARATOR, "/");
+    if relative.components().count() == 3 && relative.starts_with("repos") {
+        ensure!(!super::repository_creation::is_stage_name(key.rsplit('/').next().unwrap()),
+            "pending repository creation: recover or inspect the repository before backup or restore");
+    }
     // Snapshotting repos/ alone would discard the private hard-link proof
     // under imports/. Recover first, including for pre-journal markers.
     if relative.components().count() == 4 && relative.starts_with("repos") {

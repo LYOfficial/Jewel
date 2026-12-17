@@ -16,7 +16,7 @@ fn stage(item: &ImportItemRecord) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn present(path: &FsPath) -> Result<bool> {
+pub(crate) fn present(path: &FsPath) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(m) => {
             ensure!(!m.is_symlink());
@@ -27,22 +27,62 @@ fn present(path: &FsPath) -> Result<bool> {
     }
 }
 
+// std::fs::rename may replace an empty directory created after preflight,
+// including on Windows. Never fall back to a check-then-rename sequence.
+pub(crate) fn move_bare(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        renamore::rename_exclusive(from, to)
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
+    Err(ErrorKind::Unsupported.into())
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+#[test]
+fn installation_does_not_replace_a_concurrent_empty_directory() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("source");
+    let occupied = root.path().join("occupied");
+    fs::create_dir(&source)?;
+    fs::create_dir(&occupied)?;
+    fs::write(source.join("HEAD"), b"ref: refs/heads/main\n")?;
+    assert!(move_bare(&source, &occupied).is_err());
+    assert!(source.join("HEAD").is_file() && fs::read_dir(occupied)?.next().is_none());
+    Ok(())
+}
+
 fn reconcile(item: &ImportItemRecord, nonce: &str, state: InstallState) -> Result<()> {
     let target = bare_repo_path(&directory(), &item.target_owner, &item.target_name)?;
     let stage = stage(item)?;
-    let marker = target.join(MARKER);
-    let witness = stage.join(MARKER);
     for dir in ["repos", "imports"] {
         present(&directory().join(dir))?;
     }
+    reconcile_bare(&target, &stage, nonce, state)
+}
+
+pub(crate) fn reconcile_bare(
+    target: &FsPath,
+    stage: &FsPath,
+    nonce: &str,
+    state: InstallState,
+) -> Result<()> {
+    let marker = target.join(MARKER);
+    let witness = stage.join(MARKER);
     present(target.parent().unwrap())?;
     present(stage.parent().unwrap())?;
-    present(&stage)?;
+    present(stage)?;
     if state == InstallState::Staging {
         return Ok(());
     }
     let published = state == InstallState::Published;
-    if !present(&target)? {
+    if !present(target)? {
         ensure!(!published);
         return Ok(());
     }
@@ -63,7 +103,7 @@ fn reconcile(item: &ImportItemRecord, nonce: &str, state: InstallState) -> Resul
         ensure!(present(&witness)? && same_file::is_same_file(&witness, &marker)?);
         let repo = stage.join("repo");
         ensure!(!present(&repo)?);
-        fs::rename(target, repo)?;
+        move_bare(target, &repo)?;
     }
     Ok(())
 }
@@ -150,20 +190,25 @@ pub(super) async fn publish(
     fs::create_dir_all(parent)?;
     let stage = stage(item)?;
     let repo = stage.join("repo");
-    let witness = stage.join(MARKER);
-    let mut file = fs::File::create_new(&witness)?;
-    file.write_all(nonce.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    fs::hard_link(witness, repo.join(MARKER))?;
+    mark_bare(&stage, nonce)?;
     store.prepare_import_install(&item.id, nonce).await?;
     store
         .publish_import(item, nonce, publication, || {
             if !matches!(fs::symlink_metadata(&target), Err(e) if e.kind() == ErrorKind::NotFound) {
                 return Err(StoreError::Conflict);
             }
-            fs::rename(&repo, &target).map_err(|_| StoreError::Conflict)
+            move_bare(&repo, &target).map_err(|_| StoreError::Conflict)
         })
         .await?;
+    Ok(())
+}
+
+pub(crate) fn mark_bare(stage: &FsPath, nonce: &str) -> Result<()> {
+    let witness = stage.join(MARKER);
+    let mut file = fs::File::create_new(&witness)?;
+    file.write_all(nonce.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::hard_link(witness, stage.join("repo").join(MARKER))?;
     Ok(())
 }

@@ -4882,8 +4882,8 @@ function Application() {
     let destination =
       type === "repo" ? `#/r/${payload.owner}~${payload.name}` : type === "server" ? "#/servers" : "#/models";
     try {
-      if (type === "repo")
-        await api("/api/v1/repositories", {
+      if (type === "repo") {
+        const created = await api<{ repository: Pick<Repository, "owner" | "name" | "id"> }>("/api/v1/repositories", {
           method: "POST",
           body: JSON.stringify({
             owner: payload.owner,
@@ -4892,6 +4892,10 @@ function Application() {
             default_branch: payload.default_branch ?? "main",
           }),
         });
+        const repo = created?.repository;
+        if (!repo?.id || repo.owner !== payload.owner || repo.name !== payload.name)
+          throw new ApiError("repository_publication_failed", 0);
+      }
       if (type === "server") {
         const { name, host, port, user, region, role, capacity, host_key_fingerprint, host_key_confirmed, login } =
           payload;
@@ -4928,7 +4932,11 @@ function Application() {
       await load();
       window.location.hash = destination;
     } catch (error) {
-      setFormError(asError(error));
+      setFormError(
+        type === "repo" && error instanceof ApiError && (!error.status || (error.status >= 500 && error.status !== 507))
+          ? new ApiError("repository_publication_failed", error.status)
+          : asError(error),
+      );
     } finally {
       setSaving(false);
     }

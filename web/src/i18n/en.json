@@ -1558,6 +1558,7 @@
     "git operation failed: commit history too large": "Commit history is too large to display. Try a narrower path.",
     "server_access_denied": "You do not have permission to do this. Contact your administrator.",
     "git_storage_full": "Couldn’t verify enough free space for this repository. Ask an administrator to check disk space, then try again.",
+    "repository_publication_failed": "Couldn’t confirm whether the repository was created. Refresh the repository list before trying again.",
     "worker access revoked": "Worker access was revoked.",
     "job has no commands": "No commands were saved for this job. Recreate it from the workflow.",
     "job timeout": "This attempt timed out. Automatic retries stopped.",

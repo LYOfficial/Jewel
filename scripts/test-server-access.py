@@ -971,6 +971,51 @@ def check_tag_editor(page, base, path, bare, git, head):
     print('Tag editor: trilingual focus, byte limits, retry, pinned tip, stale deletion and exact confirmation OK')
 
 
+def check_model_revoke(page, member, base, admin, user, alice):
+    profile, = [row for row in api('models', token=user)['items'] if row['name'] == 'alice-coder']
+    url = base + '/api/v1/models/' + profile['id'] + '/revoke'
+    for tab in (page, member):
+        tab.set_viewport_size(dict(width=375, height=812))
+        tab.goto(base + '/#/models')
+        tab.reload()
+        expect(tab.get_by_role('heading', name='alice-coder', exact=True)).to_be_visible()
+    expect(member.get_by_role('button', name=m['modelRevoke'])).to_have_count(0)
+    card = page.locator('.j-card').filter(has=page.get_by_role('heading', name='alice-coder', exact=True))
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        catalog = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        dialogs = []
+        page.once('dialog', lambda d, seen=dialogs: (seen.append(d.message), d.dismiss()))
+        button = card.get_by_role('button', name=catalog['modelRevoke'], exact=True)
+        button.click()
+        assert dialogs == [catalog['modelRevokeConfirm'].format('alice-coder', '@alice')]
+        assert button.bounding_box()['height'] >= 44
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    assert profile in api('models', token=user)['items']
+    page.route(url, lambda r: r.fulfill(status=503, json={}), times=1)
+    page.once('dialog', lambda d: d.accept())
+    button.click()
+    expect(card.get_by_role('alert')).to_have_text(m['modelRevokeCheck'])
+    expect(button).to_be_enabled()
+
+    def lost_receipt(route):
+        assert route.request.post_data_json == dict(recipient_id=alice, confirm=True)
+        assert route.fetch().status == 204
+        route.abort()
+
+    page.route(url, lost_receipt, times=1)
+    page.once('dialog', lambda d: d.accept())
+    button.click()
+    expect(card.get_by_role('status')).to_contain_text(m['grantRevoked'])
+    expect(card.get_by_role('button')).to_have_count(0)
+    assert next(row for row in api('models', token=admin)['items'] if row['id'] == profile['id'])['revoked_at']
+    member.reload()
+    member.locator('aside nav').wait_for(state='attached')
+    expect(member.get_by_role('heading', name='alice-coder', exact=True)).to_have_count(0)
+    assert profile['id'] not in [row['model_id'] for row in api('repositories/alice/demo/coding-options', token=user)['items']]
+    print('Personal model revocation: three locales, recipient, cancel, retry, lost receipt and member isolation OK')
+
+
 def check_account_change(member, base, password):
     # Keep a dirty task open while another tab signs out and changes user.
     member.set_viewport_size(dict(width=375, height=812))
@@ -3799,6 +3844,7 @@ def exercise(directory, admin, password, browser, extra_secrets):
     check_task_dialog(base, page, member, admin, user, model)
     check_issues(directory, base, member, admin, user)
     check_repository_visibility(directory, base, member, admin, user, alice, page)
+    check_model_revoke(page, member, base, admin, user, alice)
     check_account_change(member, base, password)
     assert not errors, errors
 

@@ -234,8 +234,10 @@ export default function ModelCards({
               <Icon name="cpu" size={18} />
               {model.name}
             </h2>
-            <span className={`j-chip shrink-0 j-chip-${adapted ? "ok" : retest ? "warn" : "run"}`}>
-              {tr(adapted ? "evaluated" : retest ? "retestNeeded" : "notEvaluated")}
+            <span
+              className={`j-chip shrink-0 j-chip-${model.revoked_at ? "warn" : adapted ? "ok" : retest ? "warn" : "run"}`}
+            >
+              {tr(model.revoked_at ? "grantRevoked" : adapted ? "evaluated" : retest ? "retestNeeded" : "notEvaluated")}
             </span>
           </div>
           {lines.map(([label, value]) => (
@@ -244,10 +246,71 @@ export default function ModelCards({
               <b>{value}</b>
             </div>
           ))}
-          {manage && <HarnessPanel {...props} setup={setup === model.id} model={model} admin={admin} time={time} />}
+          {manage && (
+            <HarnessPanel
+              {...props}
+              setup={!model.revoked_at && setup === model.id}
+              model={model}
+              admin={admin && !model.revoked_at}
+              time={time}
+            />
+          )}
+          {model.revoked_at ? (
+            <p role="status" className="text-xs text-[var(--muted)]">
+              {tr("grantRevoked")} · {time(model.revoked_at)}
+            </p>
+          ) : admin && owner ? (
+            <RevokeAllocation {...props} id={model.id} name={model.name} owner={owner} username={username} />
+          ) : null}
         </div>
       );
     });
+}
+
+function RevokeAllocation({
+  id,
+  name,
+  owner,
+  username,
+  api,
+  reload,
+}: Pick<Props, "api" | "reload"> & {
+  id: string;
+  name: string;
+  owner: string;
+  username?: string;
+}) {
+  const { tr } = useLanguage();
+  const [busy, setBusy] = useState(false);
+  const [unknown, setUnknown] = useState(false);
+  async function revoke() {
+    if (busy || !window.confirm(tr("modelRevokeConfirm", name, username ? `@${username}` : owner))) return;
+    setBusy(true);
+    try {
+      await api(`/api/v1/models/${encodeURIComponent(id)}/revoke`, {
+        method: "POST",
+        body: JSON.stringify({ recipient_id: owner, confirm: true }),
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch {
+      setUnknown(true);
+    } finally {
+      await reload();
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="mt-auto border-t border-[var(--line2)] pt-3 text-xs">
+      {unknown && (
+        <p role="alert" className="mb-2 text-[var(--warn)]">
+          {tr("modelRevokeCheck")}
+        </p>
+      )}
+      <button className="j-btn j-btn-sm w-full text-[var(--bad)] max-[820px]:min-h-11" disabled={busy} onClick={revoke}>
+        {tr("modelRevoke")}
+      </button>
+    </div>
+  );
 }
 
 function HarnessPanel({ model, admin, available, api, reload, time, setup }: Props) {

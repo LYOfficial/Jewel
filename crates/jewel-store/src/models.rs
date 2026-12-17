@@ -65,7 +65,17 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     .await?;
     // Keep personal profiles out of repository bindings, even on rollback.
     sqlx::raw_sql(
-        "CREATE TABLE IF NOT EXISTS run_creators (
+        "CREATE TABLE IF NOT EXISTS personal_model_revocations (
+            model_id TEXT PRIMARY KEY REFERENCES model_profiles(id), protocol TEXT NOT NULL,
+            revoked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+         CREATE VIEW IF NOT EXISTS model_profile_details AS
+            SELECT m.id,m.name,m.base_url,m.model,coalesce(r.protocol,m.protocol) protocol,
+                m.scope,m.harness,m.adaptation_status,m.api_key_last4,r.revoked_at
+            FROM model_profiles m LEFT JOIN personal_model_revocations r ON r.model_id=m.id;
+         CREATE VIEW IF NOT EXISTS revoked_coding_runs AS
+            SELECT b.run_id FROM run_models b JOIN personal_model_revocations r USING(model_id)
+            WHERE b.role='coder';
+         CREATE TABLE IF NOT EXISTS run_creators (
             run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
             user_id TEXT NOT NULL REFERENCES users(id));
          CREATE VIEW IF NOT EXISTS personal_coders AS
@@ -203,6 +213,66 @@ pub(super) async fn snapshot(
 }
 
 impl Store {
+    pub async fn revoke_personal_model(
+        &self,
+        session: &str,
+        model: &str,
+        recipient: &str,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let actor = super::admin_session(&mut tx, session).await?;
+        let (scope, revoked): (String, bool) = sqlx::query_as(
+            "SELECT scope,revoked_at IS NOT NULL FROM model_profile_details WHERE id=?",
+        )
+        .bind(model)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        if scope.strip_prefix("personal:") != Some(recipient) || recipient.is_empty() {
+            return Err(StoreError::Conflict);
+        }
+        if revoked {
+            return Ok(());
+        }
+        // Even the original personal_coders view and older probe/trial handlers
+        // require a supported wire protocol. Keep the original for history only.
+        sqlx::query("INSERT INTO personal_model_revocations(model_id,protocol) SELECT id,protocol FROM model_profiles WHERE id=?")
+            .bind(model).execute(&mut *tx).await?;
+        sqlx::query("UPDATE model_profiles SET protocol='revoked' WHERE id=?")
+            .bind(model)
+            .execute(&mut *tx)
+            .await?;
+        let tokens =
+            sqlx::query("UPDATE gateway_tokens SET revoked=1 WHERE model_id=? AND revoked=0")
+                .bind(model)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        let trials = sqlx::query("UPDATE harness_adaptation_reports SET status='cancelling' WHERE model_id=? AND status='running'")
+            .bind(model).execute(&mut *tx).await?.rows_affected();
+        sqlx::query("UPDATE publication_intents SET revoked=1 WHERE run_id IN (SELECT run_id FROM run_models WHERE model_id=?)")
+            .bind(model).execute(&mut *tx).await?;
+        super::schedules::audit(
+            &mut tx,
+            serde_json::json!({"event":"model.revoked","actor":actor,
+            "model_id":model,"user_id":recipient,"tokens":tokens,"trials":trials}),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn active_model_profile(
+        &self,
+        id: &str,
+    ) -> Result<super::ModelProfileRecord, StoreError> {
+        let profile = self.model_profile(id).await?;
+        if profile.revoked_at.is_some() {
+            return Err(StoreError::Forbidden);
+        }
+        Ok(profile)
+    }
+
     pub async fn model_recipients(
         &self,
         session: &str,

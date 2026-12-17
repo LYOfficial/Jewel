@@ -288,6 +288,7 @@ type Model = {
   harness: string;
   adaptation_status: string;
   api_key_last4: string;
+  revoked_at?: string;
 };
 export type Deployment = {
   id: string;

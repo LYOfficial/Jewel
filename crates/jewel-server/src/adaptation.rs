@@ -123,6 +123,9 @@ pub(super) fn available(model: &str, harness: &str) -> bool {
 
 pub(super) async fn flag_changes(store: &Store) -> Result<()> {
     for model in store.model_profiles().await? {
+        if model.revoked_at.is_some() {
+            continue;
+        }
         let refs = profiles(&model.model)?;
         let family = model.harness.split_once('@').map(|(id, _)| id);
         let latest = refs
@@ -145,7 +148,7 @@ pub(super) async fn plan(
     headers: HeaderMap,
 ) -> Result<Json<Value>, Response> {
     superadmin_id(&store, &headers).await?;
-    let model = store.model_profile(&id).await.map_err(store_error)?;
+    let model = store.active_model_profile(&id).await.map_err(store_error)?;
     let refs =
         profiles(&model.model).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
     Ok(Json(
@@ -166,7 +169,7 @@ pub(super) async fn choose(
     Json(input): Json<Selection>,
 ) -> Result<Json<Value>, Response> {
     let actor = superadmin_id(&store, &headers).await?;
-    let model = store.model_profile(&id).await.map_err(store_error)?;
+    let model = store.active_model_profile(&id).await.map_err(store_error)?;
     if !available(&model.model, &input.harness) {
         return Err(StatusCode::BAD_REQUEST.into_response());
     }
@@ -221,7 +224,7 @@ pub(super) async fn start(
     Json(options): Json<Options>,
 ) -> Result<Response, Response> {
     let actor = superadmin_id(&store, &headers).await?;
-    let model = store.model_profile(&id).await.map_err(store_error)?;
+    let model = store.active_model_profile(&id).await.map_err(store_error)?;
     if !matches!(model.protocol.as_str(), "openai_compatible" | "anthropic") {
         return Err(StatusCode::BAD_REQUEST.into_response());
     }

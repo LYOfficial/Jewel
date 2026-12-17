@@ -255,6 +255,41 @@ def check_model_choices(call, admin, alice, actor, shared, directory, extra_secr
     assert call('task-runs', request, 201, token=alice) == run
     call('task-runs', dict(request, request_id=secrets.token_hex(16)), 409, token=alice)
     assert call(f"runs/{run['id']}/models")['items'] == [coder, bindings[1], dict(coder, role='tester')]
+    revoke = f'models/{private}/revoke'
+    confirm = dict(recipient_id=actor, confirm=True)
+    for token in (static, alice):
+        call(revoke, confirm, 403, token=token)
+    call(revoke, dict(confirm, confirm=False), 400)
+    call(revoke, dict(confirm, recipient_id='other'), 409)
+    call(f'models/{shared}/revoke', confirm, 409)
+    call('models/missing/revoke', confirm, 404)
+    api(revoke, dict(confirm, unknown=True), admin, 422)
+    api(revoke, dict(confirm, recipient_id='a'*4096), admin, 413)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        db.executescript('''CREATE TRIGGER reject_revoke BEFORE INSERT ON audit_log WHEN NEW.event->>'$.event'='model.revoked'
+                            BEGIN SELECT RAISE(ABORT,'fixture'); END;''')
+        api(revoke, confirm, admin, 500)
+        assert [m['model_id'] for m in call(choices, token=alice)['items']] == [new, private, shared]
+        db.executescript('DROP TRIGGER reject_revoke;')
+    for _ in range(2):
+        call(revoke, confirm, 204)
+    call(revoke, dict(confirm, recipient_id='other'), 409)
+    assert [m['model_id'] for m in call(choices, token=alice)['items']] == [new, shared]
+    assert all(m['id'] != private for m in api('bootstrap', token=alice)['models'])
+    revoked, = [m for m in call('models')['items'] if m['id'] == private]
+    assert revoked['revoked_at'] and revoked['protocol'] == coder['protocol']
+    assert call('task-runs', request, 201, token=alice) == run
+    assert call(f"runs/{run['id']}/models")['items'] == [coder, bindings[1], dict(coder, role='tester')]
+    call(url, dict(coder_choice=private), 409, token=alice)
+    api(f'models/{private}/probe', {}, admin, 403)
+    api(f'models/{private}/adapt', token=admin, status=403)
+    api(f'models/{private}/harness', dict(harness='minimal@1'), admin, 403, method='PUT')
+    api(f'models/{private}/adaptation-reports', token=admin)
+    api(f'models/{private}/usage', token=admin)
+    call(f'models/{private}/budget', dict(enabled=False, expected_revision='0'), 403, method='PUT')
+    event, = call('admin/audit/search', dict(q='model.revoked'))['items']
+    assert event['resource_id'] == private
+    print('Revocation: confirmation, recipient, rollback, replay, history, probe and adaptation isolation OK')
     call('repositories', dict(owner='team', name='choice'), 201)
     for name, scope in [('org', 'organization:team'), ('repo', 'repository:team/choice')]:
         call('models', dict(profile, name=name, scope=scope), 201)

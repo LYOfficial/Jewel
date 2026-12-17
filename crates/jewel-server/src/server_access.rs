@@ -49,6 +49,45 @@ pub(super) async fn admin_usage(
         .map_err(store_error)
 }
 
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RevokePersonalModel {
+    recipient_id: String,
+    confirm: bool,
+}
+
+/// Permanently revoke the specified account's allocation, preserving usage and Run snapshots.
+#[utoipa::path(post, path = "/api/v1/models/{id}/revoke", tag = "Administration", request_body = RevokePersonalModel,
+    responses((status = 204), (status = 400, description = "Confirmation required"),
+        (status = 404, description = "Unknown model"), (status = 409, description = "Recipient mismatch or shared model"),
+        (status = 413, description = "Body exceeds 4096 bytes"), (status = 422, description = "Invalid request fields")))]
+pub(super) async fn revoke_personal_model(
+    State(store): State<Store>,
+    Path(model): Path<String>,
+    auth: Session,
+    headers: HeaderMap,
+    Json(input): Json<RevokePersonalModel>,
+) -> Result<StatusCode, Response> {
+    let session = admin(&auth, &headers)?;
+    if !input.confirm {
+        return Err(store_error(StoreError::InvalidValue(
+            "confirmation required".into(),
+        )));
+    }
+    store
+        .revoke_personal_model(session, &model, &input.recipient_id)
+        .await
+        .map_err(|error| match error {
+            StoreError::Conflict => (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"model_recipient_changed"})),
+            )
+                .into_response(),
+            other => store_error(other),
+        })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Read the current per-Run model spending policy as a human superadmin.
 #[utoipa::path(get, path = "/api/v1/models/{id}/budget", tag = "Administration",
     responses((status = 200, body = jewel_store::GatewayBudget), (status = 404, description = "Unknown model")))]

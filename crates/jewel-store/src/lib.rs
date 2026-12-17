@@ -386,6 +386,9 @@ pub struct ModelProfileRecord {
     pub harness: String,
     pub adaptation_status: String,
     pub api_key_last4: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub revoked_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
@@ -2716,7 +2719,7 @@ impl Store {
     }
 
     pub async fn model_profile(&self, id: &str) -> Result<ModelProfileRecord, StoreError> {
-        sqlx::query_as("SELECT id, name, base_url, model, protocol, scope, harness, adaptation_status, api_key_last4 FROM model_profiles WHERE id = ?")
+        sqlx::query_as("SELECT * FROM model_profile_details WHERE id = ?")
             .bind(id)
             .fetch_optional(&self.pool)
             .await?
@@ -2732,9 +2735,11 @@ impl Store {
     }
 
     pub async fn model_profiles(&self) -> Result<Vec<ModelProfileRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT id, name, base_url, model, protocol, scope, harness, adaptation_status, api_key_last4 FROM model_profiles ORDER BY name")
-            .fetch_all(&self.pool)
-            .await?)
+        Ok(
+            sqlx::query_as("SELECT * FROM model_profile_details ORDER BY name")
+                .fetch_all(&self.pool)
+                .await?,
+        )
     }
 
     pub async fn harness_adaptation_report(
@@ -10015,6 +10020,256 @@ mod tests {
             assert_eq!(store.gateway_token("token-1").await?.request_count,1);
             assert_eq!(store.run_models("personal").await?,pinned);
         }
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn personal_revocation_reconciles_interrupted_publication() -> Result<(), StoreError> {
+        for written in [false, true] {
+            let (store, path) = dispatch_fixture().await?;
+            let session = issue_owner(&store).await;
+            ready_worker(&store, "worker", 1).await;
+            sqlx::raw_sql(
+                "UPDATE users SET is_superadmin=1 WHERE id='owner';
+                 UPDATE model_profiles SET scope='personal:owner' WHERE id='model';",
+            )
+            .execute(store.pool())
+            .await?;
+            with_request_actor(
+                "owner".into(),
+                store.create_selected_run("run", "task", Some(&session), None, Some("model")),
+            )
+            .await?;
+            store
+                .dispatch_agent("run", "owner", false, true, false, None)
+                .await?;
+            let claim = store.claim_agent().await?.unwrap();
+            let attempt = &claim.attempt;
+            store
+                .reserve_publication(
+                    &claim,
+                    PublicationSnapshot {
+                        base: "base",
+                        previous: None,
+                        revision: "tip",
+                        checkpoint: "snapshot",
+                        redactions: 0,
+                        target_oid: Some("base"),
+                    },
+                )
+                .await?;
+            // Mimic a process loss before the Git CAS or a lost commit after it.
+            let git_tip = std::cell::Cell::new(None);
+            if written {
+                sqlx::query("CREATE TRIGGER interrupt_publish BEFORE INSERT ON pull_requests BEGIN SELECT RAISE(ABORT,'interrupted'); END").execute(store.pool()).await?;
+                assert!(matches!(
+                    store
+                        .resolve_publication(attempt, false, |intent| {
+                            git_tip.set(Some(intent.revision.clone()));
+                            Ok(true)
+                        })
+                        .await,
+                    Err(StoreError::Database(_))
+                ));
+                sqlx::query("DROP TRIGGER interrupt_publish")
+                    .execute(store.pool())
+                    .await?;
+            }
+            with_request_actor(
+                "owner".into(),
+                store.revoke_personal_model(&session, "model", "owner"),
+            )
+            .await?;
+            store.pool.close().await;
+            let store = Store::connect(&path).await?;
+            assert_eq!(store.pending_publications(false).await?, [attempt.as_str()]);
+            assert!(matches!(
+                store
+                    .resolve_publication(attempt, false, |_| panic!("late CAS"))
+                    .await,
+                Err(StoreError::Conflict)
+            ));
+            let published = store
+                .resolve_publication(attempt, true, |intent| {
+                    Ok(git_tip.into_inner().as_ref() == Some(&intent.revision))
+                })
+                .await?;
+            assert_eq!(published, written);
+            assert_eq!(
+                store.run("run").await?.state,
+                if written { "Reviewing" } else { "NeedsHuman" }
+            );
+            assert!(
+                !store
+                    .resolve_publication(attempt, true, |_| panic!("duplicate recovery"))
+                    .await?
+            );
+            assert!(store.pending_checks().await?.is_empty());
+            assert!(store.pending_publications(true).await?.is_empty());
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pull_requests")
+                    .fetch_one(store.pool())
+                    .await?,
+                i64::from(written)
+            );
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent_slots")
+                    .fetch_one(store.pool())
+                    .await?,
+                0
+            );
+            remove_fixture(store, path).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn personal_revocation_fences_old_work_and_preserves_settlement() -> Result<(), StoreError>
+    {
+        let (store, path) = dispatch_fixture().await?;
+        let session = issue_owner(&store).await;
+        ready_worker(&store, "worker", 3).await;
+        sqlx::raw_sql(
+            "UPDATE users SET is_superadmin=1 WHERE id='owner';
+            UPDATE model_profiles SET scope='personal:owner' WHERE id='model';",
+        )
+        .execute(store.pool())
+        .await?;
+        store
+            .set_repository_models("acme", "api", "critic", Some("critic"), "owner")
+            .await?;
+        for id in ["review", "active", "queued", "new"] {
+            with_request_actor(
+                "owner".into(),
+                store.create_selected_run(id, "task", Some(&session), None, Some("model")),
+            )
+            .await?;
+        }
+        store.enqueue_agent("review", "owner").await?;
+        let published = store.claim_agent().await?.unwrap();
+        publish_fixture(&store, &published, "one", "snap1").await?;
+        let review = store.claim_review().await?.unwrap();
+        store.enqueue_agent("active", "owner").await?;
+        let claim = store.claim_agent().await?.unwrap();
+        store.enqueue_agent("queued", "owner").await?;
+        store.start_trial("model", "bench", "owner", "{}").await?;
+        let token = issue_gateway_token_for_test(&store, "model", "active").await;
+        let usage = store
+            .reserve_gateway_request(&token, "active", "model", 4, 1)
+            .await?;
+        let pinned = store.run_models("active").await?;
+        let revoke = || {
+            with_request_actor(
+                "owner".into(),
+                store.revoke_personal_model(&session, "model", "owner"),
+            )
+        };
+        assert!(matches!(
+            with_request_actor(
+                "owner".into(),
+                store.revoke_personal_model("wrong", "model", "owner")
+            )
+            .await,
+            Err(StoreError::Forbidden)
+        ));
+        sqlx::query("CREATE TRIGGER reject_revoke BEFORE INSERT ON audit_log WHEN NEW.event->>'$.event'='model.revoked' BEGIN SELECT RAISE(ABORT,'fixture'); END")
+            .execute(store.pool()).await?;
+        assert!(matches!(revoke().await, Err(StoreError::Database(_))));
+        assert!(store.trial_active("bench").await? && store.gateway_token_is_valid(&token).await?);
+        store.agent_heartbeat(&claim).await?;
+        sqlx::query("DROP TRIGGER reject_revoke")
+            .execute(store.pool())
+            .await?;
+        revoke().await?;
+        assert!(!store.trial_active("bench").await?);
+        assert!(!store.gateway_token_is_valid(&token).await?);
+        assert!(store.agent_heartbeat(&claim).await.is_err());
+        assert!(store
+            .prepare_publication(&claim, "base", None, "rev", "checkpoint", 0)
+            .await
+            .is_err());
+        store.fail_agent(&claim, "revoked").await?;
+        // A review already running on a separate profile can still request edits.
+        store
+            .finish_review(
+                &review,
+                "base",
+                &serde_json::json!({"verdict":"request_changes"}),
+                || true,
+            )
+            .await?;
+        assert_eq!(store.run("review").await?.state, "Rework");
+        assert!(store.claim_agent().await?.is_none());
+        store.create_run("shared", "task").await?;
+        store.enqueue_agent("shared", "owner").await?;
+        let other = store.claim_agent().await?.unwrap();
+        assert_eq!(other.run_id, "shared");
+        store.recover_agents().await?;
+        assert_eq!(store.run("queued").await?.state, "NeedsHuman");
+        assert_eq!(store.run("review").await?.state, "NeedsHuman");
+        store.agent_heartbeat(&other).await?;
+        store
+            .finish_trial("bench", "adapted", Some("jewel-native@1"), 95, "{}")
+            .await?;
+        assert_eq!(
+            store.harness_adaptation_report("bench").await?.status,
+            "cancelled"
+        );
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let model = store.model_profile("model").await?;
+        assert!(model.revoked_at.is_some());
+        assert_eq!(model.protocol, "openai_compatible");
+        assert_eq!(model.harness, "minimal@1");
+        assert_eq!(store.run_models("active").await?, pinned);
+        assert!(matches!(
+            store.enqueue_agent("new", "owner").await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store.start_trial("model", "late", "owner", "{}").await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(store
+            .override_harness("model", "jewel-native@1", "owner")
+            .await
+            .is_err());
+        assert!(matches!(
+            store
+                .issue_gateway_token(
+                    "late",
+                    "late",
+                    &IssueGatewayTokenInput {
+                        run_id: "new",
+                        model_id: "model",
+                        ttl_seconds: 60,
+                        input_budget: 10,
+                        output_budget: 10,
+                        requests_per_minute: 1,
+                        max_cents: None
+                    }
+                )
+                .await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+        assert!(matches!(
+            store
+                .reserve_gateway_request(&token, "active", "model", 4, 1)
+                .await,
+            Err(StoreError::NotFound)
+        ));
+        store.settle_gateway_usage(&usage, 8, 2).await?;
+        let charged = store.gateway_token("token-1").await?;
+        assert_eq!(
+            (
+                charged.revoked,
+                charged.request_count,
+                charged.used_input,
+                charged.used_output
+            ),
+            (1, 1, 8, 2)
+        );
         remove_fixture(store, path).await;
         Ok(())
     }

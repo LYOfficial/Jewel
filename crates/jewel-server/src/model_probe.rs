@@ -79,7 +79,7 @@ pub(super) async fn probe(
     headers: HeaderMap,
 ) -> Result<Json<Value>, Response> {
     let actor = superadmin_id(&store, &headers).await?;
-    let profile = store.model_profile(&id).await.map_err(store_error)?;
+    let profile = store.active_model_profile(&id).await.map_err(store_error)?;
     let anthropic = match profile.protocol.as_str() {
         "openai_compatible" => false,
         "anthropic" => true,
@@ -116,6 +116,10 @@ pub(super) async fn probe(
         .map_err(store_error)?
     {
         return Err(StatusCode::TOO_MANY_REQUESTS.into_response());
+    }
+    // Recheck after waiting for the probe lease, immediately before admission.
+    if profile.scope.starts_with("personal:") {
+        store.active_model_profile(&id).await.map_err(store_error)?;
     }
     let start = std::time::Instant::now();
     let mut report = match timeout(Duration::from_secs(30), check(request, anthropic)).await {

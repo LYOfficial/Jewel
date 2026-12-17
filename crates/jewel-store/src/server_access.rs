@@ -190,7 +190,7 @@ impl Store {
             return self.model_profiles().await;
         }
         Ok(sqlx::query_as("SELECT m.id,m.name,'' AS base_url,m.model,m.protocol,m.scope,m.harness,m.adaptation_status,'' AS api_key_last4
-            FROM model_profiles m WHERE (m.scope='personal:'||?1 AND EXISTS (
+            FROM model_profile_details m WHERE (m.scope='personal:'||?1 AND m.revoked_at IS NULL AND EXISTS (
                 SELECT 1 FROM users u JOIN auth_accounts a ON a.user_id=u.id WHERE u.id=?1 AND u.kind='human'
                 AND NOT a.must_change_password AND NOT EXISTS (SELECT 1 FROM organizations o WHERE o.slug=u.username)))
             OR EXISTS (SELECT 1 FROM repository_models b JOIN repository_git_access r ON r.id=b.repository_id

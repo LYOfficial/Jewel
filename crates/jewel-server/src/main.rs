@@ -176,6 +176,9 @@ async fn serve() -> Result<()> {
     imports::recover(&store)
         .await
         .context("reconcile repository imports")?;
+    checkpoints::reconcile(&store, true)
+        .await
+        .context("reconcile interrupted checkpoint appends")?;
     agents::reconcile(&store, true)
         .await
         .context("reconcile interrupted agent publications")?;
@@ -260,15 +263,6 @@ async fn serve() -> Result<()> {
             get(releases::get).post(releases::bind),
         )
         .route("/api/v1/runs/{id}/release/preview", post(releases::preview))
-        .route("/api/v1/runs/{id}/checkpoints", post(checkpoints::append))
-        .route(
-            "/api/v1/runs/{id}/checkpoints/{commit}",
-            get(checkpoints::replay),
-        )
-        .route(
-            "/api/v1/runs/{id}/checkpoints/history",
-            get(list_run_checkpoints),
-        )
         .route("/api/v1/models/{id}/chat", post(model_chat))
         .route("/api/v1/deployments", post(create_deployment))
         .route(
@@ -315,6 +309,7 @@ async fn serve() -> Result<()> {
         tokio::spawn(releases::collect_archives(store.clone(), retention));
     }
     tokio::spawn(agents::scheduler(store.clone()));
+    tokio::spawn(checkpoints::cleanup(store.clone()));
     tokio::spawn(adaptation::cleanup(store.clone()));
     tokio::spawn(reviewer::scheduler(store.clone()));
     tokio::spawn(merge_pool::scheduler(store.clone()));
@@ -6050,32 +6045,6 @@ fn provided_run_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option
     Ok(Some(version))
 }
 
-async fn list_run_checkpoints(
-    State(store): State<Store>,
-    Path(id): Path<String>,
-    Query(query): Query<LimitQuery>,
-) -> impl IntoResponse {
-    let task = match store.task_for_run(&id).await {
-        Ok(task) => task,
-        Err(error) => return store_error(error),
-    };
-    let repository = match browse_repository_path(&task.repository_owner, &task.repository_name) {
-        Ok(path) => path,
-        Err(status) => return status.into_response(),
-    };
-    let head = match checkpoint_head(&repository, &id) {
-        Ok(head) => head,
-        Err(GitError::NotFound) => {
-            return (StatusCode::OK, Json(json!({"head": null, "items": []}))).into_response()
-        }
-        Err(error) => return git_edit_error(error),
-    };
-    match commit_history(&repository, &head, "", query.limit.unwrap_or(50) as usize) {
-        Ok(items) => (StatusCode::OK, Json(json!({"head": head, "items": items}))).into_response(),
-        Err(error) => git_edit_error(error),
-    }
-}
-
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct AcquireTakeoverRequest {
@@ -6136,11 +6105,6 @@ async fn release_run_takeover(
         .await
         .map_err(takeover_error)?;
     Ok(Json(TakeoverReceipt { takeover }))
-}
-
-#[derive(Debug, Deserialize)]
-struct LimitQuery {
-    limit: Option<u64>,
 }
 
 fn default_takeover_lease() -> u64 {

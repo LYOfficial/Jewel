@@ -113,10 +113,11 @@ pub struct CommitResult {
     pub previous_head: String,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct CheckpointResult {
     pub ref_name: String,
     pub commit_id: String,
+    #[schema(required = true)]
     pub previous_commit: Option<String>,
 }
 pub fn bare_repo_path(data_dir: &Path, owner: &str, name: &str) -> Result<PathBuf, GitError> {
@@ -288,7 +289,7 @@ pub fn append_checkpoint(
         files,
         message,
         expected_old,
-        |_| Ok(()),
+        |_, _| Ok(()),
     )
 }
 
@@ -300,7 +301,7 @@ pub fn append_checkpoint_checked(
     files: &[FileChange],
     message: &str,
     expected_old: Option<&str>,
-    before_publish: impl FnOnce(&Path) -> Result<(), GitError>,
+    before_publish: impl FnOnce(&Path, &CheckpointResult) -> Result<(), GitError>,
 ) -> Result<CheckpointResult, GitError> {
     validate_checkpoint_run_id(run_id)?;
     if files.is_empty() || message.trim().is_empty() || !full_oid(business_commit) {
@@ -317,9 +318,39 @@ pub fn append_checkpoint_checked(
     result.publish(
         repo,
         &format!("verify refs/heads/agent/{run_id} {business_commit}"),
-        before_publish,
+        |path| before_publish(path, &result),
     )?;
     Ok(result)
+}
+
+/// The caller serializes all publishers for this run until reconciliation.
+/// Verify under a ref lock: a surviving update-ref process may still own the
+/// lock after the controller exits. A plain read could discard its intent.
+pub fn reconcile_checkpoint(
+    repo: &Path,
+    run: &str,
+    previous: Option<&str>,
+    checkpoint: &str,
+) -> Result<bool, GitError> {
+    validate_checkpoint_run_id(run)?;
+    check_oid(checkpoint)?;
+    if let Some(parent) = previous {
+        check_oid(parent)?;
+    }
+    let name = format!("refs/jewel/runs/{run}");
+    let head = optional_ref(repo, &name)?;
+    let published = head.as_deref() == Some(checkpoint);
+    if published {
+        let parents = run_git(repo, &["show", "-s", "--format=%P", checkpoint, "--"], None)?;
+        if parents.trim() != previous.unwrap_or_default() {
+            return Err(GitError::CasRejected);
+        }
+    } else if head.as_deref() != previous {
+        return Err(GitError::CasRejected);
+    }
+    let oid = head.unwrap_or_else(|| "0".repeat(checkpoint.len()));
+    publish_refs(repo, &format!("verify {name} {oid}\n"), |_| Ok(()))?;
+    Ok(published)
 }
 
 impl CheckpointResult {
@@ -2218,9 +2249,12 @@ mod tests {
                 }],
                 "interrupted checkpoint",
                 None,
-                |locked| {
+                |locked, pending| {
                     assert!(locked.join("refs/heads/agent/run-1.lock").exists());
                     assert!(locked.join("refs/jewel/runs/run-1.lock").exists());
+                    assert!(
+                        reconcile_checkpoint(locked, "run-1", None, &pending.commit_id).is_err()
+                    );
                     Err(GitError::StorageFull)
                 },
             ),
@@ -2275,6 +2309,14 @@ mod tests {
             Some(first.commit_id.as_str())
         );
         assert_eq!(second.ref_name, "refs/jewel/runs/run-1");
+        assert!(
+            reconcile_checkpoint(&repo, "run-1", Some(&first.commit_id), &second.commit_id)
+                .unwrap()
+        );
+        assert!(reconcile_checkpoint(&repo, "run-1", None, &second.commit_id).is_err());
+        assert!(reconcile_checkpoint(&repo, "run-1", None, &first.commit_id).is_err());
+        assert!(!reconcile_checkpoint(&repo, "run-1", Some(&second.commit_id), business).unwrap());
+        assert!(!reconcile_checkpoint(&repo, "empty", None, business).unwrap());
         verify_checkpoint(&repo, "run-1", &first.commit_id).unwrap();
         assert!(verify_checkpoint(&repo, "run-1", business).is_err());
         assert!(verify_checkpoint(&repo, "run-1", "HEAD").is_err());

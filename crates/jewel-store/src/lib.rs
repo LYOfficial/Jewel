@@ -27,8 +27,10 @@ pub use adaptation::AdaptationReports;
 mod agents;
 mod artifact_copies;
 mod audit;
+mod checkpoints;
 pub use artifact_copies::{ArtifactCleanup, ArtifactSource, ArtifactUpload};
 pub use audit::{AuditPage, AuditSearch};
+pub use checkpoints::CheckpointIntent;
 mod dashboard;
 pub use dashboard::DashboardRead;
 mod deployment_history;
@@ -1053,6 +1055,7 @@ impl Store {
         .execute(&pool)
         .await?;
         agents::migrate(&pool).await?;
+        checkpoints::migrate(&pool).await?;
         adaptation::migrate(&pool).await?;
         reviewer::migrate(&pool).await?;
         merge_pool::migrate(&pool).await?;
@@ -3108,20 +3111,6 @@ impl Store {
         }
         transaction.commit().await?;
         self.deployment(id).await
-    }
-
-    pub async fn record_checkpoint(&self, id: &str, event: &str) -> Result<(), StoreError> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("INSERT INTO run_events(run_id,sequence,state,message)
-            SELECT id, (SELECT coalesce(max(sequence), -1)+1 FROM run_events WHERE run_id=r.id), state, ?
-            FROM runs r WHERE id=?")
-            .bind(event).bind(id).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
-            .bind(event)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(())
     }
 
     pub async fn append_run_event(
@@ -7522,6 +7511,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checkpoint_publication_rechecks_writer_and_pins_the_event_actor(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let admin = trigger_admin(&store).await?;
+        let revoked = store.issue_password_session("admin", "unused").await?;
+        let owner = issue_owner(&store).await;
+        store.create_run("run", "task").await?;
+        let reader = with_request_actor("admin".into(), async {
+            ReplayReader::capture(Some(&revoked))
+        })
+        .await?;
+        let task = store.checkpoint_task(&reader, "run", true).await?;
+        let intent = CheckpointIntent {
+            run_id: "run".into(),
+            repository_id: task.repository_id.clone(),
+            business_commit: "a".repeat(40),
+            previous_commit: None,
+            checkpoint: "b".repeat(40),
+            redactions: 1,
+        };
+        let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+            .bind(hash_token(&revoked))
+            .execute(&mut *lock)
+            .await?;
+        {
+            let pending = store.reserve_checkpoint(&reader, &task, &intent);
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending)
+                    .await
+                    .is_err()
+            );
+            lock.commit().await?;
+            assert!(matches!(pending.await, Err(StoreError::Forbidden)));
+        }
+        assert!(matches!(
+            store.checkpoint_task(&reader, "run", false).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(store.pending_checkpoints(true).await?.is_empty());
+        let member = with_request_actor("owner".into(), async {
+            ReplayReader::capture(Some(&owner))
+        })
+        .await?;
+        assert_eq!(store.checkpoint_task(&member, "run", false).await?, task);
+        assert!(matches!(
+            store.reserve_checkpoint(&member, &task, &intent).await,
+            Err(StoreError::Forbidden)
+        ));
+        let valid = with_request_actor("admin".into(), async {
+            ReplayReader::capture(Some(&admin))
+        })
+        .await?;
+        let mut stale = task.clone();
+        stale.repository_name = "renamed".into();
+        assert!(matches!(
+            store.reserve_checkpoint(&valid, &stale, &intent).await,
+            Err(StoreError::RunChanged)
+        ));
+        let attempt = store.reserve_checkpoint(&valid, &task, &intent).await?;
+        assert!(matches!(
+            store.reserve_checkpoint(&valid, &task, &intent).await,
+            Err(StoreError::RunChanged)
+        ));
+        sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            store.checkpoint_task(&valid, "run", true).await,
+            Err(StoreError::Forbidden)
+        ));
+        store.resolve_checkpoint(&attempt, |_, _| Ok(true)).await?;
+        store
+            .resolve_checkpoint(&attempt, |_, _| panic!("duplicate reconciliation"))
+            .await?;
+        let actors: Vec<String> = sqlx::query_scalar(
+            "SELECT event->>'$.actor' FROM audit_log WHERE event->>'$.kind'='checkpoint.appended'",
+        )
+        .fetch_all(store.pool())
+        .await?;
+        assert_eq!(actors, ["admin"]);
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn model_bindings_recheck_actor_generation_and_pinned_roles() -> Result<(), StoreError> {
         let (store, path) = dispatch_fixture().await?;
         let admin = trigger_admin(&store).await?;
@@ -9012,8 +9088,8 @@ mod tests {
             )
             .await?;
             let claim = store.claim_agent().await?.unwrap();
-            store
-                .reserve_publication(
+            let native = || {
+                store.reserve_publication(
                     &claim,
                     PublicationSnapshot {
                         base: "base",
@@ -9024,7 +9100,23 @@ mod tests {
                         target_oid: Some("base"),
                     },
                 )
-                .await?;
+            };
+            let reader = ReplayReader::capture(None)?;
+            let task = store.checkpoint_task(&reader, id, true).await?;
+            let checkpoint = CheckpointIntent {
+                run_id: id.into(),
+                repository_id: task.repository_id.clone(),
+                business_commit: "base".into(),
+                previous_commit: None,
+                checkpoint: "separate".into(),
+                redactions: 0,
+            };
+            let direct = || store.reserve_checkpoint(&reader, &task, &checkpoint);
+            let pending = direct().await?;
+            assert!(matches!(native().await, Err(StoreError::Conflict)));
+            store.resolve_checkpoint(&pending, |_, _| Ok(false)).await?;
+            native().await?;
+            assert!(matches!(direct().await, Err(StoreError::RunChanged)));
             assert!(!store.run_allows_control(&store.run(id).await?).await?);
             assert!(store
                 .transition_run(id, RunState::Cancelled, "late")

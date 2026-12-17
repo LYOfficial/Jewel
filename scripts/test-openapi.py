@@ -1113,6 +1113,98 @@ def check_workflow_triggers(call, directory, admin, member, replay):
     check_pull_checks(call, admin, member, run, path, oid)
 
 
+def check_checkpoints(call, directory, run, admin, member, revoked):
+    repo = directory/'repos'/'admin'/'demo.git'
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', repo, *args], text=True, timeout=10).strip()
+
+    business = git('rev-parse', 'refs/heads/main')
+    branch = 'refs/heads/agent/' + run
+    git('update-ref', branch, business, '')
+    path = f'runs/{run}/checkpoints'
+    history = path + '/history'
+    assert call(history) == dict(run_id=run, head=None, items=[])
+    usage = dict(input_tokens=3, output_tokens=4)
+    transcript = ''.join(json.dumps(dict(kind=k, run_id=run, data=d)) + '\n' for k, d in (
+        ('run.started', dict(prompt='test')), ('message', dict(text='done')),
+        ('run.finished', dict(steps=1, usage=usage))))
+    files = {'transcript.ndjson': transcript, 'tools.ndjson': 'discard', 'plan.md': fixture['STATIC'],
+             'manifest.json': json.dumps(dict(run_id=run, role='coder')), 'usage.json': json.dumps(usage)}
+    body = dict(business_commit=business, files=[dict(path=k, content=v) for k, v in files.items()])
+    api(path, dict(body, files=body['files'][:-1]), admin, 422)
+    api(path, dict(body, business_commit='a' * (2 * 1024 * 1024)), admin, 413)
+    call(path, dict(body, files=[body['files'][0]]*5), 422)
+    call(path, dict(body, business_commit='0'*len(business)), 409)
+    call(history+'?limit=-1', status=400)
+    call(path+'/HEAD', status=400)
+    call(path+'/'+business, status=404)
+    first = call(path, body, 201)
+    ref = 'refs/jewel/runs/' + run
+    assert first == dict(ref_name=ref, commit_id=git('rev-parse', ref), previous_commit=None)
+    old = first['commit_id']
+    call(path, body, 409)
+    replay = path + '/' + old
+    value = call(replay)
+    assert value == call(replay, token=fixture['STATIC'])
+    assert (value['run_id'], value['commit']) == (run, old)
+    saved = value['files']
+    assert set(saved) == set(files) and saved['plan.md'] == '[REDACTED]' and saved['tools.ndjson'] == ''
+    assert json.loads(saved['manifest.json']) == dict(run_id=run, business_commit=business, role='coder', redactions=1)
+    for token, status in [(None, 401), (member, 403), (revoked, 401)]:
+        call(history, token=token, status=status)
+        call(replay, token=token, status=status)
+        call(path, body, status, token=token)
+    with closing(sqlite3.connect(directory/'jewel.db')) as db:
+        def records():
+            events = [json.loads(row[0]) for row in db.execute(
+                "SELECT message FROM run_events WHERE run_id=? AND message LIKE '%checkpoint.appended%' ORDER BY sequence", (run,))]
+            audit = [json.loads(row[0]) for row in db.execute(
+                "SELECT event FROM audit_log WHERE event->>'$.kind'='checkpoint.appended' AND event->>'$.run_id'=? ORDER BY id", (run,))]
+            actors = [row.pop('actor') for row in audit]
+            assert events == audit
+            return [row['checkpoint'] for row in events], actors
+
+        owner = call('auth/me')['identity']['user']['id']
+        assert records() == ([old], [owner])
+        db.executescript("""CREATE TRIGGER fail_checkpoint BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.kind'='checkpoint.appended' BEGIN SELECT RAISE(ABORT,'audit'); END;""")
+        call(path, dict(body, expected_commit=old), 500, token=fixture['STATIC'])
+        new = git('rev-parse', ref)
+        assert new != old and git('rev-parse', new+'^') == old
+        assert records() == ([old], [owner])
+        assert db.execute('SELECT run_id,previous_commit,checkpoint FROM checkpoint_intents').fetchall() == [(run, old, new)]
+        call(path, dict(body, expected_commit=new), 409)
+        db.executescript('DROP TRIGGER fail_checkpoint;')
+        fixture['Provider'].restart()
+        assert records() == ([old, new], [owner, 'api-token'])
+        assert not db.execute('SELECT 1 FROM checkpoint_intents').fetchall()
+        # A crash before Git commit must never publish or invent an event.
+        db.execute("""INSERT INTO checkpoint_intents(attempt,run_id,repository_id,actor,business_commit,previous_commit,checkpoint,redactions)
+            SELECT 'aborted',?,id,'api-token',?,?,?,0 FROM repositories WHERE owner='admin' AND name='demo'""", (run, business, new, old))
+        db.commit()
+        fixture['Provider'].restart()
+        assert not db.execute('SELECT 1 FROM checkpoint_intents').fetchall()
+        assert records() == ([old, new], [owner, 'api-token'])
+        # A different ref tip is ambiguous. Preserve evidence, block appends,
+        # and leave both Git and the audit trail alone until it is resolved.
+        db.execute("""INSERT INTO checkpoint_intents(attempt,run_id,repository_id,actor,business_commit,previous_commit,checkpoint,redactions)
+            SELECT 'ambiguous',?,id,'api-token',?,?,?,0 FROM repositories WHERE owner='admin' AND name='demo'""", (run, business, old, business))
+        db.commit()
+        fixture['Provider'].restart()
+        assert db.execute('SELECT attempt FROM checkpoint_intents').fetchall() == [('ambiguous',)]
+        call(path, dict(body, expected_commit=new), 409)
+        assert records() == ([old, new], [owner, 'api-token'])
+        db.execute("DELETE FROM checkpoint_intents WHERE attempt='ambiguous'")
+        db.commit()
+        assert git('rev-parse', branch) == business and git('rev-parse', ref) == new
+    page = call(history, token=fixture['STATIC'])
+    assert page['head'] == new and [r['id'] for r in page['items']] == [new, old]
+    assert call(history+'?limit=0')['items'] == page['items'][:1]
+    assert call(replay) == value
+    print('Checkpoints: pinned private replay, dual CAS, redaction, audit failure and restart before/after publication OK')
+
+
 def check_snapshots(call, directory, run, member, revoked):
     content = 'verified\n'
     edit = dict(attempt='first', role='coder', path='a.txt', content=content, base='a'*40,
@@ -1478,8 +1570,14 @@ def exercise(spec, directory, admin, extra_secrets, password):
 
     def call(path, body=None, status=200, *, method=None, token=admin):
         verb = method or ('GET' if body is None else 'POST')
-        op, = [op for (m, pattern), op in routes.items()
-               if m == verb.lower() and re.fullmatch(pattern, path.partition('?')[0])]
+        endpoint = path.partition('?')[0]
+        op = routes.get((verb.lower(), endpoint))
+        if not op:
+            # Static suffixes (checkpoints/history) take precedence over captures.
+            matches = [(pattern.count('[^/]+'), op) for (m, pattern), op in routes.items()
+                       if m == verb.lower() and re.fullmatch(pattern, endpoint)]
+            priority = min(n for n, _ in matches)
+            op, = [candidate for n, candidate in matches if n == priority]
         label = op['operationId']
         if body is not None:
             check(op['requestBody']['content']['application/json']['schema'], body, label + ' request')
@@ -1842,6 +1940,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     call('runs/missing/children', status=404)
     call(children, token=fresh, status=403)
     check_snapshots(call, directory, run['id'], fresh, alice)
+    check_checkpoints(call, directory, run['id'], admin, fresh, alice)
     call('tasks/' + task['id'], token=fresh, status=403)
     for endpoint in ('bootstrap', 'notifications', 'tasks', 'tasks/'+task['id'], 'runs', children,
                      'users', 'organizations', 'servers', 'repositories', 'deployments', 'deployments?limit=4'):

@@ -3022,7 +3022,39 @@ def check_review(page, directory, admin):
             page.evaluate('scrollTo(0,0)')
             page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / f'pr-{w}.png')
     print('200 files: bounded Run and PR views, binary, UTF-8, inline comments, exact side and navigation OK')
+    snapshots = f'runs/{run}/checkpoints/'
+    prefix = base + '/api/v1/' + snapshots
+    history = api(snapshots + 'history', token=admin)
+    saved = api(snapshots + first, token=admin)
+    page.route(prefix+'history', lambda r: r.fulfill(json=dict(history, head=first)), times=1)
+    page.route(prefix+first, lambda r: r.fulfill(json=dict(saved, commit=second)), times=1)
     page.get_by_role('link', name=m['checkpointLabel'] + ' ' + first[:8]).click()
+    panel = page.locator('.j-run-body')
+    alert = panel.get_by_role('alert')
+    retry = alert.get_by_role('button', name=m['retry'])
+    expect(alert).to_contain_text(m['couldNotLoadDataTryAgain'])
+    expect(panel.locator('pre')).to_have_count(0)
+    with page.expect_response(prefix+'history'):
+        retry.click()
+    expect(page.get_by_label(m['selectCheckpoint']).locator('option')).to_have_count(2)
+    for lang in messages:
+        picker.select_option(lang)
+        expect(alert).to_contain_text(messages[lang]['couldNotLoadDataTryAgain'])
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    for broken in [dict(saved, run_id='wrong'), dict(saved, files={**saved['files'], 'usage.json': '{}'}),
+                   dict(saved, files={**saved['files'], 'tools.ndjson': 'wrong'}),
+                   dict(saved, files={**saved['files'], 'manifest.json': '{'})]:
+        page.route(prefix+first, lambda r, *, value=broken: r.fulfill(json=value), times=1)
+        with page.expect_response(prefix+first):
+            retry.click()
+        expect(alert).to_contain_text(m['couldNotLoadDataTryAgain'])
+        expect(panel.locator('pre')).to_have_count(0)
+    retry.click()
+    expect(panel.get_by_text('review snapshot', exact=True)).to_be_visible()
+    page.get_by_label(m['selectCheckpoint']).select_option(second)
+    expect(panel.get_by_text('newer snapshot', exact=True)).to_be_visible()
+    page.get_by_label(m['selectCheckpoint']).select_option(first)
+    print('Checkpoints: private head, exact commit and Run, corrupt files, three locales and local retry OK')
     for _ in range(2):
         expect(page.get_by_label(m['selectCheckpoint'])).to_have_value(first)
         expect(page.get_by_text('review snapshot', exact=True)).to_be_visible()

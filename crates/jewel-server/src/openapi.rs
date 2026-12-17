@@ -146,6 +146,9 @@ fn gateway_and_tasks(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
 
 fn handoffs(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
     router
+        .routes(routes!(checkpoints::append))
+        .routes(routes!(checkpoints::history))
+        .routes(routes!(checkpoints::replay))
         .routes(routes!(agents::guide).layer(DefaultBodyLimit::max(8192)))
         .routes(routes!(get_run_takeover, acquire_run_takeover).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(return_run_takeover).layer(DefaultBodyLimit::max(256 * 1024)))

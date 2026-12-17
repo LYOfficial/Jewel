@@ -57,6 +57,7 @@ const RunPanels = lazy(loadPanels);
 const AutoMergeSetup = lazy(() => import("./AutoMergeSetup"));
 const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTools })));
 const RunGuidance = lazy(() => import("./RunGuidance"));
+const Checkpoints = lazy(() => import("./Checkpoints"));
 const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
 const FormModal = lazy(() => import("./FormModal"));
 const TaskDialog = lazy(() => import("./TaskDialog"));
@@ -1229,16 +1230,6 @@ function RunActivity({
     published?.pull_request_id ??
     data.pullRequests.find((p) => p.repository_id === task?.repository_id && p.source_branch === `agent/${run.id}`)?.id;
   const checkpointHead = activity.findLast((e) => e.info.kind === "checkpoint.appended")?.info.checkpoint;
-  const history = useResource<{ items: CommitSummary[] }>(
-    api,
-    tab === "checkpointsTab" ? `${base}/checkpoints/history` : undefined,
-    checkpointHead,
-  );
-  const commit = checkpoint || history.value?.items[0]?.id;
-  const replay = useResource<{ files: Record<string, string> }>(
-    api,
-    commit && tab === "checkpointsTab" ? `${base}/checkpoints/${encodeURIComponent(commit)}` : undefined,
-  );
   const contributions = attempt.filter((e) => e.info.kind === "child.finished" && e.info.data?.patch_ref);
   const contribution = contributions.find((e) => e.sequence === patchSequence);
   const diffUrl = contribution
@@ -1307,7 +1298,6 @@ function RunActivity({
     setJump(undefined);
     setFollow(enabled);
   }
-  const messages = activity.filter((e) => e.info.kind === "message" && typeof e.info.data?.text === "string");
   const lastOutcome = activity.findLast(
     (e) =>
       ["error", "agent.assigned", "agent.queued", "run.started", "agent.published"].includes(e.info.kind) ||
@@ -1315,8 +1305,7 @@ function RunActivity({
   )?.info;
   const modelError = lastOutcome?.kind === "error" && lastOutcome.data?.error;
   const timeline = activity.filter((row, i) => row.state !== activity[i - 1]?.state);
-  const failure =
-    tab === "changes" ? diff.error : tab === "checkpointsTab" ? (history.error ?? replay.error) : undefined;
+  const failure = tab === "changes" && diff.error;
   const timelinePanel = (
     <>
       <section className="j-card">
@@ -1549,56 +1538,27 @@ function RunActivity({
           <Empty title={tr("loadingDiff")} />
         ))}
       {tab === "checkpointsTab" && (
-        <div className="space-y-3 p-4 text-sm">
-          {messages.map((e) => (
-            <p key={e.sequence} className="whitespace-pre-wrap rounded-lg bg-[var(--bg2)] p-3">
-              {e.info.data?.text}
-            </p>
-          ))}
-          {history.value?.items.length || (checkpoint && replay.value) ? (
-            <>
-              <select
-                aria-label={tr("selectCheckpoint")}
-                className="j-input"
-                value={commit}
-                onChange={(e) => setCheckpoint(e.target.value)}
-              >
-                {checkpoint && !history.value?.items.some((c) => c.id === checkpoint) && (
-                  <option value={checkpoint}>
-                    {tr("checkpointLabel")} · {checkpoint}
-                  </option>
-                )}
-                {history.value?.items.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {time(c.authored_at)} · {shortId(c.id)} ·{" "}
-                    {c.subject.replace(/^Checkpoint for (?=[a-f0-9]{40,64}$)/, `${tr("codeCommit")} `)}
-                  </option>
-                ))}
-              </select>
-              {replay.value ? (
-                <>
-                  <select
-                    className="j-input"
-                    aria-label={tr("snapshotFile")}
-                    value={filename}
-                    onChange={(e) => setFilename(e.target.value)}
-                  >
-                    {Object.keys(replay.value.files).map((name) => (
-                      <option key={name}>{name}</option>
-                    ))}
-                  </select>
-                  <pre className="max-h-96 overflow-auto whitespace-pre-wrap bg-[var(--code)] p-3 text-xs leading-6">
-                    {replay.value.files[filename] || tr("emptyFile")}
-                  </pre>
-                </>
-              ) : (
-                !failure && <p>{tr("loadingSnapshot")}</p>
+        <PageBoundary inline>
+          <Suspense fallback={<Empty title={tr("loadingHistory")} />}>
+            <Checkpoints
+              api={api}
+              run={run.id}
+              revision={checkpointHead}
+              checkpoint={checkpoint}
+              select={setCheckpoint}
+              filename={filename}
+              open={setFilename}
+            >
+              {activity.map((e) =>
+                e.info.kind === "message" && typeof e.info.data?.text === "string" ? (
+                  <p key={e.sequence} className="whitespace-pre-wrap rounded-lg bg-[var(--bg2)] p-3">
+                    {e.info.data.text}
+                  </p>
+                ) : null,
               )}
-            </>
-          ) : (
-            !failure && <Empty title={history.value ? tr("noCheckpoints") : tr("loadingHistory")} />
-          )}
-        </div>
+            </Checkpoints>
+          </Suspense>
+        </PageBoundary>
       )}
     </>
   );

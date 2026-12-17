@@ -296,9 +296,9 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |
 | GET | `/api/v1/runs/{id}/events` | Read Run events after an optional exclusive `after` sequence |
 | GET | `/api/v1/runs/{id}/events/stream` | Stream Run events as Server-Sent Events |
-| POST | `/api/v1/runs/{id}/checkpoints` | Append a native Agent bundle: `business_commit` must be the full current `agent/{id}` SHA; `expected_commit` is null on creation and the current checkpoint SHA thereafter. Supply `files` as five `{path,content}` objects: `transcript.ndjson`, `tools.ndjson`, `usage.json`, `manifest.json`, `plan.md`. Stale heads return 409, invalid bundles 422. |
-| GET | `/api/v1/runs/{id}/checkpoints/history` | Current private head and newest-first checkpoint history, optional `limit` |
-| GET | `/api/v1/runs/{id}/checkpoints/{commit}` | Replay a full SHA on this Run's private chain. Returns `files` keyed by name, including reconstructed tools and a manifest with business SHA and redaction count. |
+| POST | `/api/v1/runs/{id}/checkpoints` | Superadmin or instance automation. `business_commit` must be the full current `agent/{id}` SHA; omit `expected_commit` or send null on creation, then supply the previous checkpoint SHA. Supply `files` as five `{path,content}` objects: `transcript.ndjson`, `tools.ndjson`, `usage.json`, `manifest.json`, `plan.md` (2 MiB JSON limit). Returns 201 `{ref_name,commit_id,previous_commit}`. Stale heads or a pending publication return 409, invalid bundles 422. After a lost receipt or server error, read history and events before retrying. |
+| GET | `/api/v1/runs/{id}/checkpoints/history` | `{run_id,head,items}` with newest-first private commits. Empty history has `head:null` and `items:[]`. Optional unsigned `limit` defaults to 50 and is clamped to 1–100. |
+| GET | `/api/v1/runs/{id}/checkpoints/{commit}` | Replay a full SHA on this Run's private chain. Returns `{run_id,commit,files}` with files keyed by name, including reconstructed tools and a manifest with business SHA and redaction count. |
 | GET | `/api/v1/jobs/{id}/logs/stream` | Stream persisted Job log segments as Server-Sent Events |
 | GET/POST | `/api/v1/runs/{id}/jobs` | List jobs or enqueue a workflow; request `labels` supplement `runs-on` |
 | GET | `/api/v1/jobs/{id}/logs` | Read persisted log segments after an optional exclusive `after` cursor |

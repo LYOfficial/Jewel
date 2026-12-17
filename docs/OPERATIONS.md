@@ -1448,6 +1448,22 @@ with its intent, receipt and both Git histories. Restore a consistent backup
 if necessary. Never delete intents, move refs or fabricate receipts to bypass
 reconciliation. This protocol cannot reconstruct pre-upgrade interruptions.
 
+### Interrupted direct checkpoint appends
+
+Direct API appends reserve `checkpoint_intents` while Git holds the business
+and checkpoint ref locks. The private ref is the publication evidence. A pending
+intent prevents another direct or native publication on the same Run. Jewel
+checks all intents on startup, then scans every 30 seconds for intents at least
+30 seconds old. It compares the locked ref to the old and prepared heads without
+holding a database transaction. The old head clears an abandoned intent. The prepared head with the exact
+parent records `checkpoint.appended` and its audit entry in one transaction with
+intent removal. Recovery never moves either ref or resubmits the request.
+
+If `checkpoint reconciliation pending` persists, preserve the data directory,
+check free space and compare the intent, private head and parent before restoring
+a consistent backup. An unexpected head or lock conflict retains the intent;
+unrelated Runs can continue. Earlier versions did not journal direct appends.
+
 ## Issues and linked work
 
 Open **Issues** as the personal repository owner or a superadmin. Search by title and switch between open and closed results. Open an issue to share its URL, comment, or link existing tasks and pull requests in the same repository. Removing a link keeps the target and its history. Imported issues retain their original author, text and state.

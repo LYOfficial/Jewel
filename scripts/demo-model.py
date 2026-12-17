@@ -182,7 +182,7 @@ class Provider(BaseHTTPRequestHandler):
         if self.path != "/v1/chat/completions":
             return self.send_error(403)
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        keys = {'mock-agent': 'demo-secret', 'mock-reviewer': 'review-fixture'}
+        keys = {'mock-agent': 'demo-secret', 'mock-reviewer': 'review-fixture', 'mock-personal': 'personal-fixture'}
         if data.get('model') not in keys or self.headers.get('Authorization') != 'Bearer ' + keys[data['model']]:
             return self.send_error(403)
         assert "run_id" not in data

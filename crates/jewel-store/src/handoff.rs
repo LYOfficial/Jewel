@@ -98,7 +98,8 @@ impl Store {
         let branch:String = sqlx::query_scalar("SELECT CASE WHEN a.pr_id IS NULL THEN repo.default_branch ELSE 'agent/'||a.run_id END
             FROM live_workspaces w JOIN agent_dispatch a ON a.run_id=w.run_id JOIN runs r ON r.id=a.run_id
             JOIN tasks t ON t.id=r.task_id JOIN repositories repo ON repo.id=t.repository_id
-            WHERE w.run_id=? AND w.takeover_id=? AND w.attempt=? AND w.worker=? AND w.actor=? AND a.pr_id IS ?")
+            WHERE w.run_id=? AND w.takeover_id=? AND w.attempt=? AND w.worker=? AND w.actor=? AND a.pr_id IS ?
+            AND NOT EXISTS(SELECT 1 FROM revoked_coding_runs x WHERE x.run_id=w.run_id)")
             .bind(run).bind(lease).bind(&claim.attempt).bind(&claim.worker).bind(&actor).bind(&claim.pr_id)
             .fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
         let original =

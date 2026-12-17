@@ -119,6 +119,15 @@ impl Store {
     ) -> Result<GatewayBudget, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let actor = admin_session(&mut tx, session).await?;
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM personal_model_revocations WHERE model_id=?)",
+        )
+        .bind(model)
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Err(StoreError::Forbidden);
+        }
         if change.enabled != change.rates.is_some() {
             return Err(StoreError::InvalidValue("gateway budget".into()));
         }

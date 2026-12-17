@@ -2,11 +2,18 @@
 "use client";
 
 import { createContext, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
-import messages from "./catalog.generated.json";
+import catalog from "./catalog.generated.json";
+import type reference from "./zh-CN.json";
 
 const columns = { "zh-CN": 0, "zh-TW": 1, en: 2 };
 type Locale = keyof typeof columns;
-export type Message = Exclude<keyof typeof messages, "terms" | "errors">;
+export type Message = Exclude<keyof typeof reference, "terms" | "errors">;
+function index({ keys, columns }: typeof catalog.messages) {
+  return Object.fromEntries(keys.map((key, i) => [key, columns.map((column) => column[i])]));
+}
+const messages = index(catalog.messages);
+const terms = index(catalog.terms);
+const errors = index(catalog.errors);
 export type Translator = {
   tr: (id: Message, ...values: (string | number | null | undefined)[]) => string;
   term: (code?: string | null) => string;
@@ -55,7 +62,6 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<Language>(() => {
     const column = columns[locale];
-    const { errors, terms } = messages;
     const dates = new Intl.DateTimeFormat(locale, {
       month: "numeric",
       day: "numeric",
@@ -64,7 +70,7 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
     });
     return {
       locale,
-      diagnostic: (code) => (Object.hasOwn(errors, code) ? errors[code as keyof typeof errors][column] : code),
+      diagnostic: (code) => (Object.hasOwn(errors, code) ? errors[code][column] : code),
       change(next) {
         if (!valid(next)) return;
         document.documentElement.lang = next;
@@ -84,7 +90,7 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
         const [key, ...rest] = /^(repository|organization|personal):/.test(code) ? code.split(":") : [code];
         const normalized = key.toLowerCase();
         if (!Object.hasOwn(terms, normalized)) return code;
-        const label = terms[normalized as keyof typeof terms][column];
+        const label = terms[normalized][column];
         return rest.length ? `${label} · ${rest.join(":")}` : label;
       },
       time(input) {

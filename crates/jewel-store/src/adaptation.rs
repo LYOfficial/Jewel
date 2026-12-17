@@ -115,6 +115,15 @@ impl Store {
     ) -> Result<String, StoreError> {
         self.expire_trials().await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM personal_model_revocations WHERE model_id=?)",
+        )
+        .bind(model)
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Err(StoreError::Forbidden);
+        }
         let worker:String=sqlx::query_scalar("SELECT s.id FROM agent_workers_v1 s
             WHERE NOT EXISTS(SELECT 1 FROM harness_trials WHERE model_id=?)
             AND (SELECT coalesce(sum(slots),0) FROM worker_slots)<8
@@ -209,6 +218,7 @@ impl Store {
         validate_harness_name(harness)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if sqlx::query("UPDATE model_profiles SET harness=?, adaptation_status='unadapted' WHERE id=?
+            AND NOT EXISTS(SELECT 1 FROM personal_model_revocations WHERE model_id=model_profiles.id)
             AND NOT EXISTS(SELECT 1 FROM harness_trials WHERE model_id=? AND expires>CURRENT_TIMESTAMP)")
             .bind(harness).bind(model).bind(model).execute(&mut *tx).await?.rows_affected()!=1{return Err(StoreError::InvalidTransition("请先结束评测".into()));}
         sqlx::query("INSERT INTO audit_log(event) VALUES(?)")

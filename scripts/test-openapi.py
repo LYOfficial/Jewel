@@ -12,6 +12,7 @@ import secrets
 import sqlite3
 import subprocess
 import tempfile
+import socket
 from urllib.parse import urlsplit
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -182,6 +183,121 @@ def check_creation(directory, admin, alice, actor):
         assert not db.execute('SELECT id FROM repository_creations').fetchall()
     assert (target / 'HEAD').read_bytes() == original
     print('Repository creation: live permissions, race, audit, deferred COMMIT, copied marker, unknown files and two restarts OK')
+
+
+def check_model_choices(call, admin, alice, actor, shared, directory, extra_secrets):
+    static = fixture['STATIC']
+    recipients = 'admin/model-recipients'
+    assert [u['username'] for u in call(recipients)['items']] == ['admin', 'alice']
+    for token in (static, alice):
+        call(recipients, status=403, token=token)
+    profile = dict(name='mine', model='private-coder', base_url='https://fixture.invalid/v1',
+                   scope='personal:' + actor, api_key=secrets.token_hex(24))
+    extra_secrets.append(profile['api_key'])
+    for token in (static, alice):
+        call('models', profile, 403, token=token)
+    call('models', dict(profile, scope='personal:alice'), 400)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        db.executescript('''CREATE TRIGGER reject_profile BEFORE INSERT ON audit_log WHEN NEW.event->>'$.event'='model.created'
+                            BEGIN SELECT RAISE(ABORT,'fixture'); END;''')
+        api('models', profile, admin, 500)
+        assert not db.execute('SELECT 1 FROM model_profiles WHERE scope=?', (profile['scope'],)).fetchone()
+        db.executescript('DROP TRIGGER reject_profile;')
+    private = call('models', profile, 201)['id']
+    call('models', profile, 409)
+    mine, = call('models', token=alice)['items']
+    assert mine['id'] == private and not mine['api_key_last4'] and not mine['base_url']
+    assert all(m['id'] != private for m in call('models', token=static)['items'])
+    assert all(m['id'] != private for m in api('bootstrap', token=static)['models'])
+    for suffix in ('usage', 'adaptation-reports'):
+        api(f'models/{private}/{suffix}', token=static, status=403)
+    repo = call('repositories', dict(owner='alice', name='choice'), 201, token=alice)['repository']
+    path = 'repositories/alice/choice/'
+    choices = path + 'coding-options'
+    call(choices, status=403, token=static)
+    call('repositories/admin/demo/coding-options', status=403, token=alice)
+    reviewer = call('models', dict(profile, name='review', scope='repository:alice/choice'), 201)['id']
+    bindings = call(path+'models', dict(coder=shared, reviewer=reviewer), method='PUT')['items']
+    for invalid in (dict(coder=private), dict(coder=shared, reviewer=private)):
+        call(path+'models', invalid, 400, method='PUT')
+    assert call(path+'models')['items'] == bindings
+    assert [m['model_id'] for m in call(choices)['items']] == [reviewer, shared]
+    items = call(choices, token=alice)['items']
+    assert [m['model_id'] for m in items] == [private, shared]
+    assert set(items[0]) == {'model_id', 'scope', 'name', 'model', 'protocol', 'harness'}
+    task = dict(owner='alice', repository='choice', title='Priority', mode='group', merge_policy='agent_plus_human')
+    preview = dict(repository_id=repo['id'], default_branch='main', models=bindings, coder_choice='priority')
+    request = dict(task=task, preview=preview, request_id=secrets.token_hex(16))
+    before = call('tasks', token=alice)
+    assert call('task-runs', request, 409, token=alice)['error'] == 'task_preview_changed'
+    assert call('tasks', token=alice) == before
+    coder = dict(role='coder', **{k: items[0][k] for k in bindings[0] if k != 'role'})
+    preview['models'] = [coder, bindings[1]]
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        db.executescript('''CREATE TRIGGER reject_selection BEFORE INSERT ON audit_log WHEN NEW.event->>'$.kind'='models.selected'
+                            BEGIN SELECT RAISE(ABORT,'fixture'); END;''')
+        api('task-runs', request, alice, 500)
+        assert call('tasks', token=alice) == before
+        assert not db.execute('SELECT 1 FROM run_models WHERE model_id=?', (private,)).fetchone()
+        assert not db.execute('SELECT 1 FROM task_requests WHERE request_id=?', (request['request_id'],)).fetchone()
+        db.executescript('DROP TRIGGER reject_selection;')
+    run = call('task-runs', request, 201, token=alice)
+    url = f"tasks/{run['task_id']}/runs"
+    for token in (admin, static):
+        call(f'models/{private}/tokens', dict(run_id=run['id']), 403, token=token)
+    call(url, dict(coder_choice=private), 403, token=static)
+    call(url, dict(coder_choice=private), 409)
+    call(url, dict(coder_choice=reviewer), 409, token=alice)
+    api(f"runs/{run['id']}/dispatch", {}, admin, 403)
+    second = call(url, dict(coder_choice=shared), 201, token=alice)
+    assert call(f"runs/{second['id']}/models")['items'][0] == bindings[0]
+    new = call('models', dict(profile, name='aaa'), 201)['id']
+    assert call(choices, token=alice)['items'][0]['model_id'] == new
+    assert call('task-runs', request, 201, token=alice) == run
+    call('task-runs', dict(request, request_id=secrets.token_hex(16)), 409, token=alice)
+    assert call(f"runs/{run['id']}/models")['items'] == [coder, bindings[1], dict(coder, role='tester')]
+    revoke = f'models/{private}/revoke'
+    confirm = dict(recipient_id=actor, confirm=True)
+    for token in (static, alice):
+        call(revoke, confirm, 403, token=token)
+    call(revoke, dict(confirm, confirm=False), 400)
+    call(revoke, dict(confirm, recipient_id='other'), 409)
+    call(f'models/{shared}/revoke', confirm, 409)
+    call('models/missing/revoke', confirm, 404)
+    api(revoke, dict(confirm, unknown=True), admin, 422)
+    api(revoke, dict(confirm, recipient_id='a'*4096), admin, 413)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        db.executescript('''CREATE TRIGGER reject_revoke BEFORE INSERT ON audit_log WHEN NEW.event->>'$.event'='model.revoked'
+                            BEGIN SELECT RAISE(ABORT,'fixture'); END;''')
+        api(revoke, confirm, admin, 500)
+        assert [m['model_id'] for m in call(choices, token=alice)['items']] == [new, private, shared]
+        db.executescript('DROP TRIGGER reject_revoke;')
+    for _ in range(2):
+        call(revoke, confirm, 204)
+    call(revoke, dict(confirm, recipient_id='other'), 409)
+    assert [m['model_id'] for m in call(choices, token=alice)['items']] == [new, shared]
+    assert all(m['id'] != private for m in api('bootstrap', token=alice)['models'])
+    revoked, = [m for m in call('models')['items'] if m['id'] == private]
+    assert revoked['revoked_at'] and revoked['protocol'] == coder['protocol']
+    assert call('task-runs', request, 201, token=alice) == run
+    assert call(f"runs/{run['id']}/models")['items'] == [coder, bindings[1], dict(coder, role='tester')]
+    call(url, dict(coder_choice=private), 409, token=alice)
+    for capability in ('tools', 'streaming', 'vision', 'parallel'):
+        call(f'models/{private}/probe', dict(capability=capability), 403)
+    api(f'models/{private}/adapt', token=admin, status=403)
+    api(f'models/{private}/harness', dict(harness='minimal@1'), admin, 403, method='PUT')
+    api(f'models/{private}/adaptation-reports', token=admin)
+    api(f'models/{private}/usage', token=admin)
+    call(f'models/{private}/budget', dict(enabled=False, expected_revision='0'), 403, method='PUT')
+    event, = call('admin/audit/search', dict(q='model.revoked'))['items']
+    assert event['resource_id'] == private
+    print('Revocation: confirmation, recipient, rollback, replay, history, probe and adaptation isolation OK')
+    call('repositories', dict(owner='team', name='choice'), 201)
+    for name, scope in [('org', 'organization:team'), ('repo', 'repository:team/choice')]:
+        call('models', dict(profile, name=name, scope=scope), 201)
+    team = call('repositories/team/choice/coding-options')['items']
+    assert [m['name'] for m in team] == ['repo', 'org', 'local']
+    print('Models: personal isolation, scope order, privileged binding, stale preview and pinned roles OK')
 
 
 def check_budget(call, directory, admin, alice, model, run, extra_secrets):
@@ -483,8 +599,22 @@ def exercise(spec, directory, admin, extra_secrets):
         else:
             api(url, invalid, admin, 422, method=method)
     linked = call(path + '/links', link)
-    model = api('models', dict(name='local', model='demo', base_url='https://fixture.invalid/v1',
-                               api_key=secrets.token_hex(16)), admin, 201)['id']
+    fresh = call('auth/login', dict(username='alice', password=alice_password), token=None)['token']
+    # A bound, non-listening loopback socket gives a deterministic connection refusal.
+    with socket.socket() as refused:
+        refused.bind(('127.0.0.1', 0))
+        model = call('models', dict(name='local', model='demo', base_url=f'http://127.0.0.1:{refused.getsockname()[1]}/v1',
+                                    api_key=secrets.token_hex(16)), 201)['id']
+        probe = f'models/{model}/probe'
+        for token in (fixture['STATIC'], fresh):
+            call(probe, dict(capability='vision'), 403, token=token)
+        call('models/missing/probe', {}, 404)
+        for invalid in (dict(capability='unknown'), dict(prompt='custom'), dict(image_url='file:///private')):
+            api(probe, invalid, admin, 422)
+        api(probe, dict(capability='x'*4096), admin, 413)
+        report = call(probe, method='POST')
+        assert report['result'] == 'unavailable' and report['capability'] == 'tools'
+        call(probe, dict(capability='streaming'), 429)
     call(code + 'models', dict(coder=model), method='PUT')
     models = call(code + 'models')['items']
     task = call('tasks', project, 201)
@@ -499,7 +629,6 @@ def exercise(spec, directory, admin, extra_secrets):
     call('runs')
     call('runs/' + run['id'])
     call('runs/' + run['id'] + '/models')
-    fresh = call('auth/login', dict(username='alice', password=alice_password), token=None)['token']
     check_budget(call, directory, admin, fresh, model, run['id'], extra_secrets)
     token_id = call(f'models/{model}/tokens', dict(run_id=run['id']), 201)['token_id']
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
@@ -542,6 +671,7 @@ def exercise(spec, directory, admin, extra_secrets):
     call(action, dict(action='remove'), 204)
     call(action, dict(action='test'), 404)
     assert not call(hooks)['items']
+    check_model_choices(call, admin, fresh, invite['user']['id'], model, directory, extra_secrets)
     for key, field in [('RepositoryBranchRequest', 'from_branch'), ('CreatePullRequestRequest', 'target_branch')]:
         model = spec['components']['schemas'][key]
         assert field not in model['required'] and model['properties'][field]['type'] == 'string'
@@ -583,7 +713,7 @@ def exercise(spec, directory, admin, extra_secrets):
     file_schema = root.evolve(schema=spec['components']['schemas']['RepositoryFileChange'])
     assert file_schema.is_valid(dict(path='a', content=None)) and not file_schema.is_valid(dict(path='a'))
     for op in routes.values():
-        if op['operationId'] in ('create_run', 'merge_pull_request'):
+        if op['operationId'] in ('create_run', 'merge_pull_request', 'probe'):
             body = op['requestBody']
             assert not body.get('required')
             schema = root.evolve(schema=body['content']['application/json']['schema'])

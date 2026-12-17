@@ -25,6 +25,20 @@ def check_task_dialog(base, page, member, admin, user, model):
     repo = api('repositories', dict(owner='alice', name='draft', default_branch='trunk'), user, 201)['repository']
     reviewer = api('models', dict(name='critic', model='demo-critic', base_url='https://fixture.invalid/v1',
                                   api_key=secrets.token_hex(16)), admin, 201)['id']
+    alice = api('auth/me', token=user)['identity']['user']['id']
+    page.goto(base + '/#/models')
+    page.get_by_role('button', name=m['addModel'], exact=True).click()
+    registration = page.get_by_role('dialog', name=m['addModel'])
+    registration.get_by_placeholder('primary', exact=True).fill('alice-coder')
+    registration.get_by_placeholder('gpt-4.1', exact=True).fill('personal-coder')
+    registration.locator('input[type=url]').fill('https://fixture.invalid/v1')
+    registration.locator('input[type=password]').fill(secrets.token_hex(16))
+    registration.locator('select[name=scope]').select_option('personal:' + alice)
+    with page.expect_response(base + '/api/v1/models') as registered:
+        registration.locator('button[type=submit]').click()
+    assert registered.value.status == 201
+    private = registered.value.json()['id']
+    expect(page.get_by_text(m['terms']['personal'] + ' · alice', exact=True)).to_be_visible()
     before = api('bootstrap', token=user)
     member.goto(base + '/#/r/alice~demo/settings')
     member.reload()
@@ -39,6 +53,19 @@ def check_task_dialog(base, page, member, admin, user, model):
     expect(dialog.locator('[name=repository] option:checked')).to_have_text('alice/demo')
     submit = dialog.locator('button[type=submit]')
     expect(dialog.locator('dl')).to_contain_text('demo')
+    choice = dialog.locator('select[name=coder_choice]')
+    choice.select_option('priority')
+    expect(dialog.locator('dl')).to_contain_text('personal-coder')
+    options_url = base + '/api/v1/repositories/alice/demo/coding-options'
+    valid = api('repositories/alice/demo/coding-options', token=user)['items']
+    member.route(options_url, lambda route: route.fulfill(json={'items': [None, *valid]}), times=1)
+    dialog.get_by_role('button', name=m['refresh'], exact=True).click()
+    expect(dialog.get_by_text(m['couldNotLoadDataTryAgain'], exact=True)).to_be_visible()
+    title.fill('Check malformed priority')
+    expect(submit).to_be_disabled()
+    dialog.get_by_role('button', name=m['refresh'], exact=True).click()
+    expect(dialog.locator('dl')).to_contain_text('personal-coder')
+    expect(submit).to_be_enabled()
     title.fill('例' * 67)
     expect(submit).to_be_disabled()
     title.fill('Check task snapshots')
@@ -57,11 +84,16 @@ def check_task_dialog(base, page, member, admin, user, model):
     dialog.locator('[name=repository]').select_option(repo['id'])
     expect(dialog.get_by_text('trunk', exact=True)).to_be_visible()
     expect(dialog.get_by_text(m['taskNoCoder'])).to_be_visible()
+    expect(choice).to_have_value('')
+    choice.select_option(private)
+    expect(dialog.locator('dl')).to_contain_text('personal-coder')
+    choice.select_option('')
     late[0].fulfill(json=api('repositories/alice/demo/models', token=user))
     dialog.locator('.j-task-mode').last.click()
     expect(submit).to_be_disabled()
     expect(dialog.locator('dl')).to_have_count(0)
     dialog.locator('[name=repository]').select_option(label='alice/demo')
+    choice.select_option(private)
     dialog.locator('summary').click()
     policy = dialog.locator('[name=merge_policy]')
     expect(policy.locator('option[value=auto]')).to_have_count(0)
@@ -77,6 +109,8 @@ def check_task_dialog(base, page, member, admin, user, model):
     for lang in ('en', 'zh-TW', 'zh-CN'):
         dialog.locator('header select').select_option(lang)
         expect(title).to_have_value('Check task snapshots')
+        expect(choice).to_have_value(private)
+        expect(dialog.locator('dl')).to_contain_text('personal-coder')
         expect(dialog.locator('dl')).to_contain_text('minimal@1')
         assert dialog.evaluate('el=>[el, el.querySelector(".j-task-scroll")].every(e=>e.scrollWidth<=e.clientWidth)')
     # Rebind after preview. No orphan Task should survive the rejected first Run.
@@ -126,6 +160,7 @@ def check_task_dialog(base, page, member, admin, user, model):
     with member.expect_response(endpoint) as retried:
         submit.click()
     original, run = receipts[0]
+    assert original['preview']['coder_choice'] == private
     assert retried.value.request.post_data_json == original and retried.value.json() == run
     assert run['state'] == 'Created'
     member.wait_for_url(base + '/#/run/' + run['id'])
@@ -135,7 +170,7 @@ def check_task_dialog(base, page, member, admin, user, model):
     task = api('tasks/' + run['task_id'], token=user)
     assert task['merge_policy'] == 'agent_plus_human' and task['max_rework'] == 0 and task['description'] == '保留此说明'
     pinned = api('runs/' + run['id'] + '/models', token=user)['items']
-    assert [(r['role'], r['model_id']) for r in pinned] == [('coder', model), ('reviewer', reviewer), ('tester', model)]
+    assert [(r['role'], r['model_id']) for r in pinned] == [('coder', private), ('reviewer', reviewer), ('tester', private)]
     assert pinned[-1]['harness'] == 'minimal@1'
     for change in (dict(owner='bob'), dict(merge_policy='auto')):
         api('task-runs', dict(original, task=dict(original['task'], **change)), user, 403)
@@ -146,6 +181,11 @@ def check_task_dialog(base, page, member, admin, user, model):
     form.locator('[name=title]').fill('Single auto candidate')
     form.locator('summary').click()
     form.locator('[name=merge_policy]').select_option('auto')
+    admin_choice = form.locator('[name=coder_choice]')
+    admin_choice.select_option(reviewer)
+    expect(form.locator('[type=submit]')).to_be_disabled()
+    expect(admin_choice.locator(f'option[value="{private}"]')).to_have_count(0)
+    admin_choice.select_option('')
     with page.expect_response(endpoint) as created:
         form.locator('[type=submit]').click()
     automatic = api('tasks/' + created.value.json()['task_id'], token=admin)
@@ -447,6 +487,8 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
     iid = api('repositories/alice/demo/issues', dict(title='personal issue'), user, 201)['id']
     pr = dict(personal, source_branch='legacy-collision')
     pid = api('pull-requests', pr, user, 201)['id']
+    allocated = api('models', token=user)['items']
+    assert any(row['scope'] == 'personal:' + alice for row in allocated)
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.execute("INSERT INTO organizations(id,name,slug) VALUES('legacy','Legacy','alice')")
         db.execute("INSERT INTO organization_memberships VALUES('legacy',?,'owner')", (alice,))
@@ -457,7 +499,8 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
         for key in ['tasks', 'pull-requests', 'runs', 'models']:
             assert not api(key, token=user)['items']
         for route in ('tasks/'+tid, 'runs/'+rid, 'issues/'+iid, 'pull-requests/'+pid,
-                      'repositories/alice/demo/issues', 'repositories/alice/demo/models'):
+                      'repositories/alice/demo/issues', 'repositories/alice/demo/models',
+                      'repositories/alice/demo/coding-options'):
             api(route, token=user, status=403)
         api('repositories', dict(owner='alice', name='collision'), user, 403)
         api('tasks', personal, user, 403)
@@ -468,6 +511,7 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
             db.execute("DELETE FROM organization_memberships WHERE organization_id='legacy'")
             db.execute("DELETE FROM organizations WHERE id='legacy'")
     assert api('tasks/'+tid, token=user)['id'] == tid
+    assert api('bootstrap', token=user)['models'] == allocated
     print('Legacy organization collision: personal listings, detail and mutations isolated OK')
 
 
@@ -927,6 +971,51 @@ def check_tag_editor(page, base, path, bare, git, head):
     print('Tag editor: trilingual focus, byte limits, retry, pinned tip, stale deletion and exact confirmation OK')
 
 
+def check_model_revoke(page, member, base, admin, user, alice):
+    profile, = [row for row in api('models', token=user)['items'] if row['name'] == 'alice-coder']
+    url = base + '/api/v1/models/' + profile['id'] + '/revoke'
+    for tab in (page, member):
+        tab.set_viewport_size(dict(width=375, height=812))
+        tab.goto(base + '/#/models')
+        tab.reload()
+        expect(tab.get_by_role('heading', name='alice-coder', exact=True)).to_be_visible()
+    expect(member.get_by_role('button', name=m['modelRevoke'])).to_have_count(0)
+    card = page.locator('.j-card').filter(has=page.get_by_role('heading', name='alice-coder', exact=True))
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        catalog = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        dialogs = []
+        page.once('dialog', lambda d, seen=dialogs: (seen.append(d.message), d.dismiss()))
+        button = card.get_by_role('button', name=catalog['modelRevoke'], exact=True)
+        button.click()
+        assert dialogs == [catalog['modelRevokeConfirm'].format('alice-coder', '@alice')]
+        assert button.bounding_box()['height'] >= 44
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    assert profile in api('models', token=user)['items']
+    page.route(url, lambda r: r.fulfill(status=503, json={}), times=1)
+    page.once('dialog', lambda d: d.accept())
+    button.click()
+    expect(card.get_by_role('alert')).to_have_text(m['modelRevokeCheck'])
+    expect(button).to_be_enabled()
+
+    def lost_receipt(route):
+        assert route.request.post_data_json == dict(recipient_id=alice, confirm=True)
+        assert route.fetch().status == 204
+        route.abort()
+
+    page.route(url, lost_receipt, times=1)
+    page.once('dialog', lambda d: d.accept())
+    button.click()
+    expect(card.get_by_role('status')).to_contain_text(m['grantRevoked'])
+    expect(card.get_by_role('button')).to_have_count(0)
+    assert next(row for row in api('models', token=admin)['items'] if row['id'] == profile['id'])['revoked_at']
+    member.reload()
+    member.locator('aside nav').wait_for(state='attached')
+    expect(member.get_by_role('heading', name='alice-coder', exact=True)).to_have_count(0)
+    assert profile['id'] not in [row['model_id'] for row in api('repositories/alice/demo/coding-options', token=user)['items']]
+    print('Personal model revocation: three locales, recipient, cancel, retry, lost receipt and member isolation OK')
+
+
 def check_account_change(member, base, password):
     # Keep a dirty task open while another tab signs out and changes user.
     member.set_viewport_size(dict(width=375, height=812))
@@ -1271,6 +1360,41 @@ def check_workspace_editor(member, base, lease, first):
     page.reload()
     page.locator('summary').filter(has_text='alice').click()
     expect(page.locator('details pre').filter(has_text=receipt['commit_id'])).to_have_count(0)
+    # A revocation may win while the operator is reviewing a human handoff.
+    # The failed CAS refreshes the Run without closing the original checkout.
+    state.update(takeover=first, workspace=active)
+    page.reload()
+    page.get_by_role('button', name=m['workspaceEdit']).click()
+    dialog.get_by_role('button', name='说明.md').click()
+    include.check()
+    title.fill('保留手动修改')
+    button('workspaceReview').click()
+
+    def stopped(route):
+        detail = route.fetch().json()
+        detail['takeover_preview']['return_state'] = 'NeedsHuman'
+        route.fulfill(json=detail)
+
+    def refuse(route):
+        page.route(endpoint.removesuffix('/takeover'), stopped)
+        route.fulfill(status=409, json={'error': 'workspace_changed'})
+
+    page.route(endpoint + '/commit', refuse, times=1)
+    button('workspaceCommit').click()
+    expect(button('workspaceCommit')).to_be_disabled()
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        page.evaluate('lang=>window.dispatchEvent(new StorageEvent("storage",{key:"jewel_locale",newValue:lang}))', lang)
+        catalog = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        expect(dialog.get_by_role('alert')).to_have_text(catalog['workspaceStopped'])
+        expect(dialog.get_by_role('button', name=catalog['workspaceCommit'])).to_be_disabled()
+        expect(dialog).not_to_contain_text(catalog['workspaceConfirm'].format(1))
+        snap(375, 812)
+    button('editBack').click()
+    expect(title).to_have_value('保留手动修改')
+    expect(field).to_contain_text('已确认修改')
+    expect(button('workspaceReview')).to_be_disabled()
+    page.once('dialog', lambda d: d.accept())
+    button('close').click()
     page.close()
     assert not errors, errors
     print('Workspace UI: changed and new files, CRLF, 409 drafts, selection, review, lost lease and three locales OK')
@@ -3755,6 +3879,7 @@ def exercise(directory, admin, password, browser, extra_secrets):
     check_task_dialog(base, page, member, admin, user, model)
     check_issues(directory, base, member, admin, user)
     check_repository_visibility(directory, base, member, admin, user, alice, page)
+    check_model_revoke(page, member, base, admin, user, alice)
     check_account_change(member, base, password)
     assert not errors, errors
 

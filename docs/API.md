@@ -25,7 +25,7 @@ document does not grant access to the operations it describes.
 The Forge subset covers password sessions, identities, organization and
 repository membership, visibility, Git keys and tokens, code browsing and
 editing, branches, tags, issues, pull requests, reviews, path approvals,
-merge, webhooks, repository model selection, basic task and run operations,
+merge, webhooks, repository model selection, capability probes, basic task and run operations,
 audit search, gateway spending limits, credential issuance and revocation, and usage reports.
 The handlers and document share route registrations. Other endpoints,
 including OAuth, Git transport, live events, job execution, server management
@@ -237,6 +237,9 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/repositories/{owner}/{repo}/tags` | Human session with code write access. Create (201) with `{action:"create",name,branch,expected_head,message?}` or delete (200) with `{action:"delete",name,expected_object}`. Returns `{name,object_id}`. Full IDs required. Missing `message` creates a lightweight tag; annotations must be nonblank, NUL-free and ≤4096 UTF-8 bytes. New names ≤128 bytes, no leading `-` or `refs/`. Existing direct tag names up to 4096 bytes. JSON limit 32 KiB. Changed tip, occupied name or changed/missing tag: 409 `tag_changed`. Authorization journal unavailable: 503; insufficient space: 507. |
 | POST | `/api/v1/repositories/{owner}/{repo}/branches` | `{name,from_branch?}` creates a new branch from an existing branch. |
 | GET/PUT | `/api/v1/repositories/{owner}/{repo}/models` | Read or replace Agent role bindings. PUT requires a superadmin session after password rotation. |
+| GET | `/api/v1/repositories/{owner}/{repo}/coding-options` | Up to 100 eligible coding profiles in selection order. Signed-in project writer only. |
+| GET | `/api/v1/admin/model-recipients` | Human login accounts eligible for personal model allocation. Superadmin session only. |
+| POST | `/api/v1/models/{id}/revoke` | Permanently revoke one personal allocation. Human superadmin session and recipient confirmation required. |
 | GET/POST | `/api/v1/repositories/{owner}/{repo}/issues` | [List issues or create one](#issue-revisions-and-links) with `{title,body?}` (201). |
 | GET/PATCH | `/api/v1/issues/{id}` | Read details or update a local issue with `{expected_revision,title,body,state}`. |
 | GET/POST | `/api/v1/issues/{id}/comments` | List `{items}` oldest first or add `{body}` (201). |
@@ -256,7 +259,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET, PUT | `/api/v1/repositories/{owner}/{repo}/path-approvals` | Superadministrator session only. Read or replace versioned [path approval rules](#path-approvals) |
 | GET | `/api/v1/pull-requests/{id}/merge-pool` | Auto-merge Run ID and latest approved candidate (nullable), queue position, hold flag, revisions, tree and check status |
 | GET/POST | `/api/v1/runs/{id}/auto-merge` | Read `{configuration: null \| {command, held}}` or confirm automatic merge and pin the required command before dispatch (superadmin session) |
-| POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run. Optional JSON `{"tester_harness":"jewel-native@1"}` for a group Task with a bound coder. |
+| POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run. Optional `coder_choice` selects a coding profile for this Run. A group may also set `tester_harness`. |
 | GET | `/api/v1/runs` | List persisted Runs |
 | GET | `/api/v1/runs/{id}` | Read a Run |
 | POST | `/api/v1/runs/{id}/dispatch` | Enqueue a new single or group Run with a pinned coder. Superadmin or personal repository owner with worker use rights. Optional `run_checks: {branch,revision}` adds dispatch-time checks. `auto_checks` subscribes to advisory PR checks. A signed-in human superadmin may independently set `post_merge_checks` for `jewel.merged`. Both booleans default to false. Empty body or `{}` is accepted. Returns 202. |
@@ -299,7 +302,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/servers/{id}/node-update` | Same permissions and limits as installation. `{"action":"check"}` returns `{arch,installed_sha256,bundled_sha256}` without changing the node. If different, send `{"action":"apply","confirm":true,"installed_sha256":"…","bundled_sha256":"…"}` using both full digests. Backs up the old executable before replacement, then returns the probe response. 409 `node_update_changed` for a stale or identical pair, an unavailable target, lock contention or a conflicting backup. A failed startup at the final path returns 502 `node_update_rolled_back` after verified restoration, or 409 `node_update_inspection` if the installed version cannot be confirmed. After an interrupted update, check again before retrying. |
 | POST | `/api/v1/servers/{id}/docker` | Superadmin or member with `operate`. On a ready deployment node, submit a typed operation and receive `{ "docker": ... }`. See [container operations](#container-operations). |
 | GET/POST | `/api/v1/models` | List or register a ModelProfile; provider keys are encrypted and only their last four characters returned |
-| POST | `/api/v1/models/{id}/probe` | Superadmin session after password rotation; send one fixed connectivity and tool-call challenge to the configured model |
+| POST | `/api/v1/models/{id}/probe` | Human superadmin session after password rotation; send one server-generated tools, streaming, vision or parallel-call challenge to an active profile |
 | GET | `/api/v1/models/{id}/adapt` | Superadmin: available versions, recommended order, fixture count, limits and instance cost ceiling |
 | POST | `/api/v1/models/{id}/adapt` | Superadmin: reserve a ready worker slot, run the fixed fixture suite against this provider and return HTTP 202 with report `id` |
 | POST | `/api/v1/models/{id}/adapt/{report}/cancel` | Superadmin: stop further requests, preserve partial results and prevent selection |
@@ -474,13 +477,30 @@ Use `resource` with the full 64-character lowercase container ID for `inspect`, 
 
 ### Repository model selection
 
-The optional `probe` request has no parameters. It uses the Gateway's provider format and credentials, sends no repository data, never executes tools, and is limited to one request per profile per 30 seconds (HTTP 429), 256 output tokens, 30 seconds and 128 KiB. `result` is `tool_call`, `text_only`, `truncated`, `invalid_response`, `rejected` (with upstream `status`), `unavailable`, `timeout` or `oversized`. The audit record and response include `elapsed_ms` and available token counts, never the raw reply. This may incur provider charges and is separate from Run usage and benchmark requests.
+For `probe`, omit the body or send `{}` for `tools`, or select one challenge with e.g. `{"capability":"streaming"}`. The body limit is 4096 bytes (413). Unknown fields and unknown capability names return 422. No custom prompts, URLs or images are accepted. Admission rechecks the original session and revocation under the same write lock as the shared per-profile cooldown (429, `Retry-After: 30`).
+
+| `capability` | Success `result` | Evidence checked |
+|---|---|---|
+| `tools` | `tool_call` | A structured `jewel_ping` call with the expected argument |
+| `streaming` | `streaming` | A complete SSE text response with the expected word, finish reason and provider terminal event |
+| `vision` | `vision` | Exact order of six randomly shuffled color bands in a Jewel-generated inline PNG |
+| `parallel` | `parallel` | Two distinct `jewel_ping` call IDs with opposite arguments in one completed turn |
+
+Each test uses the configured provider format and credentials, sends no repository data, never executes tools and permits one request per profile per 30 seconds, 256 output tokens, 30 seconds and 128 KiB of response data. A 200 report may also indicate `text_only`, `truncated`, `invalid_response`, `rejected` (with upstream `status`), `unavailable`, `timeout` or `oversized`. Failure to confirm a capability does not prove it is unsupported. The `model.probed` audit record and response include `capability`, `result`, `elapsed_ms` and `usage` (input/output token counts or null), never the raw reply. Tests may incur provider charges and are separate from Run usage and benchmarks.
 
 For example, POST `{"confirm":true,"profiles":["jewel-native@1","minimal@1"],"repeats":3,"cents_per_million":50,"max_cents":48}` to `adapt`. Use 1–4 distinct available versions, 1–3 repeats, and the higher input/output price in whole US cents per million tokens. Use zero only for a free endpoint. The server checks the full estimate against the requested budget and `JEWEL_BENCH_MAX_CENTS` before starting. A busy profile or no ready capacity returns 409. Poll reports until `status` leaves `running`/`cancelling`. Only `adapted` applies a winner. See [ADR 0007](adr/0007-harness-adaptation.md) for scoring and limits.
 
 Use `instance`, `organization:acme` (registered organization slug) or `repository:acme/api` as a profile's `scope`. Send `{"coder":"<profile-id>","reviewer":"<other-profile-id>"}` to replace both bindings; omit `reviewer` for a coder-only binding. Both profiles must match the repository and use `openai_compatible` or `anthropic`. An invalid replacement preserves the previous bindings.
 
-Creating a Run snapshots the bindings and records a `models.selected` event. Rebinding and later Harness changes affect future Runs only. `POST /api/v1/models/{id}/tokens` accepts only a matching profile selected for that Run; Runs created without bindings retain instance-profile access only. The selection does not start an Agent.
+For a personal allocation, a human superadmin may register `scope: "personal:<user-id>"` using an ID from `GET /api/v1/admin/model-recipients`. It cannot be bound to a repository role. Members see their own allocations and approved project bindings with `base_url` and `api_key_last4` blank. The static API token cannot register or list personal profiles, read their usage or adaptation reports, or override the coder. Profile names are unique across scopes (409 on duplicate).
+
+To revoke an allocation, POST `{"recipient_id":"<user-id>","confirm":true}` to `/api/v1/models/{id}/revoke` (4096 bytes maximum). The original administrator session and recipient ID are rechecked in the write transaction. Returns 204, including retries for the same recipient; 400 for missing confirmation (`false`), 409 for a shared profile or recipient mismatch, 404 for an unknown ID and 422 for missing or unknown fields. Revocation invalidates gateway tokens and pending publication attempts, requests evaluation cancellation and records one `model.revoked` audit event. Work already admitted may finish billing. Queued coding and rework are routed to `NeedsHuman`; a running coder cannot renew or start publishing. Previously published work, role snapshots, usage, encrypted credentials for historical redaction and reports are retained. Administrators see `revoked_at` on the original profile. Grant future access with a new profile and a new Run.
+
+`coding-options` returns `items` with `model_id,name,scope,model,protocol,harness`, ordered by personal, repository, organization, instance, then by name and ID. Personal eligibility requires the caller's own personal repository, a human login without a pending password change, and no organization with the same slug. Members can also select the approved repository coder; human superadmins can select all matching shared profiles. Other users' personal allocations are never candidates.
+
+Omit `coder_choice` to keep repository bindings. A signed-in user may specify `"priority"` to resolve the first eligible candidate at creation, or provide an eligible profile ID. Only the coder changes; the reviewer stays bound. On `POST /api/v1/tasks/{id}/runs`, specify the choice in the request body; it is resolved afresh for each Run. An unavailable choice returns 409. Selecting a model does not dispatch an Agent.
+
+Creating a Run with selected models snapshots them and records a `models.selected` event, including `coder_choice` only for overrides. Rebinding and later Harness changes affect future Runs only. `POST /api/v1/models/{id}/tokens` accepts only a matching shared profile selected for that Run; Runs created without bindings retain instance-profile access only. A personal coder requires dispatch by the eligible Run creator. Only the worker flow issues its credentials; the gateway rechecks ownership and eligibility at issuance and on every request.
 
 `health` counts `samples`, `steps`, `tool_parse_failures`, `edit_failures` and `loops` for up to 50 role attempts with the current Harness since the last selection. More than 10% parse failures over at least 20 steps flags `needs_retest`. Selection resets the window, not the usage history. A report with `usage.unsettled` may omit provider charges for an unanswered request.
 
@@ -512,7 +532,7 @@ Writes require a human session with project access. The server supplies the auth
 
 `POST /api/v1/task-runs` takes `{request_id,task,preview}`. Use a fresh 32-character hexadecimal request ID per submission. `task` contains `owner`, `repository`, `title` (1–200 UTF-8 bytes, nonblank), optional `description` (≤100000 bytes), `mode` (`single` by default or `group`), `merge_policy` (`human_required` by default, `agent_plus_human` or `auto`) and `max_rework` (0–20, default 2). Members can only create tasks on personal repositories.
 
-Send `preview` with `repository_id`, `default_branch` and `models` (the ordered `items` from the repository models endpoint, including an empty array if unbound). A group requires a coder and may set `preview.tester_harness` to override the tester's inherited Harness. Both `agent_plus_human` and `auto` need a coder and reviewer. `auto` requires a superadmin session and distinct profiles; confirming the test command and dispatching remain separate actions. The branch name is checked at creation; this does not reserve a Git revision.
+Send `preview` with `repository_id`, `default_branch` and `models` (the ordered `items` from the repository models endpoint, including an empty array if unbound). When setting `preview.coder_choice`, replace or prepend the coder in `preview.models` with `{role:"coder",model_id,model,protocol,harness}` from the chosen option. Keep the repository reviewer and omit the tester. If the effective selection changes, the transaction returns 409 `task_preview_changed` without creating a Task. A group requires a coder and may set `preview.tester_harness` to override the tester's inherited Harness. Both `agent_plus_human` and `auto` need a coder and reviewer. `auto` requires a superadmin session and distinct profiles; confirming the test command and dispatching remain separate actions. The branch name is checked at creation; this does not reserve a Git revision.
 
 Optionally add `preview.issue` as `{"id":"<issue-id>","expected_revision":0}` using the reviewed revision. This requires a human session. The link, its audit event and the issue revision increment commit with the Task. An issue is a reference only; its text is not added to the Task.
 
@@ -536,7 +556,7 @@ Use the enclosing Run event's `sequence` (not its position in the checkpoint tra
 
 Run controls, takeover and new release bindings are unavailable while a native publication is pending. If publication is interrupted, wait for [reconciliation](OPERATIONS.md#interrupted-agent-publications) and read the Run and PR again. The recorded source and checkpoint identify the published pair even if a branch later advances. A recovered attempt does not create a second PR or a duplicate reviewer request.
 
-Pause invalidates the old attempt. Returning a takeover requeues interrupted work in a fresh checkout with the handoff summary, or restores `Reviewing` for a paused review. Uncommitted worker files are ephemeral. The manual workflow endpoint cannot advance dispatched Runs.
+Pause invalidates the old attempt. Returning a takeover requeues interrupted work in a fresh checkout with the handoff summary, or restores `Reviewing` for a paused review. If the personal coder is revoked, the coding attempt rejects new events and guidance, stale takeover previews fail, and a paused coder cannot resume. An existing holder can copy edits until the original deadline, but committing the workspace returns 409. A plain return goes to `NeedsHuman`; an independent paused review can still resume. Uncommitted worker files are ephemeral. The manual workflow endpoint cannot advance dispatched Runs.
 
 Returning a takeover of a stopped dispatch restores `NeedsHuman`, without starting work or resetting the rework count. A direct `Queued` request cannot restart a stopped dispatch. Closing a paused review retires the pending review. `Succeeded`, `RolledBack` and `Cancelled` are final. After `Merged` only deployment may advance the Run; a bound deployment is advanced by its executor. See the [generated transition table](run-state-machine.md) for the underlying domain rules.
 

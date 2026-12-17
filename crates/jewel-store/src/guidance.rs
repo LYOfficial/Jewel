@@ -27,6 +27,13 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         AND NOT EXISTS(SELECT 1 FROM harness_metrics h WHERE h.run_id=a.run_id
           AND h.attempt=a.attempt AND h.role=roles.role)")
         .execute(pool).await?;
+    sqlx::query(
+        "CREATE VIEW IF NOT EXISTS active_guidance_targets AS
+        SELECT t.* FROM guidance_targets t WHERE NOT EXISTS(
+          SELECT 1 FROM revoked_coding_runs x WHERE x.run_id=t.run_id)",
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -41,14 +48,12 @@ pub struct Guidance {
 
 impl Store {
     pub async fn guidance_targets(&self, run: &str) -> Result<Vec<(String, String)>, StoreError> {
-        Ok(
-            sqlx::query_as(
-                "SELECT attempt,role FROM guidance_targets WHERE run_id=? ORDER BY role",
-            )
-            .bind(run)
-            .fetch_all(&self.pool)
-            .await?,
+        Ok(sqlx::query_as(
+            "SELECT attempt,role FROM active_guidance_targets WHERE run_id=? ORDER BY role",
         )
+        .bind(run)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn guide_agent(
@@ -81,7 +86,7 @@ impl Store {
             "data":{"role":guide.role,"text":guide.text}});
         let sequence:i64=sqlx::query_scalar("INSERT INTO run_events(run_id,sequence,state,message)
             SELECT run_id,(SELECT coalesce(max(sequence),-1)+1 FROM run_events WHERE run_id=t.run_id),'Working',?
-            FROM guidance_targets t WHERE run_id=? AND attempt=? AND role=? AND (? OR delegated_by=?)
+            FROM active_guidance_targets t WHERE run_id=? AND attempt=? AND role=? AND (? OR delegated_by=?)
             AND (SELECT count(*) FROM agent_guidance g WHERE g.run_id=t.run_id AND g.attempt=t.attempt)<8
             RETURNING sequence")
             .bind(message.to_string()).bind(run).bind(&guide.attempt).bind(&guide.role).bind(user.is_superadmin).bind(actor)
@@ -106,7 +111,7 @@ impl Store {
         Ok(sqlx::query_as(
             "SELECT g.sequence,e.message->>'$.data.text',g.acknowledged
             FROM agent_guidance g JOIN run_events e USING(run_id,sequence)
-            JOIN guidance_targets t USING(run_id,attempt,role)
+            JOIN active_guidance_targets t USING(run_id,attempt,role)
             WHERE g.run_id=? AND g.attempt=? AND g.role=? ORDER BY g.sequence",
         )
         .bind(run)
@@ -126,7 +131,7 @@ impl Store {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut sequences:Vec<i64>=sqlx::query_scalar("UPDATE agent_guidance SET acknowledged=1
             WHERE run_id=?1 AND attempt=?2 AND role=?3 AND sequence<=?4 AND acknowledged=0
-            AND EXISTS(SELECT 1 FROM guidance_targets WHERE run_id=?1 AND attempt=?2 AND role=?3) RETURNING sequence")
+            AND EXISTS(SELECT 1 FROM active_guidance_targets WHERE run_id=?1 AND attempt=?2 AND role=?3) RETURNING sequence")
             .bind(run).bind(attempt).bind(role).bind(through).fetch_all(&mut *tx).await?;
         sequences.sort_unstable();
         for sequence in sequences {

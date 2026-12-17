@@ -25,6 +25,7 @@ jewel-node = { path = "../jewel-node" }
 jewel-proxy = { path = "../jewel-proxy" }
 jewel-ssh = { path = "../jewel-ssh" }
 jewel-store = { path = "../jewel-store" }
+png = "0.18.1"
 rust-embed.workspace = true
 reqwest.workspace = true
 rand.workspace = true

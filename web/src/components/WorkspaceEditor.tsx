@@ -12,6 +12,7 @@ type Props = {
   run: string;
   session: Workspace;
   current?: Workspace;
+  stopped: boolean;
   receipt?: string;
   events: { message: string }[];
   api: <T>(path: string, options: RequestInit) => Promise<T>;
@@ -45,7 +46,17 @@ function recentFiles(events: Props["events"], session: Workspace) {
 
 const bytes = (s: string) => new TextEncoder().encode(s).length;
 
-export default function WorkspaceEditor({ session, current, receipt, run, api, close, refresh, events }: Props) {
+export default function WorkspaceEditor({
+  session,
+  current,
+  stopped,
+  receipt,
+  run,
+  api,
+  close,
+  refresh,
+  events,
+}: Props) {
   const { tr } = useLanguage();
   const dialog = useRef<HTMLDialogElement>(null);
   const back = useRef<HTMLButtonElement>(null);
@@ -94,6 +105,7 @@ export default function WorkspaceEditor({ session, current, receipt, run, api, c
   const oversized = bytes(draft) > 128 * 1024;
   const ready =
     !locked &&
+    !stopped &&
     !dirty &&
     !!selected.length &&
     (!phone || selected.length === 1) &&
@@ -463,9 +475,11 @@ export default function WorkspaceEditor({ session, current, receipt, run, api, c
           <aside className="space-y-4 p-4">
             {reviewing ? (
               <>
-                <p className="rounded-lg bg-[var(--warn-soft)] p-3 leading-relaxed">
-                  {tr("workspaceConfirm", selected.length)}
-                </p>
+                {!stopped && (
+                  <p className="rounded-lg bg-[var(--warn-soft)] p-3 leading-relaxed">
+                    {tr("workspaceConfirm", selected.length)}
+                  </p>
+                )}
                 <strong className="block break-all">{message}</strong>
                 <p className="whitespace-pre-wrap break-all">{note}</p>
               </>
@@ -529,9 +543,15 @@ export default function WorkspaceEditor({ session, current, receipt, run, api, c
             {tr("workspaceReceipt", receipt)}
           </p>
         ) : (
-          (error || stale || uncertain) && (
+          (error || stale || uncertain || stopped) && (
             <p className="mr-auto text-sm text-[var(--bad)]" role="alert">
-              {stale ? tr("workspaceLost") : uncertain ? tr("workspaceUncertain") : error}
+              {stale
+                ? tr("workspaceLost")
+                : uncertain
+                  ? tr("workspaceUncertain")
+                  : stopped
+                    ? tr("workspaceStopped")
+                    : error}
             </p>
           )
         )}

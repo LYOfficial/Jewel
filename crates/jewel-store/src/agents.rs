@@ -77,7 +77,7 @@ impl TakeoverPreview {
         let row = sqlx::query_as::<_, Row>("SELECT r.state,r.rework_count,a.phase,
             CASE WHEN a.phase='running' THEN a.attempt END AS attempt,
             (SELECT id FROM run_takeovers WHERE run_id=r.id ORDER BY rowid DESC LIMIT 1) AS previous_lease
-            FROM runs r LEFT JOIN agent_dispatch a ON a.run_id=r.id WHERE r.id=?")
+            FROM runs r LEFT JOIN agent_return_phases a ON a.run_id=r.id WHERE r.id=?")
             .bind(run).fetch_optional(db).await?.ok_or(StoreError::NotFound)?;
         let Ok((return_state, _)) = return_target(row.phase.as_deref()) else {
             return Ok(None);
@@ -108,6 +108,18 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         .execute(pool).await?;
     sqlx::query("CREATE INDEX IF NOT EXISTS dispatch_by_pr ON agent_dispatch(pr_id) WHERE pr_id IS NOT NULL")
         .execute(pool).await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS dispatch_waiting ON agent_dispatch(queued_at,run_id) WHERE phase='queued' AND worker IS NULL")
+        .execute(pool).await?;
+    // Read the same effective phase for preview, direct resume and lease return.
+    // A separate reviewer may continue. Keep the worker slot until actual exit.
+    sqlx::query(
+        "CREATE VIEW IF NOT EXISTS agent_return_phases AS
+        SELECT a.run_id,a.attempt,CASE WHEN a.phase IN ('queued','running','paused')
+          AND EXISTS(SELECT 1 FROM revoked_coding_runs x WHERE x.run_id=a.run_id)
+          THEN 'stopped' ELSE a.phase END AS phase FROM agent_dispatch a",
+    )
+    .execute(pool)
+    .await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS publication_intents (
         attempt TEXT PRIMARY KEY, run_id TEXT NOT NULL UNIQUE REFERENCES agent_dispatch(run_id),
@@ -274,6 +286,19 @@ impl Store {
             plan.validate(run, member)?;
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM run_models b JOIN model_profiles m ON m.id=b.model_id
+            WHERE b.run_id=?1 AND m.scope GLOB 'personal:*' AND NOT EXISTS(
+              SELECT 1 FROM run_creators c JOIN run_gateway_models g USING(run_id)
+              WHERE c.run_id=b.run_id AND c.user_id=?2 AND g.model_id=b.model_id))",
+        )
+        .bind(run)
+        .bind(actor)
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Err(StoreError::Forbidden);
+        }
         if delegated {
             super::server_access::check_run_server(&mut tx, run, actor, None, false).await?;
         }
@@ -373,6 +398,7 @@ impl Store {
             LEFT JOIN run_releases b ON b.run_id=a.run_id
             LEFT JOIN servers target ON target.id=b.server_id
             WHERE a.phase='queued' AND a.worker IS NULL AND r.state IN ('Queued','Rework')
+            AND NOT EXISTS(SELECT 1 FROM revoked_coding_runs x WHERE x.run_id=r.id)
             AND (a.delegated_by IS NULL OR EXISTS(SELECT 1 FROM authorized_run_servers g WHERE g.run_id=a.run_id AND g.user_id=a.delegated_by AND g.server_id=w.id AND g.can_use))
             AND (SELECT coalesce(sum(slots),0) FROM worker_slots) + CASE t.mode WHEN 'group' THEN 2 ELSE 1 END <= 8 AND NOT EXISTS (
               SELECT 1 FROM agent_dispatch x JOIN runs xr ON x.run_id=xr.id JOIN tasks xt ON xt.id=xr.task_id
@@ -414,6 +440,7 @@ impl Store {
 
     pub async fn agent_heartbeat(&self, claim: &AgentClaim) -> Result<(), StoreError> {
         let updated=sqlx::query("UPDATE agent_dispatch SET expires=datetime('now','+120 seconds') WHERE run_id=? AND attempt=? AND phase='running' AND expires>CURRENT_TIMESTAMP
+            AND NOT EXISTS(SELECT 1 FROM revoked_coding_runs x WHERE x.run_id=agent_dispatch.run_id)
             AND (delegated_by IS NULL OR EXISTS(SELECT 1 FROM authorized_run_servers g WHERE g.run_id=agent_dispatch.run_id AND g.user_id=agent_dispatch.delegated_by AND g.server_id=agent_dispatch.worker AND g.can_use))")
             .bind(&claim.run_id).bind(&claim.attempt).execute(&self.pool).await?;
         if updated.rows_affected() != 1 {
@@ -454,7 +481,8 @@ impl Store {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let sequence:i64=sqlx::query_scalar("INSERT INTO run_events(run_id,sequence,state,message)
             SELECT a.run_id,(SELECT coalesce(max(sequence),-1)+1 FROM run_events WHERE run_id=a.run_id),'Working',?
-            FROM agent_dispatch a JOIN runs r ON r.id=a.run_id WHERE a.run_id=? AND attempt=? AND phase='running' AND r.state='Working' AND expires>CURRENT_TIMESTAMP RETURNING sequence")
+            FROM agent_dispatch a JOIN runs r ON r.id=a.run_id WHERE a.run_id=? AND attempt=? AND phase='running' AND r.state='Working' AND expires>CURRENT_TIMESTAMP
+            AND NOT EXISTS(SELECT 1 FROM revoked_coding_runs x WHERE x.run_id=a.run_id) RETURNING sequence")
             .bind(message).bind(&claim.run_id).bind(&claim.attempt).fetch_optional(&mut *tx).await?.ok_or(StoreError::Conflict)?;
         let event = serde_json::from_str::<serde_json::Value>(message).unwrap_or_default();
         if let Some(snapshot) = snapshot {
@@ -572,6 +600,7 @@ impl Store {
             .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let changed=sqlx::query("UPDATE agent_dispatch SET phase='publishing'
             WHERE run_id=? AND attempt=? AND worker=? AND pr_id IS ? AND phase='running' AND expires>CURRENT_TIMESTAMP
+            AND NOT EXISTS(SELECT 1 FROM revoked_coding_runs x WHERE x.run_id=agent_dispatch.run_id)
             AND NOT EXISTS(SELECT 1 FROM pending_handoffs h WHERE h.run_id=agent_dispatch.run_id AND h.revision!=?)
             AND EXISTS(SELECT 1 FROM runs WHERE id=? AND state='Working')
             AND (delegated_by IS NULL OR EXISTS(SELECT 1 FROM authorized_run_servers g WHERE g.run_id=agent_dispatch.run_id AND g.user_id=agent_dispatch.delegated_by AND g.server_id=agent_dispatch.worker AND g.can_use))")
@@ -781,6 +810,27 @@ impl Store {
     }
 
     pub async fn recover_agents(&self) -> Result<(), StoreError> {
+        // A rework or a Run resumed by an older server can re-enter the queue. Drain
+        // a bounded batch even when no eligible workers are online.
+        let revoked: Vec<String> = sqlx::query_scalar(
+            "SELECT a.run_id FROM agent_dispatch a JOIN runs r ON r.id=a.run_id
+            WHERE a.phase='queued' AND a.worker IS NULL AND r.state IN ('Queued','Rework')
+            AND EXISTS(SELECT 1 FROM revoked_coding_runs x WHERE x.run_id=a.run_id)
+            ORDER BY a.queued_at,a.run_id LIMIT 32",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        if !revoked.is_empty() {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            for run in revoked {
+                if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM agent_dispatch a JOIN runs r ON r.id=a.run_id
+                    WHERE a.run_id=? AND a.phase='queued' AND a.worker IS NULL AND r.state IN ('Queued','Rework'))")
+                    .bind(&run).fetch_one(&mut *tx).await? {
+                    Self::transition_in(&mut tx, &run, RunState::NeedsHuman, "personal model revoked").await?;
+                }
+            }
+            tx.commit().await?;
+        }
         let runs: Vec<String> = sqlx::query_scalar("SELECT run_id FROM run_takeovers WHERE status='active' AND expires_at<=CURRENT_TIMESTAMP LIMIT 64")
             .fetch_all(&self.pool).await?;
         if !runs.is_empty() {
@@ -802,7 +852,7 @@ impl Store {
     }
 
     pub async fn can_resume_run(&self, run: &str) -> Result<bool, StoreError> {
-        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs r LEFT JOIN agent_dispatch a ON a.run_id=r.id
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs r LEFT JOIN agent_return_phases a ON a.run_id=r.id
             WHERE r.id=? AND r.state='Paused' AND (a.phase IS NULL OR a.phase IN ('paused','paused_review'))
             AND NOT EXISTS(SELECT 1 FROM run_takeovers WHERE run_id=r.id AND status='active' AND expires_at>CURRENT_TIMESTAMP))")
             .bind(run).fetch_one(&self.pool).await?)
@@ -817,7 +867,7 @@ impl Store {
         returning: bool,
     ) -> Result<bool, StoreError> {
         let phase: Option<String> = sqlx::query_scalar(
-            "SELECT a.phase FROM agent_dispatch a JOIN runs r ON r.id=a.run_id WHERE r.id=? AND r.state='Paused'",
+            "SELECT a.phase FROM agent_return_phases a JOIN runs r ON r.id=a.run_id WHERE r.id=? AND r.state='Paused'",
         ).bind(run).fetch_optional(&mut **tx).await?;
         if !matches!(
             phase.as_deref(),

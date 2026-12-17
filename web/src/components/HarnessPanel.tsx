@@ -144,7 +144,10 @@ type Props = {
   reload: () => Promise<void>;
   time: (date: string) => string;
 };
+const capabilities = ["tools", "streaming", "vision", "parallel"] as const;
+type Capability = (typeof capabilities)[number];
 type ModelProbeResult = {
+  capability: Capability;
   result: string;
   status?: number;
   elapsed_ms: number;
@@ -152,6 +155,7 @@ type ModelProbeResult = {
 };
 function ModelProbe({ api, base }: { api: Props["api"]; base: string }) {
   const { tr } = useLanguage();
+  const [capability, select] = useState<Capability>("tools");
   const [result, setResult] = useState<ModelProbeResult>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useFeedback();
@@ -161,35 +165,69 @@ function ModelProbe({ api, base }: { api: Props["api"]; base: string }) {
     setResult(undefined);
     setError("");
     try {
-      setResult(await api<ModelProbeResult>(`${base}/probe`, { method: "POST" }));
+      const report = await api<ModelProbeResult>(`${base}/probe`, {
+        method: "POST",
+        body: JSON.stringify({ capability }),
+        signal: AbortSignal.timeout(35000),
+      });
+      if (report.capability !== capability) setError("probeUnconfirmed");
+      else setResult(report);
     } catch (e) {
       setError(e instanceof ApiError && e.status === 429 ? "tooManyTestsTryAgainInSeconds" : asError(e));
     } finally {
       setBusy(false);
     }
   }
+  const labels = {
+    tools: tr("testConnectionAndToolCalls"),
+    streaming: tr("probeStream"),
+    vision: tr("probeVision"),
+    parallel: tr("probeParallel"),
+  };
+  const success = result?.result === (capability === "tools" ? "tool_call" : capability);
   const messages: Record<string, string> = {
     tool_call: tr("connectedValidToolCallReceived"),
     text_only: tr("connectedTextOnly"),
-    truncated: tr("outputLimitReachedToolCallUnconfirmed"),
+    truncated: capability === "tools" ? tr("outputLimitReachedToolCallUnconfirmed") : tr("probeUnconfirmed"),
     rejected: tr("providerRejected", result?.status),
-    invalid_response: tr("noValidToolCallOrTextReceived"),
+    invalid_response: capability === "tools" ? tr("noValidToolCallOrTextReceived") : tr("probeUnconfirmed"),
     unavailable: tr("cannotReachTheModelServiceCheckThe"),
     timeout: tr("noResponseWithinSeconds"),
     oversized: tr("responseExceedsKib"),
   };
   return (
     <div className="space-y-2 text-xs text-[var(--muted)]">
-      <button className="j-btn j-btn-sm w-full" disabled={busy} onClick={probe}>
-        {busy ? tr("testing") : tr("testConnectionAndToolCalls")}
-      </button>
+      <div className="flex flex-wrap gap-2">
+        <select
+          className="j-input min-w-0 flex-1 max-[820px]:min-h-11"
+          aria-label={tr("probeCapability")}
+          value={capability}
+          disabled={busy}
+          onChange={(event) => {
+            select(event.target.value as Capability);
+            setResult(undefined);
+            setError("");
+          }}
+        >
+          {capabilities.map((key) => (
+            <option key={key} value={key}>
+              {labels[key]}
+            </option>
+          ))}
+        </select>
+        <button className="j-btn j-btn-sm max-[820px]:min-h-11" disabled={busy} onClick={probe}>
+          {busy ? tr("testing") : tr("probeStart")}
+        </button>
+      </div>
       <p>{tr("sendsOneFixedRequestWithUpTo")}</p>
       <div role="status" aria-live="polite">
         {error && <p className="text-[var(--bad)]">{error}</p>}
         {result && (
           <>
-            <p className={result.result === "tool_call" ? "text-[var(--ok)]" : "text-[var(--warn)]"}>
-              {messages[result.result] ?? tr("unknownResponse")}
+            <p className={success ? "text-[var(--ok)]" : "text-[var(--warn)]"}>
+              {success && capability !== "tools"
+                ? tr("probePassed", labels[capability])
+                : (messages[result.result] ?? tr("unknownResponse"))}
             </p>
             <p>
               {result.elapsed_ms} {tr("ms")}
@@ -215,9 +253,14 @@ export default function ModelCards({
     .map((model) => {
       const adapted = model.adaptation_status === "adapted";
       const retest = model.adaptation_status === "needs_retest";
+      const owner = model.scope.startsWith("personal:") ? model.scope.slice(9) : undefined;
+      const username =
+        owner === data.identity?.user.id
+          ? data.identity?.user.username
+          : data.users.find((u) => u.id === owner)?.username;
       const lines = [
         [tr("model"), model.model],
-        [tr("scope"), term(model.scope)],
+        [tr("scope"), term(owner && username ? `personal:${username}` : model.scope)],
         [tr("protocol"), term(model.protocol)],
         ["Harness", model.harness],
       ];
@@ -229,8 +272,10 @@ export default function ModelCards({
               <Icon name="cpu" size={18} />
               {model.name}
             </h2>
-            <span className={`j-chip shrink-0 j-chip-${adapted ? "ok" : retest ? "warn" : "run"}`}>
-              {tr(adapted ? "evaluated" : retest ? "retestNeeded" : "notEvaluated")}
+            <span
+              className={`j-chip shrink-0 j-chip-${model.revoked_at ? "warn" : adapted ? "ok" : retest ? "warn" : "run"}`}
+            >
+              {tr(model.revoked_at ? "grantRevoked" : adapted ? "evaluated" : retest ? "retestNeeded" : "notEvaluated")}
             </span>
           </div>
           {lines.map(([label, value]) => (
@@ -239,10 +284,71 @@ export default function ModelCards({
               <b>{value}</b>
             </div>
           ))}
-          {manage && <HarnessPanel {...props} setup={setup === model.id} model={model} admin={admin} time={time} />}
+          {manage && (
+            <HarnessPanel
+              {...props}
+              setup={!model.revoked_at && setup === model.id}
+              model={model}
+              admin={admin && !model.revoked_at}
+              time={time}
+            />
+          )}
+          {model.revoked_at ? (
+            <p role="status" className="text-xs text-[var(--muted)]">
+              {tr("grantRevoked")} · {time(model.revoked_at)}
+            </p>
+          ) : admin && owner ? (
+            <RevokeAllocation {...props} id={model.id} name={model.name} owner={owner} username={username} />
+          ) : null}
         </div>
       );
     });
+}
+
+function RevokeAllocation({
+  id,
+  name,
+  owner,
+  username,
+  api,
+  reload,
+}: Pick<Props, "api" | "reload"> & {
+  id: string;
+  name: string;
+  owner: string;
+  username?: string;
+}) {
+  const { tr } = useLanguage();
+  const [busy, setBusy] = useState(false);
+  const [unknown, setUnknown] = useState(false);
+  async function revoke() {
+    if (busy || !window.confirm(tr("modelRevokeConfirm", name, username ? `@${username}` : owner))) return;
+    setBusy(true);
+    try {
+      await api(`/api/v1/models/${encodeURIComponent(id)}/revoke`, {
+        method: "POST",
+        body: JSON.stringify({ recipient_id: owner, confirm: true }),
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch {
+      setUnknown(true);
+    } finally {
+      await reload();
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="mt-auto border-t border-[var(--line2)] pt-3 text-xs">
+      {unknown && (
+        <p role="alert" className="mb-2 text-[var(--warn)]">
+          {tr("modelRevokeCheck")}
+        </p>
+      )}
+      <button className="j-btn j-btn-sm w-full text-[var(--bad)] max-[820px]:min-h-11" disabled={busy} onClick={revoke}>
+        {tr("modelRevoke")}
+      </button>
+    </div>
+  );
 }
 
 function HarnessPanel({ model, admin, available, api, reload, time, setup }: Props) {

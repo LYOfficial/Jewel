@@ -288,6 +288,7 @@ type Model = {
   harness: string;
   adaptation_status: string;
   api_key_last4: string;
+  revoked_at?: string;
 };
 export type Deployment = {
   id: string;
@@ -2254,6 +2255,7 @@ function RunDetailPage({
           <WorkspaceEditor
             session={editing}
             current={workspace}
+            stopped={preview?.previous_lease === editing.takeover_id && preview.return_state === "NeedsHuman"}
             receipt={
               takeover?.id === editing.takeover_id && takeover.workspace_attempt === editing.attempt
                 ? verifiedCommit || undefined
@@ -3710,7 +3712,13 @@ function FormModal({
   onClose: () => void;
   onSubmit: (payload: FormPayload) => void;
 }) {
-  const { tr } = useLanguage();
+  const { tr, term } = useLanguage();
+  const recipients = useResource<{ items: User[] }>(
+    api,
+    type === "model" && data.identity?.is_superadmin ? "/api/v1/admin/model-recipients" : undefined,
+    data.identity?.user.id,
+    12000,
+  );
   const [values, setValues] = useState<Record<string, string | number | boolean>>({
     owner: data.identity?.user.username ?? "",
     name: "",
@@ -4051,8 +4059,18 @@ function FormModal({
                 />
               </Field>
               <Field label={tr("scope")} full>
-                <select className="j-input" value={String(values.scope)} onChange={(e) => set("scope", e.target.value)}>
+                <select
+                  name="scope"
+                  className="j-input"
+                  value={String(values.scope)}
+                  onChange={(e) => set("scope", e.target.value)}
+                >
                   <option value="instance">{tr("entireInstance")}</option>
+                  {recipients.value?.items.map((u) => (
+                    <option key={u.id} value={`personal:${u.id}`}>
+                      {term(`personal:${u.username}`)}
+                    </option>
+                  ))}
                   {data.organizations.map((o) => (
                     <option key={o.id} value={`organization:${o.slug}`}>
                       {tr("organization")} {o.name}
@@ -4066,6 +4084,7 @@ function FormModal({
                       </option>
                     ))}
                 </select>
+                {recipients.error && <small role="alert">{recipients.error}</small>}
               </Field>
             </>
           )}
@@ -4861,6 +4880,7 @@ function Application() {
       {(modal === "task" || modal === "issue-task") && (
         <PageBoundary>
           <TaskDialog
+            signedIn={!!data.identity}
             api={api}
             repositories={data.repositories.filter((r) => r.project_access)}
             admin={!!data.identity?.is_superadmin}

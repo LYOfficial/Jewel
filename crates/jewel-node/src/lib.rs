@@ -70,6 +70,7 @@ pub struct ExecSpawnRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ExecSpawnResponse {
     pub status: i32,
     pub stdout: String,

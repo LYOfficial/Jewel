@@ -195,15 +195,6 @@ test "$(git write-tree)" = "$3""#,
         Ok(())
     }
 
-    pub async fn required_job(&self, id: &str) -> Result<bool, StoreError> {
-        Ok(
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=? AND workflow_name='Jewel required' AND job_key='required-'||id)")
-                .bind(id)
-                .fetch_one(&self.pool)
-                .await?,
-        )
-    }
-
     pub(super) async fn pool_command(
         tx: &mut Transaction<'_, Sqlite>,
         pr: &str,

@@ -212,17 +212,128 @@ pub enum JobAction {
     Retry { force: bool },
 }
 
+struct ManualClaim<'a> {
+    reader: &'a ReplayReader,
+    expected_version: Option<i64>,
+}
+
 impl Store {
+    /// Background dispatch uses the committed plan, never a caller override.
+    pub async fn claim_job(&self, id: &str) -> Result<JobRecord, StoreError> {
+        self.claim_job_for(id, None).await
+    }
+
+    pub async fn claim_manual_job(
+        &self,
+        id: &str,
+        expected_version: Option<i64>,
+        reader: &ReplayReader,
+    ) -> Result<JobRecord, StoreError> {
+        self.claim_job_for(
+            id,
+            Some(ManualClaim {
+                reader,
+                expected_version,
+            }),
+        )
+        .await
+    }
+
+    // Check the caller, plan, dependencies and capacity under the same write
+    // lock as the attempt and audit. No SQLite lock spans worker I/O.
+    async fn claim_job_for(
+        &self,
+        id: &str,
+        manual: Option<ManualClaim<'_>>,
+    ) -> Result<JobRecord, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(request) = &manual {
+            request
+                .reader
+                .operator(&mut tx)
+                .await?
+                .check(&mut tx, id)
+                .await?;
+        }
+        let current: JobRecord = sqlx::query_as("SELECT * FROM jobs WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        if current.state != "queued" {
+            return Err(StoreError::Conflict);
+        }
+        if let Some(request) = &manual {
+            if current.workflow_name == "Jewel required"
+                && current.job_key == format!("required-{id}")
+            {
+                return Err(StoreError::InvalidTransition(
+                    "platform check: use /retest on the PR".into(),
+                ));
+            }
+            if Self::is_workflow_check_in(&mut tx, id).await? {
+                return Err(StoreError::InvalidTransition(
+                    "repository checks use the committed plan".into(),
+                ));
+            }
+            if request
+                .expected_version
+                .ok_or(StoreError::JobVersionRequired)?
+                != current.state_version
+            {
+                return Err(stale());
+            }
+        }
+        validate_job_commands(&current.commands)?;
+        if current.attempts >= current.max_attempts {
+            return Err(StoreError::InvalidTransition(
+                "job retry budget exhausted".into(),
+            ));
+        }
+        let (blocked, worker): (bool, Option<String>) =
+            sqlx::query_as("SELECT blocked,worker FROM job_dispatch_v10 WHERE id=?")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if blocked {
+            return Err(StoreError::InvalidTransition(
+                "job dependencies have not succeeded".into(),
+            ));
+        }
+        let job: JobRecord = sqlx::query_as(
+            "UPDATE jobs SET runner_server_id=?, state = 'running', attempts = attempts + 1, state_version=state_version+1, error = NULL,
+                started_at = COALESCE(started_at, CURRENT_TIMESTAMP), heartbeat_at = CURRENT_TIMESTAMP,
+                attempt_deadline=min(workflow_deadline,unixepoch()+timeout_minutes*60)
+             WHERE id = ? AND state = 'queued' AND workflow_deadline>unixepoch() RETURNING *",
+        )
+        .bind(worker.ok_or(StoreError::Conflict)?)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?.ok_or(StoreError::Conflict)?;
+        if let Some(request) = manual {
+            super::schedules::audit(
+                &mut tx,
+                json!({"kind":"job.execute","actor":request.reader.actor,
+                "job_id":id,"run_id":job.run_id,"server_id":job.runner_server_id,
+                "attempt":job.attempts,"state_version":job.state_version}),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(job)
+    }
+
     pub async fn job_detail(
         &self,
         id: &str,
         session: Option<&str>,
     ) -> Result<JobRecord, StoreError> {
+        self.read_job(id, &ReplayReader::capture(session)?).await
+    }
+
+    pub async fn read_job(&self, id: &str, reader: &ReplayReader) -> Result<JobRecord, StoreError> {
         let mut tx = self.pool.begin().await?;
-        Operator::resolve(&mut tx, session)
-            .await?
-            .check(&mut tx, id)
-            .await?;
+        reader.operator(&mut tx).await?.check(&mut tx, id).await?;
         let job = sqlx::query_as("SELECT * FROM workflow_job_details WHERE id=?")
             .bind(id)
             .fetch_optional(&mut *tx)

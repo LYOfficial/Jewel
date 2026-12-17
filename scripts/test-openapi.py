@@ -769,6 +769,8 @@ def check_job_controls(call, run, job, admin, member):
     assert call(path) == call(path, token=fixture['STATIC']) == job
     call('jobs/missing', status=404)
     start = dict(expected_version=job['state_version'])
+    # A pinned manual workflow cannot be overridden even with the right version.
+    call(path+'/execute', dict(start, argv=['true']), 409)
     for token, status in [(None, 401), (member, 403)]:
         call(path, token=token, status=status)
         for action in ('cancel', 'retry', 'state'):
@@ -813,6 +815,26 @@ def check_job_controls(call, run, job, admin, member):
     assert receipt['workflow'] == 'Matrix'
     rows = receipt['items']
     assert len(rows) == 3
+    execute = 'jobs/'+rows[0]['id']+'/execute'
+    override = dict(argv=['true'], expected_version=rows[0]['state_version'])
+    for token, status in [(None, 401), (member, 403)]:
+        call(execute, override, status, token=token)
+    call('jobs/missing/execute', override, 404)
+    for request in [dict(argv=['true']), dict(override, expected_version=None)]:
+        assert call(execute, request, 428)['error'] == 'job_version_required'
+    call(execute, dict(override, expected_version=override['expected_version']+1), 409)
+    call(execute, dict(override, allow_secrets=True), 403)
+    call(execute, dict(override, cwd='/tmp'), 400)
+    for argv in [['__jewel_checkout__'], [' '], ['echo', ''], ['echo', 'a\x00b']]:
+        call(execute, dict(override, argv=argv), 400)
+    for argv in [[], ['a']*257]:
+        api(execute, dict(override, argv=argv), admin, 400)
+    api(execute, dict(override, extra=True), admin, 422)
+    api(execute, dict(override, argv=['x'*32768]), admin, 413)
+    for token in (admin, fixture['STATIC']):
+        assert call(execute, override, 409, token=token)['error'] == 'job_not_claimable'
+    assert call('jobs/'+rows[0]['id']) == rows[0]
+    print('Manual execution: protected plan, versions, argv, body limits and no worker side effects OK')
     call(url, body, 409)
     other = call(url, dict(workflow='jobs:\n  other:\n    steps: [{run: echo ok}]', trust_level='periodic'),
                  201, token=fixture['STATIC'])['items'][0]

@@ -130,6 +130,8 @@ pub enum StoreError {
     Conflict,
     #[error("server_name_taken")]
     ServerNameTaken,
+    #[error("job_version_required")]
+    JobVersionRequired,
     #[error("invalid value: {0}")]
     InvalidValue(String),
     #[error("invalid run transition: {0}")]
@@ -3299,49 +3301,6 @@ impl Store {
         .bind(limit.clamp(1, 100))
         .fetch_all(&self.pool)
         .await?)
-    }
-
-    /// Atomically claim a queued job for a dispatcher. Dependencies are checked
-    /// in the same transaction as the state change so two workers cannot run the
-    /// same job or bypass a failed prerequisite.
-    pub async fn claim_job(&self, id: &str) -> Result<JobRecord, StoreError> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let current: JobRecord = sqlx::query_as("SELECT * FROM jobs WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&mut *transaction)
-            .await?
-            .ok_or(StoreError::NotFound)?;
-        if current.state != "queued" {
-            return Err(StoreError::Conflict);
-        }
-        validate_job_commands(&current.commands)?;
-        if current.attempts >= current.max_attempts {
-            return Err(StoreError::InvalidTransition(
-                "job retry budget exhausted".into(),
-            ));
-        }
-        let (blocked, worker): (bool, Option<String>) =
-            sqlx::query_as("SELECT blocked,worker FROM job_dispatch_v10 WHERE id=?")
-                .bind(id)
-                .fetch_one(&mut *transaction)
-                .await?;
-        if blocked {
-            return Err(StoreError::InvalidTransition(
-                "job dependencies have not succeeded".into(),
-            ));
-        }
-        let job = sqlx::query_as(
-            "UPDATE jobs SET runner_server_id=?, state = 'running', attempts = attempts + 1, state_version=state_version+1, error = NULL,
-                started_at = COALESCE(started_at, CURRENT_TIMESTAMP), heartbeat_at = CURRENT_TIMESTAMP,
-                attempt_deadline=min(workflow_deadline,unixepoch()+timeout_minutes*60)
-             WHERE id = ? AND state = 'queued' AND workflow_deadline>unixepoch() RETURNING *",
-        )
-        .bind(worker.ok_or(StoreError::Conflict)?)
-        .bind(id)
-        .fetch_optional(&mut *transaction)
-        .await?.ok_or(StoreError::Conflict)?;
-        transaction.commit().await?;
-        Ok(job)
     }
 
     pub async fn heartbeat_job(&self, id: &str, attempt: i64) -> Result<(), StoreError> {
@@ -7167,6 +7126,10 @@ mod tests {
             .is_empty());
         assert!(store.queued_jobs(1).await?.is_empty());
         assert!(store.claim_job("job").await.is_err());
+        assert!(matches!(
+            store.claim_manual_job("job", Some(0), &reader).await,
+            Err(StoreError::Forbidden)
+        ));
         assert!(store.claim_agent().await?.is_none());
         assert!(store.check_job_owner("job", "acme").await.is_err());
         with_request_actor("acme".into(), async {
@@ -7215,7 +7178,11 @@ mod tests {
             "job"
         );
         assert_eq!(
-            store.claim_job("job").await?.runner_server_id.as_deref(),
+            store
+                .claim_manual_job("job", Some(store.job("job").await?.state_version), &reader)
+                .await?
+                .runner_server_id
+                .as_deref(),
             Some("b")
         );
         let claim = store.claim_agent().await?.unwrap();
@@ -7431,7 +7398,7 @@ mod tests {
         );
         assert_ne!(a.is_ok(), b.is_ok());
         let job = store.merge_candidate(&prs[0]).await?.job_id.unwrap();
-        assert!(store.required_job(&job).await?);
+        assert_manual_denied(&store, &job).await?;
         store.claim_job(&job).await?;
         store.finish_job_attempt(&job, 1, true, None).await?;
         for command in ["/hold", "/retest", "/unhold"] {
@@ -7831,7 +7798,7 @@ mod tests {
             .await,
             Err(StoreError::Conflict)
         ));
-        assert!(store.is_workflow_check("post").await?);
+        assert_manual_denied(&store, "post").await?;
         assert_eq!(
             store.jobs_for_run("run").await?[0].merge_oid.as_deref(),
             Some("merged")
@@ -9122,6 +9089,93 @@ mod tests {
         Ok(())
     }
 
+    async fn assert_manual_denied(store: &Store, id: &str) -> Result<(), StoreError> {
+        let job = store.job(id).await?;
+        let reader = ReplayReader::capture(None)?;
+        assert!(
+            matches!(store.claim_manual_job(id, Some(job.state_version), &reader).await,
+            Err(StoreError::InvalidTransition(reason)) if reason.contains("platform check") || reason.contains("committed plan"))
+        );
+        assert_eq!(store.job(id).await?, job);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_job_claim_rechecks_session_and_commits_once_with_audit(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("run", "task").await?;
+        ready_worker(&store, "worker", 1).await;
+        sqlx::query(r#"INSERT INTO jobs(id,run_id,workflow_name,job_key,commands,trust_level,max_attempts,workflow_deadline,auto_assign)
+            VALUES('j','run','CI','build','[["true"]]','presubmit',2,unixepoch()+60,1)"#).execute(store.pool()).await?;
+        let session = trigger_admin(&store).await?;
+        let other = store.issue_password_session("admin", "unused").await?;
+        let (original, live) = with_request_actor("admin".into(), async {
+            (
+                ReplayReader::capture(Some(&session)),
+                ReplayReader::capture(Some(&other)),
+            )
+        })
+        .await;
+        let (original, live) = (original?, live?);
+        let before = store.job("j").await?;
+        let version = Some(before.state_version);
+        let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+            .bind(hash_token(&session))
+            .execute(&mut *lock)
+            .await?;
+        {
+            let pending = store.claim_manual_job("j", version, &original);
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending)
+                    .await
+                    .is_err()
+            );
+            lock.commit().await?;
+            assert!(matches!(pending.await, Err(StoreError::Forbidden)));
+        }
+        let claim = || store.claim_manual_job("j", version, &live);
+        sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(claim().await, Err(StoreError::Forbidden)));
+        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            store.claim_manual_job("j", None, &live).await,
+            Err(StoreError::JobVersionRequired)
+        ));
+        sqlx::query("CREATE TRIGGER no_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT,'interrupted'); END").execute(store.pool()).await?;
+        assert!(matches!(claim().await, Err(StoreError::Database(_))));
+        assert_eq!(store.job("j").await?, before);
+        sqlx::query("DROP TRIGGER no_audit")
+            .execute(store.pool())
+            .await?;
+        let (a, b) = tokio::join!(claim(), claim());
+        assert_ne!(a.is_ok(), b.is_ok());
+        let running = a.or(b)?;
+        assert_eq!(running.attempts, 1);
+        assert_eq!(store.read_job("j", &live).await?, running);
+        assert!(matches!(
+            store.read_job("j", &original).await,
+            Err(StoreError::Forbidden)
+        ));
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT event FROM audit_log WHERE event->>'$.kind'='job.execute'")
+                .fetch_all(store.pool())
+                .await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&rows[0]).unwrap(),
+            serde_json::json!({"kind":"job.execute","actor":"admin","run_id":"run","job_id":"j","server_id":"worker","attempt":1,"state_version":running.state_version})
+        );
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn job_controls_fence_requeues_and_commit_with_audit() -> Result<(), StoreError> {
         let (store, path) = dispatch_fixture().await?;
@@ -9142,6 +9196,16 @@ mod tests {
         assert_eq!(queued.attempts, before.attempts);
         assert_eq!(queued.workflow_deadline, before.workflow_deadline);
         assert!(cancel(before.state_version).await.is_err());
+        assert!(matches!(
+            store
+                .claim_manual_job(
+                    "j",
+                    Some(before.state_version),
+                    &ReplayReader::capture(None)?
+                )
+                .await,
+            Err(StoreError::InvalidTransition(_))
+        ));
         let running = store.claim_job("j").await?;
         assert!(cancel(queued.state_version).await.is_err());
         let token = store.issue_job_git_token("j", 1, 60).await?;
@@ -9401,7 +9465,7 @@ mod tests {
         for j in jobs {
             assert_eq!(j.run_oid.as_ref(), Some(&revision));
             assert!(j.merge_oid.is_none() && j.dispatch_oid.is_none());
-            assert!(reopened.is_workflow_check(&j.id).await?);
+            assert_manual_denied(&reopened, &j.id).await?;
         }
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
@@ -9665,7 +9729,7 @@ mod tests {
         for job in rows {
             assert_eq!(job.push_oid.as_ref(), Some(&tip));
             assert_eq!(job.push_branch.as_deref(), Some("topic"));
-            assert!(store.is_workflow_check(&job.id).await?);
+            assert_manual_denied(&store, &job.id).await?;
         }
         receive("two").await?;
         receive("later").await?;
@@ -9818,7 +9882,7 @@ mod tests {
         for j in rows {
             assert_eq!(j.schedule_oid.as_ref(), Some(&tip));
             assert_eq!(j.scheduled_at, Some(300));
-            assert!(store.is_workflow_check(&j.id).await?);
+            assert_manual_denied(&store, &j.id).await?;
         }
         sqlx::query("UPDATE workflow_schedules SET due=600")
             .execute(store.pool())

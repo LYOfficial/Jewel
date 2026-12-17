@@ -1261,6 +1261,7 @@ j=json.load(sys.stdin); assert j["error"]=="workspace limit" and j["attempts"]==
 api_curl -fsS "$limit_api/logs" | python3 -c 'import json,sys
 out="".join(row["content"] for row in json.load(sys.stdin)["items"]); assert "written" in out and "unexpected" not in out,out'
 echo 'Workspace limit: stopped after the second step, preserved logs and suppressed automatic retries OK'
+printf '%s\n' "$account" | python3 scripts/test-job-execution.py "$BASE_URL" "$run_id"
 python3 scripts/test-job-artifacts.py "$artifact_job" --verify-cleanup
 i=0
 until api_curl -fsS "$BASE_URL/metrics" | grep -qx 'jewel_release_archive_receipts 1'; do

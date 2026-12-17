@@ -329,7 +329,6 @@ async fn serve() -> Result<()> {
             post(release_run_takeover),
         )
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
-        .route("/api/v1/jobs/{id}/execute", post(execute_job))
         .route(
             "/api/v1/models/{id}/adapt",
             get(adaptation::plan).post(adaptation::start),
@@ -3706,18 +3705,28 @@ struct CreateRunJobsRequest {
     labels: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Default, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct JobExecutionRequest {
+    expected_version: Option<i64>,
     #[serde(default)]
     allow_secrets: bool,
-    #[serde(default)]
+    #[schema(min_items = 1, max_items = 256, write_only)]
     argv: Vec<String>,
     #[serde(default)]
     cwd: Option<String>,
+    /// Ignored on manual requests.
     #[serde(default)]
     env: HashMap<String, String>,
+    /// Ignored on manual requests.
     #[serde(default)]
     step_env: Vec<HashMap<String, String>>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct JobExecutionReceipt {
+    job: jewel_store::JobRecord,
+    result: jewel_node::ExecSpawnResponse,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -4687,13 +4696,7 @@ async fn control_job(
     action: JobAction,
     version: Option<i64>,
 ) -> Result<Response, Response> {
-    let Some(version) = version else {
-        return Err((
-            StatusCode::PRECONDITION_REQUIRED,
-            Json(json!({"error":"job_version_required"})),
-        )
-            .into_response());
-    };
+    let version = version.ok_or_else(|| store_error(StoreError::JobVersionRequired))?;
     let job = store
         .control_job(id, action, version, session)
         .await
@@ -4701,64 +4704,95 @@ async fn control_job(
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(job)).into_response())
 }
 
+/// Claim a queued inline job at its displayed version and run one secret-free command.
+#[utoipa::path(post, path = "/api/v1/jobs/{id}/execute", tag = "Jobs", request_body = JobExecutionRequest,
+    responses((status = 200, body = JobExecutionReceipt), (status = 400), (status = 404), (status = 409),
+    (status = 413), (status = 415), (status = 422), (status = 428, description = "Job version required"),
+    (status = 502, description = "Execution interrupted; inspect the recorded attempt")))]
 async fn execute_job(
     State(store): State<Store>,
     Path(id): Path<String>,
-    Json(mut request): Json<JobExecutionRequest>,
-) -> impl IntoResponse {
-    if let Err(response) = merge_pool::allow_manual_job(&store, &id).await {
-        return response;
-    }
-    match store.is_workflow_check(&id).await {
-        Ok(true) => {
-            return store_error(StoreError::InvalidTransition(
-                "repository checks use the committed plan".into(),
-            ))
-        }
-        Err(error) => return store_error(error),
-        Ok(false) => (),
-    }
+    auth: server_access::Session,
+    headers: HeaderMap,
+    Json(request): Json<JobExecutionRequest>,
+) -> Result<impl IntoResponse, Response> {
+    let reader = ReplayReader::capture(server_access::optional_session(&auth, &headers)?)
+        .map_err(store_error)?;
     if request.allow_secrets {
-        return (
+        return Err((
             StatusCode::FORBIDDEN,
             Json(json!({"error": "manual jobs cannot request secrets"})),
         )
-            .into_response();
+            .into_response());
     }
-    if request.argv.is_empty() || request.argv[0] == "__jewel_checkout__" {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "argv must contain a program"})),
-        )
-            .into_response();
+    if request.argv.len() > 256
+        || request
+            .argv
+            .first()
+            .is_none_or(|v| v.trim().is_empty() || v == "__jewel_checkout__")
+        || request
+            .argv
+            .iter()
+            .any(|v| v.is_empty() || v.contains('\0'))
+    {
+        return Err(store_error(StoreError::InvalidValue(
+            "manual job argv".into(),
+        )));
     }
     if request.cwd.is_some() {
-        return (
+        return Err((
             StatusCode::BAD_REQUEST,
             Json(json!({"error":"manual jobs use the attempt workspace"})),
         )
-            .into_response();
+            .into_response());
     }
-    request.step_env.clear();
-    request.env.clear();
-    let job = match store.claim_job(&id).await {
-        Ok(job) => job,
-        Err(StoreError::Conflict) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({"error":"job_not_claimable"})),
+    // Own the claim too: a disconnect during COMMIT must not abandon a running
+    // attempt. Only the hashed session and the override command cross tasks.
+    let receipt = tokio::spawn(async move {
+        let job = store
+            .claim_manual_job(&id, request.expected_version, &reader)
+            .await
+            .map_err(|e| match e {
+                StoreError::Conflict => (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error":"job_not_claimable"})),
+                )
+                    .into_response(),
+                other => store_error(other),
+            })?;
+        let attempt = job.attempts;
+        let outcome = execute_job_claimed(
+            store.clone(),
+            job,
+            vec![request.argv],
+            JobExecutionRequest::default(),
+            true,
+        )
+        .await;
+        let current = store.read_job(&id, &reader).await.map_err(store_error)?;
+        let (job, result) = outcome.map_err(|_| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error":"job_execution_interrupted"})),
             )
                 .into_response()
+        })?;
+        if job.attempts != attempt
+            || job.state == "cancelled"
+            || job.state_version != current.state_version
+        {
+            return Err(store_error(StoreError::InvalidTransition(
+                "job changed".into(),
+            )));
         }
-        Err(error) => return store_error(error),
-    };
-    let commands = vec![std::mem::take(&mut request.argv)];
-    // A disconnected HTTP client must not abandon the worker or its heartbeat.
-    match tokio::spawn(execute_job_claimed(store, job, commands, request, true)).await {
-        Ok(Ok((job, result))) => Json(json!({"job":job, "result":result})).into_response(),
-        Ok(Err(error)) => (StatusCode::BAD_GATEWAY, Json(json!({"error":error}))).into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
+        Ok(JobExecutionReceipt { job, result })
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())??;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(receipt),
+    ))
 }
 
 /// Claim and dispatch only runnable jobs, recovering expired attempts after restart.
@@ -4813,11 +4847,9 @@ async fn job_scheduler(store: Store) {
                     continue;
                 };
                 let execution = JobExecutionRequest {
-                    allow_secrets: false,
-                    argv: Vec::new(),
-                    cwd: None,
                     env,
                     step_env,
+                    ..Default::default()
                 };
                 let execution_store = store.clone();
                 tokio::spawn(async move {
@@ -5019,6 +5051,9 @@ async fn execute_job_claimed(
             Some("workspace limit".into())
         }
         Ok(output) => Some(format!("job command exited with status {}", output.status)),
+        Err(message) if capture && message != "job timeout" => {
+            Some("manual execution interrupted".into())
+        }
         Err(message) => Some(message.clone()),
     };
     let updated = store
@@ -6317,6 +6352,7 @@ fn store_error(error: StoreError) -> Response {
     let status = match &error {
         StoreError::GatewayBudgetExceeded => StatusCode::TOO_MANY_REQUESTS,
         StoreError::GitStorageFull => StatusCode::INSUFFICIENT_STORAGE,
+        StoreError::JobVersionRequired => StatusCode::PRECONDITION_REQUIRED,
         StoreError::PasswordBusy => {
             return login::limited(Duration::from_secs(1), "password_service_busy")
         }

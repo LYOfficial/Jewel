@@ -31,17 +31,17 @@ editing, branches, tags, issues, pull requests, reviews, path approvals,
 merge, webhooks, repository model selection, capability probes, basic task and run operations,
 agent dispatch, manual and `jewel.run` workflow previews, manual launches, workflow values,
 post-merge grant preview and revocation, UTC timers and push checks, direct workflow
-submission, full and paginated Run jobs, job details,
+submission, full and paginated Run jobs, job details, manual execution,
 cancellation, single and group retries, Run events and Job logs (JSON and SSE), artifact lists and transfers,
 audit search, gateway spending limits, credential issuance and revocation, and usage reports.
 The handlers and document share route registrations. Other endpoints,
-including OAuth, Git transport, job execution
+including OAuth, Git transport
 and delivery, are described separately below. Error bodies vary by endpoint;
 check HTTP status and content type before decoding them.
 
 After `cargo build --workspace --locked`, run `uv run --no-project --with
 openapi-spec-validator==0.8.5 python scripts/test-openapi.py` to validate the
-document, exercise the local operations and check denial paths for eight remote
+document, exercise the local operations and check denial paths for nine remote
 operations. For the latter's successful requests and responses, install
 `jsonschema==4.26.0` for Python 3 and run `JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`
 on a Linux Compose host. CI runs both suites. The Compose checks use the live
@@ -306,7 +306,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET, POST | `/api/v1/jobs/{id}/retry-group` | Preview and atomically retry failed and cancelled members of the same workflow invocation |
 | POST | `/api/v1/runs/{id}/transition` | Apply a validated state transition |
 | POST | `/api/v1/runs/{id}/workflow` | Apply a persisted workflow gate (`advance`, `approve`, `fail-health`, or `rollback`) |
-| POST | `/api/v1/jobs/{id}/execute` | Execute an eligible manual Job in its worker sandbox; secrets and custom working directories are denied |
+| POST | `/api/v1/jobs/{id}/execute` | Claim an inline Job with `{expected_version,argv}` and execute one command in its worker sandbox |
 | GET/POST | `/api/v1/admin/workflow-values/{scope}` | Signed-in human superadmin only. `scope` is `instance`, `organization:<id>` or `repository:<id>`. GET returns `{items}` containing only `{scope,kind,name,revision,updated_at}`. POST `{kind:"secret" or "variable",name,value,expected_revision?}` returns the new metadata. Omit the revision to create; supply the current revision to replace. Names match `[A-Z_][A-Z0-9_]{0,63}` except `JEWEL_*`; values are 1–4096 UTF-8 bytes without NUL, CR or LF. Up to 128 entries per scope, unique by kind and name. Duplicate, limit or stale revision: 409. |
 | POST | `/api/v1/admin/workflow-values/{scope}/{revision}/remove` | Same session requirement. Delete the exact revision in this scope; returns `{removed:true}` or 409 if stale. No plaintext read endpoint. |
 | GET/POST | `/api/v1/ssh-keys` | Personal human session only. List `{items,enabled}` or save `{method:"generate",title}` / `{method:"import",title,private_key,passphrase?}`. POST accepts at most 128 KiB, no extra fields; private key and passphrase are write-only (65536 and 4096 bytes). Returns only ID, title, fingerprint, public key and creation time. Up to 32 distinct keys per user. |
@@ -870,6 +870,10 @@ The defaults are 360 minutes per graph and 30 minutes per attempt. Each command 
 Job details, previews and controls recheck the original human session and current privileges in the transaction that reads or updates the job. Members need a job delegated to them and a current worker grant. The automation token can read details and operate on ordinary jobs. Controlling a trusted job requires a human superadmin. Successful responses are private and not cached. Single-job writes accept at most 4 KiB; group writes accept 32 KiB.
 
 Job records carry an integer `state_version`. Send `{"expected_version": 0}` (using the version actually displayed) to `POST /api/v1/jobs/{id}/cancel` or `/retry`. The legacy `/state` endpoint requires the same guard with `state:"cancelled"`. A missing or null version in a JSON object, or an empty cancellation request, returns 428 `job_version_required`. An intervening state change returns 409, even if the job was cancelled and queued again before its first attempt. Re-read the job before deciding whether to act again. Heartbeats do not invalidate the version.
+
+For `/execute`, send e.g. `{"expected_version":0,"argv":["python3","--version"]}` (32 KiB JSON; 1–256 nonempty arguments without NUL). Only queued inline jobs can accept this one-attempt override. Protected plans, stale versions, unmet prerequisites and unavailable capacity return 409; an otherwise eligible job without a version returns 428. The original session, live delegation, worker selection, claim and `job.execute` audit share a write transaction. The override is not stored in the audit or reused by the scheduler. Normal retries use the original plan.
+
+HTTP 200 returns `{job,result:{status,stdout,stderr}}`; inspect `status` for command failure. Output is private and requires renewed access checks on the original session. A disconnect does not cancel the attempt. After a lost reply or 502 `job_execution_interrupted`, read the job and its logs before acting again.
 
 Cancellation applies to queued or running jobs. A retry requeues the saved plan without resetting the attempt count or extending the workflow deadline. `force:true` only labels the audit event; it does not override these limits or the `/retest` requirement for platform checks. A successful response contains the updated job, including any pinned dispatch or merge revision. The state change, checkout revocation and operator audit commit together.
 

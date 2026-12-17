@@ -580,11 +580,18 @@ impl Store {
         Ok((checks, pending))
     }
 
-    pub async fn is_workflow_check(&self, job: &str) -> Result<bool, StoreError> {
+    pub(super) async fn is_workflow_check_in(
+        tx: &mut Transaction<'_, Sqlite>,
+        job: &str,
+    ) -> Result<bool, StoreError> {
         Ok(
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workflow_checks WHERE job_id=?1 UNION ALL SELECT 1 FROM merge_check_jobs WHERE job_id=?1 UNION ALL SELECT 1 FROM dispatched_jobs WHERE job_id=?1 UNION ALL SELECT 1 FROM jobs WHERE id=?1 AND (run_oid IS NOT NULL OR schedule_oid IS NOT NULL OR push_oid IS NOT NULL))")
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workflow_checks WHERE job_id=?1
+                UNION ALL SELECT 1 FROM merge_check_jobs WHERE job_id=?1
+                UNION ALL SELECT 1 FROM trusted_jobs WHERE job_id=?1
+                UNION ALL SELECT 1 FROM dispatched_jobs WHERE job_id=?1
+                UNION ALL SELECT 1 FROM jobs WHERE id=?1 AND (run_oid IS NOT NULL OR schedule_oid IS NOT NULL OR push_oid IS NOT NULL))")
                 .bind(job)
-                .fetch_one(&self.pool)
+                .fetch_one(&mut **tx)
                 .await?,
         )
     }

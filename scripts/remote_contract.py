@@ -13,7 +13,8 @@ ENGINE = {'docker'}
 REMOTE = SSH | ENGINE
 ARTIFACTS = {'upload': ('/api/v1/jobs/{id}/artifacts', 'post'),
              'download': ('/api/v1/jobs/{id}/artifacts/{digest}', 'get')}
-ROUTES = {name: ('/api/v1/servers/{id}/' + name, 'post') for name in REMOTE} | ARTIFACTS
+EXECUTION = {'execute': ('/api/v1/jobs/{id}/execute', 'post')}
+ROUTES = {name: ('/api/v1/servers/{id}/' + name, 'post') for name in REMOTE} | ARTIFACTS | EXECUTION
 
 
 class RemoteContract:

@@ -122,6 +122,7 @@ def check_task_dialog(base, page, member, admin, user, model):
     assert stale.value.status == 409
     expect(dialog.get_by_role('alert')).to_have_text(m['taskChanged'])
     expect(dialog.locator('dl')).to_contain_text('demo-critic')
+    expect(dialog.locator('[name=coder_harness],[name=reviewer_harness],[name=planner_harness]')).to_have_count(0)
     assert api('bootstrap', token=user)['tasks'] == before['tasks']
     policy.select_option('agent_plus_human')
     if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
@@ -161,6 +162,7 @@ def check_task_dialog(base, page, member, admin, user, model):
         submit.click()
     original, run = receipts[0]
     assert original['preview']['coder_choice'] == private
+    assert 'role_harnesses' not in original['preview']
     assert retried.value.request.post_data_json == original and retried.value.json() == run
     assert run['state'] == 'Created'
     member.wait_for_url(base + '/#/run/' + run['id'])
@@ -186,8 +188,26 @@ def check_task_dialog(base, page, member, admin, user, model):
     expect(form.locator('[type=submit]')).to_be_disabled()
     expect(admin_choice.locator(f'option[value="{private}"]')).to_have_count(0)
     admin_choice.select_option('')
+    form.locator('.j-task-mode').last.click()
+    roles = dict(coder='text-tools@1', planner='jewel-native@1', reviewer='minimal@1')
+    for role, harness in roles.items():
+        form.locator(f'[name={role}_harness]').select_option(harness)
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        form.locator('header select').select_option(lang)
+        words = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        expect(form.get_by_text(words['plannerWorkerHint'])).to_be_visible()
+        for role, harness in dict(roles, tester=roles['coder']).items():
+            expect(form.get_by_text(words['terms'][role], exact=True).locator('xpath=following-sibling::dd[1]')).to_contain_text(harness)
+        assert form.evaluate('el=>[el, el.querySelector(".j-task-scroll")].every(e=>e.scrollWidth<=e.clientWidth)')
+    form.locator('.j-task-mode').first.click()
+    expect(form.locator('[name=planner_harness]')).to_have_count(0)
+    expect(form.get_by_text(m['plannerWorkerHint'])).to_have_count(0)
     with page.expect_response(endpoint) as created:
         form.locator('[type=submit]').click()
+    submitted = created.value.request.post_data_json['preview']
+    assert submitted['role_harnesses'] == dict(coder=roles['coder'], reviewer=roles['reviewer'])
+    assert submitted['models'] == api('repositories/alice/demo/models', token=admin)['items']
+    assert {p['role']: p['harness'] for p in api('runs/'+created.value.json()['id']+'/models', token=admin)['items']} == submitted['role_harnesses']
     automatic = api('tasks/' + created.value.json()['task_id'], token=admin)
     assert automatic['mode'] == 'single' and automatic['merge_policy'] == 'auto' and automatic['max_rework'] == 2
     print('Task previews, stale binding rollback, lost receipt, role snapshots, limits and policy permissions OK')

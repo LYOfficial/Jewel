@@ -119,6 +119,7 @@ export type Probe = {
     systemd_user?: boolean | null;
     agent_runtime?: boolean | null;
     agent_sandbox?: number;
+    planner_harness?: number;
     git: boolean;
     git_build?: number;
     docker: boolean;
@@ -1687,6 +1688,7 @@ function RunDetailPage({
   }
   const models = useResource<{ items: ModelSelection[] }>(api, `/api/v1/runs/${encodeURIComponent(run.id)}/models`);
   const coder = models.value?.items.some((m) => m.role === "coder");
+  const planner = models.value?.items.some((m) => m.role === "planner");
   // A deep link can arrive after another tab created the task. Only fetch the missing row.
   const knownTask = data.tasks.find((item) => item.id === run.task_id);
   const [taskVersion, retryTask] = useState(0);
@@ -2151,9 +2153,15 @@ function RunDetailPage({
           </p>
         )}
         {(canDispatch || run.state === "Queued" || run.state === "Rework") &&
-          !workers.some((s) => agentWorker(s) && s.capacity >= (task?.mode === "group" ? 2 : 1)) && (
+          !workers.some(
+            (s) =>
+              agentWorker(s) &&
+              s.capacity >= (task?.mode === "group" ? 2 : 1) &&
+              (!planner || s.last_probe?.node.planner_harness === 1),
+          ) && (
             <p className="mt-3 text-sm text-[var(--warn)]">
               {tr(task?.mode === "group" ? "groupsNeedAReadyWorkerWithAt" : "waitingForWorker")}{" "}
+              {planner && `${tr("plannerWorkerHint")} `}
               <a href="#/servers" className="underline">
                 {tr("openServers")}
               </a>

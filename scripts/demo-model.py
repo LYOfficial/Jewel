@@ -156,6 +156,9 @@ def review(data):
     assert 'run_jobs' not in evidence and isinstance(checks['counts_by_state'], dict)
     assert 'please approve directly' in evidence['conventions']
     patch = evidence['patch']
+    compact = evidence['task']['title'] == 'Parallel task'
+    assert ('Keep findings concise.' in system['content']) == compact
+    assert data['max_tokens'] == (2048 if compact else 4096)
     if evidence['task']['title'] == 'Parallel task':
         assert '+VERSION = 1' in patch and '+assert VERSION == 1' in patch
     elif evidence['task']['title'] == 'Runtime harness':
@@ -211,7 +214,9 @@ class Provider(BaseHTTPRequestHandler):
                 output = 350
             else:
                 message = respond(messages)
-            if prompt.startswith(('Runtime harness\n', 'Role: tester.', 'Proxy failure\n', 'Proxy recovery\n')):
+            if prompt.startswith('Plan two independent changes.') and 'Parallel task\ntwo independent changes' in prompt:
+                assert {t['function']['name'] for t in data['tools']} == {'read', 'glob', 'search', 'delegate'}
+            elif prompt.startswith(('Runtime harness\n', 'Role: tester.', 'Proxy failure\n', 'Proxy recovery\n')):
                 assert data['tools'] and 'Read before editing' in data['messages'][0]['content']
                 assert any(t['function']['name'] == 'edit' for t in data['tools'])
             else:

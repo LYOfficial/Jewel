@@ -1145,6 +1145,12 @@ does not test provider access or SSH port forwarding. Without a qualifying
 worker, dispatched agents wait and evaluations cannot start. Older controllers
 using `workspace.open` require their matching older node on rollback.
 
+Groups with an explicit planner Harness need **two free slots on one worker**
+and integer `planner_harness: 1` in its last `node.info` result. The controller
+checks this again when it opens the sandbox. Update and probe the worker before
+dispatching such groups. Omitting the planner choice uses the effective coder
+Harness and does not require this extra capability.
+
 For **workflow jobs**, install `bubblewrap` and `util-linux` on a Linux worker
 with unprivileged user namespaces, `/usr/bin/git` and a non-root SSH account.
 Update `jewel-node`, probe the worker and check **Offline job sandbox** and

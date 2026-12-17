@@ -243,6 +243,26 @@ def check_model_choices(call, admin, alice, actor, shared, directory, extra_secr
         db.executescript('DROP TRIGGER reject_selection;')
     run = call('task-runs', request, 201, token=alice)
     url = f"tasks/{run['task_id']}/runs"
+    roles = dict(coder='text-tools@1', planner='jewel-native@1', reviewer='minimal@1')
+    override = dict(request_id=secrets.token_hex(16), task=task,
+                    preview=dict(repository_id=repo['id'], default_branch='main', models=bindings, role_harnesses=roles))
+    for token in (static, alice):
+        call(url, dict(role_harnesses=roles), 403, token=token)
+        call('task-runs', override, 403, token=token)
+    for invalid in ({}, dict(coder='unknown@1'), dict(planner='edit-unified-diff@1'), dict(reviewer='text-tools@1')):
+        call(url, dict(role_harnesses=invalid), 400)
+    api(url, dict(role_harnesses=dict(tester='minimal@1')), admin, 422)
+    call('task-runs', dict(override, task=dict(task, mode='single')), 400)
+    stale = [dict(bindings[0], harness=roles['coder']), bindings[1]]
+    call('task-runs', dict(override, preview=dict(override['preview'], models=stale)), 409)
+    chosen = call('task-runs', override, 201)
+    assert call('task-runs', override, 201) == chosen
+    call('task-runs', dict(override, preview=dict(override['preview'], role_harnesses=dict(roles, coder='minimal@1'))), 409)
+    for selected in (chosen, call(url, dict(role_harnesses=roles), 201)):
+        pins = call(f"runs/{selected['id']}/models")['items']
+        assert {p['role']: p['harness'] for p in pins} == dict(roles, tester=roles['coder'])
+        assert all(p['model_id'] == (reviewer if p['role'] == 'reviewer' else shared) for p in pins)
+    assert call(path+'models')['items'] == bindings
     for token in (admin, static):
         call(f'models/{private}/tokens', dict(run_id=run['id']), 403, token=token)
     call(url, dict(coder_choice=private), 403, token=static)

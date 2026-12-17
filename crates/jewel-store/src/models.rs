@@ -4,7 +4,9 @@ use super::{audit_actor, validate_name, Store, StoreError};
 use serde::Serialize;
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
-#[derive(Debug, PartialEq, Eq, Serialize, serde::Deserialize, sqlx::FromRow, utoipa::ToSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, sqlx::FromRow, utoipa::ToSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSelection {
     pub role: String,
@@ -122,40 +124,40 @@ async fn options(
     ).bind(repo).bind(audit_actor()).bind(choice).fetch_all(&mut **tx).await?)
 }
 
+fn worker_harness(value: &str) -> bool {
+    matches!(
+        value,
+        "minimal@1"
+            | "text-tools@1"
+            | "jewel-native@1"
+            | "edit-apply-patch@1"
+            | "edit-str-replace@1"
+            | "edit-unified-diff@1"
+    )
+}
+
 pub(super) async fn snapshot(
     tx: &mut Transaction<'_, Sqlite>,
     run: &str,
     repo: &str,
     group: bool,
-    tester_harness: Option<&str>,
-    coder_choice: Option<&str>,
+    selection: &super::RunOptions,
+    preview: Option<&[ModelSelection]>,
 ) -> Result<(), StoreError> {
-    if let Some(harness) = tester_harness {
-        if !group
-            || !matches!(
-                harness,
-                "minimal@1"
-                    | "text-tools@1"
-                    | "jewel-native@1"
-                    | "edit-apply-patch@1"
-                    | "edit-str-replace@1"
-                    | "edit-unified-diff@1"
-            )
-        {
-            return Err(StoreError::InvalidValue("invalid tester Harness".into()));
-        }
-    }
+    let coder_choice = selection.coder_choice.as_deref();
     let mut pinned = Vec::new();
     if let Some(choice) = coder_choice {
         let option = options(tx, repo, Some(choice))
             .await?
             .pop()
             .ok_or(StoreError::Conflict)?;
-        pinned.push(sqlx::query_as::<_,ModelSelection>(
-            "INSERT INTO run_models(run_id,role,model_id,model,protocol,harness) VALUES (?,'coder',?,?,?,?)
-             RETURNING role,model_id,model,protocol,harness")
-            .bind(run).bind(option.model_id).bind(option.model).bind(option.protocol).bind(option.harness)
-            .fetch_one(&mut **tx).await?);
+        pinned.push(ModelSelection {
+            role: "coder".into(),
+            model_id: option.model_id,
+            model: option.model,
+            protocol: option.protocol,
+            harness: option.harness,
+        });
     }
     let expected: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM repository_models WHERE repository_id=? AND (? OR role!='coder')",
@@ -164,19 +166,11 @@ pub(super) async fn snapshot(
     .bind(coder_choice.is_none())
     .fetch_one(&mut **tx)
     .await?;
-    if expected == 0 && pinned.is_empty() {
-        if tester_harness.is_some() {
-            return Err(StoreError::InvalidValue("bind a coder first".into()));
-        }
-        return Ok(());
-    }
     let bound: Vec<ModelSelection> = sqlx::query_as(
-        "INSERT INTO run_models(run_id,role,model_id,model,protocol,harness)
-        SELECT ?, b.role, m.model_id, m.model, m.protocol, m.harness FROM repository_models b
+        "SELECT b.role, m.model_id, m.model, m.protocol, m.harness FROM repository_models b
         JOIN eligible_models m USING(repository_id,model_id) WHERE b.repository_id=? AND (? OR b.role!='coder')
-        ORDER BY b.role RETURNING role,model_id,model,protocol,harness",
+        ORDER BY b.role",
     )
-    .bind(run)
     .bind(repo)
     .bind(coder_choice.is_none())
     .fetch_all(&mut **tx)
@@ -187,15 +181,94 @@ pub(super) async fn snapshot(
         ));
     }
     pinned.extend(bound);
+    // Compare the source profiles before applying overrides. Otherwise a stale
+    // preview could hide an intervening adaptation or reviewer replacement.
+    if preview.is_some_and(|shown| shown != pinned) {
+        return Err(StoreError::Conflict);
+    }
+    let invalid = || StoreError::InvalidValue("role Harness".into());
+    if let Some(roles) = &selection.role_harnesses {
+        if roles.planner.is_none() && roles.coder.is_none() && roles.reviewer.is_none() {
+            return Err(invalid());
+        }
+        if let Some(value) = &roles.coder {
+            if !worker_harness(value) {
+                return Err(invalid());
+            }
+            pinned
+                .iter_mut()
+                .find(|m| m.role == "coder")
+                .ok_or_else(invalid)?
+                .harness
+                .clone_from(value);
+        }
+        if let Some(value) = &roles.reviewer {
+            if !matches!(value.as_str(), "minimal@1" | "jewel-native@1") {
+                return Err(invalid());
+            }
+            pinned
+                .iter_mut()
+                .find(|m| m.role == "reviewer")
+                .ok_or_else(invalid)?
+                .harness
+                .clone_from(value);
+        }
+        if let Some(value) = &roles.planner {
+            if !group
+                || !matches!(
+                    value.as_str(),
+                    "minimal@1" | "text-tools@1" | "jewel-native@1"
+                )
+            {
+                return Err(invalid());
+            }
+            let coder = pinned
+                .iter()
+                .find(|m| m.role == "coder")
+                .ok_or_else(invalid)?;
+            pinned.push(ModelSelection {
+                role: "planner".into(),
+                harness: value.clone(),
+                ..coder.clone()
+            });
+        }
+    }
+    if let Some(value) = &selection.tester_harness {
+        if !group || !worker_harness(value) {
+            return Err(StoreError::InvalidValue("invalid tester Harness".into()));
+        }
+        if pinned.is_empty() {
+            return Err(StoreError::InvalidValue("bind a coder first".into()));
+        }
+    }
+    if pinned.is_empty() {
+        return Ok(());
+    }
     if group {
-        let tester: ModelSelection = sqlx::query_as(
-            "INSERT INTO run_models(run_id,role,model_id,model,protocol,harness)
-             SELECT run_id,'tester',model_id,model,protocol,coalesce(?,harness) FROM run_models WHERE run_id=? AND role='coder'
-             RETURNING role,model_id,model,protocol,harness")
-            .bind(tester_harness).bind(run).fetch_one(&mut **tx).await?;
-        pinned.push(tester);
+        let coder = pinned
+            .iter()
+            .find(|m| m.role == "coder")
+            .ok_or_else(invalid)?;
+        pinned.push(ModelSelection {
+            role: "tester".into(),
+            harness: selection
+                .tester_harness
+                .as_ref()
+                .unwrap_or(&coder.harness)
+                .clone(),
+            ..coder.clone()
+        });
+    }
+    pinned.sort_by(|a, b| a.role.cmp(&b.role));
+    for model in &pinned {
+        sqlx::query("INSERT INTO run_models(run_id,role,model_id,model,protocol,harness) VALUES (?,?,?,?,?,?)")
+            .bind(run).bind(&model.role).bind(&model.model_id).bind(&model.model).bind(&model.protocol).bind(&model.harness)
+            .execute(&mut **tx).await?;
     }
     let mut event = serde_json::json!({"kind":"models.selected","run_id":run,"models":pinned});
+    if let Some(roles) = &selection.role_harnesses {
+        event["role_harnesses"] = serde_json::json!(roles);
+    }
     if let Some(choice) = coder_choice {
         event["coder_choice"] = choice.into();
     }

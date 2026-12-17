@@ -101,7 +101,7 @@ pub mod workflow_values;
 pub use reviewer::ReviewClaim;
 pub use schedules::WorkflowSchedule;
 pub use ssh_keys::PersonalKey;
-pub use task_runs::TaskPreview;
+pub use task_runs::{RoleHarnesses, RunOptions, TaskPreview};
 pub use workflow_checks::{
     CheckSource, ManualWorkflow, MergeCheck, PendingCheck, WorkflowCheck, WorkflowSource,
 };
@@ -2367,8 +2367,16 @@ impl Store {
         task_id: &str,
         tester_harness: Option<&str>,
     ) -> Result<RunRecord, StoreError> {
-        self.create_selected_run(id, task_id, None, tester_harness, None)
-            .await
+        self.create_selected_run(
+            id,
+            task_id,
+            None,
+            &RunOptions {
+                tester_harness: tester_harness.map(str::to_owned),
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     pub async fn create_selected_run(
@@ -2376,22 +2384,21 @@ impl Store {
         id: &str,
         task_id: &str,
         session: Option<&str>,
-        tester_harness: Option<&str>,
-        coder_choice: Option<&str>,
+        options: &RunOptions,
     ) -> Result<RunRecord, StoreError> {
+        let selected = options.coder_choice.is_some() || options.role_harnesses.is_some();
         let task = self.task(task_id).await?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(session) = session {
             issues::project_writer(&mut transaction, session, &task.repository_id).await?;
-            if coder_choice.is_some() && task.merge_policy == "auto" {
+            if options.role_harnesses.is_some() || (selected && task.merge_policy == "auto") {
                 admin_session(&mut transaction, session).await?;
             }
-        } else if coder_choice.is_some() {
+        } else if selected {
             return Err(StoreError::Forbidden);
         }
-        let run =
-            Self::insert_run(&mut transaction, id, &task, tester_harness, coder_choice).await?;
-        if coder_choice.is_some() && task.merge_policy != "human_required" && !sqlx::query_scalar::<_, bool>(
+        let run = Self::insert_run(&mut transaction, id, &task, options, None).await?;
+        if selected && task.merge_policy != "human_required" && !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM run_models c JOIN run_models v USING(run_id)
              WHERE c.run_id=? AND c.role='coder' AND v.role='reviewer' AND (? OR c.model_id!=v.model_id))",
         ).bind(id).bind(task.merge_policy != "auto").fetch_one(&mut *transaction).await? {
@@ -2405,8 +2412,8 @@ impl Store {
         transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         id: &str,
         task: &TaskRecord,
-        tester_harness: Option<&str>,
-        coder_choice: Option<&str>,
+        options: &RunOptions,
+        preview: Option<&[ModelSelection]>,
     ) -> Result<RunRecord, StoreError> {
         let task_id = &task.id;
         let run = sqlx::query_as(
@@ -2433,8 +2440,8 @@ impl Store {
             id,
             &task.repository_id,
             task.mode == "group",
-            tester_harness,
-            coder_choice,
+            options,
+            preview,
         )
         .await?;
         if task.mode == "group" {
@@ -5016,6 +5023,7 @@ mod tests {
                 max_rework: 0,
             };
             let preview = TaskPreview {
+                role_harnesses: None,
                 coder_choice: None,
                 repository_id: "repo".into(),
                 default_branch: "main".into(),
@@ -5935,6 +5943,13 @@ mod tests {
         Ok(())
     }
 
+    fn choose_coder(choice: &str) -> RunOptions {
+        RunOptions {
+            coder_choice: Some(choice.into()),
+            ..Default::default()
+        }
+    }
+
     async fn dispatch_fixture() -> Result<(Store, std::path::PathBuf), StoreError> {
         let path = std::env::temp_dir().join(format!("jewel-dispatch-{}.db", uuid::Uuid::now_v7()));
         let store = Store::connect(&path).await?;
@@ -6250,6 +6265,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn role_harnesses_require_live_admin_and_a_capable_worker() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let session = issue_owner(&store).await;
+        let task = CreateTaskInput {
+            owner: "acme",
+            repository: "api",
+            title: "Parallel",
+            description: "",
+            mode: "group",
+            merge_policy: "agent_plus_human",
+            max_rework: 1,
+        };
+        let mut preview = TaskPreview {
+            repository_id: "repo".into(),
+            default_branch: "main".into(),
+            models: store
+                .set_repository_models("acme", "api", "model", Some("critic"), "owner")
+                .await?,
+            tester_harness: None,
+            issue: None,
+            coder_choice: None,
+            role_harnesses: Some(RoleHarnesses {
+                planner: Some("jewel-native@1".into()),
+                coder: Some("text-tools@1".into()),
+                reviewer: Some("jewel-native@1".into()),
+            }),
+        };
+        let key = "00000000000000000000000000000001";
+        let create = async |preview: &TaskPreview| {
+            with_request_actor(
+                "owner".into(),
+                store.create_task_run(Some(&session), key, &task, preview),
+            )
+            .await
+        };
+        assert!(matches!(create(&preview).await, Err(StoreError::Forbidden)));
+        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='owner'")
+            .execute(store.pool())
+            .await?;
+        preview.models[0].harness = "text-tools@1".into();
+        assert!(matches!(create(&preview).await, Err(StoreError::Conflict)));
+        preview.models[0].harness = "minimal@1".into();
+        let run = create(&preview).await?;
+        let models = store.run_models(&run.id).await?;
+        assert_eq!(
+            models
+                .iter()
+                .map(|m| (m.role.as_str(), m.harness.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("coder", "text-tools@1"),
+                ("planner", "jewel-native@1"),
+                ("reviewer", "jewel-native@1"),
+                ("tester", "text-tools@1")
+            ]
+        );
+        assert_eq!(create(&preview).await?, run);
+        let roles = preview.role_harnesses.take();
+        assert!(matches!(create(&preview).await, Err(StoreError::Conflict)));
+        preview.role_harnesses = roles;
+        sqlx::query("UPDATE auth_sessions SET expires_at=CURRENT_TIMESTAMP WHERE user_id='owner'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(create(&preview).await, Err(StoreError::Forbidden)));
+        let options = RunOptions {
+            role_harnesses: preview.role_harnesses.clone(),
+            ..Default::default()
+        };
+        let replay = with_request_actor(
+            "owner".into(),
+            store.create_selected_run("expired", &run.task_id, Some(&session), &options),
+        )
+        .await;
+        assert!(matches!(replay, Err(StoreError::Forbidden)));
+        store.enqueue_agent(&run.id, "owner").await?;
+        ready_worker(&store, "worker", 2).await;
+        assert!(store.claim_agent().await?.is_none());
+        for version in [
+            serde_json::json!("1"),
+            serde_json::json!(true),
+            serde_json::json!(1),
+        ] {
+            let node = serde_json::json!({"agent_sandbox":1,"planner_harness":version});
+            store
+                .record_server_probe(
+                    &store.server("worker").await?,
+                    None,
+                    Ok((&node, &serde_json::Value::Null)),
+                )
+                .await?;
+            if !version.is_number() {
+                assert!(store.claim_agent().await?.is_none());
+            }
+        }
+        let claim = store.claim_agent().await?.unwrap();
+        let metrics = |harness: &str| {
+            serde_json::json!({"kind":"harness.metrics","data":{"role":"planner","harness":harness,"steps":2,"tool_parse_failures":0,"edit_failures":0,"loops":0}}).to_string()
+        };
+        assert!(matches!(
+            store.agent_event(&claim, &metrics("text-tools@1")).await,
+            Err(StoreError::Conflict)
+        ));
+        store
+            .agent_event(&claim, &metrics("jewel-native@1"))
+            .await?;
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn task_run_rejects_stale_previews_and_replays_after_rebinding() -> Result<(), StoreError>
     {
         let (store, path) = dispatch_fixture().await?;
@@ -6264,6 +6389,7 @@ mod tests {
         };
         let key = "1234567890abcdef1234567890abcdef";
         let mut preview = TaskPreview {
+            role_harnesses: None,
             coder_choice: None,
             issue: None,
             repository_id: "repo".into(),
@@ -9982,7 +10108,12 @@ mod tests {
                 ["private", "model"]
             );
             store
-                .create_selected_run("personal", "task", Some(&session), None, Some("priority"))
+                .create_selected_run(
+                    "personal",
+                    "task",
+                    Some(&session),
+                    &choose_coder("priority"),
+                )
                 .await?;
             assert!(matches!(
                 store
@@ -9990,8 +10121,7 @@ mod tests {
                         "unauthorized",
                         "task",
                         Some(&session),
-                        None,
-                        Some("critic")
+                        &choose_coder("critic")
                     )
                     .await,
                 Err(StoreError::Conflict)
@@ -10076,7 +10206,7 @@ mod tests {
             .await?;
             with_request_actor(
                 "owner".into(),
-                store.create_selected_run("run", "task", Some(&session), None, Some("model")),
+                store.create_selected_run("run", "task", Some(&session), &choose_coder("model")),
             )
             .await?;
             store
@@ -10181,7 +10311,7 @@ mod tests {
         for id in ["review", "paused", "live"] {
             with_request_actor(
                 "owner".into(),
-                store.create_selected_run(id, "task", Some(&session), None, Some("model")),
+                store.create_selected_run(id, "task", Some(&session), &choose_coder("model")),
             )
             .await?;
             store.enqueue_agent(id, "owner").await?;
@@ -10308,7 +10438,7 @@ mod tests {
         for id in ["review", "active", "queued", "new"] {
             with_request_actor(
                 "owner".into(),
-                store.create_selected_run(id, "task", Some(&session), None, Some("model")),
+                store.create_selected_run(id, "task", Some(&session), &choose_coder("model")),
             )
             .await?;
         }

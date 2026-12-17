@@ -1,5 +1,12 @@
 # Jewel 状态
 
+## 2026-12-17 M8 · 按运行固定角色 Harness
+
+- **已实现**：超级管理员可在建任务或追加运行时覆盖编码、群组规划和审校档案，群组测试沿用独立字段。事务复核会话、原始预览、权限和幂等请求，再固定有效值。规划默认跟随编码，显式覆盖同时检查调度快照和实际沙箱应答。工作机按角色执行，控制端校验遥测和检查点；精简审校上限 2048 词元，保留证据及判定规则。三语任务页显示实际选择与工作机要求。
+- **未实现与已知问题**：规划和测试仍共用编码模型，不能独立选择提供方；旧工作机要更新并重新探测才能领取显式覆盖规划档案的运行。跨提供方及公网群组实测待完成。
+- **测试结果**：本机工作区构建、253 项 Rust 测试、Clippy、fmt、31 项 Python 测试、Ruff、许可头、双协议网关、OpenAPI（57 路径、79 个实测操作、145 个模型）、Chrome 权限及弱网回归通过。TypeScript、生产构建、Prettier、Worker 语法和三语各 1817 条通过，首屏 9 个脚本 gzip 295605 字节。新增群组混合档案、旧会话重放、错误类型探测及原始预览冲突覆盖。Linux Compose 新群组流程待复核。
+- **演示命令**：`cargo test -p jewel-store role_harnesses`、`python -m pytest agent/tests/test_group.py`、`python scripts/test-openapi.py`、`python scripts/test-server-access.py`、`bash scripts/e2e-demo.sh`。
+
 ## 2026-12-17 M2/M6 · 节点慢上传与服务器编辑
 
 - **定位**：两台新工作机均已通过纳管和平台检查，进入安装后约 16、17 秒失败。用生产旧镜像 `597037f`、独立内存数据和内部网络上的 OpenSSH 接收端暂停读取 17 秒，复现首次探测 `degraded` 和上传 15.16 秒后 `node_install_failed`；已回收容器和网络。
@@ -8,6 +15,7 @@
 - **测试结果**：工作区构建、Clippy、fmt、Ruff、TypeScript、三语各 1814 条、生产构建、Prettier、许可头通过；首屏 9 个脚本 gzip 295373 字节。OpenAPI 57 条路径、79 个实测操作、144 个模型，覆盖身份字段拒绝、容量冲突、并发修改、轮换和撤销阻断、审计回滚。Linux 安装脚本验证短传、超长和等长摘要不符、强杀恢复与回滚。上一版 `aa44ea1` CI 和 Compose 16/16 通过，运行镜像零高危或严重发现。
 - **回归结果**：工作区 252 项 Rust 测试通过。Chrome 已验证三语编辑、重名焦点、标签去重、委派管理、仅操作成员不可编辑和旧值冲突保护。
 - **焦点修复**：`bff3132` 本机完整权限和弱网回归通过，但 Linux CI 发现并发改名触发卡片重排后，关闭弹窗未归还焦点。改用位于排序列表之外的原生弹窗，刷新完成后再归还焦点。补充保存成功、冲突提示焦点和模态检查；375px Chrome 连续三轮改名与冲突重排通过，构建、类型、格式与首屏预算（295374 字节）通过。
+- **Linux 验收**：`bff3132` 和 `9b268df` 的 Compose 均通过真实 OpenSSH 接收端暂停读取 17 秒、三种角色同名重新纳管及 16/16。`9b268df` CI 50028323661（含 Chrome 完整编辑回归）和 Compose 50028323611（含恢复、资源回收和镜像扫描）通过，运行镜像零高危或严重发现。
 - **演示命令**：`python scripts/test-openapi.py`、`python scripts/test-server-access.py`、Linux `python3 scripts/test-node-install.py crates/jewel-ssh/src/install-node.sh`、`bash scripts/e2e-demo.sh`。
 
 ## 2026-12-17 M2/M6 · 服务器名称预检与注册回执

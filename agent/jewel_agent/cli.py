@@ -91,6 +91,7 @@ def main() -> int:
                 "transcript": transcript, "tools": [e for e in transcript if e["kind"].startswith("tool.")],
                 "plan": plan, "usage": transcript[-1]["data"]["usage"],
                 "manifest": {"run_id": run_id, "role": task.get("role", "coder"), "harness": harness,
+                             "planner_harness": task.get('planner_harness'),
                              "tester_harness": task.get('tester_harness')},
             })
     except Exception as error:

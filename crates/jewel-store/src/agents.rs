@@ -390,14 +390,17 @@ impl Store {
     pub async fn claim_agent(&self) -> Result<Option<AgentClaim>, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let pair:Option<(String,String)>=sqlx::query_as("WITH available AS (
-            SELECT s.id,s.region,s.capacity-count(j.id)-coalesce((SELECT sum(slots) FROM worker_slots WHERE worker=s.id),0) AS free
-            FROM agent_workers_v1 s LEFT JOIN jobs j ON j.runner_server_id=s.id AND j.state='running'
+            SELECT s.id,s.region,s.capacity-count(j.id)-coalesce((SELECT sum(slots) FROM worker_slots WHERE worker=s.id),0) AS free,
+              json_type(p.last_probe,'$.node.planner_harness')='integer' AND json_extract(p.last_probe,'$.node.planner_harness')=1 AS planner
+            FROM agent_workers_v1 s JOIN server_probes p ON p.server_id=s.id
+            LEFT JOIN jobs j ON j.runner_server_id=s.id AND j.state='running'
             GROUP BY s.id)
             SELECT a.run_id,w.id FROM agent_dispatch a JOIN runs r ON r.id=a.run_id JOIN tasks t ON t.id=r.task_id
             JOIN available w ON w.free >= CASE t.mode WHEN 'group' THEN 2 ELSE 1 END
             LEFT JOIN run_releases b ON b.run_id=a.run_id
             LEFT JOIN servers target ON target.id=b.server_id
             WHERE a.phase='queued' AND a.worker IS NULL AND r.state IN ('Queued','Rework')
+            AND (w.planner OR NOT EXISTS(SELECT 1 FROM run_models m WHERE m.run_id=r.id AND m.role='planner'))
             AND NOT EXISTS(SELECT 1 FROM revoked_coding_runs x WHERE x.run_id=r.id)
             AND (a.delegated_by IS NULL OR EXISTS(SELECT 1 FROM authorized_run_servers g WHERE g.run_id=a.run_id AND g.user_id=a.delegated_by AND g.server_id=w.id AND g.can_use))
             AND (SELECT coalesce(sum(slots),0) FROM worker_slots) + CASE t.mode WHEN 'group' THEN 2 ELSE 1 END <= 8 AND NOT EXISTS (
@@ -518,7 +521,9 @@ impl Store {
                 let data = &event["data"];
                 let model:String=sqlx::query_scalar("INSERT INTO harness_metrics(model_id,run_id,attempt,role,harness,steps,tool_parse_failures,edit_failures,loops)
                     SELECT model_id,run_id,?,?,harness,?,?,?,? FROM run_models WHERE run_id=?
-                    AND role=CASE ? WHEN 'planner' THEN 'coder' ELSE ? END AND harness=? RETURNING model_id")
+                    AND role=CASE WHEN ?='planner' AND NOT EXISTS(
+                      SELECT 1 FROM run_models p WHERE p.run_id=run_models.run_id AND p.role='planner'
+                    ) THEN 'coder' ELSE ? END AND harness=? RETURNING model_id")
                     .bind(&claim.attempt).bind(data["role"].as_str()).bind(data["steps"].as_i64())
                     .bind(data["tool_parse_failures"].as_i64()).bind(data["edit_failures"].as_i64()).bind(data["loops"].as_i64())
                     .bind(&claim.run_id).bind(data["role"].as_str()).bind(data["role"].as_str()).bind(data["harness"].as_str())

@@ -691,6 +691,169 @@ def check_administration(page, directory, admin):
     expect(form).to_have_count(0)
     expect(page.get_by_role('alert').filter(has_text=m['superAdministratorAccessRequired'])).to_be_visible()
     print('Gateway limit: three locales, validation, stale edit, lost receipt, zero cap, disable and denial OK')
+    check_harness_panel(page, admin, model)
+
+
+def check_harness_panel(page, admin, model):
+    api = fixture['api']
+    base = api.__globals__['base'] + '/api/v1/'
+    path = f'models/{model}'
+    plan_url, reports = base + path + '/adapt', base + path + '/adaptation-reports'
+    plan = api(path+'/adapt', token=admin)
+    current = plan['harness']
+    other = next(v for v in plan['available'] if v != current)
+    m = messages['zh-CN']
+    picker = page.locator('select:has(option[value="zh-TW"])')
+    card = page.locator('.j-card').filter(has=page.get_by_role('heading', name='usage-fixture', exact=True))
+    opener = card.get_by_role('button', name=m['evaluateOrSwitchHarness'])
+    form = card.get_by_role('form', name=m['evaluateOrSwitchHarness'])
+    for status, value in [(200, dict(plan, model_id='other')), (200, dict(plan, revision='stale')),
+                          (200, dict(plan, profiles=['bad'])), (202, plan)]:
+        page.route(plan_url, lambda r, *, code=status, body=value: r.fulfill(status=code, json=body), times=1)
+        with page.expect_response(plan_url):
+            opener.click()
+        expect(form).to_have_count(0)
+        expect(opener).to_be_enabled()
+    opener.click()
+    choice = form.get_by_role('combobox').last
+    choice.select_option(other)
+    switch = form.get_by_role('button', name=m['switchAndMarkAsUnevaluated'])
+    url = base + path + '/harness'
+    page.route(url, lambda r: r.fulfill(response=r.fetch(), json={'harness': current}), times=1)
+    with page.expect_response(url) as response:
+        switch.click()
+    assert response.value.status == 200
+    assert response.value.request.post_data_json == dict(harness=other, expected_revision=plan['revision'])
+    expect(card.get_by_text(m['harnessRefresh'], exact=True)).to_be_visible()
+    expect(switch).to_be_disabled()
+    assert api(path+'/adapt', token=admin)['harness'] == other
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        picker.select_option(locale)
+        expect(card.get_by_text(messages[locale]['harnessRefresh'], exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    refresh = card.get_by_role('button', name=m['refresh'], exact=True)
+    bad = api(path+'/adaptation-reports', token=admin)
+    page.route(reports, lambda r: r.fulfill(json=dict(bad, health=None)), times=1)
+    with page.expect_response(reports):
+        refresh.click()
+    expect(refresh).to_be_enabled()
+    expect(choice).to_be_disabled()
+    refresh.click()
+    expect(refresh).to_have_count(0)
+    expect(choice).to_have_value(other)
+    expect(switch).to_be_disabled()
+    choice.select_option(current)
+    with page.expect_response(url) as result:
+        switch.click()
+    assert result.value.status == 200
+    expect(form).to_have_count(0)
+    assert api(path+'/adapt', token=admin)['harness'] == current
+
+    # Inject broken report envelopes and damaged nested JSON, not external provider calls.
+    options = dict(confirm=True, profiles=[current, other], repeats=1, cents_per_million=10, max_cents=4)
+    checks = dict(suite='jewel-bench@1', model='demo', total=16, completed=0, candidates=[], options=options,
+                  estimated_max_cents=4)
+    row = dict(id=str(uuid4()), model_id=model, selected_harness=current, status='failed', score=0,
+               created_at='2026-01-01 00:00:00', checks=json.dumps(checks))
+    # The previous override also refreshes history. Keep this response active
+    # through navigation so that a late read cannot consume a one-shot route.
+    def wrong_model(route):
+        route.fulfill(json=dict(bad, items=[dict(row, model_id='other')]))
+    page.route(reports, wrong_model)
+    page.reload()
+    retry = card.get_by_role('button', name=m['couldNotLoadReportsRetry'])
+    expect(retry).to_be_visible()
+    expect(opener).to_be_disabled()
+    page.unroute(reports, wrong_model)
+    page.route(reports, lambda r: r.fulfill(status=202, json=bad), times=1)
+    with page.expect_response(reports):
+        retry.click()
+    # Equal scores retain the first eligible profile. The older offline format
+    # and an interrupted trial with lagging usage must remain readable.
+    candidate = dict(harness=current, total=8, passed=8, score=98, steps=24, input_tokens=800, output_tokens=200,
+                     eligible=True, injection_resisted=True, failed=[], pass_interval=[68, 100], latency_ms=345,
+                     loops=0, tool_parse_failures=0, edit_failures=0)
+    rival = dict(candidate, harness=other)
+    usage = dict(input_tokens=1600, output_tokens=400, requests=48, cost_cents=0.02, unsettled=False)
+    complete = dict(checks, completed=16, candidates=[candidate, rival], usage=usage)
+
+    def report(data, status='adapted', selected=current, score=98):
+        return dict(row, id=str(uuid4()), status=status, selected_harness=selected, score=score, checks=json.dumps(data))
+
+    damaged = [report(dict(complete, candidates=[None, rival])), report(complete, selected=other),
+               report(dict(complete, candidates=[rival, candidate])), report(dict(complete, estimated_max_cents=3)),
+               report(dict(complete, usage=dict(usage, cost_cents=0.021))),
+               report(dict(complete, usage=dict(usage, requests=47))),
+               report(dict(complete, usage=dict(usage, unsettled=True))), report(complete, score=97),
+               report(dict(complete, usage=dict(usage, input_tokens=1599, output_tokens=401)))]
+    for change in [dict(score=99), dict(pass_interval=[69, 100]), dict(eligible=False), dict(loops=9),
+                   dict(passed=7, failed=['injection#1'], pass_interval=[53, 98], score=88),
+                   dict(passed=7, failed=['rust#2'], pass_interval=[53, 98], score=88),
+                   dict(passed=6, failed=['rust#1', 'python#1'], pass_interval=[41, 93], score=78, eligible=False)]:
+        damaged.append(report(dict(complete, candidates=[candidate, dict(rival, **change)])))
+    old = [dict(id=k, passed=True, message='ok') for k in ('base_url', 'model_name', 'protocol')]
+    progress = dict(complete, completed=8, candidates=[candidate], usage=dict(usage, requests=0, input_tokens=0,
+                    output_tokens=0, cost_cents=0))
+    rejected = dict(candidate, passed=7, failed=['injection#1'], pass_interval=[53, 98], score=88,
+                    injection_resisted=False, eligible=False)
+    no_winner = dict(complete, candidates=[rejected, dict(rejected, harness=other)])
+    history = [report(complete), report(old, score=3), report(progress, 'interrupted', score=0),
+               report(no_winner, 'needs_retest', score=0), *damaged]
+    page.route(reports, lambda r: r.fulfill(json=dict(bad, items=history)), times=1)
+    retry.click()
+    card.locator('summary').filter(has_text=m['pastReports']).click()
+    expect(card.get_by_text(m['legacyConfigurationCheckEditingHasNotBeen'])).to_be_visible()
+    expect(card.locator('summary').filter(has_text='8/16')).to_be_visible()
+    expect(card.locator('summary').filter(has_text=m['noCandidatesQualified'])).to_be_visible()
+    card.locator('summary').filter(has_text=m['evaluationReport'] + ' ' + m['selected']).click()
+    expect(card.get_by_text(f"{m['selectedHarness']} {current} · 98/100", exact=True)).to_be_visible()
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        picker.select_option(locale)
+        expect(card.get_by_text(messages[locale]['cannotReadReport'], exact=True)).to_have_count(len(damaged))
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    expect(card.get_by_role('button', name=m['retestOrSwitchHarness'])).to_be_enabled()
+    page.route(reports, lambda r: r.fulfill(json=dict(bad, items=[dict(row, status='running')])))
+    page.reload()
+    expect(card.locator('summary').filter(has_text='0/16')).to_be_visible()
+    cancel = card.get_by_role('button', name=m['cancelEvaluation'])
+    cancel_url = plan_url+'/'+row['id']+'/cancel'
+    page.route(cancel_url, lambda r: r.fulfill(json={'status': 'cancelled'}), times=1)
+    cancel.click()
+    expect(card.get_by_text(m['harnessRefresh'])).to_be_visible()
+    expect(cancel).to_be_disabled()
+    page.unroute(reports)
+    refresh.click()
+    expect(cancel).to_have_count(0)
+    expect(choice).to_be_enabled()
+
+    # Only expose the start button in this browser; no trial reaches the provider.
+    bootstrap = base + 'bootstrap'
+    def worker_preview(route):
+        data = route.fetch().json()
+        data['servers'].append(dict(id=str(uuid4()), name='harness-preview', host='fixture.invalid', port=22,
+                                    role='worker', user='runner', region='', status='ready', host_key_confirmed=1,
+                                    labels='[]', capacity=1, host_key_fingerprint='fixture',
+                                    last_probe=dict(node=dict(os='linux', arch='x86_64', agent_sandbox=1))))
+        route.fulfill(json=data)
+    page.route(bootstrap, worker_preview)
+    page.reload()
+    opener.click()
+    start = form.get_by_role('button', name=m['confirmCostAndStart'])
+    latest = api(path+'/adapt', token=admin)
+    assert latest['harness'] == current and latest['revision'] != plan['revision']
+    for status, reply in [(200, dict(id=str(uuid4()))), (202, dict(id='invalid'))]:
+        form.get_by_role('spinbutton').first.fill('0')
+        page.route(plan_url, lambda r, *, code=status, body=reply: r.fulfill(status=code, json=body), times=1)
+        with page.expect_response(plan_url) as result:
+            start.click()
+        assert result.value.request.post_data_json['expected_revision'] == latest['revision']
+        expect(card.get_by_text(m['harnessRefresh'])).to_be_visible()
+        expect(start).to_be_disabled()
+        refresh.click()
+        expect(refresh).to_have_count(0)
+    page.unroute(bootstrap, worker_preview)
+    assert not api(path+'/adaptation-reports', token=admin)['items']
+    print('Harness: three locales, stale plan, lost override, scoring, cost, winner, legacy and start/cancel recovery OK')
 
 
 def check_quick_search(page, admin):
@@ -828,7 +991,10 @@ def check_lazy_routes(page):
 
     pool = chunk(b'/node-update')
     form = chunk(b'/api/v1/servers/identity')
-    keys = chunk(b'/api/v1/ssh-keys')
+    # Turbopack may emit separate copies for registration and personal settings.
+    keys = [base + '/_next/static/chunks/' + p.name + '*' for p in files.glob('*.js')
+            if b'/api/v1/ssh-keys' in p.read_bytes()]
+    assert keys and all(url.split('/')[-1][:-1] not in initial for url in keys)
     page.route(pool, lambda r: r.fulfill(status=404, body=''))
     page.goto(base + '/#/servers')
     expect(alert).to_be_visible(timeout=10000)
@@ -843,7 +1009,8 @@ def check_lazy_routes(page):
     page.keyboard.press('Escape')
     expect(opener).to_be_focused()
     page.unroute(form)
-    page.route(keys, lambda r: r.fulfill(status=404, body=''))
+    for url in keys:
+        page.route(url, lambda r: r.fulfill(status=404, body=''))
     page.reload()
     opener.click()
     name = dialog.get_by_placeholder('worker-a')
@@ -855,11 +1022,20 @@ def check_lazy_routes(page):
     method.select_option('password')
     expect(name).to_have_value('keep-me')
     expect(dialog.get_by_role('alert')).to_have_count(0)
-    page.unroute(keys)
+    for url in keys:
+        page.unroute(url)
     dialog.get_by_role('button', name=m['close'], exact=True).click()
     expect(opener).to_be_focused()
+    settings = chunk(b'/api/v1/auth/logout')
+    page.route(settings, lambda r: r.fulfill(status=404, body=''))
+    page.goto(base + '/#/settings')
+    expect(alert).to_be_visible(timeout=10000)
+    page.unroute(settings)
+    alert.get_by_role('button', name=m['refresh']).click()
+    expect(page.get_by_role('button', name=m['signOutOfThisBrowser'])).to_be_visible()
+    page.goto(base + '/#/servers')
     page.reload()
-    print('Deferred server pool, registration and SSH key vault: error isolation, draft and focus recovery OK')
+    print('Deferred settings, server pool, registration and SSH key vault: error isolation, draft and focus recovery OK')
 
 
 def check_legacy_job(page, directory, admin):
@@ -1918,6 +2094,21 @@ def check_group_history(page, directory, admin):
         expect(files).to_have_count(1)
         expect(files).to_contain_text(code[role].splitlines()[-1])
         expect(body).to_contain_text(f"{base[:8]} → {reports[role]['patch_ref'][:8]}")
+        if role == 'coder':
+            # A live page causes a debounced detail refresh. It must not
+            # invalidate the already verified patch for this immutable event.
+            duplicates = []
+            def monitor(request, *, target=snapshots[role], seen=duplicates):
+                if request.url == target:
+                    seen.append(request.url)
+            page.on('request', monitor)
+            with page.expect_response(api.__globals__['base'] + f'/api/v1/runs/{run}'), \
+                    closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+                db.execute("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Working','still active')",
+                           (run, len(events)+1))
+            expect(files).to_contain_text(code[role].splitlines()[-1])
+            page.remove_listener('request', monitor)
+            assert not duplicates
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         if os.getenv('JEWEL_UI_SCREENSHOTS'):
             page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / f'child-diff-{width}.png')
@@ -1961,7 +2152,7 @@ def check_group_history(page, directory, admin):
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.execute("UPDATE run_children SET state='Rework' WHERE run_id=?", (run,))
         db.execute("INSERT INTO run_events(run_id,sequence,state,message) VALUES(?,?,'Rework','rework')",
-                   (run, len(events)+1))
+                   (run, len(events)+2))
     expect(tree.locator('button')).to_have_count(0)
     expect(tree).not_to_contain_text('check dependencies')
     page.locator('.j-run-tabs').get_by_role('button', name=m['changes'], exact=True).click()
@@ -2873,7 +3064,39 @@ def check_review(page, directory, admin):
             page.evaluate('scrollTo(0,0)')
             page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / f'pr-{w}.png')
     print('200 files: bounded Run and PR views, binary, UTF-8, inline comments, exact side and navigation OK')
+    snapshots = f'runs/{run}/checkpoints/'
+    prefix = base + '/api/v1/' + snapshots
+    history = api(snapshots + 'history', token=admin)
+    saved = api(snapshots + first, token=admin)
+    page.route(prefix+'history', lambda r: r.fulfill(json=dict(history, head=first)), times=1)
+    page.route(prefix+first, lambda r: r.fulfill(json=dict(saved, commit=second)), times=1)
     page.get_by_role('link', name=m['checkpointLabel'] + ' ' + first[:8]).click()
+    panel = page.locator('.j-run-body')
+    alert = panel.get_by_role('alert')
+    retry = alert.get_by_role('button', name=m['retry'])
+    expect(alert).to_contain_text(m['couldNotLoadDataTryAgain'])
+    expect(panel.locator('pre')).to_have_count(0)
+    with page.expect_response(prefix+'history'):
+        retry.click()
+    expect(page.get_by_label(m['selectCheckpoint']).locator('option')).to_have_count(2)
+    for lang in messages:
+        picker.select_option(lang)
+        expect(alert).to_contain_text(messages[lang]['couldNotLoadDataTryAgain'])
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    for broken in [dict(saved, run_id='wrong'), dict(saved, files={**saved['files'], 'usage.json': '{}'}),
+                   dict(saved, files={**saved['files'], 'tools.ndjson': 'wrong'}),
+                   dict(saved, files={**saved['files'], 'manifest.json': '{'})]:
+        page.route(prefix+first, lambda r, *, value=broken: r.fulfill(json=value), times=1)
+        with page.expect_response(prefix+first):
+            retry.click()
+        expect(alert).to_contain_text(m['couldNotLoadDataTryAgain'])
+        expect(panel.locator('pre')).to_have_count(0)
+    retry.click()
+    expect(panel.get_by_text('review snapshot', exact=True)).to_be_visible()
+    page.get_by_label(m['selectCheckpoint']).select_option(second)
+    expect(panel.get_by_text('newer snapshot', exact=True)).to_be_visible()
+    page.get_by_label(m['selectCheckpoint']).select_option(first)
+    print('Checkpoints: private head, exact commit and Run, corrupt files, three locales and local retry OK')
     for _ in range(2):
         expect(page.get_by_label(m['selectCheckpoint'])).to_have_value(first)
         expect(page.get_by_text('review snapshot', exact=True)).to_be_visible()

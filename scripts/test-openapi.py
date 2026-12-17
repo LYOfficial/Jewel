@@ -17,6 +17,7 @@ import socket
 from urllib.parse import urlsplit
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 from jsonschema import Draft202012Validator
 from openapi_spec_validator import validate
@@ -37,6 +38,10 @@ def export():
     validate(document)
     assert document['openapi'].startswith('3.1.') and document['security'] == [{'session': []}]
     assert document['components']['securitySchemes']['session']['scheme'].lower() == 'bearer'
+    ranges = Draft202012Validator(document['components']['schemas']['RunEditSnapshot']['properties']['ranges'])
+    assert ranges.is_valid([]) and ranges.is_valid([[1, 2]] * 1024)
+    for invalid in ([[1]], [[1, 2, 3]], [[0, 1]], [[1, 1.5]], [[1, 2]] * 1025):
+        assert not ranges.is_valid(invalid)
     # Check even references inside optional branches not selected by the samples below.
     for ref in re.findall(r'"\$ref": "([^"]+)"', json.dumps(document)):
         assert ref.startswith('#/components/schemas/') and ref.split('/')[-1] in document['components']['schemas'], ref
@@ -341,12 +346,15 @@ def check_model_choices(call, admin, alice, actor, shared, directory, extra_secr
     call(url, dict(coder_choice=private), 409, token=alice)
     for capability in ('tools', 'streaming', 'vision', 'parallel', 'reasoning', 'context'):
         call(f'models/{private}/probe', dict(capability=capability), 403)
-    api(f'models/{private}/adapt', token=admin, status=403)
-    api(f'models/{private}/harness', dict(harness='minimal@1'), admin, 403, method='PUT')
-    api(f'models/{private}/adaptation-reports', token=admin)
+    call(f'models/{private}/adapt', status=403)
+    call(f'models/{private}/harness', dict(harness='minimal@1'), status=403, method='PUT')
+    assert call(f'models/{private}/adaptation-reports')['items'] == []
     assert call(f'models/{private}/usage') == dict(items=[], harness=[])
     for token in (static, alice):
         call(f'models/{private}/usage', token=token, status=403)
+        call(f'models/{private}/adaptation-reports', token=token, status=403)
+        call(f'models/{private}/tokens/missing/revoke', method='POST', token=token, status=403)
+    call(f'models/{private}/tokens/missing/revoke', method='POST', status=404)
     call(f'models/{private}/budget', dict(enabled=False, expected_revision='0'), 403, method='PUT')
     event, = call('admin/audit/search', dict(q='model.revoked'))['items']
     assert event['resource_id'] == private
@@ -357,6 +365,49 @@ def check_model_choices(call, admin, alice, actor, shared, directory, extra_secr
     team = call('repositories/team/choice/coding-options')['items']
     assert [m['name'] for m in team] == ['repo', 'org', 'local']
     print('Models: personal isolation, scope order, privileged binding, stale preview and pinned roles OK')
+
+
+def check_harness(call, directory, admin, alice, model):
+    base = f'models/{model}'
+    plan, switch, cancel = base+'/adapt', base+'/harness', base+'/adapt/missing/cancel'
+    current = call(plan)
+    assert current['model_id'] == model and current['profiles'] == current['available'][:4]
+    assert (current['cases'], current['steps'], current['tokens']) == (8, 6, 20000)
+    old = current['harness']
+    new = next(h for h in current['available'] if h != old)
+    assert re.fullmatch('[a-f0-9]{64}', current['revision'])
+    options = dict(confirm=True, profiles=[new], repeats=1, cents_per_million=0, max_cents=0, expected_revision=current['revision'])
+    selection = dict(harness=new, expected_revision=current['revision'])
+    for token, status in [(None, 401), (alice, 403), (fixture['STATIC'], 403)]:
+        call(plan, status=status, token=token)
+        call(plan, options, status, token=token)
+        call(switch, selection, status, token=token, method='PUT')
+        call(cancel, status=status, token=token, method='POST')
+    call('models/missing/adapt', status=404)
+    for path, data, method in [(plan, options, 'POST'), (switch, selection, 'PUT')]:
+        api(path, dict(data, expected_revision='x'*4096), admin, 413, method=method)
+        api(path, dict(data, extra=False), admin, 422, method=method)
+    call(plan, dict(options, confirm=False), 400)
+    call(plan, dict(options, cents_per_million=1), 400)
+    call(plan, options, 409)  # no ready SSH worker in this fixture
+    call(cancel, status=409, method='POST')
+    call(switch, dict(selection, harness='unknown@1'), 400, method='PUT')
+    with closing(sqlite3.connect(directory/'jewel.db')) as db, db:
+        db.execute("""CREATE TRIGGER reject_selection BEFORE INSERT ON audit_log
+                    WHEN NEW.event->>'$.event'='harness.override' BEGIN SELECT RAISE(ABORT,'interrupt'); END""")
+        api(switch, selection, admin, 500, method='PUT')
+        assert call(plan) == current
+        db.execute('DROP TRIGGER reject_selection')
+    assert call(switch, selection, method='PUT') == dict(harness=new)
+    assert call(plan)['harness'] == new
+    call(switch, selection, 409, method='PUT')
+    call(plan, options, 409)
+    assert call(switch, dict(harness=old), method='PUT') == dict(harness=old)
+    restored = call(plan)
+    assert restored['harness'] == old and restored['revision'] != current['revision']
+    call(switch, selection, 409, method='PUT')
+    assert call(plan) == restored
+    print('Harness: admin-only plan, no-worker denial, ABA, limits and audit rollback OK')
 
 
 def check_budget(call, directory, admin, alice, model, run, extra_secrets):
@@ -389,10 +440,36 @@ def check_budget(call, directory, admin, alice, model, run, extra_secrets):
         assert saved['rates'] == rates and call(budget) == saved
         call(budget, dict(change, expected_revision=saved['revision']), 409, method='PUT')
         call(tokens, dict(limit, max_cents=8), 400)
+        db.executescript('''CREATE TRIGGER reject_credential BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.event' LIKE 'gateway.token.%' BEGIN SELECT RAISE(ABORT,'fixture'); END;''')
+        api(tokens, limit, admin, 500)
         assert not db.execute('SELECT 1 FROM gateway_tokens').fetchall()
+        assert not db.execute('SELECT 1 FROM gateway_token_limits').fetchall()
+        db.executescript('DROP TRIGGER reject_credential;')
         receipt = call(tokens, limit, 201, token=fixture['STATIC'])
         extra_secrets.append(receipt['token'])
-        call(tokens + '/' + receipt['token_id'] + '/revoke', status=204, method='POST')
+        assert receipt['model'] == 'demo' and re.fullmatch(r'[A-Za-z0-9_-]{43}', receipt['token'])
+        revoke = tokens + '/' + receipt['token_id'] + '/revoke'
+        for token, status in [(None, 401), (alice, 403)]:
+            call(tokens, limit, status, token=token)
+            call(revoke, method='POST', token=token, status=status)
+        call(tokens+'/missing/revoke', method='POST', status=404)
+        db.executescript('''CREATE TRIGGER reject_credential BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.event'='gateway.token.revoked' BEGIN SELECT RAISE(ABORT,'fixture'); END;''')
+        api(revoke, token=admin, status=500, method='POST')
+        assert db.execute('SELECT revoked FROM gateway_tokens').fetchall() == [(0,)]
+        db.executescript('DROP TRIGGER reject_credential;')
+        call(revoke, status=204, method='POST')
+        call(revoke, status=204, method='POST', token=fixture['STATIC'])
+        assert db.execute('SELECT revoked FROM gateway_tokens').fetchall() == [(1,)]
+        revoked, issued = call('admin/audit/search', dict(q='gateway.token.'))['items']
+        assert issued['event'] == 'gateway.token.issued' and issued['actor'] == 'api-token'
+        assert revoked['event'] == 'gateway.token.revoked' and revoked['username'] == 'admin'
+        assert issued['resource_id'] == revoked['resource_id'] == run
+        for row in (issued, revoked):
+            event = json.loads(db.execute('SELECT event FROM audit_log WHERE id=?', (row['id'],)).fetchone()[0])
+            assert event['token_id'] == receipt['token_id'] and event['model_id'] == model
+            assert 'token' not in event and 'token_hash' not in event
         off = call(budget, dict(expected_revision=saved['revision'], enabled=False), method='PUT')
         assert off['rates'] is None and off['revision'] not in ('0', saved['revision'])
         call(budget, change, 409, method='PUT')
@@ -1037,6 +1114,98 @@ def check_workflow_triggers(call, directory, admin, member, replay):
     check_pull_checks(call, admin, member, run, path, oid)
 
 
+def check_checkpoints(call, directory, run, admin, member, revoked):
+    repo = directory/'repos'/'admin'/'demo.git'
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', repo, *args], text=True, timeout=10).strip()
+
+    business = git('rev-parse', 'refs/heads/main')
+    branch = 'refs/heads/agent/' + run
+    git('update-ref', branch, business, '')
+    path = f'runs/{run}/checkpoints'
+    history = path + '/history'
+    assert call(history) == dict(run_id=run, head=None, items=[])
+    usage = dict(input_tokens=3, output_tokens=4)
+    transcript = ''.join(json.dumps(dict(kind=k, run_id=run, data=d)) + '\n' for k, d in (
+        ('run.started', dict(prompt='test')), ('message', dict(text='done')),
+        ('run.finished', dict(steps=1, usage=usage))))
+    files = {'transcript.ndjson': transcript, 'tools.ndjson': 'discard', 'plan.md': fixture['STATIC'],
+             'manifest.json': json.dumps(dict(run_id=run, role='coder')), 'usage.json': json.dumps(usage)}
+    body = dict(business_commit=business, files=[dict(path=k, content=v) for k, v in files.items()])
+    api(path, dict(body, files=body['files'][:-1]), admin, 422)
+    check_outer_limit(path, admin)
+    call(path, dict(body, files=[body['files'][0]]*5), 422)
+    call(path, dict(body, business_commit='0'*len(business)), 409)
+    call(history+'?limit=-1', status=400)
+    call(path+'/HEAD', status=400)
+    call(path+'/'+business, status=404)
+    first = call(path, body, 201)
+    ref = 'refs/jewel/runs/' + run
+    assert first == dict(ref_name=ref, commit_id=git('rev-parse', ref), previous_commit=None)
+    old = first['commit_id']
+    call(path, body, 409)
+    replay = path + '/' + old
+    value = call(replay)
+    assert value == call(replay, token=fixture['STATIC'])
+    assert (value['run_id'], value['commit']) == (run, old)
+    saved = value['files']
+    assert set(saved) == set(files) and saved['plan.md'] == '[REDACTED]' and saved['tools.ndjson'] == ''
+    assert json.loads(saved['manifest.json']) == dict(run_id=run, business_commit=business, role='coder', redactions=1)
+    for token, status in [(None, 401), (member, 403), (revoked, 401)]:
+        call(history, token=token, status=status)
+        call(replay, token=token, status=status)
+        call(path, body, status, token=token)
+    with closing(sqlite3.connect(directory/'jewel.db')) as db:
+        def records():
+            events = [json.loads(row[0]) for row in db.execute(
+                "SELECT message FROM run_events WHERE run_id=? AND message LIKE '%checkpoint.appended%' ORDER BY sequence", (run,))]
+            audit = [json.loads(row[0]) for row in db.execute(
+                "SELECT event FROM audit_log WHERE event->>'$.kind'='checkpoint.appended' AND event->>'$.run_id'=? ORDER BY id", (run,))]
+            actors = [row.pop('actor') for row in audit]
+            assert events == audit
+            return [row['checkpoint'] for row in events], actors
+
+        owner = call('auth/me')['identity']['user']['id']
+        assert records() == ([old], [owner])
+        db.executescript("""CREATE TRIGGER fail_checkpoint BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.kind'='checkpoint.appended' BEGIN SELECT RAISE(ABORT,'audit'); END;""")
+        call(path, dict(body, expected_commit=old), 500, token=fixture['STATIC'])
+        new = git('rev-parse', ref)
+        assert new != old and git('rev-parse', new+'^') == old
+        assert records() == ([old], [owner])
+        assert db.execute('SELECT run_id,previous_commit,checkpoint FROM checkpoint_intents').fetchall() == [(run, old, new)]
+        call(path, dict(body, expected_commit=new), 409)
+        db.executescript('DROP TRIGGER fail_checkpoint;')
+        fixture['Provider'].restart()
+        assert records() == ([old, new], [owner, 'api-token'])
+        assert not db.execute('SELECT 1 FROM checkpoint_intents').fetchall()
+        # A crash before Git commit must never publish or invent an event.
+        db.execute("""INSERT INTO checkpoint_intents(attempt,run_id,repository_id,actor,business_commit,previous_commit,checkpoint,redactions)
+            SELECT 'aborted',?,id,'api-token',?,?,?,0 FROM repositories WHERE owner='admin' AND name='demo'""", (run, business, new, old))
+        db.commit()
+        fixture['Provider'].restart()
+        assert not db.execute('SELECT 1 FROM checkpoint_intents').fetchall()
+        assert records() == ([old, new], [owner, 'api-token'])
+        # A different ref tip is ambiguous. Preserve evidence, block appends,
+        # and leave both Git and the audit trail alone until it is resolved.
+        db.execute("""INSERT INTO checkpoint_intents(attempt,run_id,repository_id,actor,business_commit,previous_commit,checkpoint,redactions)
+            SELECT 'ambiguous',?,id,'api-token',?,?,?,0 FROM repositories WHERE owner='admin' AND name='demo'""", (run, business, old, business))
+        db.commit()
+        fixture['Provider'].restart()
+        assert db.execute('SELECT attempt FROM checkpoint_intents').fetchall() == [('ambiguous',)]
+        call(path, dict(body, expected_commit=new), 409)
+        assert records() == ([old, new], [owner, 'api-token'])
+        db.execute("DELETE FROM checkpoint_intents WHERE attempt='ambiguous'")
+        db.commit()
+        assert git('rev-parse', branch) == business and git('rev-parse', ref) == new
+    page = call(history, token=fixture['STATIC'])
+    assert page['head'] == new and [r['id'] for r in page['items']] == [new, old]
+    assert call(history+'?limit=0')['items'] == page['items'][:1]
+    assert call(replay) == value
+    print('Checkpoints: pinned private replay, dual CAS, redaction, audit failure and restart before/after publication OK')
+
+
 def check_snapshots(call, directory, run, member, revoked):
     content = 'verified\n'
     edit = dict(attempt='first', role='coder', path='a.txt', content=content, base='a'*40,
@@ -1402,8 +1571,14 @@ def exercise(spec, directory, admin, extra_secrets, password):
 
     def call(path, body=None, status=200, *, method=None, token=admin):
         verb = method or ('GET' if body is None else 'POST')
-        op, = [op for (m, pattern), op in routes.items()
-               if m == verb.lower() and re.fullmatch(pattern, path.partition('?')[0])]
+        endpoint = path.partition('?')[0]
+        op = routes.get((verb.lower(), endpoint))
+        if not op:
+            # Static suffixes (checkpoints/history) take precedence over captures.
+            matches = [(pattern.count('[^/]+'), op) for (m, pattern), op in routes.items()
+                       if m == verb.lower() and re.fullmatch(pattern, endpoint)]
+            priority = min(n for n, _ in matches)
+            op, = [candidate for n, candidate in matches if n == priority]
         label = op['operationId']
         if body is not None:
             check(op['requestBody']['content']['application/json']['schema'], body, label + ' request')
@@ -1747,6 +1922,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
         assert report['result'] == 'unavailable' and report['capability'] == 'tools'
         call(probe, dict(capability='streaming'), 429)
         call(probe, dict(capability='context'), 429)
+    check_harness(call, directory, admin, fresh, model)
     call(code + 'models', dict(coder=model), method='PUT')
     models = call(code + 'models')['items']
     task = call('tasks', project, 201)
@@ -1765,6 +1941,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     call('runs/missing/children', status=404)
     call(children, token=fresh, status=403)
     check_snapshots(call, directory, run['id'], fresh, alice)
+    check_checkpoints(call, directory, run['id'], admin, fresh, alice)
     call('tasks/' + task['id'], token=fresh, status=403)
     for endpoint in ('bootstrap', 'notifications', 'tasks', 'tasks/'+task['id'], 'runs', children,
                      'users', 'organizations', 'servers', 'repositories', 'deployments', 'deployments?limit=4'):
@@ -1780,21 +1957,37 @@ def exercise(spec, directory, admin, extra_secrets, password):
     call('runs/missing/models', status=404)
     call('repositories/admin/missing/models', status=404)
     check_budget(call, directory, admin, fresh, model, run['id'], extra_secrets)
-    token_id = call(f'models/{model}/tokens', dict(run_id=run['id']), 201)['token_id']
+    credential = call(f'models/{model}/tokens', dict(run_id=run['id']), 201)
+    extra_secrets.append(credential['token'])
+    token_id = credential['token_id']
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.executemany('''INSERT INTO gateway_usage(id,token_id,model_id,run_id,created_at,input_tokens,output_tokens)
             VALUES(?,?,?,?,datetime('now',?),?,?)''', [(str(i), token_id, model, run['id'], date, n, n+1)
              for i, (date, n) in enumerate([('-30 days', 100), ('-29 days', 10), ('-1 minute', 20), ('+1 day', 50)])])
         db.executemany('''INSERT INTO harness_metrics(model_id,run_id,attempt,role,harness,steps,tool_parse_failures,edit_failures,loops)
-            VALUES(?,?,?,'coder','minimal@1',?,0,1,0)''', [(model, run['id'], f'try-{n}', n) for n in (1, 3)])
+            VALUES(?,?,?,'coder',?,?,0,1,0)''', [(model, run['id'], f'try-{n}', models[0]['harness'], n) for n in (1, 3)])
+        report_ids = [str(uuid4()), str(uuid4())]
+        legacy = json.dumps([dict(id=k, passed=False, message='missing') for k in ('base_url', 'model_name', 'protocol')])
+        db.executemany('''INSERT INTO harness_adaptation_reports(id,model_id,selected_harness,status,score,checks,created_at)
+            VALUES(?,?,'minimal@1','needs_retest',0,?,'2026-01-01 00:00:00')''', [(key, model, legacy) for key in report_ids])
+    reports = f'models/{model}/adaptation-reports'
+    result = call(reports)
+    assert result == call(reports, token=fixture['STATIC'])
+    assert [row['id'] for row in result['items']] == report_ids[::-1]
+    assert all(row['model_id'] == model for row in result['items'])
+    assert result['health'] == dict(samples=2, steps=4, tool_parse_failures=0, edit_failures=2, loops=0)
+    call('models/missing/adaptation-reports', status=404)
     usage = f'models/{model}/usage'
     assert call(usage) == call(usage, token=fixture['STATIC']) == dict(
         items=[dict(model_id=model, run_id=run['id'], requests=4, input_tokens=180, output_tokens=184)],
-        harness=[dict(run_id=run['id'], role='coder', harness='minimal@1', attempts=2, steps=4,
+        harness=[dict(run_id=run['id'], role='coder', harness=models[0]['harness'], attempts=2, steps=4,
                       tool_parse_failures=0, edit_failures=2, loops=0)])
     call('models/missing/usage', status=404)
     for token, status in [(None, 401), (alice, 401), (fresh, 403)]:
         call(usage, status=status, token=token)
+        call(reports, status=status, token=token)
+        call(f'models/{model}/tokens', dict(run_id=run['id']), status, token=token)
+        call(f'models/{model}/tokens/{token_id}/revoke', method='POST', status=status, token=token)
     report = call('admin/usage')
     assert len(report['days']) == len({d['label'] for d in report['days']}) == 30
     assert report['days'][0]['input_tokens'] == 10

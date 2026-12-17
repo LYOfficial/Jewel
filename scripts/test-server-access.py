@@ -3989,6 +3989,20 @@ def check_server_reads(page, base, admin, host, card):
     expect(region.get_by_role('listitem')).to_have_count(3)
     late[0].fulfill(json=dict(history, items=[]))
     expect(region.get_by_text(m['probeSummary'].format(4, 0))).to_be_visible()
+    stages = ['probe_handshake', 'probe_login_incomplete', 'probe_node_channel']
+    samples = [dict(history['items'][i], error=stage) for i, stage in enumerate(stages)]
+    card.get_by_role('button', name=m['collapse'], exact=True).click()
+    page.route(url, lambda r: r.fulfill(json=dict(history, items=samples)), times=1)
+    card.get_by_role('button', name=m['details'], exact=True).click()
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        for stage in stages:
+            expect(card.get_by_text(messages['errors'][stage], exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    card.get_by_role('button', name=m['collapse'], exact=True).click()
+    card.get_by_role('button', name=m['details'], exact=True).click()
+    expect(region.get_by_text(m['probeSummary'].format(4, 0))).to_be_visible()
     print('Server reads: stale summary retained, scoped retry, invalid samples and late response isolation OK')
 
 

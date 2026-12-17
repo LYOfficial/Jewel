@@ -43,7 +43,7 @@ import type { Workspace } from "./WorkspaceEditor";
 import { PageBoundary, PageSkeleton } from "./PageBoundary";
 import type { DiffSummary, PrDetailState } from "./PullRequestPage";
 import type { AutoMergeReceipt } from "./AutoMergeSetup";
-import { InstallApp, useInstallApp } from "./InstallApp";
+import { useInstallApp } from "./InstallApp";
 import { InboxDialog, InboxLink, useInbox, type Inbox } from "./Inbox";
 import type { Grant } from "./ServerAccess";
 import { type Origin, attribution } from "./attribution";
@@ -57,13 +57,12 @@ const RunPanels = lazy(loadPanels);
 const AutoMergeSetup = lazy(() => import("./AutoMergeSetup"));
 const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTools })));
 const RunGuidance = lazy(() => import("./RunGuidance"));
+const Checkpoints = lazy(() => import("./Checkpoints"));
 const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
 const FormModal = lazy(() => import("./FormModal"));
 const TaskDialog = lazy(() => import("./TaskDialog"));
 const CloneModal = lazy(() => import("./CloneModal"));
-const PersonalKeys = lazy(() => import("./PersonalKeys").then((m) => ({ default: m.PersonalKeys })));
-const GitKeys = lazy(() => import("./GitKeys"));
-const GitTokens = lazy(() => import("./GitTokens"));
+const SettingsPage = lazy(() => import("./SettingsPage"));
 const AdminPage = lazy(() => import("./AdminPage"));
 const RepositoryMembers = lazy(() => import("./RepositoryMembers"));
 const RepoSettings = lazy(() => import("./RepoSettings"));
@@ -392,7 +391,7 @@ export type LeaseState = { takeover: RunTakeover | null; workspace?: Workspace }
 type DetailState =
   | (LeaseState & {
       run: Run;
-      events: RunEvent[];
+      events: ActivityEvent[];
       stream?: ReplayState;
       refreshError?: Error;
     })
@@ -1124,6 +1123,12 @@ type Activity = {
     result?: unknown;
   };
 };
+type ActivityEvent = RunEvent & { info: Activity };
+// Preserve the parsed report of each immutable event across later SSE pages.
+// Replacing it would invalidate the selected child patch on every update.
+function activityEvent(event: RunEvent): ActivityEvent {
+  return { ...event, info: parseActivity(event) };
+}
 function parseActivity(event: RunEvent): Activity {
   try {
     const payload = JSON.parse(event.message);
@@ -1153,7 +1158,7 @@ function RunActivity({
   api,
   models,
 }: {
-  activity: (RunEvent & { info: Activity })[];
+  activity: ActivityEvent[];
   task?: Task;
   worker?: string;
   seek?: { index: number };
@@ -1225,16 +1230,6 @@ function RunActivity({
     published?.pull_request_id ??
     data.pullRequests.find((p) => p.repository_id === task?.repository_id && p.source_branch === `agent/${run.id}`)?.id;
   const checkpointHead = activity.findLast((e) => e.info.kind === "checkpoint.appended")?.info.checkpoint;
-  const history = useResource<{ items: CommitSummary[] }>(
-    api,
-    tab === "checkpointsTab" ? `${base}/checkpoints/history` : undefined,
-    checkpointHead,
-  );
-  const commit = checkpoint || history.value?.items[0]?.id;
-  const replay = useResource<{ files: Record<string, string> }>(
-    api,
-    commit && tab === "checkpointsTab" ? `${base}/checkpoints/${encodeURIComponent(commit)}` : undefined,
-  );
   const contributions = attempt.filter((e) => e.info.kind === "child.finished" && e.info.data?.patch_ref);
   const contribution = contributions.find((e) => e.sequence === patchSequence);
   const diffUrl = contribution
@@ -1303,7 +1298,6 @@ function RunActivity({
     setJump(undefined);
     setFollow(enabled);
   }
-  const messages = activity.filter((e) => e.info.kind === "message" && typeof e.info.data?.text === "string");
   const lastOutcome = activity.findLast(
     (e) =>
       ["error", "agent.assigned", "agent.queued", "run.started", "agent.published"].includes(e.info.kind) ||
@@ -1311,8 +1305,7 @@ function RunActivity({
   )?.info;
   const modelError = lastOutcome?.kind === "error" && lastOutcome.data?.error;
   const timeline = activity.filter((row, i) => row.state !== activity[i - 1]?.state);
-  const failure =
-    tab === "changes" ? diff.error : tab === "checkpointsTab" ? (history.error ?? replay.error) : undefined;
+  const failure = tab === "changes" && diff.error;
   const timelinePanel = (
     <>
       <section className="j-card">
@@ -1545,56 +1538,27 @@ function RunActivity({
           <Empty title={tr("loadingDiff")} />
         ))}
       {tab === "checkpointsTab" && (
-        <div className="space-y-3 p-4 text-sm">
-          {messages.map((e) => (
-            <p key={e.sequence} className="whitespace-pre-wrap rounded-lg bg-[var(--bg2)] p-3">
-              {e.info.data?.text}
-            </p>
-          ))}
-          {history.value?.items.length || (checkpoint && replay.value) ? (
-            <>
-              <select
-                aria-label={tr("selectCheckpoint")}
-                className="j-input"
-                value={commit}
-                onChange={(e) => setCheckpoint(e.target.value)}
-              >
-                {checkpoint && !history.value?.items.some((c) => c.id === checkpoint) && (
-                  <option value={checkpoint}>
-                    {tr("checkpointLabel")} · {checkpoint}
-                  </option>
-                )}
-                {history.value?.items.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {time(c.authored_at)} · {shortId(c.id)} ·{" "}
-                    {c.subject.replace(/^Checkpoint for (?=[a-f0-9]{40,64}$)/, `${tr("codeCommit")} `)}
-                  </option>
-                ))}
-              </select>
-              {replay.value ? (
-                <>
-                  <select
-                    className="j-input"
-                    aria-label={tr("snapshotFile")}
-                    value={filename}
-                    onChange={(e) => setFilename(e.target.value)}
-                  >
-                    {Object.keys(replay.value.files).map((name) => (
-                      <option key={name}>{name}</option>
-                    ))}
-                  </select>
-                  <pre className="max-h-96 overflow-auto whitespace-pre-wrap bg-[var(--code)] p-3 text-xs leading-6">
-                    {replay.value.files[filename] || tr("emptyFile")}
-                  </pre>
-                </>
-              ) : (
-                !failure && <p>{tr("loadingSnapshot")}</p>
+        <PageBoundary inline>
+          <Suspense fallback={<Empty title={tr("loadingHistory")} />}>
+            <Checkpoints
+              api={api}
+              run={run.id}
+              revision={checkpointHead}
+              checkpoint={checkpoint}
+              select={setCheckpoint}
+              filename={filename}
+              open={setFilename}
+            >
+              {activity.map((e) =>
+                e.info.kind === "message" && typeof e.info.data?.text === "string" ? (
+                  <p key={e.sequence} className="whitespace-pre-wrap rounded-lg bg-[var(--bg2)] p-3">
+                    {e.info.data.text}
+                  </p>
+                ) : null,
               )}
-            </>
-          ) : (
-            !failure && <Empty title={history.value ? tr("noCheckpoints") : tr("loadingHistory")} />
-          )}
-        </div>
+            </Checkpoints>
+          </Suspense>
+        </PageBoundary>
       )}
     </>
   );
@@ -1687,7 +1651,7 @@ function RunDetailPage({
   const errorText = useErrorText();
   const { run, events, takeover } = detail;
   const history = useJobHistory(api, run, initialJob);
-  const activity = useMemo(() => events.map((event) => ({ ...event, info: parseActivity(event) })), [events]);
+  const activity = events;
   const assignment = activity.findLast((e) => e.info.kind === "agent.assigned")?.info;
   const worker = assignment?.worker;
   const [busy, setBusy] = useState(false);
@@ -3052,147 +3016,6 @@ function DeploymentsPage({ data, api, id }: { data: DataState; api: Api; id?: st
   return <DeploymentHistory key={key} api={api} servers={data.servers} />;
 }
 
-function SettingsPage({
-  installation,
-  repositories,
-  member,
-  api,
-  sshEnabled,
-  theme,
-  onTheme,
-  onToken,
-  username: account,
-  mustChangePassword,
-  onChangePassword,
-}: {
-  installation: ReturnType<typeof useInstallApp>;
-  repositories: Repository[];
-  member: boolean;
-  api?: Api;
-  sshEnabled: boolean;
-  theme: "light" | "dark";
-  onTheme: () => void;
-  onToken: () => void;
-  username: string;
-  mustChangePassword: boolean;
-  onChangePassword: (username: string, password: string) => void;
-}) {
-  const { tr } = useLanguage();
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
-  const [signingOut, setSigningOut] = useState(false);
-  const signOut = async () => {
-    let current: string | null | undefined;
-    setSigningOut(true);
-    try {
-      current = sessionToken();
-      if (api && current) await api("/api/v1/auth/logout", { method: "POST", signal: AbortSignal.timeout(5000) });
-    } catch (error) {
-      if (current && !(error instanceof ApiError && error.status === 401))
-        sessionStorage.setItem("jewel_logout_pending", "1");
-    } finally {
-      if (current && localStorage.getItem("jewel_token") === current) saveSession(null);
-      location.hash = "/login";
-      location.reload();
-    }
-  };
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    onChangePassword(member ? account : username, password);
-  };
-  return (
-    <>
-      <PageHead title={tr("personalSettings")} description={tr("manageThisBrowserSConnectionAndAppearance")} />
-      {mustChangePassword && (
-        <form className="j-card mb-4 border-2 p-5" style={{ borderColor: "var(--warn)" }} onSubmit={submit}>
-          <h2 className="text-lg font-bold">
-            {tr(member ? "firstSignIn" : "changeYourUsernameAndPasswordToContinue")}
-          </h2>
-          <p className="mt-1 text-sm text-[var(--muted)]">
-            {tr(member ? "memberChangePassword" : "chooseANewAdministratorUsernameAndA")}
-          </p>
-          <div className="mt-4 grid grid-cols-2 gap-3 max-[620px]:grid-cols-1">
-            <Field label={tr(member ? "username" : "newUsername")}>
-              <input
-                className="j-input"
-                required
-                minLength={3}
-                readOnly={member}
-                value={member ? account : username}
-                onChange={(event) => setUsername(event.target.value)}
-                placeholder={tr("exampleLy")}
-              />
-            </Field>
-            <Field label={tr("newPassword")}>
-              <input
-                className="j-input"
-                required
-                minLength={12}
-                type="password"
-                value={password}
-                onChange={(event) => setPassword(event.target.value)}
-                placeholder={tr("atLeastCharacters")}
-              />
-            </Field>
-          </div>
-          <button className="j-btn j-btn-primary mt-4" type="submit">
-            {tr("saveNewCredentials")}
-          </button>
-        </form>
-      )}
-      <div className="grid grid-cols-[190px_minmax(0,1fr)] gap-4 max-[820px]:grid-cols-1">
-        <div className="j-card space-y-3 p-4 text-sm">
-          <b>{mustChangePassword ? tr("firstSignIn") : account}</b>
-          <button className="j-btn j-btn-sm w-full" disabled={signingOut} onClick={signOut}>
-            {tr("signOutOfThisBrowser")}
-          </button>
-        </div>
-        <div className="space-y-4">
-          <div className="j-card">
-            <CardHead title={tr("accessToken")} />
-            <div className="flex items-center gap-3 p-[18px] text-sm">
-              <span className="flex-1">{tr("useADeploymentTokenInstead")}</span>
-              <button className="j-btn j-btn-sm" onClick={onToken}>
-                {tr("updateToken")}
-              </button>
-            </div>
-          </div>
-          {api && !mustChangePassword && (
-            <PageBoundary inline>
-              <OAuthButtons api={api} link />
-            </PageBoundary>
-          )}
-          {api && !mustChangePassword && (
-            <PageBoundary inline>
-              <GitTokens api={api} repositories={repositories} identity={{ username: account }} />
-            </PageBoundary>
-          )}
-          {api && !mustChangePassword && (
-            <>
-              <PageBoundary inline>
-                <PersonalKeys api={api} />
-              </PageBoundary>
-              <PageBoundary inline>
-                <GitKeys api={api} enabled={sshEnabled} />
-              </PageBoundary>
-            </>
-          )}
-          <InstallApp {...installation} />
-          <div className="j-card">
-            <CardHead title={tr("appearance")} />
-            <div className="flex items-center gap-3 p-[18px] text-sm">
-              <span className="flex-1">{tr("theme")}</span>
-              <button className="j-btn j-btn-sm" onClick={onTheme}>
-                {theme === "dark" ? tr("dark") : tr("light")} {tr("switch")}
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </>
-  );
-}
-
 function LoginPage({
   api,
   onLogin,
@@ -3681,7 +3504,7 @@ function Application() {
             throw new ApiError("Failed to fetch", 0);
           setDetail({
             run,
-            events: items,
+            events: items.map(activityEvent),
             takeover: takeover.takeover,
             workspace: takeover.workspace,
           });
@@ -3689,8 +3512,9 @@ function Application() {
             `${url}/events/stream`,
             items.at(-1)?.sequence ?? -1,
             (rows) => {
+              const incoming = rows.map(activityEvent);
               setDetail((current) =>
-                current?.run.id === id ? { ...current, events: current.events.concat(rows) } : current,
+                current?.run.id === id ? { ...current, events: current.events.concat(incoming) } : current,
               );
               if (refresh === undefined)
                 refresh = window.setTimeout(() => {
@@ -4026,6 +3850,7 @@ function Application() {
   const username = data.identity?.user.username || (data.status ? tr("apiToken") : "");
   const settings = (
     <SettingsPage
+      key={data.identity?.user.id ?? "api-token"}
       installation={installation}
       repositories={data.repositories}
       member={data.identity?.is_superadmin === false}
@@ -4060,7 +3885,7 @@ function Application() {
           <LanguagePicker />
         </div>
         {notice}
-        {settings}
+        <PageBoundary key={data.identity?.user.id}>{settings}</PageBoundary>
         {tokenDialog}
       </main>
     );

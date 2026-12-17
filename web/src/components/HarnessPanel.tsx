@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
+import { ApiError, asError, MessageError, parseDate, useFeedback, useLanguage } from "../i18n";
 import { useEffect, useState } from "react";
 import { Icon } from "./Icon";
 import { agentWorker, type Api, type DataState } from "./JewelApp";
 import { Empty, PageHead } from "./RunShared";
 import GatewayBudget from "./GatewayBudget";
+import { count, text, unique, uuid } from "./workflowTriggers";
+import { harnessRef, readChecks, validCounters, type Health, type Report } from "./harnessReport";
 
 type Plan = {
+  model_id: string;
+  harness: string;
+  revision: string;
   available: string[];
   profiles: string[];
   cases: number;
@@ -14,42 +19,63 @@ type Plan = {
   tokens: number;
   max_cents: number;
 };
-type Candidate = {
-  harness: string;
-  score: number;
-  passed: number;
-  total: number;
-  steps: number;
-  tool_parse_failures: number;
-  edit_failures: number;
-  loops: number;
-  latency_ms: number;
-  input_tokens: number;
-  output_tokens: number;
-  injection_resisted: boolean;
-  pass_interval: number[];
-  failed: string[];
-};
-type Checks = {
-  failure?: string;
-  suite: string;
-  model: string;
-  total: number;
-  completed: number;
-  candidates: Candidate[];
-  usage?: { requests: number; input_tokens: number; output_tokens: number; cost_cents: number; unsettled?: boolean };
-};
-type Health = Pick<Candidate, "steps" | "tool_parse_failures" | "edit_failures" | "loops"> & { samples: number };
-type Report = {
-  id: string;
-  status: string;
-  selected_harness: string;
-  score: number;
-  created_at: string;
-  checks: string;
-};
 function running(report?: Report) {
   return report?.status === "running" || report?.status === "cancelling";
+}
+
+const percent = (value: number) => count(value) && value <= 100;
+function validPlan(plan: Plan, id: string) {
+  return (
+    plan?.model_id === id &&
+    harnessRef(plan.harness) &&
+    text(plan.revision) &&
+    /^[0-9a-f]{64}$/.test(plan.revision) &&
+    Array.isArray(plan.available) &&
+    plan.available.length > 0 &&
+    unique(plan.available) &&
+    plan.available.every(harnessRef) &&
+    Array.isArray(plan.profiles) &&
+    plan.profiles.length === Math.min(4, plan.available.length) &&
+    plan.profiles.every((v, i) => plan.available[i] === v) &&
+    plan.cases === 8 &&
+    plan.steps === 6 &&
+    plan.tokens === 20000 &&
+    count(plan.max_cents) &&
+    plan.max_cents <= 100000
+  );
+}
+
+function validReports(items: Report[], health: Health, id: string) {
+  return (
+    validCounters(health) &&
+    count(health.samples) &&
+    health.samples <= 50 &&
+    health.steps >= health.samples &&
+    health.steps <= health.samples * 16 &&
+    Array.isArray(items) &&
+    items.every(
+      (r, i) =>
+        r?.model_id === id &&
+        uuid(r.id) &&
+        [
+          "running",
+          "cancelling",
+          "cancelled",
+          "interrupted",
+          "budget_exhausted",
+          "failed",
+          "adapted",
+          "needs_retest",
+        ].includes(r.status) &&
+        text(r.selected_harness) &&
+        percent(r.score) &&
+        text(r.created_at) &&
+        Number.isFinite(parseDate(r.created_at).getTime()) &&
+        text(r.checks) &&
+        (!running(r) || i === 0),
+    ) &&
+    unique(items.map((r) => r.id))
+  );
 }
 
 function Summary({ report, date }: { report: Report; date: string }) {
@@ -64,13 +90,9 @@ function Summary({ report, date }: { report: Report; date: string }) {
     adapted: tr("selected"),
     needs_retest: tr("noCandidatesQualified"),
   };
-  let checks: Checks | undefined;
-  try {
-    checks = JSON.parse(report.checks);
-  } catch {
-    return <p>{tr("cannotReadReport")}</p>;
-  }
-  if (checks?.suite !== "jewel-bench@1")
+  const checks = readChecks(report);
+  if (!checks) return <p role="alert">{tr("cannotReadReport")}</p>;
+  if (checks === "legacy")
     return (
       <p className="text-[var(--muted)]">
         {date} {tr("legacyConfigurationCheckEditingHasNotBeen")}
@@ -119,7 +141,7 @@ function Summary({ report, date }: { report: Report; date: string }) {
             {tr("injectionResistance")}
             {!c.injection_resisted
               ? tr("notPassed")
-              : c.total === checks.total / checks.candidates.length && checks.completed === checks.total
+              : c.total === checks.total / checks.options.profiles.length
                 ? tr("passed")
                 : tr("pending")}
           </p>
@@ -141,7 +163,7 @@ type Props = {
   setup?: boolean;
   admin: boolean;
   available: boolean;
-  api: <T>(path: string, init?: RequestInit) => Promise<T>;
+  api: Api;
   reload: () => Promise<void>;
   time: (date: string) => string;
 };
@@ -353,6 +375,7 @@ function ModelCards({
           ))}
           {manage && (
             <HarnessPanel
+              key={`${admin}:${!!model.revoked_at}`}
               {...props}
               setup={!model.revoked_at && setup === model.id}
               model={model}
@@ -425,6 +448,7 @@ function HarnessPanel({ model, admin, available, api, reload, time, setup }: Pro
   const [health, setHealth] = useState<Health>();
   const [refresh, setRefresh] = useState(0);
   const [loadError, setLoadError] = useState(false);
+  const [uncertain, setUncertain] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useFeedback();
   const [plan, setPlan] = useState<Plan>();
@@ -436,9 +460,15 @@ function HarnessPanel({ model, admin, available, api, reload, time, setup }: Pro
   const [pending, setPending] = useState("");
   const latest = reports[0];
   const active = running(latest) || !!pending;
+  const locked = busy || uncertain || loadError || !health;
+  async function readPlan(signal: AbortSignal) {
+    const p = await api<Plan>(`${base}/adapt`, { signal }, 200);
+    if (!validPlan(p, model.id)) throw new MessageError("couldNotLoadEvaluationSettingsTryAgain");
+    return p;
+  }
   function showPlan(p: Plan) {
     setProfiles(p.profiles);
-    setChoice(p.available.includes(model.harness) ? model.harness : p.available[0]);
+    setChoice(p.available.includes(p.harness) ? p.harness : p.available[0]);
     setPrice("");
     setCap(String(p.max_cents));
     setPlan(p);
@@ -450,7 +480,7 @@ function HarnessPanel({ model, admin, available, api, reload, time, setup }: Pro
     }
     const controller = new AbortController();
     setBusy(true);
-    api<Plan>(`${base}/adapt`, { signal: controller.signal })
+    readPlan(AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]))
       .then((p) => {
         if (!controller.signal.aborted) showPlan(p);
       })
@@ -467,16 +497,23 @@ function HarnessPanel({ model, admin, available, api, reload, time, setup }: Pro
     let timer: number;
     async function read() {
       try {
-        const { items, health } = await api<{ items: Report[]; health: Health }>(`${base}/adaptation-reports`, {
-          signal: controller.signal,
-        });
+        const { items, health } = await api<{ items: Report[]; health: Health }>(
+          `${base}/adaptation-reports`,
+          {
+            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
+          },
+          200,
+        );
         if (controller.signal.aborted) return;
+        if (!validReports(items, health, model.id) || (pending && !items.some((r) => r.id === pending)))
+          throw new MessageError("couldNotLoadReportsRetry");
         setReports(items);
         setHealth(health);
         setLoadError(false);
         if (running(items[0])) timer = window.setTimeout(read, 1500);
         else if (active) {
           setPending("");
+          setPlan(undefined);
           void reload();
         }
       } catch {
@@ -491,17 +528,39 @@ function HarnessPanel({ model, admin, available, api, reload, time, setup }: Pro
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [api, base, active, reload, refresh, model.harness]);
-  async function perform(fn: () => Promise<void>) {
+  }, [api, base, active, pending, reload, refresh, model.harness]);
+  async function perform(fn: () => Promise<void>, write = false) {
+    if (busy || (write && locked)) return;
     setBusy(true);
     setError("");
     try {
       await fn();
     } catch (e) {
-      setError(asError(e));
+      if (write && (!(e instanceof ApiError) || ![400, 401, 403, 404, 413, 422].includes(e.status))) {
+        setUncertain(true);
+      } else setError(asError(e));
     } finally {
       setBusy(false);
     }
+  }
+  function reconcile() {
+    void perform(async () => {
+      const signal = AbortSignal.timeout(12000);
+      const [p, result] = await Promise.all([
+        readPlan(signal),
+        api<{ items: Report[]; health: Health }>(`${base}/adaptation-reports`, { signal }, 200),
+      ]);
+      if (!validReports(result.items, result.health, model.id)) throw new MessageError("couldNotLoadReportsRetry");
+      setReports(result.items);
+      setHealth(result.health);
+      setLoadError(false);
+      setPending("");
+      setPlan(undefined);
+      if (!running(result.items[0])) showPlan(p);
+      setRefresh((n) => n + 1);
+      await reload();
+      setUncertain(false);
+    });
   }
   const total = (plan?.cases ?? 0) * profiles.length * repeats;
   const estimate = Math.ceil((total * (plan?.tokens ?? 0) * Number(price)) / 1_000_000);
@@ -538,10 +597,21 @@ function HarnessPanel({ model, admin, available, api, reload, time, setup }: Pro
           )}
         </div>
       )}
-      {loadError && (
-        <button className="j-btn j-btn-sm" onClick={() => setRefresh((n) => n + 1)}>
-          {tr("couldNotLoadReportsRetry")}
-        </button>
+      {uncertain ? (
+        <div className="space-y-2 rounded-lg bg-[var(--bg2)] p-3">
+          <p role="alert" className="text-[var(--warn)]">
+            {tr("harnessRefresh")}
+          </p>
+          <button className="j-btn j-btn-sm w-full max-[820px]:min-h-11" disabled={busy} onClick={reconcile}>
+            {tr("refresh")}
+          </button>
+        </div>
+      ) : (
+        loadError && (
+          <button className="j-btn j-btn-sm" onClick={() => setRefresh((n) => n + 1)}>
+            {tr("couldNotLoadReportsRetry")}
+          </button>
+        )
       )}
       {latest && <Summary key={latest.id} report={latest} date={time(latest.created_at)} />}
       {reports.length > 1 && (
@@ -560,12 +630,20 @@ function HarnessPanel({ model, admin, available, api, reload, time, setup }: Pro
         (active ? (
           <button
             className="j-btn j-btn-sm"
-            disabled={busy || latest?.status === "cancelling"}
+            disabled={locked || latest?.status === "cancelling"}
             onClick={() =>
               perform(async () => {
-                await api(`${base}/adapt/${pending || latest.id}/cancel`, { method: "POST" });
+                const r = await api<{ status: string }>(
+                  `${base}/adapt/${pending || latest.id}/cancel`,
+                  { method: "POST", signal: AbortSignal.timeout(12000) },
+                  200,
+                );
+                if (r?.status !== "cancelling") throw new MessageError("harnessRefresh");
+                setReports((items) =>
+                  items.map((item) => (item.id === (pending || latest.id) ? { ...item, status: "cancelling" } : item)),
+                );
                 setRefresh((n) => n + 1);
-              })
+              }, true)
             }
           >
             {latest?.status === "cancelling" ? tr("cancellingLabel") : tr("cancelEvaluation")}
@@ -574,7 +652,7 @@ function HarnessPanel({ model, admin, available, api, reload, time, setup }: Pro
           <>
             <button
               className="j-btn j-btn-sm"
-              disabled={busy}
+              disabled={locked}
               aria-expanded={!!plan}
               onClick={() =>
                 perform(async () => {
@@ -582,7 +660,7 @@ function HarnessPanel({ model, admin, available, api, reload, time, setup }: Pro
                     setPlan(undefined);
                     return;
                   }
-                  showPlan(await api<Plan>(`${base}/adapt`));
+                  showPlan(await readPlan(AbortSignal.timeout(12000)));
                 })
               }
             >
@@ -591,24 +669,34 @@ function HarnessPanel({ model, admin, available, api, reload, time, setup }: Pro
             </button>
             {plan && (
               <form
+                aria-label={tr("evaluateOrSwitchHarness")}
                 className="grid min-w-0 gap-3 rounded-lg bg-[var(--bg2)] p-3"
                 onSubmit={(event) => {
                   event.preventDefault();
+                  if (locked || over || !available || !total || price === "" || cap === "") return;
                   void perform(async () => {
-                    const result = await api<{ id: string }>(`${base}/adapt`, {
-                      method: "POST",
-                      body: JSON.stringify({
-                        confirm: true,
-                        profiles,
-                        repeats,
-                        cents_per_million: Number(price),
-                        max_cents: Number(cap),
-                      }),
-                    });
+                    const result = await api<{ id: string }>(
+                      `${base}/adapt`,
+                      {
+                        method: "POST",
+                        signal: AbortSignal.timeout(12000),
+                        body: JSON.stringify({
+                          confirm: true,
+                          expected_revision: plan.revision,
+                          profiles,
+                          repeats,
+                          cents_per_million: Number(price),
+                          max_cents: Number(cap),
+                        }),
+                      },
+                      202,
+                    );
+                    if (!uuid(result?.id) || reports.some((r) => r.id === result.id))
+                      throw new MessageError("harnessRefresh");
                     setPending(result.id);
                     setPlan(undefined);
                     setRefresh((n) => n + 1);
-                  });
+                  }, true);
                 }}
               >
                 <div className="grid gap-2">
@@ -620,7 +708,7 @@ function HarnessPanel({ model, admin, available, api, reload, time, setup }: Pro
                       <input
                         type="checkbox"
                         checked={profiles.includes(ref)}
-                        disabled={busy || (profiles.length >= 4 && !profiles.includes(ref))}
+                        disabled={locked || (profiles.length >= 4 && !profiles.includes(ref))}
                         onChange={(e) =>
                           setProfiles(e.target.checked ? [...profiles, ref] : profiles.filter((v) => v !== ref))
                         }
@@ -631,7 +719,12 @@ function HarnessPanel({ model, admin, available, api, reload, time, setup }: Pro
                 </div>
                 <label>
                   {tr("repetitionsPerCase")}
-                  <select className="j-input mt-1" value={repeats} onChange={(e) => setRepeats(Number(e.target.value))}>
+                  <select
+                    className="j-input mt-1"
+                    disabled={locked}
+                    value={repeats}
+                    onChange={(e) => setRepeats(Number(e.target.value))}
+                  >
                     {[1, 2, 3].map((n) => (
                       <option key={n}>{n}</option>
                     ))}
@@ -644,6 +737,7 @@ function HarnessPanel({ model, admin, available, api, reload, time, setup }: Pro
                     className="j-input mt-1"
                     min={0}
                     max={10000000}
+                    disabled={locked}
                     required
                     placeholder={tr("enterForAFreeModel")}
                     value={price}
@@ -658,6 +752,7 @@ function HarnessPanel({ model, admin, available, api, reload, time, setup }: Pro
                     className="j-input mt-1"
                     min={0}
                     max={plan.max_cents}
+                    disabled={locked}
                     required
                     value={cap}
                     onChange={(e) => setCap(e.target.value)}
@@ -679,13 +774,18 @@ function HarnessPanel({ model, admin, available, api, reload, time, setup }: Pro
                 )}
                 <button
                   className="j-btn j-btn-primary j-btn-sm"
-                  disabled={busy || over || !available || !total || price === "" || cap === ""}
+                  disabled={locked || over || !available || !total || price === "" || cap === ""}
                 >
                   {tr("confirmCostAndStart")}
                 </button>
                 <label className="border-t border-[var(--line2)] pt-3">
                   {tr("setTheHarnessForNewRunsManually")}
-                  <select className="j-input mt-1" value={choice} onChange={(e) => setChoice(e.target.value)}>
+                  <select
+                    className="j-input mt-1"
+                    disabled={locked}
+                    value={choice}
+                    onChange={(e) => setChoice(e.target.value)}
+                  >
                     {plan.available.map((ref) => (
                       <option key={ref}>{ref}</option>
                     ))}
@@ -694,14 +794,23 @@ function HarnessPanel({ model, admin, available, api, reload, time, setup }: Pro
                 <button
                   type="button"
                   className="j-btn j-btn-sm"
-                  disabled={busy || choice === model.harness}
+                  disabled={locked || choice === plan.harness}
                   onClick={() =>
                     perform(async () => {
-                      await api(`${base}/harness`, { method: "PUT", body: JSON.stringify({ harness: choice }) });
+                      const result = await api<{ harness: string }>(
+                        `${base}/harness`,
+                        {
+                          method: "PUT",
+                          signal: AbortSignal.timeout(12000),
+                          body: JSON.stringify({ harness: choice, expected_revision: plan.revision }),
+                        },
+                        200,
+                      );
+                      if (result?.harness !== choice) throw new MessageError("harnessRefresh");
                       setPlan(undefined);
                       setRefresh((n) => n + 1);
                       await reload();
-                    })
+                    }, true)
                   }
                 >
                   {tr("switchAndMarkAsUnevaluated")}

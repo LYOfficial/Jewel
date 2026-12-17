@@ -23,11 +23,14 @@ use std::path::Path;
 use thiserror::Error;
 
 mod adaptation;
+pub use adaptation::AdaptationReports;
 mod agents;
 mod artifact_copies;
 mod audit;
+mod checkpoints;
 pub use artifact_copies::{ArtifactCleanup, ArtifactSource, ArtifactUpload};
 pub use audit::{AuditPage, AuditSearch};
+pub use checkpoints::CheckpointIntent;
 mod dashboard;
 pub use dashboard::DashboardRead;
 mod deployment_history;
@@ -499,7 +502,7 @@ pub struct ActivityCounts {
     pub output_tokens: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct HarnessAdaptationReportRecord {
     pub id: String,
     pub model_id: String,
@@ -739,6 +742,14 @@ pub struct IssueGatewayTokenInput<'a> {
     pub input_budget: i64,
     pub output_budget: i64,
     pub requests_per_minute: i64,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ModelTokenReceipt {
+    pub token: String,
+    pub token_id: String,
+    pub expires_at: String,
+    pub model: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1044,6 +1055,7 @@ impl Store {
         .execute(&pool)
         .await?;
         agents::migrate(&pool).await?;
+        checkpoints::migrate(&pool).await?;
         adaptation::migrate(&pool).await?;
         reviewer::migrate(&pool).await?;
         merge_pool::migrate(&pool).await?;
@@ -2939,17 +2951,6 @@ impl Store {
             .ok_or(StoreError::NotFound)
     }
 
-    pub async fn harness_adaptation_reports(
-        &self,
-        model_id: &str,
-    ) -> Result<Vec<HarnessAdaptationReportRecord>, StoreError> {
-        self.model_profile(model_id).await?;
-        Ok(sqlx::query_as("SELECT id, model_id, selected_harness, status, score, checks, created_at FROM harness_adaptation_reports WHERE model_id = ? ORDER BY created_at DESC, rowid DESC")
-            .bind(model_id)
-            .fetch_all(&self.pool)
-            .await?)
-    }
-
     pub async fn create_deployment(
         &self,
         id: &str,
@@ -3110,20 +3111,6 @@ impl Store {
         }
         transaction.commit().await?;
         self.deployment(id).await
-    }
-
-    pub async fn record_checkpoint(&self, id: &str, event: &str) -> Result<(), StoreError> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("INSERT INTO run_events(run_id,sequence,state,message)
-            SELECT id, (SELECT coalesce(max(sequence), -1)+1 FROM run_events WHERE run_id=r.id), state, ?
-            FROM runs r WHERE id=?")
-            .bind(event).bind(id).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
-            .bind(event)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(())
     }
 
     pub async fn append_run_event(
@@ -3479,14 +3466,81 @@ impl Store {
         Ok(found.is_some())
     }
 
+    async fn managed_model(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        model_id: &str,
+        session: Option<&str>,
+    ) -> Result<ModelProfileRecord, StoreError> {
+        use job_control::Operator;
+        let operator = Operator::resolve(tx, session).await?;
+        if operator.member().is_some() {
+            return Err(StoreError::Forbidden);
+        }
+        let profile: ModelProfileRecord =
+            sqlx::query_as("SELECT * FROM model_profile_details WHERE id=?")
+                .bind(model_id)
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+        if matches!(operator, Operator::Automation) && profile.scope.starts_with("personal:") {
+            return Err(StoreError::Forbidden);
+        }
+        Ok(profile)
+    }
+
+    pub async fn issue_model_token(
+        &self,
+        session: Option<&str>,
+        input: &IssueGatewayTokenInput<'_>,
+    ) -> Result<ModelTokenReceipt, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let profile = Self::managed_model(&mut tx, input.model_id, session).await?;
+        // Only the worker can use a personal allocation, even for an administrator.
+        if profile.scope.starts_with("personal:") {
+            return Err(StoreError::Forbidden);
+        }
+        let token = random_token(32);
+        let id = uuid::Uuid::now_v7().to_string();
+        let record = Self::insert_gateway_token(&mut tx, &id, &token, input).await?;
+        schedules::audit(
+            &mut tx,
+            serde_json::json!({
+                "event":"gateway.token.issued", "actor":audit_actor(), "model_id":record.model_id,
+                "run_id":record.run_id, "token_id":id, "expires_at":record.expires_at,
+                "input_budget":record.input_budget, "output_budget":record.output_budget,
+                "requests_per_minute":record.requests_per_minute, "max_cents":input.max_cents
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(ModelTokenReceipt {
+            token,
+            token_id: id,
+            expires_at: record.expires_at,
+            model: profile.model,
+        })
+    }
+
+    /// Worker credentials use the attempt identity and pinned Run eligibility.
     pub async fn issue_gateway_token(
         &self,
         token_id: &str,
         token: &str,
         input: &IssueGatewayTokenInput<'_>,
     ) -> Result<GatewayTokenRecord, StoreError> {
-        self.run(input.run_id).await?;
-        self.model_profile(input.model_id).await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let issued = Self::insert_gateway_token(&mut tx, token_id, token, input).await?;
+        tx.commit().await?;
+        Ok(issued)
+    }
+
+    async fn insert_gateway_token(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        token_id: &str,
+        token: &str,
+        input: &IssueGatewayTokenInput<'_>,
+    ) -> Result<GatewayTokenRecord, StoreError> {
+        Self::run_in(tx, input.run_id).await?;
         if token_id.trim().is_empty()
             || token.is_empty()
             || !(1..=86_400).contains(&input.ttl_seconds)
@@ -3496,7 +3550,6 @@ impl Store {
         {
             return Err(StoreError::InvalidValue("gateway token limits".into()));
         }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let issued = sqlx::query_as("INSERT INTO gateway_tokens (id, token_hash, model_id, run_id, expires_at, input_budget, output_budget, requests_per_minute)
             SELECT ?, ?, m.model_id, r.id, datetime('now', ?), ?, ?, ? FROM runs r
             JOIN run_gateway_models m ON m.run_id=r.id AND m.model_id=?
@@ -3510,14 +3563,13 @@ impl Store {
             .bind(input.requests_per_minute)
             .bind(input.model_id)
             .bind(input.run_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?.ok_or_else(|| StoreError::InvalidTransition(
                 "run cannot receive gateway tokens".into(),
             ))?;
         if let Some(cap) = input.max_cents {
-            gateway_budget::pin(&mut tx, input.model_id, token_id, cap).await?;
+            gateway_budget::pin(tx, input.model_id, token_id, cap).await?;
         }
-        tx.commit().await?;
         Ok(issued)
     }
 
@@ -3626,16 +3678,55 @@ impl Store {
         Ok(())
     }
 
-    pub async fn revoke_gateway_token(&self, model_id: &str, id: &str) -> Result<(), StoreError> {
-        let result =
-            sqlx::query("UPDATE gateway_tokens SET revoked = 1 WHERE id = ? AND model_id = ?")
+    pub async fn revoke_model_token(
+        &self,
+        session: Option<&str>,
+        model_id: &str,
+        id: &str,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::managed_model(&mut tx, model_id, session).await?;
+        if let Some(run) = Self::revoke_token_in(&mut tx, model_id, id).await? {
+            schedules::audit(
+                &mut tx,
+                serde_json::json!({
+                    "event":"gateway.token.revoked", "actor":audit_actor(), "model_id":model_id,
+                    "run_id":run, "token_id":id
+                }),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn revoke_token_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        model_id: &str,
+        id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let (run, revoked): (String, bool) =
+            sqlx::query_as("SELECT run_id, revoked FROM gateway_tokens WHERE id=? AND model_id=?")
                 .bind(id)
                 .bind(model_id)
-                .execute(&self.pool)
-                .await?;
-        if result.rows_affected() == 0 {
-            return Err(StoreError::NotFound);
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+        if revoked {
+            return Ok(None);
         }
+        sqlx::query("UPDATE gateway_tokens SET revoked=1 WHERE id=? AND model_id=?")
+            .bind(id)
+            .bind(model_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(Some(run))
+    }
+
+    pub async fn revoke_gateway_token(&self, model_id: &str, id: &str) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::revoke_token_in(&mut tx, model_id, id).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -3644,20 +3735,8 @@ impl Store {
         model_id: &str,
         session: Option<&str>,
     ) -> Result<ModelUsage, StoreError> {
-        use job_control::Operator;
         let mut tx = self.pool.begin().await?;
-        let operator = Operator::resolve(&mut tx, session).await?;
-        if operator.member().is_some() {
-            return Err(StoreError::Forbidden);
-        }
-        let scope: String = sqlx::query_scalar("SELECT scope FROM model_profiles WHERE id=?")
-            .bind(model_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(StoreError::NotFound)?;
-        if matches!(operator, Operator::Automation) && scope.starts_with("personal:") {
-            return Err(StoreError::Forbidden);
-        }
+        Self::managed_model(&mut tx, model_id, session).await?;
         let items = sqlx::query_as("SELECT run_id, model_id, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, COUNT(*) AS requests FROM gateway_usage WHERE model_id = ? GROUP BY run_id, model_id ORDER BY run_id")
             .bind(model_id).fetch_all(&mut *tx).await?;
         let harness = Self::harness_usage(&mut tx, model_id).await?;
@@ -7432,6 +7511,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checkpoint_publication_rechecks_writer_and_pins_the_event_actor(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let admin = trigger_admin(&store).await?;
+        let revoked = store.issue_password_session("admin", "unused").await?;
+        let owner = issue_owner(&store).await;
+        store.create_run("run", "task").await?;
+        let reader = with_request_actor("admin".into(), async {
+            ReplayReader::capture(Some(&revoked))
+        })
+        .await?;
+        let task = store.checkpoint_task(&reader, "run", true).await?;
+        let intent = CheckpointIntent {
+            run_id: "run".into(),
+            repository_id: task.repository_id.clone(),
+            business_commit: "a".repeat(40),
+            previous_commit: None,
+            checkpoint: "b".repeat(40),
+            redactions: 1,
+        };
+        let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+            .bind(hash_token(&revoked))
+            .execute(&mut *lock)
+            .await?;
+        {
+            let pending = store.reserve_checkpoint(&reader, &task, &intent);
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending)
+                    .await
+                    .is_err()
+            );
+            lock.commit().await?;
+            assert!(matches!(pending.await, Err(StoreError::Forbidden)));
+        }
+        assert!(matches!(
+            store.checkpoint_task(&reader, "run", false).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(store.pending_checkpoints(true).await?.is_empty());
+        let member = with_request_actor("owner".into(), async {
+            ReplayReader::capture(Some(&owner))
+        })
+        .await?;
+        assert_eq!(store.checkpoint_task(&member, "run", false).await?, task);
+        assert!(matches!(
+            store.reserve_checkpoint(&member, &task, &intent).await,
+            Err(StoreError::Forbidden)
+        ));
+        let valid = with_request_actor("admin".into(), async {
+            ReplayReader::capture(Some(&admin))
+        })
+        .await?;
+        let mut stale = task.clone();
+        stale.repository_name = "renamed".into();
+        assert!(matches!(
+            store.reserve_checkpoint(&valid, &stale, &intent).await,
+            Err(StoreError::RunChanged)
+        ));
+        let attempt = store.reserve_checkpoint(&valid, &task, &intent).await?;
+        assert!(matches!(
+            store.reserve_checkpoint(&valid, &task, &intent).await,
+            Err(StoreError::RunChanged)
+        ));
+        sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            store.checkpoint_task(&valid, "run", true).await,
+            Err(StoreError::Forbidden)
+        ));
+        store.resolve_checkpoint(&attempt, |_, _| Ok(true)).await?;
+        store
+            .resolve_checkpoint(&attempt, |_, _| panic!("duplicate reconciliation"))
+            .await?;
+        let actors: Vec<String> = sqlx::query_scalar(
+            "SELECT event->>'$.actor' FROM audit_log WHERE event->>'$.kind'='checkpoint.appended'",
+        )
+        .fetch_all(store.pool())
+        .await?;
+        assert_eq!(actors, ["admin"]);
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn model_bindings_recheck_actor_generation_and_pinned_roles() -> Result<(), StoreError> {
         let (store, path) = dispatch_fixture().await?;
         let admin = trigger_admin(&store).await?;
@@ -8922,8 +9088,8 @@ mod tests {
             )
             .await?;
             let claim = store.claim_agent().await?.unwrap();
-            store
-                .reserve_publication(
+            let native = || {
+                store.reserve_publication(
                     &claim,
                     PublicationSnapshot {
                         base: "base",
@@ -8934,7 +9100,23 @@ mod tests {
                         target_oid: Some("base"),
                     },
                 )
-                .await?;
+            };
+            let reader = ReplayReader::capture(None)?;
+            let task = store.checkpoint_task(&reader, id, true).await?;
+            let checkpoint = CheckpointIntent {
+                run_id: id.into(),
+                repository_id: task.repository_id.clone(),
+                business_commit: "base".into(),
+                previous_commit: None,
+                checkpoint: "separate".into(),
+                redactions: 0,
+            };
+            let direct = || store.reserve_checkpoint(&reader, &task, &checkpoint);
+            let pending = direct().await?;
+            assert!(matches!(native().await, Err(StoreError::Conflict)));
+            store.resolve_checkpoint(&pending, |_, _| Ok(false)).await?;
+            native().await?;
+            assert!(matches!(direct().await, Err(StoreError::RunChanged)));
             assert!(!store.run_allows_control(&store.run(id).await?).await?);
             assert!(store
                 .transition_run(id, RunState::Cancelled, "late")
@@ -9348,7 +9530,8 @@ mod tests {
         store
             .agent_event(&claim, &metric("planner", "minimal@1"))
             .await?;
-        assert_eq!(store.harness_health("model").await?.steps, 10);
+        let reports = || store.harness_adaptation_reports("model", None);
+        assert_eq!(reports().await?.health.steps, 10);
         assert_ne!(
             store.model_profile("model").await?.adaptation_status,
             "needs_retest"
@@ -9360,15 +9543,18 @@ mod tests {
             .agent_event(&claim, &metric("coder", "minimal@1"))
             .await
             .is_err());
-        assert_eq!(store.harness_health("model").await?.tool_parse_failures, 4);
+        assert_eq!(reports().await?.health.tool_parse_failures, 4);
         assert_eq!(
             store.model_profile("model").await?.adaptation_status,
             "needs_retest"
         );
-        store
-            .override_harness("model", "jewel-native@1", "admin")
-            .await?;
-        assert_eq!(store.harness_health("model").await?.samples, 0);
+        let session = trigger_admin(&store).await?;
+        with_request_actor(
+            "admin".into(),
+            store.override_harness("model", "jewel-native@1", &session, None),
+        )
+        .await?;
+        assert_eq!(reports().await?.health.samples, 0);
         assert_eq!(store.model_usage("model", None).await?.harness.len(), 3);
         store.pool().close().await;
         crate::remove_fixture_files(path);
@@ -12395,7 +12581,11 @@ mod tests {
         };
         let seq = store.guide_agent("active", &admin, &guide).await?;
         let working = store.takeover_preview("active").await?.unwrap();
-        store.start_trial("model", "bench", "owner", "{}").await?;
+        with_request_actor(
+            "owner".into(),
+            store.start_trial("model", "bench", &session, "{}", None),
+        )
+        .await?;
         let token = issue_gateway_token_for_test(&store, "model", "active").await;
         let usage = store
             .reserve_gateway_request(&token, "active", "model", 4, 1)
@@ -12502,13 +12692,21 @@ mod tests {
             Err(StoreError::Forbidden)
         ));
         assert!(matches!(
-            store.start_trial("model", "late", "owner", "{}").await,
+            with_request_actor(
+                "owner".into(),
+                store.start_trial("model", "late", &session, "{}", None)
+            )
+            .await,
             Err(StoreError::Forbidden)
         ));
-        assert!(store
-            .override_harness("model", "jewel-native@1", "owner")
-            .await
-            .is_err());
+        assert!(matches!(
+            with_request_actor(
+                "owner".into(),
+                store.override_harness("model", "jewel-native@1", &session, None)
+            )
+            .await,
+            Err(StoreError::Forbidden)
+        ));
         assert!(matches!(
             store
                 .issue_gateway_token(
@@ -12649,6 +12847,76 @@ mod tests {
             .reserve_gateway_request("new", "run", "model", 5, 3)
             .await?;
         assert_eq!(store.gateway_token("pin").await?.used_input, 4);
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gateway_management_rechecks_the_exact_session_after_lock_wait(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let expired = trigger_admin(&store).await?;
+        let live = store.issue_password_session("admin", "unused").await?;
+        let owner = issue_owner(&store).await;
+        store.create_run("run", "task").await?;
+        let input = IssueGatewayTokenInput {
+            model_id: "model",
+            run_id: "run",
+            ttl_seconds: 60,
+            input_budget: 100,
+            output_budget: 20,
+            requests_per_minute: 5,
+            max_cents: None,
+        };
+        with_request_actor("admin".into(), async {
+            for invalid in [None, Some(owner.as_str())] {
+                assert!(matches!(
+                    store.issue_model_token(invalid, &input).await,
+                    Err(StoreError::Forbidden)
+                ));
+            }
+            let receipt = store.issue_model_token(Some(&expired), &input).await?;
+            let id = &receipt.token_id;
+            let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+                .bind(hash_token(&expired))
+                .execute(&mut *lock)
+                .await?;
+            let writes = async {
+                tokio::join!(
+                    store.issue_model_token(Some(&expired), &input),
+                    store.revoke_model_token(Some(&expired), "model", id)
+                )
+            };
+            tokio::pin!(writes);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut writes)
+                    .await
+                    .is_err()
+            );
+            lock.commit().await?;
+            assert!(matches!(
+                writes.await,
+                (Err(StoreError::Forbidden), Err(StoreError::Forbidden))
+            ));
+            assert!(matches!(
+                store
+                    .harness_adaptation_reports("model", Some(&expired))
+                    .await,
+                Err(StoreError::Forbidden)
+            ));
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM gateway_tokens")
+                    .fetch_one(&store.pool)
+                    .await?,
+                1
+            );
+            assert!(store.gateway_token_is_valid(&receipt.token).await?);
+            store.revoke_model_token(Some(&live), "model", id).await?;
+            assert!(!store.gateway_token_is_valid(&receipt.token).await?);
+            Ok::<_, StoreError>(())
+        })
+        .await?;
         remove_fixture(store, path).await;
         Ok(())
     }
@@ -13295,9 +13563,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn harness_changes_recheck_session_privilege_and_audit_under_lock(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let session = trigger_admin(&store).await?;
+        let other = store.issue_password_session("admin", "unused").await?;
+        ready_worker(&store, "worker", 3).await;
+        with_request_actor("admin".into(), async {
+            store.start_trial("model", "first", &session, "{}", None).await?;
+            let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?").bind(hash_token(&session)).execute(&mut *lock).await?;
+            let changes = async {tokio::join!(
+                store.start_trial("critic", "second", &session, "{}", None),
+                store.override_harness("critic", "jewel-native@1", &session, None),
+                store.cancel_trial("model", "first", &session)
+            )};
+            tokio::pin!(changes);
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut changes).await.is_err());
+            lock.commit().await?;
+            assert!(matches!(changes.await, (Err(StoreError::Forbidden),Err(StoreError::Forbidden),Err(StoreError::Forbidden))));
+            assert!(matches!(store.harness_profile("model", &session).await, Err(StoreError::Forbidden)));
+            assert!(store.harness_profile("model", &other).await.is_ok());
+            sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'").execute(store.pool()).await?;
+            assert!(matches!(store.harness_profile("model", &other).await, Err(StoreError::Forbidden)));
+            assert!(matches!(store.cancel_trial("model", "first", &other).await, Err(StoreError::Forbidden)));
+            sqlx::raw_sql("UPDATE users SET is_superadmin=1 WHERE id='admin';
+                CREATE TRIGGER reject_trial BEFORE INSERT ON audit_log WHEN NEW.event->>'$.event' LIKE 'harness.%'
+                BEGIN SELECT RAISE(ABORT,'interrupt'); END;").execute(store.pool()).await?;
+            assert!(matches!(store.cancel_trial("model", "first", &other).await, Err(StoreError::Database(_))));
+            assert!(matches!(store.start_trial("critic", "second", &other, "{}", None).await, Err(StoreError::Database(_))));
+            assert!(store.trial_active("first").await?);
+            assert!(!store.trial_active("second").await?);
+            assert!(store.harness_adaptation_reports("critic", Some(&other)).await?.items.is_empty());
+            sqlx::query("DROP TRIGGER reject_trial").execute(store.pool()).await?;
+            store.cancel_trial("model", "first", &other).await
+        }).await?;
+        store.finish_trial("first", "failed", None, 0, "{}").await?;
+        assert_eq!(
+            store.harness_adaptation_report("first").await?.status,
+            "cancelled"
+        );
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn trials_reserve_capacity_and_cancel_before_late_publication() -> Result<(), StoreError>
     {
         let (store, path) = dispatch_fixture().await?;
+        let session = trigger_admin(&store).await?;
+        with_request_actor("admin".into(), async {
         ready_worker(&store, "worker", 1).await;
         store
             .set_repository_models("acme", "api", "model", None, "admin")
@@ -13321,26 +13636,27 @@ mod tests {
                 .await?;
             assert!(store.claim_agent().await?.is_none());
             assert!(matches!(
-                store.start_trial("model", "first", "admin", "{}").await,
+                store.start_trial("model", "first", &session, "{}", None).await,
                 Err(StoreError::InvalidTransition(_))
             ));
         }
         isolated_worker(&store, "worker").await;
-        store.start_trial("model", "first", "admin", "{}").await?;
+        let (_, revision) = store.harness_profile("model", &session).await?;
+        store.start_trial("model", "first", &session, "{}", Some(&revision)).await?;
         assert!(store.claim_agent().await?.is_none());
         assert!(store
-            .start_trial("critic", "second", "admin", "{}")
+            .start_trial("critic", "second", &session, "{}", None)
             .await
             .is_err());
         assert!(store
-            .override_harness("model", "jewel-native@1", "admin")
+            .override_harness("model", "jewel-native@1", &session, None)
             .await
             .is_err());
         assert!(store
-            .cancel_trial("critic", "first", "admin")
+            .cancel_trial("critic", "first", &session)
             .await
             .is_err());
-        store.cancel_trial("model", "first", "admin").await?;
+        store.cancel_trial("model", "first", &session).await?;
         assert!(!store.trial_active("first").await?);
         store
             .finish_trial("first", "adapted", Some("jewel-native@1"), 95, "{}")
@@ -13350,7 +13666,12 @@ mod tests {
             "cancelled"
         );
         assert_eq!(store.model_profile("model").await?.harness, "minimal@1");
-        store.start_trial("model", "next", "admin", "{}").await?;
+        assert!(matches!(store.start_trial("model", "stale", &session, "{}", Some(&revision)).await, Err(StoreError::InvalidTransition(_))));
+        let (_, fresh) = store.harness_profile("model", &session).await?;
+        assert_ne!(revision, fresh);
+        store.start_trial("model", "next", &session, "{}", Some(&fresh)).await?;
+        Ok::<_, StoreError>(())
+        }).await?;
         store
             .finish_trial("next", "adapted", Some("jewel-native@1"), 95, "{}")
             .await?;
@@ -13371,16 +13692,29 @@ mod tests {
     ) -> Result<(), StoreError> {
         let (store, path) = dispatch_fixture().await?;
         ready_worker(&store, "worker", 2).await;
-        store.start_trial("model", "old", "admin", "{}").await?;
-        assert!(store
-            .start_trial("model", "duplicate", "admin", "{}")
-            .await
-            .is_err());
-        store.trial_progress("old", r#"{"completed":2}"#).await?;
-        sqlx::query("UPDATE harness_trials SET expires=CURRENT_TIMESTAMP")
-            .execute(store.pool())
-            .await?;
-        store.start_trial("model", "new", "admin", "{}").await?;
+        let session = trigger_admin(&store).await?;
+        with_request_actor("admin".into(), async {
+            store
+                .start_trial("model", "old", &session, "{}", None)
+                .await?;
+            assert!(store
+                .start_trial("model", "duplicate", &session, "{}", None)
+                .await
+                .is_err());
+            store.trial_progress("old", r#"{"completed":2}"#).await?;
+            sqlx::query("UPDATE harness_trials SET expires=CURRENT_TIMESTAMP")
+                .execute(store.pool())
+                .await?;
+            assert!(matches!(
+                store.cancel_trial("model", "old", &session).await,
+                Err(StoreError::InvalidTransition(_))
+            ));
+            store
+                .start_trial("model", "new", &session, "{}", None)
+                .await?;
+            Ok::<_, StoreError>(())
+        })
+        .await?;
         let old = store.harness_adaptation_report("old").await?;
         assert_eq!(old.status, "interrupted");
         assert_eq!(old.checks, r#"{"completed":2}"#);

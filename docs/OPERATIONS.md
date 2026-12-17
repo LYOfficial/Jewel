@@ -1041,7 +1041,11 @@ manual. Set `[probes] interval_seconds` in TOML or
 or 0 to disable. The scheduler checks for due hosts every five seconds, with
 up to four automatic checks at once. Checks and installation share eight slots
 and exclude one another on the same host. Each check has a 45-second SSH
-deadline for login and a valid `node.info`. Workspace cleanup (8 seconds), link
+deadline for login and a valid `node.info`. Within that deadline an automatic
+check retries once after 500 ms if the SSH handshake times out or the connection
+drops before a host key is observed. Both connections use the same pinned
+identity. The check records one final sample. Manual checks, key decisions,
+authentication and node commands are never retried. Workspace cleanup (8 seconds), link
 and cache sampling (5 seconds each), channel close (1 second) and sandbox
 diagnostics (5 seconds) share the time left until second 43. Optional work
 cannot turn a successful capability check into an offline result. An unconfirmed
@@ -1053,6 +1057,16 @@ Managers and operators can expand **Details** for the latest 96 checks, includin
 manual failures. The visible pool refreshes every 30 seconds, or every five
 seconds during a visible node upload. Audit entries
 are retained separately.
+
+For a failed login, use the last completed stage in **Check history**:
+`probe_connection` covers address lookup and TCP connection (and older,
+unclassified SSH failures). `probe_handshake` means the port responded but SSH
+negotiation failed. `probe_login_incomplete` means no conclusive login result
+was received; check the host's SSH logs before replacing keys. With
+`probe_node_channel`, login succeeded but opening the session or sending the
+node command failed. Check SSH session limits and command permissions. Timeouts,
+changed host keys and explicit credential failures have separate diagnostics.
+These codes do not include remote error messages or credentials.
 
 The server card shows the last successful sample and its time, including
 when a later check failed. **Node disk** measures the filesystem containing
@@ -1447,6 +1461,22 @@ the data directory and keep the service stopped. Compare the named attempt
 with its intent, receipt and both Git histories. Restore a consistent backup
 if necessary. Never delete intents, move refs or fabricate receipts to bypass
 reconciliation. This protocol cannot reconstruct pre-upgrade interruptions.
+
+### Interrupted direct checkpoint appends
+
+Direct API appends reserve `checkpoint_intents` while Git holds the business
+and checkpoint ref locks. The private ref is the publication evidence. A pending
+intent prevents another direct or native publication on the same Run. Jewel
+checks all intents on startup, then scans every 30 seconds for intents at least
+30 seconds old. It compares the locked ref to the old and prepared heads without
+holding a database transaction. The old head clears an abandoned intent. The prepared head with the exact
+parent records `checkpoint.appended` and its audit entry in one transaction with
+intent removal. Recovery never moves either ref or resubmits the request.
+
+If `checkpoint reconciliation pending` persists, preserve the data directory,
+check free space and compare the intent, private head and parent before restoring
+a consistent backup. An unexpected head or lock conflict retains the intent;
+unrelated Runs can continue. Earlier versions did not journal direct appends.
 
 ## Issues and linked work
 

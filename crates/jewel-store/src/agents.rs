@@ -708,6 +708,7 @@ impl Store {
             .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let changed=sqlx::query("UPDATE agent_dispatch SET phase='publishing'
             WHERE run_id=? AND attempt=? AND worker=? AND pr_id IS ? AND phase='running' AND expires>CURRENT_TIMESTAMP
+            AND NOT EXISTS(SELECT 1 FROM checkpoint_intents i WHERE i.run_id=agent_dispatch.run_id)
             AND NOT EXISTS(SELECT 1 FROM revoked_coding_runs x WHERE x.run_id=agent_dispatch.run_id)
             AND NOT EXISTS(SELECT 1 FROM pending_handoffs h WHERE h.run_id=agent_dispatch.run_id AND h.revision!=?)
             AND EXISTS(SELECT 1 FROM runs WHERE id=? AND state='Working')

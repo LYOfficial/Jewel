@@ -176,6 +176,9 @@ async fn serve() -> Result<()> {
     imports::recover(&store)
         .await
         .context("reconcile repository imports")?;
+    checkpoints::reconcile(&store, true)
+        .await
+        .context("reconcile interrupted checkpoint appends")?;
     agents::reconcile(&store, true)
         .await
         .context("reconcile interrupted agent publications")?;
@@ -260,32 +263,7 @@ async fn serve() -> Result<()> {
             get(releases::get).post(releases::bind),
         )
         .route("/api/v1/runs/{id}/release/preview", post(releases::preview))
-        .route("/api/v1/runs/{id}/checkpoints", post(checkpoints::append))
-        .route(
-            "/api/v1/runs/{id}/checkpoints/{commit}",
-            get(checkpoints::replay),
-        )
-        .route(
-            "/api/v1/runs/{id}/checkpoints/history",
-            get(list_run_checkpoints),
-        )
-        .route(
-            "/api/v1/models/{id}/adapt",
-            get(adaptation::plan).post(adaptation::start),
-        )
-        .route(
-            "/api/v1/models/{id}/adapt/{report}/cancel",
-            post(adaptation::cancel),
-        )
-        .route(
-            "/api/v1/models/{id}/harness",
-            axum::routing::put(adaptation::choose),
-        )
         .route("/api/v1/models/{id}/chat", post(model_chat))
-        .route(
-            "/api/v1/models/{id}/adaptation-reports",
-            get(list_adaptation_reports),
-        )
         .route("/api/v1/deployments", post(create_deployment))
         .route(
             "/api/v1/deployments/{id}/state",
@@ -331,6 +309,7 @@ async fn serve() -> Result<()> {
         tokio::spawn(releases::collect_archives(store.clone(), retention));
     }
     tokio::spawn(agents::scheduler(store.clone()));
+    tokio::spawn(checkpoints::cleanup(store.clone()));
     tokio::spawn(adaptation::cleanup(store.clone()));
     tokio::spawn(reviewer::scheduler(store.clone()));
     tokio::spawn(merge_pool::scheduler(store.clone()));
@@ -2819,51 +2798,21 @@ fn default_gateway_rpm() -> i64 {
     60
 }
 
-#[derive(serde::Serialize, utoipa::ToSchema)]
-struct ModelTokenReceipt {
-    token: String,
-    token_id: String,
-    expires_at: String,
-    model: String,
-}
-
 /// Issue a short-lived model credential. The plaintext is returned only once.
 #[utoipa::path(post, path = "/api/v1/models/{id}/tokens", tag = "Gateway", request_body = IssueModelTokenRequest,
-    responses((status = 201, body = ModelTokenReceipt), (status = 400, description = "Invalid limits or missing price"),
+    responses((status = 201, body = jewel_store::ModelTokenReceipt), (status = 400, description = "Invalid limits or missing price"),
         (status = 404, description = "Unknown model or Run"), (status = 409, description = "Run or model not eligible"),
         (status = 413, description = "Body exceeds 4096 bytes"), (status = 422, description = "Invalid request fields")))]
 async fn issue_model_token(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<IssueModelTokenRequest>,
-) -> impl IntoResponse {
-    let profile = match store.model_profile(&id).await {
-        Ok(profile) => profile,
-        Err(error) => return store_error(error),
-    };
-    // Personal allocations are only available through the pinned worker flow.
-    if profile.scope.starts_with("personal:") {
-        return store_error(StoreError::Forbidden);
-    }
-    if let Err(error) = store.run(&request.run_id).await {
-        return store_error(error);
-    }
-    let issued = match jewel_gateway::GatewayToken::issue(
-        &request.run_id,
-        &profile.model,
-        jiff::Timestamp::now().as_second(),
-        request.ttl_seconds,
-        u32::try_from(request.input_budget).unwrap_or(0),
-        u32::try_from(request.output_budget).unwrap_or(0),
-    ) {
-        Ok(token) => token,
-        Err(error) => return store_error(StoreError::InvalidValue(error.to_string())),
-    };
-    let token_id = uuid::Uuid::now_v7().to_string();
-    match store
-        .issue_gateway_token(
-            &token_id,
-            &issued.value,
+) -> Result<Response, Response> {
+    let receipt = store
+        .issue_model_token(
+            server_access::optional_session(&auth, &headers)?,
             &jewel_store::IssueGatewayTokenInput {
                 max_cents: request.max_cents,
                 model_id: &id,
@@ -2875,19 +2824,8 @@ async fn issue_model_token(
             },
         )
         .await
-    {
-        Ok(record) => (
-            StatusCode::CREATED,
-            Json(ModelTokenReceipt {
-                token: issued.value,
-                token_id: record.id,
-                expires_at: record.expires_at,
-                model: profile.model,
-            }),
-        )
-            .into_response(),
-        Err(error) => store_error(error),
-    }
+        .map_err(store_error)?;
+    Ok((StatusCode::CREATED, private_json(receipt)).into_response())
 }
 
 /// Revoke one credential. Prior usage stays charged to the Run.
@@ -2897,31 +2835,17 @@ async fn revoke_model_token(
     State(store): State<Store>,
     auth: server_access::Session,
     Path((model_id, token_id)): Path<(String, String)>,
-) -> impl IntoResponse {
-    if let Err(error) = model_management_access(&store, &auth, &model_id).await {
-        return store_error(error);
-    }
-    match store.revoke_gateway_token(&model_id, &token_id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => store_error(error),
-    }
-}
-
-async fn model_management_access(
-    store: &Store,
-    auth: &server_access::Session,
-    id: &str,
-) -> Result<(), StoreError> {
-    if !auth.as_ref().is_some_and(|a| a.is_superadmin)
-        && store
-            .model_profile(id)
-            .await?
-            .scope
-            .starts_with("personal:")
-    {
-        return Err(StoreError::Forbidden);
-    }
-    Ok(())
+    headers: HeaderMap,
+) -> Result<StatusCode, Response> {
+    store
+        .revoke_model_token(
+            server_access::optional_session(&auth, &headers)?,
+            &model_id,
+            &token_id,
+        )
+        .await
+        .map_err(store_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Read usage and Harness counters in a single snapshot. Personal models require a human superadmin.
@@ -3023,21 +2947,20 @@ async fn model_chat(
     }
 }
 
+/// Read newest-first reports and the current Harness counters in one snapshot.
+#[utoipa::path(get, path = "/api/v1/models/{id}/adaptation-reports", tag = "Models",
+    responses((status = 200, body = jewel_store::AdaptationReports), (status = 404, description = "Unknown model")))]
 async fn list_adaptation_reports(
     State(store): State<Store>,
     auth: server_access::Session,
     Path(id): Path<String>,
-) -> impl IntoResponse {
-    if let Err(error) = model_management_access(&store, &auth, &id).await {
-        return store_error(error);
-    }
-    match tokio::try_join!(
-        store.harness_adaptation_reports(&id),
-        store.harness_health(&id)
-    ) {
-        Ok((items, health)) => Json(json!({"items": items,"health":health})).into_response(),
-        Err(error) => store_error(error),
-    }
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    store
+        .harness_adaptation_reports(&id, server_access::optional_session(&auth, &headers)?)
+        .await
+        .map(private_json)
+        .map_err(store_error)
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -6122,32 +6045,6 @@ fn provided_run_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option
     Ok(Some(version))
 }
 
-async fn list_run_checkpoints(
-    State(store): State<Store>,
-    Path(id): Path<String>,
-    Query(query): Query<LimitQuery>,
-) -> impl IntoResponse {
-    let task = match store.task_for_run(&id).await {
-        Ok(task) => task,
-        Err(error) => return store_error(error),
-    };
-    let repository = match browse_repository_path(&task.repository_owner, &task.repository_name) {
-        Ok(path) => path,
-        Err(status) => return status.into_response(),
-    };
-    let head = match checkpoint_head(&repository, &id) {
-        Ok(head) => head,
-        Err(GitError::NotFound) => {
-            return (StatusCode::OK, Json(json!({"head": null, "items": []}))).into_response()
-        }
-        Err(error) => return git_edit_error(error),
-    };
-    match commit_history(&repository, &head, "", query.limit.unwrap_or(50) as usize) {
-        Ok(items) => (StatusCode::OK, Json(json!({"head": head, "items": items}))).into_response(),
-        Err(error) => git_edit_error(error),
-    }
-}
-
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct AcquireTakeoverRequest {
@@ -6208,11 +6105,6 @@ async fn release_run_takeover(
         .await
         .map_err(takeover_error)?;
     Ok(Json(TakeoverReceipt { takeover }))
-}
-
-#[derive(Debug, Deserialize)]
-struct LimitQuery {
-    limit: Option<u64>,
 }
 
 fn default_takeover_lease() -> u64 {

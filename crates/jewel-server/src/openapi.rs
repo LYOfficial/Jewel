@@ -69,6 +69,10 @@ fn dashboard_routes(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(instance_status).layer(tower_http::compression::CompressionLayer::new()))
         .routes(routes!(audit).layer(DefaultBodyLimit::max(16 * 1024)))
         .routes(routes!(model_usage))
+        .routes(routes!(list_adaptation_reports))
+        .routes(routes!(adaptation::plan, adaptation::start).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(adaptation::cancel))
+        .routes(routes!(adaptation::choose).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(run_child_diff))
         .routes(routes!(run_edit_snapshot))
         .routes(routes!(bootstrap).layer(tower_http::compression::CompressionLayer::new()))
@@ -142,6 +146,9 @@ fn gateway_and_tasks(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
 
 fn handoffs(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
     router
+        .routes(routes!(checkpoints::append))
+        .routes(routes!(checkpoints::history))
+        .routes(routes!(checkpoints::replay))
         .routes(routes!(agents::guide).layer(DefaultBodyLimit::max(8192)))
         .routes(routes!(get_run_takeover, acquire_run_takeover).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(return_run_takeover).layer(DefaultBodyLimit::max(256 * 1024)))
@@ -464,8 +471,24 @@ pub(super) struct RunEditSnapshot {
     pub path: String,
     pub content: String,
     /// One-based inclusive line pairs in the resulting file.
+    #[schema(schema_with = line_ranges)]
     pub ranges: Vec<[usize; 2]>,
     pub sha256: String,
+}
+
+fn line_ranges() -> utoipa::openapi::schema::Array {
+    use utoipa::openapi::schema::{ArrayBuilder, ObjectBuilder, Type};
+    let line = ObjectBuilder::new()
+        .schema_type(Type::Integer)
+        .minimum(Some(1));
+    let pair = ArrayBuilder::new()
+        .items(line)
+        .min_items(Some(2))
+        .max_items(Some(2));
+    ArrayBuilder::new()
+        .items(pair)
+        .max_items(Some(1024))
+        .build()
 }
 
 #[derive(Serialize, ToSchema)]

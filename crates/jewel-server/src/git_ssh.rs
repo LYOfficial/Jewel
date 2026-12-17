@@ -230,7 +230,7 @@ pub async fn pack(
     Ok((git, guard))
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, utoipa::ToSchema)]
 pub struct Endpoint {
     port: u16,
     fingerprint: String,

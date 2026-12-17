@@ -1,25 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Paginate only visible deployments. Counts, cursor visibility and the page
 //! share a snapshot, including changes to operator and repository grants.
-use super::{AuthUserRecord, DeploymentRecord, Store, StoreError};
+use super::{DashboardRead, DeploymentRecord, StoreError};
 use serde::{Deserialize, Serialize};
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields)]
 pub struct DeploymentQuery {
+    /// Page size when paginating. Omit all parameters for the full list.
+    #[param(minimum = 1, maximum = 100)]
     pub limit: Option<u32>,
+    /// Older than this visible deployment. Cannot be combined with after.
     pub before: Option<String>,
+    /// Newer than this visible deployment. Cannot be combined with before.
     pub after: Option<String>,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct DeploymentCounts {
     pub total: i64,
     pub finished: i64,
     pub succeeded: i64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct DeploymentPage {
     pub items: Vec<DeploymentRecord<Option<String>>>,
     pub counts: DeploymentCounts,
@@ -28,10 +33,9 @@ pub struct DeploymentPage {
     pub missing: bool,
 }
 
-impl Store {
+impl DashboardRead {
     pub async fn deployment_history(
-        &self,
-        auth: Option<&AuthUserRecord>,
+        &mut self,
         query: &DeploymentQuery,
     ) -> Result<DeploymentPage, StoreError> {
         let limit = query.limit.unwrap_or(25);
@@ -42,10 +46,8 @@ impl Store {
         {
             return Err(StoreError::InvalidValue("deployment history query".into()));
         }
-        let user = auth
-            .filter(|u| !u.is_superadmin)
-            .map(|u| u.user.id.as_str());
-        let mut tx = self.pool.begin().await?;
+        let user = self.operator.member();
+        let tx = &mut *self.tx;
         // Avoid joining grants for instance-wide readers. For members, use the
         // same view as the detail endpoint, including the nullable Run link.
         macro_rules! visible {
@@ -91,7 +93,6 @@ impl Store {
             rows = rows.bind(time).bind(cursor);
         }
         let mut items = rows.fetch_all(&mut *tx).await?;
-        tx.commit().await?;
         let more = items.len() > limit as usize;
         items.truncate(limit as usize);
         if reverse {

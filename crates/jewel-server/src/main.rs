@@ -208,8 +208,12 @@ async fn serve() -> Result<()> {
     }
     let _hooks = pushes::install()?;
     let proxy = proxy::start(&store).await?;
-    let status = json!({"name":"Jewel", "git_ssh":git_ssh::start(store.clone()).await?,
-                       "version":env!("CARGO_PKG_VERSION"), "status":"early-development"});
+    let status = InstanceStatus {
+        name: "Jewel",
+        git_ssh: git_ssh::start(store.clone()).await?,
+        version: env!("CARGO_PKG_VERSION"),
+        status: "early-development",
+    };
     let (forge, contract) = openapi::routes();
     let document = axum::body::Bytes::from(serde_json::to_vec(&contract)?);
     let app = Router::new()
@@ -217,19 +221,14 @@ async fn serve() -> Result<()> {
             "/api/v1/openapi.json",
             get(move || async move { ([(header::CONTENT_TYPE, "application/json")], document) }),
         )
-        .route(
-            "/api/v1/bootstrap",
-            get(bootstrap).layer(axum::Extension(status.clone())),
-        )
-        .route("/api/v1/status", get(move || async move { Json(status) }))
-        .route("/api/v1/notifications", get(notifications))
-        .route("/api/v1/notifications/read", post(read_notifications))
+        .route("/api/v1/status", get(instance_status))
         .route("/_next/{*path}", get(next_asset))
         .route("/logo.svg", get(logo))
         .route("/favicon.ico", get(logo))
         .fallback(get(index))
         .layer(tower_http::compression::CompressionLayer::new())
         .merge(forge)
+        .layer(axum::Extension(status))
         .route("/api/v1/proxy", get(proxy::list).post(proxy::create))
         .route("/api/v1/proxy/{host}", post(proxy::change))
         .route("/api/v1/deployments/{id}/expose", get(proxy::proposals))
@@ -258,7 +257,6 @@ async fn serve() -> Result<()> {
         .route("/api/v1/import-jobs/{id}", get(imports::report))
         .route("/api/v1/import-jobs/{id}/cancel", post(imports::cancel))
         .route("/api/v1/import-jobs/{id}/events", get(imports::events))
-        .route("/api/v1/runs/{id}/children", get(run_children))
         .route("/api/v1/runs/{id}/edits/{sequence}", get(run_edit_snapshot))
         .route(
             "/api/v1/runs/{id}/children/diff/{sequence}",
@@ -296,11 +294,7 @@ async fn serve() -> Result<()> {
             "/api/v1/models/{id}/adaptation-reports",
             get(list_adaptation_reports),
         )
-        .route(
-            "/api/v1/deployments",
-            get(list_deployments).post(create_deployment),
-        )
-        .route("/api/v1/deployments/{id}", get(get_deployment))
+        .route("/api/v1/deployments", post(create_deployment))
         .route(
             "/api/v1/deployments/{id}/state",
             post(update_deployment_state),
@@ -315,12 +309,7 @@ async fn serve() -> Result<()> {
             post(deployment_node_status),
         )
         .route("/api/v1/deployments/{id}/cancel", post(cancel_deployment))
-        .route("/api/v1/deployments/{id}/decision", post(releases::decide))
         .route("/api/v1/deployments/{id}/renew", post(renew_deployment))
-        .route(
-            "/api/v1/deployments/{id}/inspection",
-            post(releases::inspect),
-        )
         .route("/assets/{*path}", get(asset))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             2 * 1024 * 1024,
@@ -606,9 +595,9 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 /// Check local login availability.
 #[utoipa::path(get, path = "/api/v1/auth/status", tag = "Session", responses((status = 200, body = openapi::AuthStatus)))]
 async fn auth_status(State(store): State<Store>) -> impl IntoResponse {
-    match store.users().await {
-        Ok(users) => Json(openapi::AuthStatus {
-            setup_required: users.is_empty(),
+    match store.setup_required().await {
+        Ok(setup_required) => Json(openapi::AuthStatus {
+            setup_required,
             login_available: true,
         })
         .into_response(),
@@ -628,137 +617,164 @@ async fn auth_me(State(store): State<Store>, headers: HeaderMap) -> Response {
     }
 }
 
-#[derive(Deserialize)]
+async fn dashboard(
+    store: &Store,
+    auth: &server_access::Session,
+    headers: &HeaderMap,
+) -> Result<jewel_store::DashboardRead, Response> {
+    store
+        .dashboard(server_access::optional_session(auth, headers)?)
+        .await
+        .map_err(store_error)
+}
+
+fn private_json(value: impl Serialize) -> Response {
+    ([(header::CACHE_CONTROL, "private, no-store")], Json(value)).into_response()
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields)]
 struct NotificationQuery {
+    #[param(minimum = 1, default = 1)]
     page: Option<u32>,
+    #[param(minimum = 1, maximum = 50, default = 12)]
     limit: Option<u32>,
+    #[param(default = false)]
     unread: Option<bool>,
 }
 
+/// Human inbox. Totals cover all visible items before filtering and paging.
+#[utoipa::path(get, path = "/api/v1/notifications", tag = "Dashboard", params(NotificationQuery),
+    responses((status = 200, body = jewel_store::Inbox), (status = 400, description = "Invalid page or limit")))]
 async fn notifications(
     State(store): State<Store>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Query(query): Query<NotificationQuery>,
-) -> Response {
-    let Some(user) = auth else {
-        return store_error(StoreError::Forbidden);
-    };
-    match store
-        .notifications(
-            &user.user.id,
+) -> Result<Response, Response> {
+    let inbox = dashboard(&store, &auth, &headers)
+        .await?
+        .inbox(
             query.page.unwrap_or(1),
             query.limit.unwrap_or(12),
             query.unread.unwrap_or(false),
         )
         .await
-    {
-        Ok(inbox) => ([(header::CACHE_CONTROL, "private, no-store")], Json(inbox)).into_response(),
-        Err(e) => store_error(e),
-    }
+        .map_err(store_error)?;
+    Ok(private_json(inbox))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct ReadNotifications {
+    /// Occurrence IDs, each 32 hexadecimal characters.
+    #[schema(min_items = 1, max_items = 50)]
     ids: Vec<String>,
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct NotificationReceipt {
+    changed: u64,
+}
+
+/// Mark still-visible occurrences read for the original human session.
+#[utoipa::path(post, path = "/api/v1/notifications/read", tag = "Dashboard", request_body = ReadNotifications,
+    responses((status = 200, body = NotificationReceipt), (status = 400, description = "Invalid notification IDs"),
+    (status = 413, description = "Body exceeds 16 KiB")))]
 async fn read_notifications(
     State(store): State<Store>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(input): Json<ReadNotifications>,
-) -> Response {
-    let Some(user) = auth else {
-        return store_error(StoreError::Forbidden);
-    };
-    match store.read_notifications(&user.user.id, &input.ids).await {
-        Ok(changed) => (
-            [(header::CACHE_CONTROL, "private, no-store")],
-            Json(json!({"changed":changed})),
-        )
-            .into_response(),
-        Err(e) => store_error(e),
-    }
+) -> Result<Response, Response> {
+    let changed = store
+        .mark_notifications_read(server_access::member_session(&auth, &headers)?, &input.ids)
+        .await
+        .map_err(store_error)?;
+    Ok(private_json(NotificationReceipt { changed }))
 }
 
-// Use the authenticated request identity and the same public records as the
-// list endpoints. One round trip, including on HTTP/1.1 with limited sockets.
+#[derive(Clone, Serialize, utoipa::ToSchema)]
+struct InstanceStatus {
+    name: &'static str,
+    git_ssh: Option<git_ssh::Endpoint>,
+    version: &'static str,
+    status: &'static str,
+}
+
+async fn instance_status(
+    axum::Extension(status): axum::Extension<InstanceStatus>,
+) -> Json<InstanceStatus> {
+    Json(status)
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct Dashboard {
+    status: InstanceStatus,
+    identity: Option<jewel_store::AuthUserRecord>,
+    repositories: Vec<jewel_store::VisibleRepository>,
+    tasks: Vec<jewel_store::TaskRecord>,
+    runs: Vec<jewel_store::RunRecord>,
+    servers: Vec<probes::ServerView>,
+    models: Vec<jewel_store::ModelProfileRecord>,
+    deployments: Vec<jewel_store::DeploymentRecord<Option<String>>>,
+    deployment_counts: jewel_store::DeploymentCounts,
+    pull_requests: Vec<jewel_store::PullRequestRecord>,
+    users: Vec<jewel_store::UserRecord>,
+    organizations: Vec<jewel_store::OrganizationRecord>,
+    inbox: Option<jewel_store::Inbox>,
+}
+
+/// One authorized snapshot, including the four newest visible deployments and first five notifications.
+#[utoipa::path(get, path = "/api/v1/bootstrap", tag = "Dashboard", responses((status = 200, body = Dashboard)))]
 async fn bootstrap(
     State(store): State<Store>,
-    axum::Extension(status): axum::Extension<serde_json::Value>,
-    identity: Option<axum::Extension<jewel_store::AuthUserRecord>>,
+    axum::Extension(status): axum::Extension<InstanceStatus>,
+    auth: server_access::Session,
     headers: HeaderMap,
-) -> Response {
-    let session = match server_access::optional_session(&identity, &headers) {
-        Ok(value) => value,
-        Err(response) => return response,
+) -> Result<Response, Response> {
+    let mut view = dashboard(&store, &auth, &headers).await?;
+    let identity = view.identity().await.map_err(store_error)?;
+    let directory = identity.is_none() || view.admin();
+    let inbox = if identity.is_some() {
+        Some(view.inbox(1, 5, false).await.map_err(store_error)?)
+    } else {
+        None
     };
-    let member = server_access::member(&identity);
-    let recent = jewel_store::DeploymentQuery {
-        limit: Some(4),
-        ..Default::default()
+    let recent = view
+        .deployment_history(&jewel_store::DeploymentQuery {
+            limit: Some(4),
+            ..Default::default()
+        })
+        .await
+        .map_err(store_error)?;
+    let result = Dashboard {
+        status,
+        identity,
+        inbox,
+        deployments: recent.items,
+        deployment_counts: recent.counts,
+        repositories: view.repositories().await.map_err(store_error)?,
+        tasks: view.tasks().await.map_err(store_error)?,
+        runs: view.runs().await.map_err(store_error)?,
+        servers: probes::server_rows(view.servers().await.map_err(store_error)?, view.admin()),
+        models: view.models().await.map_err(store_error)?,
+        pull_requests: view.pulls().await.map_err(store_error)?,
+        users: if directory {
+            view.users().await.map_err(store_error)?
+        } else {
+            vec![]
+        },
+        organizations: if directory {
+            view.organizations().await.map_err(store_error)?
+        } else {
+            vec![]
+        },
     };
-    let rows = tokio::try_join!(
-        store.visible_repositories(identity.as_ref().map(|a| a.user.id.as_str())),
-        store.visible_tasks(member),
-        store.visible_runs(member),
-        store.visible_servers(identity.as_deref()),
-        store.visible_models(session),
-        store.deployment_history(identity.as_deref(), &recent),
-        store.list_pulls(session),
-        async {
-            match identity.as_deref() {
-                Some(user) => store
-                    .notifications(&user.user.id, 1, 5, false)
-                    .await
-                    .map(Some),
-                None => Ok(None),
-            }
-        },
-        async {
-            if member.is_some() {
-                Ok(vec![])
-            } else {
-                store.users().await
-            }
-        },
-        async {
-            if member.is_some() {
-                Ok(vec![])
-            } else {
-                store.organizations().await
-            }
-        }
-    );
-    match rows {
-        Ok((
-            repositories,
-            tasks,
-            runs,
-            servers,
-            models,
-            deployments,
-            pulls,
-            inbox,
-            users,
-            organizations,
-        )) => {
-            let servers =
-                probes::server_rows(servers, identity.as_ref().is_some_and(|a| a.is_superadmin));
-            (
-                [(header::CACHE_CONTROL, "private, no-store")],
-                Json(
-                    json!({"identity":identity.map(|auth| auth.0), "status":status,
-                "repositories":repositories, "tasks":tasks, "runs":runs, "servers":servers,
-                "models":models, "deployments":deployments.items, "deploymentCounts":deployments.counts, "pullRequests":pulls,
-                "users":users, "organizations":organizations, "inbox":inbox}),
-                ),
-            )
-                .into_response()
-        }
-        Err(error) => store_error(error),
-    }
+    drop(view);
+    Ok(private_json(result))
 }
 
 /// Change the password and invalidate other sessions.
@@ -841,11 +857,15 @@ fn default_user_kind() -> String {
 
 /// List identities as an administrator.
 #[utoipa::path(get, path = "/api/v1/users", tag = "Administration", responses((status = 200, body = openapi::Items<jewel_store::UserRecord>)))]
-async fn list_users(State(store): State<Store>) -> impl IntoResponse {
-    match store.users().await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
-        Err(error) => store_error(error),
-    }
+async fn list_users(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let mut view = dashboard(&store, &auth, &headers).await?;
+    let items = view.users().await.map_err(store_error)?;
+    drop(view);
+    Ok(private_json(openapi::Items { items }))
 }
 
 /// Create an identity without password credentials, or return the matching identity.
@@ -885,11 +905,15 @@ struct CreateOrganizationRequest {
 
 /// List organizations as an administrator.
 #[utoipa::path(get, path = "/api/v1/organizations", tag = "Administration", responses((status = 200, body = openapi::Items<jewel_store::OrganizationRecord>)))]
-async fn list_organizations(State(store): State<Store>) -> impl IntoResponse {
-    match store.organizations().await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
-        Err(error) => store_error(error),
-    }
+async fn list_organizations(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let mut view = dashboard(&store, &auth, &headers).await?;
+    let items = view.organizations().await.map_err(store_error)?;
+    drop(view);
+    Ok(private_json(openapi::Items { items }))
 }
 
 /// Reserve an organization namespace.
@@ -1853,18 +1877,12 @@ fn git_edit_error(error: GitError) -> Response {
 async fn list_repositories(
     State(store): State<Store>,
     auth: server_access::Session,
-) -> impl IntoResponse {
-    match store
-        .visible_repositories(auth.as_ref().map(|a| a.user.id.as_str()))
-        .await
-    {
-        Ok(repositories) => (
-            [(header::CACHE_CONTROL, "private, no-store")],
-            Json(json!({"items": repositories})),
-        )
-            .into_response(),
-        Err(error) => store_error(error),
-    }
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let mut view = dashboard(&store, &auth, &headers).await?;
+    let items = view.repositories().await.map_err(store_error)?;
+    drop(view);
+    Ok(private_json(openapi::Items { items }))
 }
 
 /// Create a bare repository in an authorized namespace.
@@ -2142,17 +2160,13 @@ fn default_server_capacity() -> i64 {
 async fn list_servers(
     State(store): State<Store>,
     auth: server_access::Session,
-) -> impl IntoResponse {
-    match store.visible_servers(auth.as_deref()).await {
-        Ok(servers) => (
-            [(header::CACHE_CONTROL, "private, no-store")],
-            Json(openapi::Items {
-                items: probes::server_rows(servers, auth.as_ref().is_some_and(|a| a.is_superadmin)),
-            }),
-        )
-            .into_response(),
-        Err(error) => store_error(error),
-    }
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let mut view = dashboard(&store, &auth, &headers).await?;
+    let items = view.servers().await.map_err(store_error)?;
+    let items = probes::server_rows(items, view.admin());
+    drop(view);
+    Ok(private_json(openapi::Items { items }))
 }
 
 impl CreateServerRequest {
@@ -3053,20 +3067,31 @@ fn default_rework() -> u8 {
 
 /// List tasks visible to this account.
 #[utoipa::path(get, path = "/api/v1/tasks", tag = "Tasks", responses((status = 200, body = openapi::Items<jewel_store::TaskRecord>)))]
-async fn list_tasks(State(store): State<Store>, auth: server_access::Session) -> impl IntoResponse {
-    match store.visible_tasks(server_access::member(&auth)).await {
-        Ok(tasks) => Json(json!({"items":tasks})).into_response(),
-        Err(error) => store_error(error),
-    }
+async fn list_tasks(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let mut view = dashboard(&store, &auth, &headers).await?;
+    let items = view.tasks().await.map_err(store_error)?;
+    drop(view);
+    Ok(private_json(openapi::Items { items }))
 }
 
 /// Read a task and its merge policy.
 #[utoipa::path(get, path = "/api/v1/tasks/{id}", tag = "Tasks", responses((status = 200, body = jewel_store::TaskRecord)))]
-async fn get_task(State(store): State<Store>, Path(id): Path<String>) -> Response {
-    match store.task(&id).await {
-        Ok(task) => Json(task).into_response(),
-        Err(error) => store_error(error),
-    }
+async fn get_task(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let task = dashboard(&store, &auth, &headers)
+        .await?
+        .task(&id)
+        .await
+        .map_err(store_error)?;
+    Ok(private_json(task))
 }
 
 impl CreateTaskRequest {
@@ -3647,20 +3672,32 @@ fn run_snapshot(snapshot: Result<String, StoreError>) -> Response {
     }
 }
 
-async fn run_children(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    match store.run_children(&id).await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
-        Err(error) => store_error(error),
-    }
+/// Read group roles and states after checking the parent run.
+#[utoipa::path(get, path = "/api/v1/runs/{id}/children", tag = "Tasks", responses((status = 200, body = openapi::Items<jewel_store::RunChildRecord>), (status = 404, description = "Run not found")))]
+async fn run_children(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let items = store
+        .read_children(&id, server_access::optional_session(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    Ok(private_json(openapi::Items { items }))
 }
 
 /// List visible runs.
 #[utoipa::path(get, path = "/api/v1/runs", tag = "Tasks", responses((status = 200, body = openapi::Items<jewel_store::RunRecord>)))]
-async fn list_runs(State(store): State<Store>, auth: server_access::Session) -> impl IntoResponse {
-    match store.visible_runs(server_access::member(&auth)).await {
-        Ok(runs) => (StatusCode::OK, Json(json!({"items": runs}))).into_response(),
-        Err(error) => store_error(error),
-    }
+async fn list_runs(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let mut view = dashboard(&store, &auth, &headers).await?;
+    let items = view.runs().await.map_err(store_error)?;
+    drop(view);
+    Ok(private_json(openapi::Items { items }))
 }
 
 /// Read a run with state-dependent controls for the caller.
@@ -5369,33 +5406,41 @@ fn default_health() -> String {
     "pending".into()
 }
 
+/// Visible deployment history. Providing any query parameter selects cursor pagination.
+#[utoipa::path(get, path = "/api/v1/deployments", tag = "Deployments", params(jewel_store::DeploymentQuery),
+    responses((status = 200, body = openapi::DeploymentList), (status = 400, description = "Invalid limit or cursor")))]
 async fn list_deployments(
     State(store): State<Store>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Query(query): Query<jewel_store::DeploymentQuery>,
-) -> impl IntoResponse {
-    let headers = [(header::CACHE_CONTROL, "private, no-store")];
-    if query.limit.is_some() || query.before.is_some() || query.after.is_some() {
-        return match store.deployment_history(auth.as_deref(), &query).await {
-            Ok(page) => (headers, Json(page)).into_response(),
-            Err(error) => store_error(error),
-        };
-    }
-    match store.visible_deployments(auth.as_deref()).await {
-        Ok(items) => (headers, Json(json!({"items": items}))).into_response(),
-        Err(error) => store_error(error),
-    }
+) -> Result<Response, Response> {
+    let mut view = dashboard(&store, &auth, &headers).await?;
+    let result = if query.limit.is_some() || query.before.is_some() || query.after.is_some() {
+        openapi::DeploymentList::Page(view.deployment_history(&query).await.map_err(store_error)?)
+    } else {
+        openapi::DeploymentList::Full(openapi::FullDeployments {
+            items: view.deployments().await.map_err(store_error)?,
+        })
+    };
+    drop(view);
+    Ok(private_json(result))
 }
 
+/// Read a visible deployment. The Run link is null without repository access.
+#[utoipa::path(get, path = "/api/v1/deployments/{id}", tag = "Deployments",
+    responses((status = 200, body = jewel_store::DeploymentDetail), (status = 404, description = "Deployment unavailable")))]
 async fn get_deployment(
     State(store): State<Store>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> Response {
-    match store.visible_deployment(&id, auth.as_deref()).await {
-        Ok(item) => ([(header::CACHE_CONTROL, "private, no-store")], Json(item)).into_response(),
-        Err(error) => store_error(error),
-    }
+) -> Result<Response, Response> {
+    let item = store
+        .visible_deployment(&id, server_access::optional_session(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    Ok(private_json(item))
 }
 
 async fn create_deployment(

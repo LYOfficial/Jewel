@@ -276,6 +276,8 @@ def check_model_choices(call, admin, alice, actor, shared, directory, extra_secr
         assert not db.execute('SELECT 1 FROM task_requests WHERE request_id=?', (request['request_id'],)).fetchone()
         db.executescript('DROP TRIGGER reject_selection;')
     run = call('task-runs', request, 201, token=alice)
+    children = call(f"runs/{run['id']}/children", token=alice)['items']
+    assert len(children) == 2 and all(row['run_id'] == run['id'] for row in children)
     url = f"tasks/{run['task_id']}/runs"
     roles = dict(coder='text-tools@1', planner='jewel-native@1', reviewer='minimal@1')
     override = dict(request_id=secrets.token_hex(16), task=task,
@@ -989,6 +991,114 @@ def check_workflow_triggers(call, directory, admin, member, replay):
     check_pull_checks(call, admin, member, run, path, oid)
 
 
+def check_dashboard(call, admin, member, pull):
+    static = fixture['STATIC']
+    for token in (admin, member, static):
+        view = call('bootstrap', token=token)
+        assert view['status'] == api('status', token=token)
+        for name in ('repositories', 'servers', 'models', 'tasks', 'runs', 'pull-requests', 'users', 'organizations'):
+            key = 'pullRequests' if name == 'pull-requests' else name
+            if token == member and name in ('users', 'organizations'):
+                assert view[key] == []
+                call(name, status=403, token=token)
+            else:
+                assert view[key] == call(name, token=token)['items'], name
+        if token == static:
+            assert view['identity'] is None and view['inbox'] is None and view['servers'] == []
+        else:
+            assert view['identity']['is_superadmin'] == (token == admin)
+            assert view['inbox'] == call('notifications?limit=5', token=token)
+    page = call('notifications?page=1&limit=50&unread=true')
+    item, = [n for n in page['items'] if n['resource'] == pull]
+    receipt = dict(ids=[item['id']])
+    for token, status in [(None, 401), (static, 403)]:
+        call('notifications', status=status, token=token)
+        call('notifications/read', receipt, status, token=token)
+    assert call('notifications/read', receipt, token=member) == dict(changed=0)
+    assert call('notifications/read', receipt) == dict(changed=1)
+    assert call('notifications/read', receipt) == dict(changed=0)
+    assert call('bootstrap')['inbox']['unread'] == page['unread'] - 1
+    for query in ('limit=51', 'page=0', 'limit=0', 'unknown=1'):
+        call('notifications?' + query, status=400)
+    for ids in ([], [item['id']]*51, ['g'*32], ['abc']):
+        api('notifications/read', dict(ids=ids), admin, 400)
+    api('notifications/read', dict(ids=['a'*16384]), admin, 413)
+    api('notifications/read', dict(receipt, user='admin'), admin, 422)
+    print('Dashboard: live lists, human and automation scope, inbox receipts, limits and isolation OK')
+
+
+def check_deployment_history(call, directory, admin, member, actor, task):
+    static = fixture['STATIC']
+    assert call('deployments') == {'items': []}
+    assert not call('deployments?limit=4')['items']
+    # Prepare two held releases in the disposable instance. Neither can be
+    # scheduled or contact a server. All decisions go through the HTTP router.
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        with db:
+            db.execute("""INSERT INTO servers(id,name,host,port,user,role,region)
+                VALUES('target','target','unused.invalid',22,'demo','deploy','test')""")
+            for key, state, phase, status in [('a', 'Merged', 'awaiting_approval', 'awaiting_approval'),
+                                              ('b', 'Deploying', 'inspection', 'deploying')]:
+                db.execute('INSERT INTO runs(id,task_id,state) VALUES(?,?,?)', ('run-'+key, task, state))
+                db.execute("""INSERT INTO deployments(id,run_id,server_id,revision,state,health)
+                    VALUES(?,?,'target',?,?,'pending')""", (key, 'run-'+key, key*40, status))
+                db.execute("""INSERT INTO run_releases(run_id,server_id,config_digest,deployment_id,phase,require_approval)
+                    VALUES(?,'target','digest',?,?,1)""", ('run-'+key, key, phase))
+            db.execute("INSERT INTO release_port_reports VALUES('b',1,1,0)")
+            db.execute("""INSERT INTO release_transfers(deployment_id,digest,total,confirmed,resumed_at,manifests)
+                VALUES('b','test',50,50,0,1)""")
+        assert call('deployments', token=member) == {'items': []}
+        call('deployments/b', status=404, token=member)
+        with db:
+            db.execute("INSERT INTO server_grants VALUES('target',?,0,1,0,0)", (actor,))
+        for token in (admin, member, static):
+            full = call('deployments', token=token)['items']
+            assert [row['id'] for row in full] == ['b', 'a']
+            assert all((row['run_id'] is None) == (token == member) for row in full)
+            view = call('bootstrap', token=token)
+            page = call('deployments?limit=1', token=token)
+            assert view['deployments'] == full and page['items'] == full[:1] and page['older']
+            assert view['deploymentCounts'] == page['counts'] == dict(total=2, finished=0, succeeded=0)
+            assert call('deployments?before=b', token=token)['items'] == full[1:]
+            assert call('deployments?after=a', token=token)['items'] == full[:1]
+            assert call('deployments?before=gone', token=token)['missing']
+            item = call('deployments/b', token=token)
+            assert item['run_id'] == full[0]['run_id'] and item['transfer']['confirmed'] == 50
+            assert item['port_audit'] == dict(block=True, complete=True, exposed=0)
+        for query in ('limit=0', 'limit=101', 'before=b&after=a', 'after=', 'unknown=1'):
+            call('deployments?' + query, status=400)
+        for key, action, fields, state in [('a', 'decision', dict(decision='reject'), 'rejected'),
+                                           ('b', 'inspection', dict(reason='verified target'), 'failed')]:
+            path = 'deployments/' + key
+            endpoint = path + '/' + action
+            body = dict(fields, server_id='target', revision=key*40, confirm=True)
+            for token, status in [(None, 401), (member, 403), (static, 403)]:
+                call(endpoint, body, status, token=token)
+            api(endpoint, dict(body, padding='x'*16384), admin, 413)
+            api(endpoint, dict(body, actor='admin'), admin, 422)
+            call(endpoint, dict(body, confirm=False), 400)
+            call(endpoint, dict(body, revision='stale'), 409)
+            call(endpoint, dict(body, server_id='wrong'), 409)
+            if action == 'inspection':
+                call(endpoint, dict(body, reason='界'*667), 400)
+            before = call(path)
+            db.executescript("""CREATE TRIGGER fail_decision BEFORE INSERT ON audit_log
+                WHEN NEW.event->>'$.event' IN ('release.inspected','release.rejected')
+                BEGIN SELECT RAISE(ABORT,'fixture'); END;""")
+            api(endpoint, body, admin, 500)
+            assert call(path) == before
+            db.executescript('DROP TRIGGER fail_decision;')
+            receipt = call(endpoint, body)
+            assert receipt == call(path) and receipt['state'] == state and receipt['release_phase'] == 'finished'
+            call(endpoint, body, 409)
+        assert call('runs/run-b')['state'] == 'NeedsHuman'
+        with db:
+            db.execute("DELETE FROM server_grants WHERE server_id='target'")
+        call('deployments/a', token=member, status=404)
+        assert not call('bootstrap', token=member)['deployments']
+    print('Deployment history: cursors, hidden run links, revocation, audited rejection and inspection OK')
+
+
 def check_outer_limit(path, admin):
     # The outer limit rejects Content-Length before reading any body. Sending
     # the entire 2 MiB can race the early close and hide the 413 on Windows.
@@ -1443,6 +1553,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     print('Path approvals: original admin, bounded rules, audit rollback, canonical receipt and stale revision OK')
     project = dict(owner='admin', repository='demo', title='Contract')
     pull = call('pull-requests', dict(project, source_branch='topic'), 201)
+    check_dashboard(call, admin, fresh, pull['id'])
     pr = 'pull-requests/' + pull['id']
     call('pull-requests')
     call(pr)
@@ -1559,6 +1670,17 @@ def exercise(spec, directory, admin, extra_secrets, password):
     assert run == call('task-runs', request, 201)
     call('runs')
     call('runs/' + run['id'])
+    children = 'runs/' + run['id'] + '/children'
+    assert call(children) == call(children, token=fixture['STATIC']) == dict(items=[])
+    call('runs/missing/children', status=404)
+    call(children, token=fresh, status=403)
+    call('tasks/' + task['id'], token=fresh, status=403)
+    for endpoint in ('bootstrap', 'notifications', 'tasks', 'tasks/'+task['id'], 'runs', children,
+                     'users', 'organizations', 'servers', 'repositories', 'deployments', 'deployments?limit=4'):
+        req = Request(api.__globals__['base'] + '/api/v1/' + endpoint, headers={'Authorization': 'Bearer ' + admin})
+        with urlopen(req, timeout=10) as response:
+            assert response.headers['Cache-Control'] == 'private, no-store', endpoint
+        api(endpoint, token=alice, status=401)
     pins = 'runs/' + run['id'] + '/models'
     assert call(pins) == call(pins, token=fixture['STATIC']) == dict(run_id=run['id'], items=models)
     for endpoint in (pins, code+'models'):
@@ -1651,6 +1773,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     check_enrollment(call, spec, admin, fresh, extra_secrets)
     check_server_settings(call, directory, admin, fresh, spec)
     check_handoff(call, directory, admin, fresh, task)
+    check_deployment_history(call, directory, admin, fresh, invite['user']['id'], task['id'])
     check_creation(directory, admin, fresh, invite['user']['id'])
     check_audit(call, directory, admin)
     ids = {op['operationId'] for op in routes.values()}

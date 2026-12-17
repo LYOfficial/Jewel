@@ -59,6 +59,18 @@ fn accounts_and_servers(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         )
 }
 
+fn dashboard_routes(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
+    router
+        .routes(routes!(bootstrap).layer(tower_http::compression::CompressionLayer::new()))
+        .routes(routes!(notifications))
+        .routes(routes!(read_notifications).layer(DefaultBodyLimit::max(16384)))
+        .routes(routes!(run_children))
+        .routes(routes!(list_deployments))
+        .routes(routes!(get_deployment))
+        .routes(routes!(releases::decide).layer(DefaultBodyLimit::max(16 * 1024)))
+        .routes(routes!(releases::inspect).layer(DefaultBodyLimit::max(16 * 1024)))
+}
+
 fn workflows(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
     router
         .routes(
@@ -203,6 +215,7 @@ fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
 
 pub(super) fn routes() -> (Router<Store>, OpenApi) {
     let router = accounts_and_servers(OpenApiRouter::default());
+    let router = dashboard_routes(router);
     let router = workflows(router);
     let router = gateway_and_tasks(router);
     let router = handoffs(router);
@@ -350,6 +363,19 @@ pub(super) struct PasswordReceipt {
 pub(super) struct Invitation {
     pub user: jewel_store::UserRecord,
     pub initial_password: String,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(untagged)]
+pub(super) enum DeploymentList {
+    Page(jewel_store::DeploymentPage),
+    Full(FullDeployments),
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FullDeployments {
+    pub items: Vec<jewel_store::DeploymentRecord<Option<String>>>,
 }
 
 #[derive(Serialize, ToSchema)]

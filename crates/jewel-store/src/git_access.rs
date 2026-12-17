@@ -149,14 +149,13 @@ impl Store {
             WHERE k.fingerprint=? AND a.must_change_password=0 AND u.kind='human'").bind(fp).fetch_optional(&self.pool).await?)
     }
 
-    pub async fn visible_repositories(
-        &self,
+    pub(super) async fn repositories_for(
+        db: &mut sqlx::SqliteConnection,
         user: Option<&str>,
     ) -> Result<Vec<VisibleRepository>, StoreError> {
         let Some(user) = user else {
             // Static API automation has no user row.
-            return Ok(self
-                .repositories()
+            return Ok(Self::repositories_in(db)
                 .await?
                 .into_iter()
                 .map(|repository| VisibleRepository {
@@ -171,7 +170,7 @@ impl Store {
             "SELECT * FROM repository_code_access WHERE user_id=? AND (git_role <> 'none' OR direct_role IS NOT NULL) ORDER BY created_at DESC, id DESC"
         )
         .bind(user)
-        .fetch_all(&self.pool)
+        .fetch_all(db)
         .await?;
         Ok(rows
             .into_iter()
@@ -222,6 +221,12 @@ impl Store {
     }
 }
 
+impl super::DashboardRead {
+    pub async fn repositories(&mut self) -> Result<Vec<VisibleRepository>, StoreError> {
+        Store::repositories_for(&mut self.tx, self.user.as_deref()).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,11 +265,12 @@ mod tests {
             .await
             .unwrap();
         assert!(store.git_access("a", "team", "site", true).await.unwrap());
-        assert!(store
-            .visible_repositories(Some("b"))
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            Store::repositories_for(&mut store.pool.acquire().await.unwrap(), Some("b"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
         for (name, read, write) in [
             ("guest", true, false),
             ("read", true, false),
@@ -281,7 +287,10 @@ mod tests {
                 .execute(&store.pool)
                 .await
                 .unwrap();
-            let repos = store.visible_repositories(Some("a")).await.unwrap();
+            let repos =
+                Store::repositories_for(&mut store.pool.acquire().await.unwrap(), Some("a"))
+                    .await
+                    .unwrap();
             let team = repos.iter().find(|r| r.repository.id == "2");
             assert_eq!(team.is_some(), read);
             assert_eq!(team.is_some_and(|r| r.can_push), write);

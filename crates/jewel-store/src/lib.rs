@@ -28,6 +28,8 @@ mod artifact_copies;
 mod audit;
 pub use artifact_copies::{ArtifactCleanup, ArtifactSource, ArtifactUpload};
 pub use audit::{AuditPage, AuditSearch};
+mod dashboard;
+pub use dashboard::DashboardRead;
 mod deployment_history;
 pub use deployment_history::{DeploymentCounts, DeploymentPage, DeploymentQuery};
 mod agent_git;
@@ -78,7 +80,9 @@ pub use proxy::ProxyRoute;
 mod release_archives;
 pub use release_archives::ReleaseArchive;
 mod releases;
-pub use releases::{ManagedRelease, PortReport, RelayUpdate, ReleaseOutcome, ReleasePolicy};
+pub use releases::{
+    DeploymentDetail, ManagedRelease, PortReport, RelayUpdate, ReleaseOutcome, ReleasePolicy,
+};
 mod repository_creation;
 pub use repository_creation::RepositoryCreation;
 mod repository_members;
@@ -500,7 +504,7 @@ pub struct HarnessAdaptationReportRecord {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct RunChildRecord {
     pub id: String,
     pub run_id: String,
@@ -508,7 +512,7 @@ pub struct RunChildRecord {
     pub state: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct DeploymentRecord<RunId = String> {
     pub id: String,
     pub run_id: RunId,
@@ -1360,12 +1364,10 @@ impl Store {
         .ok_or(StoreError::NotFound)
     }
 
-    pub async fn users(&self) -> Result<Vec<UserRecord>, StoreError> {
-        Ok(sqlx::query_as(
-            "SELECT id, username, display_name, kind, created_at FROM users ORDER BY username",
-        )
-        .fetch_all(&self.pool)
-        .await?)
+    pub async fn setup_required(&self) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM users)")
+            .fetch_one(&self.pool)
+            .await?)
     }
 
     pub async fn user_by_username(&self, username: &str) -> Result<UserRecord, StoreError> {
@@ -1811,22 +1813,20 @@ impl Store {
             .ok_or(StoreError::NotFound)
     }
 
-    pub async fn organizations(&self) -> Result<Vec<OrganizationRecord>, StoreError> {
-        Ok(
-            sqlx::query_as("SELECT id, name, slug, created_at FROM organizations ORDER BY name")
-                .fetch_all(&self.pool)
-                .await?,
-        )
-    }
-
     pub async fn repository(&self, id: &str) -> Result<RepositoryRecord, StoreError> {
         sqlx::query_as("SELECT id, owner, name, default_branch, visibility, created_at FROM repositories WHERE id = ?")
             .bind(id).fetch_optional(&self.pool).await?.ok_or(StoreError::NotFound)
     }
 
     pub async fn repositories(&self) -> Result<Vec<RepositoryRecord>, StoreError> {
+        Self::repositories_in(&mut *self.pool.acquire().await?).await
+    }
+
+    async fn repositories_in(
+        db: &mut sqlx::SqliteConnection,
+    ) -> Result<Vec<RepositoryRecord>, StoreError> {
         Ok(sqlx::query_as("SELECT id, owner, name, default_branch, visibility, created_at FROM repositories ORDER BY created_at DESC")
-            .fetch_all(&self.pool).await?)
+            .fetch_all(db).await?)
     }
 
     pub async fn create_task(
@@ -1884,22 +1884,17 @@ impl Store {
     }
 
     pub async fn task(&self, id: &str) -> Result<TaskRecord, StoreError> {
+        Self::task_in(&mut *self.pool.acquire().await?, id).await
+    }
+
+    async fn task_in(db: &mut sqlx::SqliteConnection, id: &str) -> Result<TaskRecord, StoreError> {
         sqlx::query_as("SELECT t.id, t.repository_id, r.owner AS repository_owner, r.name AS repository_name, t.title, t.description, t.mode, t.merge_policy, t.max_rework, t.created_at FROM tasks t JOIN repositories r ON r.id = t.repository_id WHERE t.id = ?")
-            .bind(id).fetch_optional(&self.pool).await?.ok_or(StoreError::NotFound)
+            .bind(id).fetch_optional(db).await?.ok_or(StoreError::NotFound)
     }
 
-    pub async fn tasks(&self) -> Result<Vec<TaskRecord>, StoreError> {
-        self.visible_tasks(None).await
-    }
-
-    pub async fn visible_tasks(
-        &self,
-        member: Option<&AuthUserRecord>,
-    ) -> Result<Vec<TaskRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT t.*, r.owner AS repository_owner, r.name AS repository_name
-            FROM tasks t JOIN repositories r ON r.id=t.repository_id WHERE ?1 IS NULL OR r.id IN
-            (SELECT id FROM repository_git_access WHERE user_id=?1 AND project_access) ORDER BY t.created_at DESC")
-            .bind(member.map(|u| &u.user.id)).fetch_all(&self.pool).await?)
+    #[cfg(test)]
+    async fn tasks(&self) -> Result<Vec<TaskRecord>, StoreError> {
+        self.dashboard(None).await?.tasks().await
     }
 
     pub async fn create_pull_request(
@@ -2020,13 +2015,7 @@ impl Store {
         &self,
         session: Option<&str>,
     ) -> Result<Vec<PullRequestRecord>, StoreError> {
-        let mut tx = self.pool.begin().await?;
-        let operator = job_control::Operator::resolve(&mut tx, session).await?;
-        let rows = sqlx::query_as("SELECT * FROM forge_pulls WHERE ?1 IS NULL OR repository_id IN
-            (SELECT id FROM repository_git_access WHERE user_id=?1 AND project_access) ORDER BY created_at DESC")
-            .bind(operator.member()).fetch_all(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(rows)
+        self.dashboard(session).await?.pulls().await
     }
 
     pub async fn issue(&self, id: &str) -> Result<IssueRecord, StoreError> {
@@ -2545,13 +2534,25 @@ impl Store {
         Ok(run)
     }
 
-    pub async fn run_children(&self, run_id: &str) -> Result<Vec<RunChildRecord>, StoreError> {
-        self.run(run_id).await?;
+    #[cfg(test)]
+    async fn run_children(&self, run_id: &str) -> Result<Vec<RunChildRecord>, StoreError> {
+        self.read_children(run_id, None).await
+    }
+
+    pub async fn read_children(
+        &self,
+        run_id: &str,
+        session: Option<&str>,
+    ) -> Result<Vec<RunChildRecord>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        ReplayReader::capture(session)?
+            .check_run(&mut tx, run_id)
+            .await?;
         Ok(sqlx::query_as(
             "SELECT id, run_id, role, state FROM run_children WHERE run_id = ? ORDER BY role",
         )
         .bind(run_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?)
     }
 
@@ -2801,9 +2802,14 @@ impl Store {
             .ok_or(StoreError::NotFound)
     }
 
-    pub async fn servers(&self) -> Result<Vec<ServerRecord>, StoreError> {
+    #[cfg(test)]
+    async fn servers(&self) -> Result<Vec<ServerRecord>, StoreError> {
+        Self::servers_in(&mut *self.pool.acquire().await?).await
+    }
+
+    async fn servers_in(db: &mut sqlx::SqliteConnection) -> Result<Vec<ServerRecord>, StoreError> {
         Ok(sqlx::query_as("SELECT s.*, p.last_probe, p.probed_at FROM servers s LEFT JOIN server_probes p ON p.server_id=s.id WHERE s.status!='revoked' ORDER BY s.name")
-            .fetch_all(&self.pool)
+            .fetch_all(db)
             .await?)
     }
 
@@ -3965,12 +3971,9 @@ impl Store {
         .ok_or(StoreError::NotFound)
     }
 
-    pub async fn runs(&self) -> Result<Vec<RunRecord>, StoreError> {
-        Ok(
-            sqlx::query_as("SELECT * FROM runs ORDER BY created_at DESC")
-                .fetch_all(&self.pool)
-                .await?,
-        )
+    #[cfg(test)]
+    async fn runs(&self) -> Result<Vec<RunRecord>, StoreError> {
+        self.dashboard(None).await?.runs().await
     }
 
     #[cfg(test)]
@@ -6590,6 +6593,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dashboard_rechecks_the_original_session_and_uses_one_snapshot(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let admin = trigger_admin(&store).await?;
+        let owner = issue_owner(&store).await;
+        store.create_run("r", "task").await?;
+        ready_worker(&store, "target", 1).await;
+        sqlx::raw_sql("UPDATE servers SET role='deploy' WHERE id='target';
+            INSERT INTO deployments(id,run_id,server_id,revision,state,health) VALUES('d','r','target','head','queued','pending');
+            UPDATE deployments SET state='failed' WHERE id='d';
+            INSERT INTO server_grants VALUES('target','owner',0,1,0,0);")
+            .execute(store.pool()).await?;
+        with_request_actor("admin".into(), async {
+            for bad in [None, Some(owner.as_str())] {
+                assert!(matches!(
+                    store.dashboard(bad).await,
+                    Err(StoreError::Forbidden)
+                ));
+                assert!(matches!(
+                    store.read_children("r", bad).await,
+                    Err(StoreError::Forbidden)
+                ));
+                assert!(matches!(
+                    store.visible_deployment("d", bad).await,
+                    Err(StoreError::Forbidden)
+                ));
+            }
+            let session = Some(admin.as_str());
+            let mut before = store.dashboard(session).await?;
+            sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+                .execute(store.pool())
+                .await?;
+            assert!(before.identity().await?.unwrap().is_superadmin);
+            assert_eq!(before.users().await?.len(), 2);
+            assert_eq!(before.inbox(1, 5, false).await?.unread, 1);
+            assert_eq!(before.servers().await?.len(), 1);
+            drop(before);
+            let mut view = store.dashboard(session).await?;
+            assert!(!view.identity().await?.unwrap().is_superadmin);
+            assert!(matches!(view.users().await, Err(StoreError::Forbidden)));
+            assert!(matches!(
+                view.organizations().await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(view.repositories().await?.is_empty());
+            assert!(view.tasks().await?.is_empty());
+            assert!(view.runs().await?.is_empty());
+            assert!(view.servers().await?.is_empty());
+            assert!(view.deployments().await?.is_empty());
+            assert_eq!(view.inbox(1, 5, false).await?.total, 0);
+            assert_eq!(
+                view.deployment_history(&DeploymentQuery::default())
+                    .await?
+                    .counts
+                    .total,
+                0
+            );
+            assert!(matches!(
+                view.task("task").await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.visible_deployment("d", session).await,
+                Err(StoreError::NotFound)
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .await?;
+        with_request_actor("owner".into(), async {
+            let session = Some(owner.as_str());
+            let mut view = store.dashboard(session).await?;
+            assert_eq!(view.task("task").await?.id, "task");
+            assert_eq!(view.deployments().await?[0].run_id.as_deref(), Some("r"));
+            drop(view);
+            sqlx::query("INSERT INTO organizations(id,slug,name) VALUES('org','acme','Team')")
+                .execute(store.pool())
+                .await?;
+            let mut view = store.dashboard(session).await?;
+            assert!(view.runs().await?.is_empty());
+            assert!(matches!(
+                view.task("task").await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store.read_children("r", session).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert!(view
+                .deployment_history(&DeploymentQuery::default())
+                .await?
+                .items[0]
+                .run_id
+                .is_none());
+            assert!(store
+                .visible_deployment("d", session)
+                .await?
+                .record
+                .run_id
+                .is_none());
+            let item = view.inbox(1, 5, true).await?.items.remove(0);
+            assert!(item.run_id.is_none());
+            drop(view);
+            let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+                .bind(hash_token(&owner))
+                .execute(&mut *lock)
+                .await?;
+            let receipt = store.mark_notifications_read(&owner, std::slice::from_ref(&item.id));
+            tokio::pin!(receipt);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut receipt)
+                    .await
+                    .is_err()
+            );
+            lock.commit().await?;
+            assert!(matches!(receipt.await, Err(StoreError::Forbidden)));
+            assert!(matches!(
+                store.dashboard(session).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert_eq!(store.notifications("owner", 1, 5, true).await?.unread, 1);
+            Ok::<_, StoreError>(())
+        })
+        .await?;
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn run_controls_recheck_identity_and_delegation_after_waiting() -> Result<(), StoreError>
     {
         use jewel_core::RunState::*;
@@ -7012,7 +7144,11 @@ mod tests {
                 WHEN 3 THEN 'rolled_back' WHEN 4 THEN 'rejected' ELSE 'queued' END,'pending','2026-01-01' FROM ids;")
             .execute(store.pool()).await?;
         let query = DeploymentQuery::default();
-        let first = store.deployment_history(None, &query).await?;
+        let first = store
+            .dashboard(None)
+            .await?
+            .deployment_history(&query)
+            .await?;
         assert_eq!(
             (
                 first.counts.total,
@@ -7028,7 +7164,11 @@ mod tests {
             before: Some("0981".into()),
             ..Default::default()
         };
-        let second = store.deployment_history(None, &next).await?;
+        let second = store
+            .dashboard(None)
+            .await?
+            .deployment_history(&next)
+            .await?;
         assert!(second.older && second.newer && !second.missing);
         assert_eq!(second.items[0].id, "0980");
         sqlx::query("INSERT INTO deployments(id,run_id,server_id,revision,state,health) VALUES('latest','r','target','new','succeeded','healthy')")
@@ -7037,7 +7177,11 @@ mod tests {
             after: Some("0980".into()),
             ..Default::default()
         };
-        let earlier = store.deployment_history(None, &back).await?;
+        let earlier = store
+            .dashboard(None)
+            .await?
+            .deployment_history(&back)
+            .await?;
         assert_eq!(earlier.items, first.items);
         assert!(earlier.newer && earlier.older);
         assert_eq!(earlier.counts.succeeded, 2);
@@ -7605,10 +7749,16 @@ mod tests {
             )
             .await
         };
-        let member = AuthUserRecord {
-            user: store.user("acme").await?,
-            is_superadmin: false,
-            must_change_password: false,
+        let member_session = store.issue_password_session("acme", "unused").await?;
+        let servers = async |store: &Store| {
+            with_request_actor("acme".into(), async {
+                store
+                    .dashboard(Some(&member_session))
+                    .await?
+                    .servers()
+                    .await
+            })
+            .await
         };
         store
             .set_repository_models("acme", "api", "model", None, "admin")
@@ -7626,7 +7776,7 @@ mod tests {
             deploy: true,
             ..none.clone()
         };
-        assert!(store.visible_servers(Some(&member)).await?.is_empty());
+        assert!(servers(&store).await?.is_empty());
         assert!(assign(&store, "target", &use_b).await.is_err());
         assign(&store, "b", &use_b).await?;
         assign(&store, "target", &deploy).await?;
@@ -7674,7 +7824,6 @@ mod tests {
             store.create_job_for("bad", &job, Some("acme")).await,
             Err(StoreError::Forbidden)
         ));
-        let member_session = store.issue_password_session("acme", "unused").await?;
         let reader = with_request_actor("acme".into(), async {
             assert!(matches!(
                 ReplayReader::capture(None),
@@ -7712,7 +7861,7 @@ mod tests {
         store.pool.close().await;
         let store = Store::connect(&path).await?;
         assert!(
-            store.visible_servers(Some(&member)).await?[0]
+            servers(&store).await?[0]
                 .permissions
                 .as_ref()
                 .unwrap()

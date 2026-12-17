@@ -21,7 +21,7 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct Notification {
     pub id: String,
     pub kind: String,
@@ -34,7 +34,7 @@ pub struct Notification {
     pub unread: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct Inbox {
     pub items: Vec<Notification>,
     pub total: i64,
@@ -112,8 +112,20 @@ impl Store {
         Ok(())
     }
 
-    pub async fn notifications(
+    #[cfg(test)]
+    pub(super) async fn notifications(
         &self,
+        user: &str,
+        page: u32,
+        limit: u32,
+        unread_only: bool,
+    ) -> Result<Inbox, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        Self::inbox_in(&mut tx, user, page, limit, unread_only).await
+    }
+
+    async fn inbox_in(
+        tx: &mut sqlx::SqliteConnection,
         user: &str,
         page: u32,
         limit: u32,
@@ -122,7 +134,6 @@ impl Store {
         if page == 0 || !(1..=50).contains(&limit) {
             return Err(StoreError::InvalidValue("notification page".into()));
         }
-        let mut tx = self.pool.begin().await?;
         let (total, unread) = sqlx::query_as(feed!(
             "SELECT count(*),count(*) FILTER (WHERE unread) FROM inbox"
         ))
@@ -131,7 +142,6 @@ impl Store {
         .await?;
         let items = sqlx::query_as(feed!("SELECT * FROM inbox WHERE NOT ?2 OR unread ORDER BY created_at DESC,seq DESC LIMIT ?3 OFFSET ?4"))
             .bind(user).bind(unread_only).bind(limit).bind(i64::from(page-1)*i64::from(limit)).fetch_all(&mut *tx).await?;
-        tx.commit().await?;
         Ok(Inbox {
             items,
             total,
@@ -139,7 +149,32 @@ impl Store {
         })
     }
 
-    pub async fn read_notifications(&self, user: &str, ids: &[String]) -> Result<u64, StoreError> {
+    #[cfg(test)]
+    pub(super) async fn read_notifications(
+        &self,
+        user: &str,
+        ids: &[String],
+    ) -> Result<u64, StoreError> {
+        Self::mark_read_in(&mut *self.pool.acquire().await?, user, ids).await
+    }
+
+    pub async fn mark_notifications_read(
+        &self,
+        session: &str,
+        ids: &[String],
+    ) -> Result<u64, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let user = super::human_session(&mut tx, session, false).await?;
+        let changed = Self::mark_read_in(&mut tx, &user, ids).await?;
+        tx.commit().await?;
+        Ok(changed)
+    }
+
+    async fn mark_read_in(
+        db: &mut sqlx::SqliteConnection,
+        user: &str,
+        ids: &[String],
+    ) -> Result<u64, StoreError> {
         if ids.is_empty()
             || ids.len() > 50
             || ids
@@ -154,8 +189,20 @@ impl Store {
         ))
         .bind(user)
         .bind(sqlx::types::Json(ids))
-        .execute(&self.pool)
+        .execute(db)
         .await?
         .rows_affected())
+    }
+}
+
+impl super::DashboardRead {
+    pub async fn inbox(
+        &mut self,
+        page: u32,
+        limit: u32,
+        unread_only: bool,
+    ) -> Result<Inbox, StoreError> {
+        let user = self.user.as_deref().ok_or(StoreError::Forbidden)?;
+        Store::inbox_in(&mut self.tx, user, page, limit, unread_only).await
     }
 }

@@ -8,9 +8,11 @@ use thiserror::Error;
 mod handoff;
 mod linear;
 mod review_diff;
+mod tag_edit;
 pub use handoff::{handoff_base, handoff_checkout, prepare_handoff, HandoffCommit};
 pub use linear::prepare_linear;
 pub use review_diff::{child_diff, DiffFile};
+pub use tag_edit::{edit_tag, TagEdit};
 #[derive(Debug, Error)]
 pub enum GitError {
     #[error("git_storage_full")]
@@ -27,6 +29,8 @@ pub enum GitError {
     ProtectedBranch,
     #[error("repository write access revoked")]
     AccessRevoked,
+    #[error("tag_authorization_unavailable")]
+    TagAuthorizationUnavailable,
     #[error("agent token may only update the agent branch prefix")]
     AgentBranch,
     #[error("merge conflicts in {0:?}")]
@@ -1539,38 +1543,99 @@ pub fn commit_history(
     path: &str,
     limit: usize,
 ) -> Result<Vec<CommitSummary>, GitError> {
+    read_history(repo, reference, path, 0, limit.clamp(1, 100))
+}
+
+/// Keep the original tip for every page: resuming from the last displayed
+/// commit would silently drop parallel parents of a merge.
+pub fn commit_page(
+    repo: &Path,
+    tip: &str,
+    path: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<CommitSummary>, bool), GitError> {
+    check_oid(tip)?;
+    let limit = limit.clamp(1, 100);
+    let mut items = read_history(repo, tip, path, offset, limit + 1)?;
+    let more = items.len() > limit;
+    items.truncate(limit);
+    Ok((items, more))
+}
+
+fn read_history(
+    repo: &Path,
+    reference: &str,
+    path: &str,
+    offset: usize,
+    count: usize,
+) -> Result<Vec<CommitSummary>, GitError> {
+    use std::io::Read;
+    use std::process::Stdio;
     validate_reference(reference)?;
     validate_relative_path(path)?;
-    let limit = limit.clamp(1, 100);
-    let format_string = "--format=%H%x09%an%x09%ae%x09%aI%x09%s".to_owned();
-    let limit_arg = format!("-n{limit}");
-    let mut args = vec![
-        "log",
-        format_string.as_str(),
-        limit_arg.as_str(),
-        reference,
-        "--",
-    ];
-    if !path.is_empty() {
-        args.push(path);
+    // Git parses --skip as a signed integer. Never allow a wrapped offset
+    // to restart the history at page one.
+    if offset > i32::MAX as usize {
+        return Err(GitError::InvalidRef);
     }
-    let output = git_output(repo, "--literal-pathspecs", &args)?;
-    if !output.status.success() {
+    let mut command = Command::new("git");
+    command
+        .current_dir(repo)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .args([
+            "--literal-pathspecs",
+            "log",
+            "--no-show-signature",
+            "-z",
+            "--format=%H%x00%an%x00%ae%x00%aI%x00%s",
+            &format!("-n{count}"),
+            &format!("--skip={offset}"),
+            reference,
+            "--",
+        ]);
+    if !path.is_empty() {
+        command.arg(path);
+    }
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| GitError::Operation(e.to_string()))?;
+    let mut bytes = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes);
+    let status = child
+        .wait()
+        .map_err(|e| GitError::Operation(e.to_string()))?;
+    if bytes.len() > MAX_BYTES {
+        return Err(GitError::Operation("commit history too large".into()));
+    }
+    if read.is_err() || !status.success() {
         return Err(GitError::NotFound);
     }
-    parse_lines(&output.stdout, |line| {
-        let fields: Vec<_> = line.splitn(5, '\t').collect();
-        if fields.len() != 5 {
-            return Err(GitError::Operation("invalid git log output".into()));
+    let invalid = || GitError::Operation("invalid git log output".into());
+    let text = String::from_utf8_lossy(&bytes);
+    let mut fields = text.split_terminator('\0');
+    let mut items = Vec::with_capacity(count);
+    while let Some(id) = fields.next() {
+        if !full_oid(id) || items.len() >= count {
+            return Err(invalid());
         }
-        Ok(CommitSummary {
-            id: fields[0].into(),
-            author_name: fields[1].into(),
-            author_email: fields[2].into(),
-            authored_at: fields[3].into(),
-            subject: fields[4].into(),
-        })
-    })
+        items.push(CommitSummary {
+            id: id.into(),
+            author_name: fields.next().ok_or_else(invalid)?.into(),
+            author_email: fields.next().ok_or_else(invalid)?.into(),
+            authored_at: fields.next().ok_or_else(invalid)?.into(),
+            subject: fields.next().ok_or_else(invalid)?.into(),
+        });
+    }
+    Ok(items)
 }
 
 pub fn branches(repo: &Path) -> Result<Vec<BranchSummary>, GitError> {
@@ -1602,34 +1667,94 @@ pub fn branches(repo: &Path) -> Result<Vec<BranchSummary>, GitError> {
 /// Keep the ref object distinct from the peeled commit. Tags of blobs and
 /// trees are legitimate, but have no history to browse. A lightweight tag
 /// carries no timestamp of its own, so report its target's date if available.
-pub fn tags(repo: &Path, offset: usize, limit: usize) -> Result<(Vec<TagSummary>, bool), GitError> {
-    let limit = limit.clamp(1, 100);
+pub fn tags(
+    repo: &Path,
+    offset: usize,
+    limit: usize,
+    query: &str,
+) -> Result<(Vec<TagSummary>, bool), GitError> {
+    use std::io::BufReader;
+    use std::process::Stdio;
+    if query.chars().count() > 128 || query.chars().any(char::is_control) {
+        return Err(GitError::InvalidRef);
+    }
     let format = concat!(
         "--format=%(if)%(symref)%(then)%(else)%(refname:strip=2)%00%(objectname)%00",
         "%(objecttype)%00%(*objecttype)%00%(*objectname)%00%(creatordate:iso8601-strict)%(end)"
     );
-    let output = git_output(
-        repo,
-        "for-each-ref",
-        &[
+    // --count includes empty records emitted for symbolic refs. Read one
+    // matching record beyond the page instead, without capturing the full list.
+    let mut child = Command::new("git")
+        .current_dir(repo)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .args([
+            "for-each-ref",
             "--sort=refname",
             "--sort=-creatordate",
             format,
             "refs/tags/",
-        ],
-    )?;
-    if !output.status.success() {
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| GitError::Operation(e.to_string()))?;
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let page = read_tag_page(
+        &mut reader,
+        offset,
+        limit.clamp(1, 100),
+        &query.trim().to_lowercase(),
+    );
+    // When we saw EOF, require a successful exit. Otherwise we already
+    // have the lookahead or a parser error; stop and reap the producer.
+    let stopped = !matches!(page, Ok((_, false))) && child.kill().is_ok();
+    drop(reader);
+    let status = child
+        .wait()
+        .map_err(|e| GitError::Operation(e.to_string()))?;
+    if !stopped && !status.success() {
         return Err(GitError::Operation("cannot read tags".into()));
     }
-    let mut lines = output
-        .stdout
-        .split(|b| *b == b'\n')
-        .filter(|line| !line.is_empty())
-        .skip(offset);
+    page
+}
+
+fn read_tag_page(
+    reader: &mut impl std::io::BufRead,
+    mut offset: usize,
+    limit: usize,
+    query: &str,
+) -> Result<(Vec<TagSummary>, bool), GitError> {
+    use std::io::{BufRead, Read};
+    let mut line = Vec::new();
     let mut items = Vec::with_capacity(limit);
-    for line in lines.by_ref().take(limit) {
-        let line = std::str::from_utf8(line).map_err(|_| GitError::InvalidRef)?;
-        let fields: Vec<_> = line.split('\0').collect();
+    loop {
+        line.clear();
+        if reader
+            .by_ref()
+            .take(8192)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| GitError::Operation(e.to_string()))?
+            == 0
+        {
+            return Ok((items, false));
+        }
+        let row = line.strip_suffix(b"\n").ok_or(GitError::InvalidRef)?;
+        if row.is_empty() {
+            continue;
+        }
+        let row = std::str::from_utf8(row).map_err(|_| GitError::InvalidRef)?;
+        let (name, _) = row.split_once('\0').ok_or(GitError::InvalidRef)?;
+        if !query.is_empty() && !name.to_lowercase().contains(query) {
+            continue;
+        }
+        if offset > 0 {
+            offset -= 1;
+            continue;
+        }
+        if items.len() == limit {
+            return Ok((items, true));
+        }
+        let fields: Vec<_> = row.split('\0').collect();
         let [name, oid, kind, target, peeled, date] = fields[..] else {
             return Err(GitError::InvalidRef);
         };
@@ -1646,7 +1771,6 @@ pub fn tags(repo: &Path, offset: usize, limit: usize) -> Result<(Vec<TagSummary>
             created_at: (!date.is_empty()).then(|| date.into()),
         });
     }
-    Ok((items, lines.next().is_some()))
 }
 
 pub fn branch_head(repo: &Path, branch: &str) -> Result<String, GitError> {
@@ -2306,6 +2430,102 @@ mod tests {
         assert_eq!(commit_history(&repo, "main", "", 10).unwrap().len(), 1);
         assert_eq!(branches(&repo).unwrap()[0].name, "main");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn history_pages_keep_merge_parents_and_filter_before_skipping() {
+        let root = std::env::temp_dir().join(format!("jewel-log-{}", uuid::Uuid::now_v7()));
+        let repo = init_bare(&root, "alice", "demo").unwrap();
+        let git = |args: &[&str]| run_git(&repo, args, None).unwrap().trim().to_owned();
+        git(&["config", "user.name", "History Test"]);
+        git(&["config", "user.email", "history@example.org"]);
+        let tree = |text: &str| {
+            let blob = hash_blob(&repo, text).unwrap();
+            let record = format!("100644 blob {blob}\tfile[1]\n");
+            let out = git_with_input(&repo, &["mktree"], &record).unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let a = tree("one");
+        let b = tree("two");
+        let base = git(&["commit-tree", &a, "-m", "base"]);
+        let left = git(&["commit-tree", &b, "-p", &base, "-m", "left\tside"]);
+        let right = git(&["commit-tree", &a, "-p", &base, "-m", "right"]);
+        let tip = git(&["commit-tree", &b, "-p", &left, "-p", &right, "-m", "merge"]);
+        let (mut first, more) = commit_page(&repo, &tip, "", 0, 2).unwrap();
+        assert!(more);
+        let (last, more) = commit_page(&repo, &tip, "", 2, 2).unwrap();
+        assert!(!more);
+        first.extend(last);
+        assert_eq!(first, commit_history(&repo, &tip, "", 100).unwrap());
+        assert_eq!(first.len(), 4);
+        assert_eq!(first[0].id, tip);
+        assert!(first
+            .iter()
+            .any(|c| c.id == left && c.subject == "left\tside"));
+        assert!(first.iter().any(|c| c.id == right));
+        let (items, more) = commit_page(&repo, &tip, "file[1]", 1, 1).unwrap();
+        assert_eq!(items[0].id, base);
+        assert!(!more);
+        assert_eq!(
+            commit_page(&repo, &tip, "file1", 0, 1).unwrap(),
+            (vec![], false)
+        );
+        assert!(commit_page(&repo, &tip, "", usize::MAX, 5).is_err());
+        let huge =
+            git_with_input(&repo, &["commit-tree", &a], &"x".repeat(2 * 1024 * 1024)).unwrap();
+        assert!(huge.status.success());
+        let huge = String::from_utf8(huge.stdout).unwrap();
+        assert!(
+            matches!(commit_page(&repo, huge.trim(), "", 0, 1), Err(GitError::Operation(reason)) if reason == "commit history too large")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tag_pages_skip_aliases_filter_before_offset_and_stop_at_lookahead() {
+        let root = std::env::temp_dir().join(format!("jewel-tags-{}", uuid::Uuid::now_v7()));
+        let repo = init_bare(&root, "alice", "demo").unwrap();
+        let blob = hash_blob(&repo, "file").unwrap();
+        let mut refs = String::new();
+        for name in [
+            "a",
+            "b/Version-01",
+            "c",
+            "d/version-02",
+            "e/vErSiOn-03",
+            "f",
+        ] {
+            refs.push_str(&format!("create refs/tags/{name} {blob}\n"));
+        }
+        let out = git_with_input(&repo, &["update-ref", "--stdin"], &refs).unwrap();
+        assert!(out.status.success());
+        run_git(
+            &repo,
+            &["symbolic-ref", "refs/tags/0/version", "refs/tags/a"],
+            None,
+        )
+        .unwrap();
+        let (items, more) = tags(&repo, 0, 2, "  VERSION ").unwrap();
+        assert!(more);
+        assert_eq!(
+            items.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["b/Version-01", "d/version-02"]
+        );
+        let (items, more) = tags(&repo, 2, 1, "/version").unwrap();
+        assert!(!more);
+        assert_eq!(items[0].name, "e/vErSiOn-03");
+        assert_eq!(tags(&repo, 0, 25, "*").unwrap(), (vec![], false));
+        assert_eq!(tags(&repo, usize::MAX, 100, "").unwrap(), (vec![], false));
+        assert!(tags(&repo, 0, 25, &"x".repeat(129)).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+
+        let record = format!("v1\0{blob}\0blob\0\0\0\n");
+        let data = format!("{record}{record}{}", "x".repeat(8193));
+        let mut input = data.as_bytes();
+        assert!(read_tag_page(&mut input, 0, 1, "").unwrap().1);
+        assert_eq!(input.len(), 8193);
+        assert!(read_tag_page(&mut input, 0, 1, "").is_err());
     }
 
     #[test]

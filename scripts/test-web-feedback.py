@@ -1471,6 +1471,113 @@ def check_editor(page, directory, admin):
     assert not errors, errors
     print('New files: trilingual paths, nested drafts, empty blobs, concurrent addition and atomic branch CAS OK')
 
+    page.get_by_role('button', name='admin/editor', exact=True).click()
+    page.get_by_text('version.py', exact=True).click()
+    button('edit').click()
+    for lang, width in [('en', 360), ('zh-TW', 375), ('zh-CN', 1440)]:
+        page.set_viewport_size(dict(width=width, height=850))
+        picker.select_option(lang)
+        labels = messages[lang]
+        card.get_by_role('button', name=labels['renameFile'], exact=True).click()
+        move_dialog = page.get_by_role('dialog', name=labels['renameFile'], exact=True)
+        expect(move_dialog.get_by_label(labels['workspacePath'])).to_have_value('version.py')
+        capture('move-file-' + lang)
+        page.keyboard.press('Escape')
+        page.once('dialog', lambda d: d.dismiss())
+        card.get_by_role('button', name=labels['delete'], exact=True).click()
+        expect(field).to_contain_text('return 8')
+    button('renameFile').click()
+    dest = move_dialog.get_by_label(m['workspacePath'])
+    dest.fill('docs/mine.md')
+    dest.press('Enter')
+    expect(move_dialog.get_by_role('alert')).to_have_text(m['errors']['file path is occupied'])
+    dest.fill('docs/first.py')
+    dest.press('Enter')
+    button('undoRename').click()
+    expect(card.get_by_role('tab', name='version.py', exact=True)).to_have_attribute('aria-selected', 'true')
+    button('renameFile').click()
+    dest.fill('docs/taken.py')
+    dest.press('Enter')
+    expect(button('undoRename')).to_be_visible()
+    expect(tree.locator('[aria-current=true]')).to_contain_text('taken.py')
+    tree.get_by_text('version.py', exact=True).click()
+    tree.get_by_text('taken.py', exact=True).click()
+    expect(card.get_by_role('tab')).to_have_count(1)
+    tree.get_by_text('mine.md', exact=True).click()
+    expect(other).to_contain_text('my draft')
+    other.press('Control+End')
+    page.keyboard.insert_text(' temporary')
+    page.once('dialog', lambda d: d.accept())
+    button('delete').click()
+    expect(card.locator('.cm-deletedChunk')).to_contain_text('my draft')
+    button('undoDeletion').click()
+    expect(other).to_contain_text('temporary')
+    page.once('dialog', lambda d: d.accept())
+    button('delete').click()
+    message.fill('Move script and delete draft')
+    git('checkout', '-q', '--detach', 'FETCH_HEAD')
+    (work / 'docs/taken.py').write_bytes(b'not mine\n')
+    (work / 'docs/mine.md').write_bytes(b'changed after opening\n')
+    push(9, 'updates/checks')
+    with page.expect_response(url) as occupied:
+        button('commitToCurrentBranch').click()
+    assert occupied.value.status == 409
+    entry = occupied.value.json()['items'][0]
+    assert entry['previous']['path'] == 'version.py' and 'return 9' in entry['previous']['content']
+    assert entry['content'] == 'not mine\n' and not entry.get('missing')
+    expect(card.get_by_role('alert')).to_have_text(m['draftCollision'].format('docs/taken.py'))
+    button('renameFile').click()
+    expect(dest).to_have_value('docs/taken.py')
+    dest.fill('docs/mine.md/sub')
+    dest.press('Enter')
+    expect(move_dialog.get_by_role('alert')).to_have_text(m['errors']['file path is occupied'])
+    target = 'docs/[v2] script.py'
+    dest.fill(target)
+    dest.press('Enter')
+    expect(message).to_have_value('Move script and delete draft')
+    page.set_viewport_size(dict(width=360, height=850))
+    button('commitToCurrentBranch').click()
+    expect(dialog).to_contain_text(target)
+    expect(merged).to_contain_text('return 9')
+    button('editNextFile').click()
+    expect(dialog).to_contain_text('changed after opening')
+    expect(button('submitMerged')).to_be_disabled()
+    consent = dialog.get_by_role('checkbox', name=m['confirmLatestDeletion'].format('docs/mine.md'))
+    consent.check()
+    capture('delete-review-360')
+    (work / 'docs/mine.md').write_bytes(b'another edit\n')
+    ahead = push(10, 'updates/checks')
+    button('submitMerged').click()
+    expect(merged).to_contain_text('return 10')
+    button('editNextFile').click()
+    expect(dialog).to_contain_text('another edit')
+    expect(consent).not_to_be_checked()
+    expect(button('submitMerged')).to_be_disabled()
+    consent.check()
+    with page.expect_response(url) as organized:
+        button('submitMerged').click()
+    assert organized.value.status == 201 and organized.value.json()['previous_head'] == ahead
+    expect(card.get_by_role('heading', name=target)).to_be_visible()
+    git('fetch', '-q', repo, 'updates/checks')
+    assert git('rev-parse', 'FETCH_HEAD^') == ahead
+    assert git('ls-tree', 'FETCH_HEAD', 'version.py', 'docs/mine.md') == ''
+    assert git('show', 'FETCH_HEAD:docs/taken.py') == 'not mine'
+    assert git('rev-parse', 'FETCH_HEAD:'+target) == git('rev-parse', ahead+':version.py')
+    assert git('--literal-pathspecs', 'ls-tree', 'FETCH_HEAD', target).startswith('100755 blob ')
+    button('edit').click()
+    page.once('dialog', lambda d: d.accept())
+    button('delete').click()
+    message.fill('Remove script')
+    with page.expect_response(url) as deletion:
+        button('commitToCurrentBranch').click()
+    assert deletion.value.status == 201 and deletion.value.request.post_data_json['changes'] == [dict(path=target, content=None)]
+    expect(card).to_have_count(0)
+    expect(page.get_by_role('status').filter(has_text=deletion.value.json()['commit_id'][:8])).to_be_visible()
+    expect(page.get_by_text('docs', exact=True)).to_be_visible()
+    assert not git('-C', repo, '--literal-pathspecs', 'ls-tree', 'updates/checks', target)
+    assert not errors, errors
+    print('Editor: rename, cancel and undo, destination race, two deletion reviews, executable mode and root return OK')
+
 
 def check_code_search(page, directory, admin):
     api = fixture['api']
@@ -1758,6 +1865,79 @@ def check_review(page, directory, admin):
     locations.last.click()
     expect(viewer.get_by_text(m['outsideDiff'])).to_be_in_viewport()
     print('Review report fixtures: severity groups, current-only jump, missing location and suggestion OK')
+
+    # A real divergent branch has one edit/edit and one add/add conflict.
+    git('checkout', '-qb', 'diverged', target)
+    (work / 'change').write_bytes(b'context\nother edit\n')
+    (work / large).write_bytes(b'other addition\n')
+    git('add', '.')
+    git('commit', '-qm', 'conflicting edits')
+    git('push', '-q', repo, 'diverged')
+    conflict = api('pull-requests', dict(owner='admin', repository='review', title='Divergent histories',
+                   source_branch='diverged', target_branch='main'), admin, 201)['id']
+    path = 'pull-requests/' + conflict
+    preview = api(path + '/diff', token=admin)
+    assert preview['path_approvals'] == {'conflict': True, 'paths': ['change', large]}
+    assert preview['source_oid'] == git('rev-parse', 'HEAD') and preview['target_oid'] == diff['merge_oid']
+    page.goto(base + '/#/pr/' + conflict)
+    for lang, width in [('en', 360), ('zh-TW', 1440), ('zh-CN', 375)]:
+        m = messages[lang]
+        page.set_viewport_size(dict(width=width, height=844))
+        picker.select_option(lang)
+        panel = page.get_by_role('region', name=m['terms']['mergeconflict'])
+        expect(panel).to_contain_text(m['resolveBeforeMerge'])
+        expect(panel).to_contain_text(m['conflictPreview'])
+        approve = page.get_by_role('button', name=m['approveAndMerge'], exact=True)
+        expect(approve).to_be_disabled()
+        expect(page.get_by_role('combobox', name=m['mergeMethod'])).to_be_disabled()
+        field = page.get_by_role('textbox', name=m['reviews'], exact=True)
+        comment = page.get_by_role('button', name=m['comment'], exact=True)
+        field.fill('  /hold  ')
+        expect(comment).to_be_disabled()
+        expect(page.get_by_text(m['reservedReviewCommand'])).to_be_visible()
+        for name in [large, 'change']:
+            link = panel.get_by_role('button', name=name, exact=True)
+            if width < 820:
+                assert link.bounding_box()['height'] >= 44
+            link.click()
+            heading = viewer.locator('h3').filter(has_text=name).first
+            expect(heading).to_be_focused()
+            expect(heading).to_be_in_viewport()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    field.fill('Please check both conflict resolutions.')
+    with page.expect_response(lambda r: r.url == base + '/api/v1/' + path + '/reviews' and r.request.method == 'POST') as sent:
+        comment.click()
+    assert sent.value.status == 201
+    expect(field).to_have_value('')
+    item, = api(path + '/reviews', token=admin)['items']
+    assert item['decision'] == 'comment' and not item.get('anchor') and item['source_oid'] == preview['source_oid']
+    assert item['target_oid'] == preview['target_oid'] and item['body'] == 'Please check both conflict resolutions.'
+    assert api(path, token=admin)['state'] == 'open'
+    assert git('--git-dir=' + str(repo), 'rev-parse', 'main') == preview['target_oid']
+    git('fetch', '-q', repo, 'main')
+    git('merge', '-q', '-X', 'ours', '--no-edit', 'FETCH_HEAD')
+    git('push', '-q', repo, 'diverged')
+    page.get_by_role('button', name=m['refreshDiff']).click()
+    expect(approve).to_be_enabled()
+    expect(panel).to_have_count(0)
+    expect(page.get_by_text(m['olderVersion'].strip(), exact=False)).to_have_count(1)
+    print('PR conflicts: trilingual cross-page jumps, blocked approval, comment only and updated heads OK')
+
+    chunks = ROOT / 'web/dist/_next/static/chunks'
+    panel_script, = [f.name for f in chunks.glob('*.js') if b'j-review-actions' in f.read_bytes()]
+    assert panel_script not in (ROOT / 'web/dist/index.html').read_text(encoding='utf8')
+    url = base + '/_next/static/chunks/' + panel_script + '*'
+    page.route(url, lambda r: r.fulfill(status=404, body=''))
+    page.reload()
+    alert = page.get_by_role('alert').filter(has_text=m['pageLoadFailed'])
+    expect(alert).to_be_visible(timeout=10000)
+    page.locator('main nav a[href="#/repos"]').click()
+    expect(page.get_by_role('link', name=m['importRepositories'], exact=True)).to_be_visible()
+    page.unroute(url)
+    page.go_back()
+    page.reload()
+    expect(approve).to_be_enabled()
+    print('Deferred PR: missing chunk leaves navigation available, reload recovers the same PR OK')
 
 
 def check_offline_app(page):

@@ -348,15 +348,54 @@ If another user starts a push or initializes the repository, copy any drafts
 before refreshing. Check the new branch before trying again. You can also
 initialize the default branch by pushing with Git.
 
+## Moving and deleting files in the browser
+
+Open an editable text file and choose **Edit**. **Rename file** takes a path
+relative to the repository root. **Delete** marks a file for removal and shows
+the proposed deletion. Undo either operation before committing to recover
+your draft. The changes list includes the original and new paths. All changes
+are submitted together. Use a new branch when editing a protected branch.
+
+If someone pushes first, compare the latest source with your draft. For a
+rename without text edits, the result starts with the latest source. If the
+destination is taken, pick a different path. Confirm each deletion again
+after reviewing the latest file. If the source disappeared or is no longer
+editable, copy your draft before refreshing. Drafts live only in the open tab.
+
 ## Branches and tags
 
 Open **Repository → Branches** to filter branches by name or switch to **Tags**.
+The tag filter searches names across pages, including nested names like
+`releases/v2`. It ignores case and treats `*` literally. Clear the field to
+return to the first page. Jewel streams the sorted results, retaining only the
+requested page. Git still sorts all tags; deep pages and rare matches can take longer.
 The short object ID copies the full ID. On an annotated tag this is the tag
 object itself. **Commits** expands the history of the target commit shown when
 the list was loaded. Tree and file tags have no commit history. A lightweight
 tag has no creation timestamp; the date shown is its target's commit date.
 Refresh after a branch or tag is moved or deleted. History is available only
 while a direct branch or tag still reaches that commit.
+
+With code write permission, choose **Tags → Create tag**. Check the source
+branch and full commit ID, then leave the annotation blank for a lightweight
+tag or enter release notes for an annotated tag. Jewel uses your signed-in
+username and its no-reply address. If the branch moved, refresh the dialog to
+review the new tip without losing the draft. An existing tag cannot be replaced.
+
+To delete a tag, check its full **object** ID and type its exact name. A new
+annotation is a different object even if the commit is unchanged. A stale
+confirmation cannot remove it. If the response is lost, refresh and verify the
+actual ref. The `web_tag.prepared` audit entry records permission under Git's
+locks, not the final outcome. It omits the annotation. Git can leave an
+unreferenced tag object after an aborted operation.
+
+In **Commits** or an expanded history, enter a repository-relative file or
+directory path, then select **Search**. The path is literal: `*` is not a
+wildcard. **All commits** clears the filter. The list follows Git's path
+history without following renames. Each page of 20 starts from the same tip,
+including after a new push. Use **Refresh** to pick up the latest tip. If a
+force push or deletion makes the old tip unreachable, refresh before retrying.
+The short ID on each row copies that commit's full ID.
 
 ## Repository members
 
@@ -1202,6 +1241,13 @@ Imported, Agent-managed, merged and currently merging requests cannot be
 changed this way. Audit events `pull_request.edited`, `pull_request.closed`
 and `pull_request.reopened` identify the actor and revision; they do not
 contain the replaced title or body.
+
+Use **Comment** to discuss the displayed changes without approving, requesting
+changes or merging. For queue commands use the dedicated controls. During a
+conflict, **Merge checks** lists up to 64 paths. Select an underlined path to
+focus its file in the diff. An ordinary request cannot be approved and merged
+from this panel while the preview reports conflicts. Resolve them on the source
+branch, push and select **Refresh diff**. Check both commit IDs before approving.
 
 When you can approve and merge an ordinary request, choose **Merge method**
 above the approval buttons. **Merge commit** preserves both histories.

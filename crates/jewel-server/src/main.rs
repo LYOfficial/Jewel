@@ -322,7 +322,9 @@ async fn serve() -> Result<()> {
         )
         .route(
             "/api/v1/repositories/{owner}/{repo}/tags",
-            get(repository_tags),
+            get(repository_tags)
+                .post(repository_tag_edit)
+                .layer(axum::extract::DefaultBodyLimit::max(32768)),
         )
         .route(
             "/api/v1/repositories/{owner}/{repo}/commit",
@@ -1342,6 +1344,8 @@ struct GitBrowseQuery {
     path: String,
     #[serde(default = "default_history_limit")]
     limit: usize,
+    #[serde(default)]
+    offset: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1358,6 +1362,8 @@ struct RepositoryCommitRequest {
 #[derive(Debug, Deserialize)]
 struct RepositoryFileChange {
     path: String,
+    // A missing field is a malformed edit, not a request to delete a file.
+    #[serde(deserialize_with = "Option::deserialize")]
     content: Option<String>,
     #[serde(default)]
     create_only: bool,
@@ -1467,7 +1473,9 @@ async fn repository_commits(
 ) -> Response {
     browse_code(repo, move |path| {
         let oid = jewel_git::browse_commit(path, &query.ref_name)?;
-        Ok(json!({"items": commit_history(path, &oid, &query.path, query.limit)?}))
+        let (items, more) =
+            jewel_git::commit_page(path, &oid, &query.path, query.offset, query.limit)?;
+        Ok(json!({"items":items,"more":more,"head":oid}))
     })
     .await
 }
@@ -1494,6 +1502,8 @@ struct TagQuery {
     #[serde(default)]
     offset: usize,
     limit: Option<usize>,
+    #[serde(default)]
+    q: String,
 }
 
 async fn repository_tags(
@@ -1501,10 +1511,107 @@ async fn repository_tags(
     Query(query): Query<TagQuery>,
 ) -> Response {
     browse_code(repo, move |path| {
-        let (items, more) = jewel_git::tags(path, query.offset, query.limit.unwrap_or(25))?;
+        let (items, more) =
+            jewel_git::tags(path, query.offset, query.limit.unwrap_or(25), &query.q)?;
         Ok(json!({"items": items, "more": more}))
     })
     .await
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+enum TagRequest {
+    Create {
+        name: String,
+        branch: String,
+        expected_head: String,
+        message: Option<String>,
+    },
+    Delete {
+        name: String,
+        expected_object: String,
+    },
+}
+
+async fn repository_tag_edit(
+    State(store): State<Store>,
+    Path((owner, repo)): Path<(String, String)>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    Json(request): Json<TagRequest>,
+) -> Response {
+    let Some(actor) = auth.as_ref().filter(|u| u.user.kind == "human") else {
+        return store_error(StoreError::Forbidden);
+    };
+    let writer = match WebWriter::authorize(store, &auth, &headers, &owner, &repo).await {
+        Ok(writer) => writer,
+        Err(response) => return response,
+    };
+    let author = actor.user.username.clone();
+    let path = match browse_repository_path(&owner, &repo) {
+        Ok(path) => path,
+        Err(status) => {
+            return (status, Json(json!({"error":"repository not found"}))).into_response()
+        }
+    };
+    tokio::task::spawn_blocking(move || {
+        use jewel_git::TagEdit;
+        if let Err(error) = data_disk::publish(&path) {
+            return git_edit_error(error);
+        }
+        let email = format!("{author}@users.noreply.jewel");
+        let (name, edit, source) = match &request {
+            TagRequest::Create {
+                name,
+                branch,
+                expected_head,
+                message,
+            } => (
+                name,
+                TagEdit::Create {
+                    branch,
+                    expected_head,
+                    annotation: message
+                        .as_deref()
+                        .map(|m| (m, author.as_str(), email.as_str())),
+                },
+                Some((branch.as_str(), expected_head.as_str())),
+            ),
+            TagRequest::Delete {
+                name,
+                expected_object,
+            } => (name, TagEdit::Delete { expected_object }, None),
+        };
+        let result = jewel_git::edit_tag(&path, name, edit, |path, object| {
+            data_disk::publish(path)?;
+            let pin = writer.pin.as_ref().ok_or(GitError::AccessRevoked)?;
+            match tokio::runtime::Handle::current().block_on(timeout(
+                Duration::from_secs(2),
+                pin.prepare_web_tag(&writer.store, name, object, source),
+            )) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(StoreError::Forbidden)) => Err(GitError::AccessRevoked),
+                _ => Err(GitError::TagAuthorizationUnavailable),
+            }
+        });
+        match result {
+            Ok(oid) => (
+                if source.is_some() {
+                    StatusCode::CREATED
+                } else {
+                    StatusCode::OK
+                },
+                Json(json!({"name":name,"object_id":oid})),
+            )
+                .into_response(),
+            Err(GitError::CasRejected | GitError::NotFound) => {
+                (StatusCode::CONFLICT, Json(json!({"error":"tag_changed"}))).into_response()
+            }
+            Err(error) => git_edit_error(error),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 // Body extraction may have taken arbitrarily long since middleware authorization.
@@ -1774,20 +1881,30 @@ fn commit_response(
                 Err(error) => return git_edit_error(error),
             };
             let mut remaining = 4 * 1024 * 1024;
-            let items = changes
-                .iter()
-                .map(|change| {
-                    if create_only.contains(&change.path) && jewel_git::check_new_file(path, &current_head, &change.path).is_ok() {
-                        return json!({"path":change.path,"content":null,"mode":null,"missing":true});
-                    }
-                    let (mode, content) =
-                        read_edit_snapshot(path, &current_head, &change.path, remaining)
-                            .ok()
-                            .unzip();
-                    remaining -= content.as_ref().map_or(0, String::len);
-                    json!({"path": change.path, "content": content, "mode": mode})
-                })
-                .collect::<Vec<_>>();
+            let mut snapshot = |file: &str| {
+                let (mode, content) = read_edit_snapshot(path, &current_head, file, remaining)
+                    .ok()
+                    .unzip();
+                remaining -= content.as_ref().map_or(0, String::len);
+                json!({"path": file, "content": content, "mode": mode})
+            };
+            let mut items = Vec::with_capacity(changes.len());
+            for change in &changes {
+                // A free destination is not evidence that the original file
+                // survived. Pin both checks to the same tree and byte budget.
+                let previous = change.previous_path.as_deref().map(&mut snapshot);
+                let mut item = if (previous.is_some() || create_only.contains(&change.path))
+                    && jewel_git::check_new_file(path, &current_head, &change.path).is_ok()
+                {
+                    json!({"path":change.path,"content":null,"mode":null,"missing":true})
+                } else {
+                    snapshot(&change.path)
+                };
+                if let Some(source) = previous {
+                    item["previous"] = source;
+                }
+                items.push(item);
+            }
             // A stale base skips the publication callback. Check again before
             // returning file contents from the newer, possibly private tree.
             if let Err(error) = writer.recheck() {
@@ -1810,6 +1927,7 @@ fn commit_response(
 
 fn git_edit_error(error: GitError) -> Response {
     let status = match error {
+        GitError::TagAuthorizationUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         GitError::StorageFull => StatusCode::INSUFFICIENT_STORAGE,
         GitError::ProtectedBranch | GitError::AgentBranch | GitError::AccessRevoked => {
             StatusCode::FORBIDDEN

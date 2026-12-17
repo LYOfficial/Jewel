@@ -142,6 +142,28 @@ impl GitGrant {
         self.valid(&mut tx, write).await
     }
 
+    /// Record the exact object authorized under Git's tag lock. This is an
+    /// authorization record, not proof that Git subsequently committed it.
+    pub async fn prepare_web_tag(
+        &self,
+        store: &Store,
+        name: &str,
+        object: &str,
+        source: Option<(&str, &str)>,
+    ) -> Result<(), StoreError> {
+        let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !matches!(self.credential, Credential::Session(_)) || !self.valid(&mut tx, true).await? {
+            return Err(StoreError::Forbidden);
+        }
+        schedules::audit(&mut tx, serde_json::json!({
+            "event":"web_tag.prepared", "actor":self.user_id, "owner":self.owner, "repository":self.name,
+            "action":if source.is_some() {"create"} else {"delete"}, "name":name, "object_id":object,
+            "branch":source.map(|s|s.0), "head":source.map(|s|s.1)
+        })).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn check_receive(&self, path: &Path) -> Result<bool, StoreError> {
         let options = SqliteConnectOptions::new().filename(path).read_only(true);
         let mut db = SqliteConnection::connect_with(&options).await?;

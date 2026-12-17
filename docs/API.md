@@ -57,8 +57,17 @@ source or destination in the same batch. New paths are repository-relative,
 at most 1024 UTF-8 bytes and 16 components of up to 255 bytes each. A file,
 symlink or submodule cannot become an ancestor. Invalid paths return 400;
 occupied paths return 409 `file path is occupied`. A moved-base snapshot sets
-`missing:true` only for a requested addition still possible at `current_head`.
+`missing:true` only for an addition or rename destination still free at `current_head`.
 Never infer this from null content. Keep `create_only` when resubmitting.
+
+Every change must explicitly supply `content`. A JSON null deletes a file;
+omitting the field returns 422. For a rename, the corresponding conflict item
+describes the destination and includes `previous:{path,mode,content}` for the
+source. Both snapshots use `current_head` and count against the same 4 MiB
+limit. Compare the draft with `previous`, keep `previous_path` on retry and
+choose another destination if `missing` is not true. Review any deletion
+against the latest file before retrying. Do not retry automatically if the
+source is missing or unreadable.
 
 For the first commit, use the non-null `initial_branch` from `GET .../branches`.
 Send `initialize:true`, that `branch` and `expected_head:""` to both `new-file`
@@ -119,9 +128,10 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/repositories/{owner}/{repo}/search` | Read permission. JSON `{branch,expected_head,query,directory?}` (8 KiB body). Exact branch head required, otherwise 409 `search_stale`. Case-sensitive literal, 1–128 characters, nonblank, single line. Directory is repository-relative, recursive and literal. Returns `{head,items:[{path,mode,line,before,after}],scanned,skipped,truncated}` with one snippet per matching line (1-based; insert the query between `before` and `after`). Use `head` for subsequent blob reads. |
 | POST | `/api/v1/repositories/{owner}/{repo}/new-file` | Write permission. `{branch,expected_head,initialize?,path}` (8 KiB body) → 204 if the path can be created. Read-only preflight; reserves nothing. Movement of an existing branch returns 409 with `current_head`. |
 | POST | `/api/v1/repositories/{owner}/{repo}/commit` | `{branch,create_from?,expected_head,initialize?,message,changes:[{path,content,previous_path?,create_only?}]}` → 201 `{branch,previous_head,commit_id}`. Up to 100 changes. Null content deletes an existing file. To rename, supply `previous_path`, a free destination `path` and the resulting text. Each path can occur only once across the batch. Existing regular files retain executable mode. `create_only` and `initialize` default to false. |
-| GET | `/api/v1/repositories/{owner}/{repo}/commits?ref_name=main&path=&limit=20` | Read commit history |
+| GET | `/api/v1/repositories/{owner}/{repo}/commits?ref_name=main&path=&offset=0&limit=20` | Read `{head,items,more}`. Pass the returned full `head` as `ref_name` on subsequent pages and increase `offset` by the number of items received. A literal file or directory `path` filters history before skipping. Limit clamped to 1–100; offsets above 2147483647 and Git log output over 2 MiB (including one lookahead record) return 400. |
 | GET | `/api/v1/repositories/{owner}/{repo}/branches` | Direct branch heads: `{items:[{name,object_id,subject,author,committed_at}],initial_branch}`. The author and timestamp are from the tip commit. `initial_branch` is a candidate default branch for web initialization or null, not a write grant. |
-| GET | `/api/v1/repositories/{owner}/{repo}/tags?offset=0&limit=25` | Read permission. Direct tags: `{items:[{name,object_id,annotated,commit_id,created_at}],more}`. Limit clamped to 1–100, sorted by descending Git creator date then ref name. `object_id` is the actual ref value, `commit_id` the peeled commit or null. The date is the tagger date for annotated tags and the commit date or null for lightweight tags. The list can change between pages. |
+| GET | `/api/v1/repositories/{owner}/{repo}/tags?offset=0&limit=25&q=` | Read permission. Direct tags: `{items:[{name,object_id,annotated,commit_id,created_at}],more}`. `q` is an optional literal name substring (trimmed, lowercased, at most 128 Unicode characters, no controls). Offset counts matching direct tags only. Limit clamped to 1–100, sorted by descending Git creator date then ref name. `object_id` is the actual ref value, `commit_id` the peeled commit or null. The date is the tagger date for annotated tags and the commit date or null for lightweight tags. The list can change between pages. |
+| POST | `/api/v1/repositories/{owner}/{repo}/tags` | Human session with code write access. Create (201) with `{action:"create",name,branch,expected_head,message?}` or delete (200) with `{action:"delete",name,expected_object}`. Returns `{name,object_id}`. Full IDs required. Missing `message` creates a lightweight tag; annotations must be nonblank, NUL-free and ≤4096 UTF-8 bytes. New names ≤128 bytes, no leading `-` or `refs/`. Existing direct tag names up to 4096 bytes. JSON limit 32 KiB. Changed tip, occupied name or changed/missing tag: 409 `tag_changed`. Authorization journal unavailable: 503; insufficient space: 507. |
 | POST | `/api/v1/repositories/{owner}/{repo}/branches` | `{name,from_branch}` creates a new branch from an existing branch. |
 | GET/PUT | `/api/v1/repositories/{owner}/{repo}/models` | Read or replace Agent role bindings. PUT requires a superadmin session after password rotation. |
 | GET | `/api/v1/tasks` | List Tasks |
@@ -585,6 +595,13 @@ Read `edit_revision` from the PR. A signed-in human personal owner or instance s
 Edit and close require `open`; reopen requires `closed`. Edit replaces both fields. The title must be nonblank and at most 200 UTF-8 bytes, the body at most 100,000 bytes. Unknown fields are rejected. Success returns the updated PR (200) with an incremented revision. Stale revisions, no change, invalid state, import history, `agent/` sources, Agent bindings and pending merges return 409 `pull_request_changed`. Fetch the latest PR before deciding whether to resubmit. Closing removes the automatic check watch; reopening does not restore it. Existing jobs stay associated with the original Git pair.
 
 ### Review and conflict handling
+
+When Git detects a conflict during the merge preview, `/diff` includes
+`path_approvals:{"conflict":true,"paths":[...]}`. These are display hints for
+the returned pair of commits, limited to 64 paths of 512 characters each.
+The list can be empty or incomplete. It is not a list of lines to edit or a
+substitute for checking the merge result. A rebase can also fail at an
+intermediate commit even if this preview is clean.
 
 Send the displayed PR's `edit_revision` as `expected_revision` on reviews (including inline comments), merges, manual checks and new watches. For these POSTs, omission means zero for compatibility. PATCH always needs an explicit revision. Migrated PRs and reviews start at zero. Only decisions with the current edit revision **and** the current source and target commit IDs count for general and path approval. Old reviews remain visible in history. An edit or close/reopen invalidates both approvals and requests for changes even if neither branch moved.
 

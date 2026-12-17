@@ -49,7 +49,11 @@ The suite uses a random project name and a private `docker-container` builder.
 The build uses BuildKit's bundled frontend. Docker Official Images for the
 build and the demo overlay come from ECR Public by digest. GitHub-hosted
 runners try Google's registry cache for the pinned BuildKit image, falling
-back to the same digest on Docker Hub. Pebble comes from GHCR. Helpers reuse
+back to the same digest on Docker Hub. For the five pinned Dockerfile bases
+on these runners only, the private builder uses Google's cache, ECR Public's
+`docker` namespace and Docker Hub in order. The lease holds temporary build
+definitions with the same image digests; host daemon settings are untouched.
+Pebble comes from GHCR. Helpers reuse
 the running model fixture's image ID; only the isolated nested Engine tags it
 as `python:3.11-slim`.
 Before building, it pulls missing external service images (including nginx only

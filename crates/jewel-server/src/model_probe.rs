@@ -15,6 +15,8 @@ enum Capability {
     Streaming,
     Vision,
     Parallel,
+    Reasoning,
+    Context,
 }
 
 #[derive(Default, Deserialize, utoipa::ToSchema)]
@@ -38,6 +40,73 @@ pub(super) struct ProbeReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<u16>,
     usage: Option<ProbeUsage>,
+    /// Advertised by this exact model. A maximum input is not a total window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limits: Option<ContextLimits>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct ContextLimits {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_tokens: Option<u32>,
+}
+
+fn context_limits(reply: &Value, model: &str) -> Option<ContextLimits> {
+    if reply["id"] != model || !reply["error"].is_null() {
+        return None;
+    }
+    let mut context_tokens = None;
+    for key in ["context_length", "context_window", "max_model_len"] {
+        if let Some(value) = reply.get(key) {
+            let n = u32::try_from(value.as_u64()?).ok()?;
+            if n == 0 || context_tokens.is_some_and(|existing| existing != n) {
+                return None;
+            }
+            context_tokens = Some(n);
+        }
+    }
+    let input_tokens = match reply.get("max_input_tokens") {
+        Some(value) => Some(u32::try_from(value.as_u64()?).ok()?),
+        None => None,
+    };
+    if (context_tokens.is_none() && input_tokens.is_none())
+        || input_tokens == Some(0)
+        || matches!((input_tokens, context_tokens), (Some(input), Some(total)) if input > total)
+    {
+        return None;
+    }
+    Some(ContextLimits {
+        context_tokens,
+        input_tokens,
+    })
+}
+
+// Only inspect the presence of a separate provider field. Neither the
+// intermediate content nor a signature belongs in the report or audit log.
+fn reasoning(reply: &Value, anthropic: bool) -> bool {
+    let present = |s: &Value| s.as_str().is_some_and(|s| !s.trim().is_empty());
+    if anthropic {
+        let Some([thinking, text]) = reply["content"].as_array().map(Vec::as_slice) else {
+            return false;
+        };
+        reply["stop_reason"] == "end_turn"
+            && thinking["type"] == "thinking"
+            && present(&thinking["thinking"])
+            && text["type"] == "text"
+            && text["text"].as_str().is_some_and(|s| s.trim() == "391")
+    } else {
+        let Some([choice]) = reply["choices"].as_array().map(Vec::as_slice) else {
+            return false;
+        };
+        let msg = &choice["message"];
+        choice["finish_reason"] == "stop"
+            && msg["refusal"].is_null()
+            && msg["tool_calls"].is_null()
+            && present(&msg["reasoning_content"])
+            && msg["content"].as_str().is_some_and(|s| s.trim() == "391")
+    }
 }
 
 fn tool(values: &[&str]) -> Value {
@@ -97,6 +166,8 @@ fn challenge(
             json!("Call jewel_ping twice in parallel in one response: once with value left and once with value right. Do not reply with text.")
         }
         Capability::Streaming => json!("Reply with only the word ready."),
+        Capability::Reasoning => json!("What is 17 times 23? Reply only with the decimal integer."),
+        Capability::Context => unreachable!("metadata probes do not generate messages"),
         Capability::Vision => {
             let (content, expected) = vision(anthropic)?;
             answer = expected;
@@ -116,19 +187,22 @@ fn challenge(
     ))
 }
 
-fn parallel(reply: &Value, anthropic: bool) -> Option<bool> {
+fn tool_calls<const N: usize>(reply: &Value, anthropic: bool, expected: [&str; N]) -> Option<()> {
     let calls = if anthropic {
         if reply["stop_reason"] != "tool_use" {
             return None;
         }
         &reply["content"]
     } else {
-        if reply["choices"][0]["finish_reason"] != "tool_calls" {
+        let [choice] = reply["choices"].as_array()?.as_slice() else {
+            return None;
+        };
+        if choice["finish_reason"] != "tool_calls" || !choice["message"]["refusal"].is_null() {
             return None;
         }
-        &reply["choices"][0]["message"]["tool_calls"]
+        &choice["message"]["tool_calls"]
     };
-    let mut ids = [None, None];
+    let mut ids = [None; N];
     for call in calls.as_array()? {
         if anthropic && call["type"] != "tool_use" {
             continue;
@@ -146,21 +220,21 @@ fn parallel(reply: &Value, anthropic: bool) -> Option<bool> {
                 serde_json::from_str(f["arguments"].as_str()?).ok()?,
             )
         };
-        if name != "jewel_ping" || id.is_empty() {
+        if name != "jewel_ping" || id.is_empty() || ids.contains(&Some(id)) {
             return None;
         }
-        let index = if args == json!({"value":"left"}) {
-            0
-        } else if args == json!({"value":"right"}) {
-            1
-        } else {
-            return None;
-        };
+        let index = expected
+            .iter()
+            .position(|value| args == json!({"value":value}))?;
         if ids[index].replace(id).is_some() {
             return None;
         }
     }
-    Some(ids[0]? != ids[1]?)
+    ids.iter().all(Option::is_some).then_some(())
+}
+
+fn parallel(reply: &Value, anthropic: bool) -> bool {
+    tool_calls(reply, anthropic, ["left", "right"]).is_some()
 }
 
 fn image_answer(reply: &Value, anthropic: bool, expected: &str) -> bool {
@@ -173,8 +247,13 @@ fn image_answer(reply: &Value, anthropic: bool, expected: &str) -> bool {
         }
         &block["text"]
     } else {
-        let choice = &reply["choices"][0];
-        if choice["finish_reason"] != "stop" {
+        let Some([choice]) = reply["choices"].as_array().map(Vec::as_slice) else {
+            return false;
+        };
+        if choice["finish_reason"] != "stop"
+            || !choice["message"]["refusal"].is_null()
+            || !choice["message"]["tool_calls"].is_null()
+        {
             return false;
         }
         &choice["message"]["content"]
@@ -184,7 +263,9 @@ fn image_answer(reply: &Value, anthropic: bool, expected: &str) -> bool {
 }
 
 fn verdict(reply: &Value, anthropic: bool) -> &'static str {
-    let expected = json!({"value":"ready"});
+    if tool_calls(reply, anthropic, ["ready"]).is_some() {
+        return "tool_call";
+    }
     if anthropic {
         let Some(blocks) = reply["content"].as_array() else {
             return "invalid_response";
@@ -192,39 +273,28 @@ fn verdict(reply: &Value, anthropic: bool) -> &'static str {
         if reply["stop_reason"] == "max_tokens" {
             return "truncated";
         }
-        if blocks.iter().any(|b| {
-            b["type"] == "tool_use"
-                && b["name"] == "jewel_ping"
-                && b["input"] == expected
-                && b["id"].as_str().is_some_and(|id| !id.is_empty())
-        }) {
-            return "tool_call";
-        }
-        if blocks.iter().any(|b| {
-            b["type"] == "text" && b["text"].as_str().is_some_and(|s| !s.trim().is_empty())
-        }) {
+        if reply["stop_reason"] == "end_turn"
+            && !blocks.iter().any(|b| b["type"] == "tool_use")
+            && blocks.iter().any(|b| {
+                b["type"] == "text" && b["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+            })
+        {
             return "text_only";
         }
     } else {
-        let choice = &reply["choices"][0];
+        let Some([choice]) = reply["choices"].as_array().map(Vec::as_slice) else {
+            return "invalid_response";
+        };
         if choice["finish_reason"] == "length" {
             return "truncated";
         }
         let msg = &choice["message"];
-        let call = &msg["tool_calls"][0];
-        let f = &call["function"];
-        if f["name"] == "jewel_ping"
-            && call["id"].as_str().is_some_and(|id| !id.is_empty())
-            && f["arguments"]
+        if choice["finish_reason"] == "stop"
+            && msg["refusal"].is_null()
+            && msg["tool_calls"].is_null()
+            && msg["content"]
                 .as_str()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                == Some(expected)
-        {
-            return "tool_call";
-        }
-        if msg["content"]
-            .as_str()
-            .is_some_and(|s| !s.trim().is_empty())
+                .is_some_and(|s| !s.trim().is_empty())
         {
             return "text_only";
         }
@@ -237,6 +307,7 @@ async fn check(
     anthropic: bool,
     capability: Capability,
     answer: &str,
+    model: &str,
 ) -> Result<ProbeReport, reqwest::Error> {
     let mut report = ProbeReport {
         capability,
@@ -244,6 +315,7 @@ async fn check(
         elapsed_ms: 0,
         status: None,
         usage: None,
+        limits: None,
     };
     let mut response = request.send().await?;
     if !response.status().is_success() {
@@ -282,6 +354,13 @@ async fn check(
         }
     } else {
         let reply = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if matches!(capability, Capability::Context) {
+            report.limits = context_limits(&reply, model);
+            if report.limits.is_some() {
+                report.result = "context";
+            }
+            return Ok(report);
+        }
         report.usage = model_wire::usage(&reply).map(|(input_tokens, output_tokens)| ProbeUsage {
             input_tokens,
             output_tokens,
@@ -294,15 +373,16 @@ async fn check(
             {
                 "truncated"
             }
-            Capability::Parallel if parallel(&reply, anthropic) == Some(true) => "parallel",
+            Capability::Parallel if parallel(&reply, anthropic) => "parallel",
             Capability::Vision if image_answer(&reply, anthropic, answer) => "vision",
+            Capability::Reasoning if reasoning(&reply, anthropic) => "reasoning",
             _ => "invalid_response",
         };
     }
     Ok(report)
 }
 
-/// Send one server-generated challenge, subject to a shared 30-second cooldown.
+/// Send one fixed challenge or read the model's advertised limits. Shared 30-second cooldown.
 #[utoipa::path(post, path = "/api/v1/models/{id}/probe", tag = "Gateway", request_body = ProbeOptions,
     responses((status = 200, body = ProbeReport), (status = 400, description = "Unsupported protocol or malformed JSON"),
         (status = 404, description = "Unknown model"), (status = 413, description = "Body exceeds 4096 bytes"),
@@ -334,12 +414,19 @@ pub(super) async fn probe(
         }
     };
     let key = model_key(&store, &id).await.map_err(store_error)?;
-    let (challenge, answer) = challenge(capability, anthropic)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
-    let body = model_wire::provider_body(&profile.model, &challenge, LIMIT, anthropic)
-        .map_err(|s| store_error(StoreError::InvalidValue(s.into())))?;
-    let request = model_wire::outbound(&profile, &key, &body)
-        .map_err(|_| StatusCode::BAD_GATEWAY.into_response())?;
+    let (request, answer) = if matches!(capability, Capability::Context) {
+        let request = model_wire::model_metadata(&profile, &key)
+            .ok_or_else(|| store_error(StoreError::InvalidValue("model metadata URL".into())))?;
+        (request, String::new())
+    } else {
+        let (challenge, answer) = challenge(capability, anthropic)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        let body = model_wire::provider_body(&profile.model, &challenge, LIMIT, anthropic)
+            .map_err(|s| store_error(StoreError::InvalidValue(s.into())))?;
+        let request = model_wire::outbound(&profile, &key, &body)
+            .map_err(|_| StatusCode::BAD_GATEWAY.into_response())?;
+        (request, answer)
+    };
     let actor = store
         .admit_model_probe(session, &id)
         .await
@@ -352,7 +439,7 @@ pub(super) async fn probe(
     let start = std::time::Instant::now();
     let mut report = match timeout(
         Duration::from_secs(30),
-        check(request, anthropic, capability, &answer),
+        check(request, anthropic, capability, &answer, &profile.model),
     )
     .await
     {
@@ -367,6 +454,7 @@ pub(super) async fn probe(
             elapsed_ms: 0,
             status: None,
             usage: None,
+            limits: None,
         },
     };
     report.elapsed_ms = start.elapsed().as_millis() as u64;
@@ -385,42 +473,98 @@ mod tests {
     use super::*;
 
     #[test]
+    fn limits_require_an_exact_model_and_unambiguous_positive_integers() {
+        for value in [
+            json!({"id":"other","context_length":32000}),
+            json!({"id":"m","max_output_tokens":1000}),
+            json!({"id":"m","context_window":"8192"}),
+            json!({"id":"m","context_length":0}),
+            json!({"id":"m","max_input_tokens":4294967296_u64}),
+            json!({"id":"m","max_input_tokens":8192,"context_length":4096}),
+            json!({"id":"m","context_window":8192,"max_model_len":4096}),
+            json!({"id":"m","context_window":8192,"error":"rejected"}),
+        ] {
+            assert!(context_limits(&value, "m").is_none());
+        }
+        let limits = context_limits(
+            &json!({"id":"m","context_length":8192,"max_model_len":8192,
+            "max_input_tokens":8000,"private":"hidden"}),
+            "m",
+        )
+        .unwrap();
+        assert_eq!(
+            json!(limits),
+            json!({"context_tokens":8192,"input_tokens":8000})
+        );
+    }
+
+    #[test]
+    fn reasoning_requires_separate_content_and_a_completed_correct_answer() {
+        let mut reply = json!({"choices":[{"finish_reason":"stop","message":{"content":"391"}}]});
+        assert!(!reasoning(&reply, false));
+        reply["choices"][0]["message"]["reasoning_content"] = json!("field");
+        assert!(reasoning(&reply, false));
+        reply["choices"][0]["message"]["refusal"] = json!("refused");
+        assert!(!reasoning(&reply, false));
+        let mut reply = json!({"stop_reason":"end_turn","content":[{"type":"thinking","thinking":"field"},
+            {"type":"text","text":"391"}]});
+        assert!(reasoning(&reply, true));
+        reply["content"][1]["text"] = json!("wrong");
+        assert!(!reasoning(&reply, true));
+        reply["content"][1]["text"] = json!("391");
+        reply["content"][0]["type"] = json!("redacted_thinking");
+        assert!(!reasoning(&reply, true));
+    }
+
+    #[test]
     fn parallel_requires_completed_function_calls() {
         let calls = ["left", "right"].map(|value| {
             json!({"id":value,"type":"function",
             "function":{"name":"jewel_ping","arguments":json!({"value":value}).to_string()}})
         });
         let mut reply = json!({"choices":[{"message":{"tool_calls":calls}}]});
-        assert_ne!(parallel(&reply, false), Some(true));
+        assert!(!parallel(&reply, false));
         reply["choices"][0]["finish_reason"] = json!("tool_calls");
-        assert_eq!(parallel(&reply, false), Some(true));
+        assert!(parallel(&reply, false));
         reply["choices"][0]["message"]["tool_calls"][1]["type"] = json!("custom");
-        assert_ne!(parallel(&reply, false), Some(true));
+        assert!(!parallel(&reply, false));
         let blocks = ["left", "right"].map(|value| {
             json!({"id":value,"type":"tool_use",
             "name":"jewel_ping","input":{"value":value}})
         });
         let mut reply = json!({"content":blocks,"stop_reason":"refusal"});
-        assert_ne!(parallel(&reply, true), Some(true));
+        assert!(!parallel(&reply, true));
         reply["stop_reason"] = json!("tool_use");
-        assert_eq!(parallel(&reply, true), Some(true));
+        assert!(parallel(&reply, true));
     }
 
     #[test]
     fn require_structured_non_truncated_arguments() {
         let mut reply = json!({"choices":[{"message":{"tool_calls":[{"id":"1","function":{"name":"jewel_ping","arguments":"{\"value\":\"ready\"}"}}]}}]});
+        assert_eq!(verdict(&reply, false), "invalid_response");
+        reply["choices"][0]["finish_reason"] = json!("tool_calls");
+        assert_eq!(verdict(&reply, false), "invalid_response");
+        reply["choices"][0]["message"]["tool_calls"][0]["type"] = json!("function");
         assert_eq!(verdict(&reply, false), "tool_call");
+        reply["choices"][0]["message"]["tool_calls"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"function","id":"2"}));
+        assert_eq!(verdict(&reply, false), "invalid_response");
         reply["choices"][0]["finish_reason"] = json!("length");
         assert_eq!(verdict(&reply, false), "truncated");
         assert_eq!(
             verdict(
-                &json!({"content":[{"type":"tool_use","id":"1","name":"jewel_ping","input":{"value":"wrong"}}]}),
+                &json!({"stop_reason":"tool_use","content":[{"type":"tool_use","id":"1","name":"jewel_ping","input":{"value":"wrong"}}]}),
                 true
             ),
             "invalid_response"
         );
         assert_eq!(
-            verdict(&json!({"content":[{"type":"text","text":"ready"}]}), true),
+            verdict(
+                &json!({"stop_reason":"end_turn","content":[{"type":"text","text":"ready"}]}),
+                true
+            ),
             "text_only"
         );
     }

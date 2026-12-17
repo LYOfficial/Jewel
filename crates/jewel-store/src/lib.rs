@@ -87,7 +87,7 @@ mod reviewer;
 mod server_access;
 mod server_revocation;
 mod server_rotation;
-pub use server_access::ServerGrant;
+pub use server_access::{ServerGrant, ServerSettings, ServerSettingsChange};
 pub use server_revocation::Revocation;
 pub use server_rotation::ServerRotation;
 mod schedules;
@@ -126,6 +126,8 @@ pub enum StoreError {
     NotFound,
     #[error("record already exists")]
     Conflict,
+    #[error("server_name_taken")]
+    ServerNameTaken,
     #[error("invalid value: {0}")]
     InvalidValue(String),
     #[error("invalid run transition: {0}")]
@@ -851,37 +853,13 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS external_identities (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, provider TEXT NOT NULL, provider_user_id TEXT NOT NULL, login TEXT NOT NULL, verified_emails TEXT NOT NULL DEFAULT '[]', linked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(provider, provider_user_id))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS import_jobs (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, provider TEXT NOT NULL, state TEXT NOT NULL, cursor TEXT, imported INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS import_items (id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES import_jobs(id), source_url TEXT NOT NULL, target_owner TEXT NOT NULL, target_name TEXT NOT NULL, state TEXT NOT NULL, error TEXT, UNIQUE(job_id, source_url))").execute(&pool).await?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS servers (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, host TEXT NOT NULL, port INTEGER NOT NULL, user TEXT NOT NULL, role TEXT NOT NULL, region TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', host_key_confirmed INTEGER NOT NULL DEFAULT 0, host_key_fingerprint TEXT NOT NULL DEFAULT '', labels TEXT NOT NULL DEFAULT '[]', capacity INTEGER NOT NULL DEFAULT 1)").execute(&pool).await?;
+        server_revocation::migrate(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS server_keys (server_id TEXT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE, ciphertext BLOB NOT NULL)").execute(&pool).await?;
         server_rotation::migrate(&pool).await?;
         // Never promote a legacy free-form role string to an enrolled trusted host.
         sqlx::query("CREATE TABLE IF NOT EXISTS trusted_workers (server_id TEXT PRIMARY KEY REFERENCES server_keys(server_id) ON DELETE CASCADE, fingerprint TEXT NOT NULL UNIQUE, enrolled_by TEXT NOT NULL REFERENCES users(id))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS server_probes (server_id TEXT PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE, last_probe TEXT NOT NULL, probed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         probes::migrate(&pool).await?;
-        let server_columns: Vec<String> =
-            sqlx::query_scalar("SELECT name FROM pragma_table_info('servers')")
-                .fetch_all(&pool)
-                .await?;
-        if !server_columns
-            .iter()
-            .any(|column| column == "host_key_fingerprint")
-        {
-            sqlx::query(
-                "ALTER TABLE servers ADD COLUMN host_key_fingerprint TEXT NOT NULL DEFAULT ''",
-            )
-            .execute(&pool)
-            .await?;
-        }
-        if !server_columns.iter().any(|column| column == "labels") {
-            sqlx::query("ALTER TABLE servers ADD COLUMN labels TEXT NOT NULL DEFAULT '[]'")
-                .execute(&pool)
-                .await?;
-        }
-        if !server_columns.iter().any(|column| column == "capacity") {
-            sqlx::query("ALTER TABLE servers ADD COLUMN capacity INTEGER NOT NULL DEFAULT 1")
-                .execute(&pool)
-                .await?;
-        }
         sqlx::query("CREATE TABLE IF NOT EXISTS model_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, base_url TEXT NOT NULL, model TEXT NOT NULL, protocol TEXT NOT NULL, scope TEXT NOT NULL, harness TEXT NOT NULL, adaptation_status TEXT NOT NULL, api_key_last4 TEXT NOT NULL DEFAULT '', api_key_ciphertext TEXT NOT NULL DEFAULT '')").execute(&pool).await?;
         models::migrate(&pool).await?;
         task_runs::migrate(&pool).await?;
@@ -2531,10 +2509,32 @@ impl Store {
         Self::check_isolation_in(&mut *self.pool.acquire().await?, input).await
     }
 
+    pub async fn check_server_name(&self, name: &str) -> Result<(), StoreError> {
+        Self::check_server_name_in(&mut *self.pool.acquire().await?, name).await
+    }
+
+    async fn check_server_name_in(
+        db: &mut sqlx::SqliteConnection,
+        name: &str,
+    ) -> Result<(), StoreError> {
+        validate_name(name, "server name")?;
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM servers WHERE name=? AND status!='revoked')",
+        )
+        .bind(name)
+        .fetch_one(db)
+        .await?
+        {
+            return Err(StoreError::ServerNameTaken);
+        }
+        Ok(())
+    }
+
     async fn check_isolation_in(
         db: &mut sqlx::SqliteConnection,
         input: &CreateServerInput<'_>,
     ) -> Result<(), StoreError> {
+        Self::check_server_name_in(db, input.name).await?;
         // Offboarding does not erase remote workspaces or change trust domains.
         // Allow a dedicated host to re-enroll only in its original trust domain.
         let conflict: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM servers WHERE (role='trusted' OR ?1='trusted')
@@ -2584,9 +2584,10 @@ impl Store {
             .execute(&mut *tx)
             .await
             .map_err(|error| match error {
-                sqlx::Error::Database(database)
-                    if database.message().to_ascii_lowercase().contains("unique") =>
-                {
+                sqlx::Error::Database(database) if database.message() == "UNIQUE constraint failed: servers.name" => {
+                    StoreError::ServerNameTaken
+                }
+                sqlx::Error::Database(database) if database.is_unique_violation() => {
                     StoreError::Conflict
                 }
                 other => StoreError::Database(other),

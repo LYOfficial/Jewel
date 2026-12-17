@@ -90,12 +90,13 @@ set +C
 ln -T "$stage" "$pin" || exit 78
 trap 'cleanup || exit 78' EXIT
 printf 'ready\n'
-timeout -k 2 130 head -c "$((size + 1))" >&7
+timeout -k 2 130 head -c "$((size + 1))" >&7 || exit 80
 exec 7>&-
 owned || exit 78
-test "$(stat -c %s "$stage")" = "$size" || exit 74
+test "$(stat -c %s "$stage")" = "$size" || exit 80
 chmod 700 "$stage"
-matches "$stage" "$digest" && healthy "$stage" && matches "$stage" "$digest" || exit 74
+matches "$stage" "$digest" || exit 80
+healthy "$stage" && matches "$stage" "$digest" || exit 74
 owned || exit 78
 reserve 0 || exit 76
 if test -z "$expected"; then

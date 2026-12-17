@@ -92,6 +92,35 @@ def exercise(page, base, password):
     assert set(key) == {'id', 'title', 'fingerprint', 'public_key', 'created_at'}
     expect(select).to_have_value(key['id'])
     assert base + '/api/v1/servers/identity' not in calls
+    register = base + '/api/v1/servers'
+    identity = dict(host='fixture.invalid', name='lost-receipt', port=22)
+    fingerprint = 'SHA256:' + 'B' * 43
+    page.route(register + '/identity', lambda r: r.fulfill(json=dict(fingerprint=fingerprint)), times=1)
+    page.route(register, lambda r: pending.append(r), times=1)
+    dialog.get_by_placeholder('worker-a').fill(identity['name'])
+    dialog.get_by_placeholder('10.0.0.11').fill(identity['host'])
+    dialog.get_by_placeholder('jewel', exact=True).fill('runner')
+    dialog.locator('select:has(option[value=deploy])').select_option('deploy')
+    with page.expect_request(register + '/identity') as lookup:
+        dialog.get_by_role('button', name=m['readServerIdentity']).click()
+    assert lookup.value.post_data_json == identity
+    dialog.get_by_role('checkbox').check()
+    with page.expect_request(register) as attempt:
+        dialog.get_by_role('button', name=m['signInAndAdd']).click()
+    assert attempt.value.post_data_json == dict(**identity, user='runner', role='deploy', region='', capacity=1,
+                                               labels=[], host_key_fingerprint=fingerprint, host_key_confirmed=True,
+                                               login=dict(method='saved_key', key_id=key['id']))
+    page.keyboard.press('Escape')
+    expect(dialog.get_by_role('button', name=m['close'], exact=True)).to_be_disabled()
+    with page.expect_response(base + '/api/v1/bootstrap'):
+        pending.pop().abort()
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        dialog.locator('select:has(option[value="zh-TW"])').select_option(lang)
+        expect(dialog.get_by_role('alert')).to_have_text(messages[lang]['errors']['server_registration_unknown'])
+        expect(dialog.locator('button[type=submit]')).to_be_disabled()
+        expect(dialog.get_by_placeholder('worker-a')).to_be_disabled()
+        assert dialog.evaluate('d => d.scrollWidth <= d.clientWidth')
+    assert calls.count(register) == 1
     dialog.get_by_role('button', name=m['close'], exact=True).click()
     page.goto(base + '/#/settings')
     vault = page.locator('section').filter(has_text=m['personalKeyVault']).filter(has_text='fixture')
@@ -100,7 +129,7 @@ def exercise(page, base, password):
     vault.get_by_role('button', name=m['remove']).click()
     expect(vault).to_have_count(0)
     assert not errors, errors
-    print('Immediate private key selector, generation, selection and personal vault removal OK')
+    print('Private key selection, saved-key payload, lost receipt lock, trilingual recovery and removal OK')
     check_git_keys(page, base, key)
 
 
@@ -411,6 +440,7 @@ def check_administration(page, directory, admin):
     page.get_by_role('button', name=m['probeStart'], exact=True).click()
     expect(page.get_by_text(m['tooManyTestsTryAgainInSeconds'])).to_be_visible()
     for locale, capability, label in [('en', 'streaming', 'probeStream'), ('zh-TW', 'parallel', 'probeParallel'),
+                                      ('zh-CN', 'reasoning', 'probeReasoning'),
                                       ('zh-CN', 'vision', 'probeVision')]:
         picker.select_option(locale)
         t = messages[locale]
@@ -428,11 +458,31 @@ def check_administration(page, directory, admin):
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         choices.select_option('tools')
         expect(passed).to_have_count(0)
+    for locale in ['en', 'zh-TW', 'zh-CN']:
+        picker.select_option(locale)
+        t = messages[locale]
+        choices = page.get_by_role('combobox', name=t['probeCapability'])
+        choices.select_option('context')
+        expect(page.get_by_text(t['probeContextHint'])).to_be_visible()
+        for limits in [dict(context_tokens=131072, input_tokens=120000), dict(input_tokens=120000), {},
+                       dict(input_tokens=120000, context_tokens=8192)]:
+            page.route(probe, lambda r: pending.append(r), times=1)
+            with page.expect_request(probe) as req:
+                page.get_by_role('button', name=t['probeStart'], exact=True).click()
+            assert req.value.post_data_json == {'capability': 'context'}
+            pending.pop().fulfill(json=dict(capability='context', result='context', limits=limits, elapsed_ms=40))
+            valid = limits and limits.get('context_tokens', 131072) >= 120000
+            expect(page.get_by_text(t['probeAdvertised' if valid else 'probeUnconfirmed'], exact=True)).to_be_visible()
+            expect(page.get_by_text(t['probeTotalTokens'].format('131,072'))).to_have_count(int('context_tokens' in limits and valid))
+            expect(page.get_by_text(t['probeInputTokens'].format('120,000'))).to_have_count(int(bool(valid)))
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        choices.select_option('tools')
+        expect(page.get_by_text(t['probeUnconfirmed'])).to_have_count(0)
     page.route(probe, lambda r: r.fulfill(json=dict(result='tool_call', elapsed_ms=1)), times=1)
     choices.select_option('vision')
     page.get_by_role('button', name=m['probeStart'], exact=True).click()
     expect(page.get_by_text(m['probeUnconfirmed'])).to_be_visible()
-    print('Capability selection: three locales, pending lock, cooldown, stale report and mismatched receipt OK')
+    print('Capability selection: three locales, reasoning, total vs input limits, pending lock, cooldown and invalid receipts OK')
     print('Admin: three locales, audit pagination, timeout recovery, revoked view, empty and 30 selectable days OK')
     path = f'models/{model}/budget'
     endpoint = base + '/api/v1/' + path
@@ -511,6 +561,48 @@ def check_lazy_routes(page):
     expect(page.get_by_role('heading', name=m['importRepositories'])).to_be_visible()
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     print('Deferred import view: navigation after unavailable chunk and refresh recovery OK')
+    files = ROOT / 'web/dist/_next/static/chunks'
+    initial = (ROOT / 'web/dist/index.html').read_text(encoding='utf8')
+
+    def chunk(marker):
+        filename, = [p.name for p in files.glob('*.js') if marker in p.read_bytes()]
+        assert filename not in initial
+        return base + '/_next/static/chunks/' + filename + '*'
+
+    pool = chunk(b'/node-update')
+    form = chunk(b'/api/v1/servers/identity')
+    keys = chunk(b'/api/v1/ssh-keys')
+    page.route(pool, lambda r: r.fulfill(status=404, body=''))
+    page.goto(base + '/#/servers')
+    expect(alert).to_be_visible(timeout=10000)
+    page.unroute(pool)
+    alert.get_by_role('button', name=m['refresh']).click()
+    opener = page.get_by_role('button', name=m['addServer'], exact=True)
+    expect(opener).to_be_visible()
+    page.route(form, lambda r: r.fulfill(status=404, body=''))
+    opener.click()
+    dialog = page.get_by_role('dialog', name=m['addServer'])
+    expect(dialog.get_by_role('alert')).to_contain_text(m['pageLoadFailed'], timeout=10000)
+    page.keyboard.press('Escape')
+    expect(opener).to_be_focused()
+    page.unroute(form)
+    page.route(keys, lambda r: r.fulfill(status=404, body=''))
+    page.reload()
+    opener.click()
+    name = dialog.get_by_placeholder('worker-a')
+    name.fill('keep-me')
+    method = dialog.locator('select:has(option[value=private_key])')
+    method.select_option('private_key')
+    expect(dialog.get_by_role('alert')).to_contain_text(m['pageLoadFailed'], timeout=10000)
+    expect(dialog.locator('[type=submit]')).to_be_disabled()
+    method.select_option('password')
+    expect(name).to_have_value('keep-me')
+    expect(dialog.get_by_role('alert')).to_have_count(0)
+    page.unroute(keys)
+    dialog.get_by_role('button', name=m['close'], exact=True).click()
+    expect(opener).to_be_focused()
+    page.reload()
+    print('Deferred server pool, registration and SSH key vault: error isolation, draft and focus recovery OK')
 
 
 def check_legacy_job(page, directory, admin):
@@ -1295,6 +1387,7 @@ def check_first_commit(page, directory, admin):
     picker.select_option('zh-CN')
     page.locator('#view').get_by_role('button', name=messages['zh-CN']['newRepository'], exact=True).first.click()
     form = page.get_by_role('dialog')
+    picker = form.locator('select:has(option[value="zh-TW"])')
     form.get_by_label(messages['zh-CN']['repositoryName'], exact=True).fill('initial')
     default = form.get_by_label(messages['zh-CN']['defaultBranchLabel'], exact=True)
     expect(default).to_have_value('main')
@@ -1303,7 +1396,7 @@ def check_first_commit(page, directory, admin):
         form.locator('[type=submit]').click()
     assert rejected.value.status == 400 and not (directory / 'repos/admin/initial.git').exists()
     for lang in ['en', 'zh-TW', 'zh-CN']:
-        picker.select_option(lang, force=True)
+        picker.select_option(lang)
         m = messages[lang]
         expect(form.get_by_role('alert')).to_have_text(m['errors']['invalid value: default branch'])
         expect(form.get_by_label(m['defaultBranchLabel'], exact=True)).to_have_value('agent/reserved')
@@ -1339,7 +1432,7 @@ def check_first_commit(page, directory, admin):
         assert failed.value.status == 500 and not (directory / 'repos/admin/initial.git').exists()
         db.execute('DROP TRIGGER reject_publication')
     for lang in ['en', 'zh-TW', 'zh-CN']:
-        picker.select_option(lang, force=True)
+        picker.select_option(lang)
         m = messages[lang]
         expect(form.get_by_role('alert')).to_have_text(m['errors']['repository_publication_failed'])
         expect(form.get_by_label(m['defaultBranchLabel'], exact=True)).to_have_value(branch)

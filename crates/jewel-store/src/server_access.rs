@@ -77,6 +77,22 @@ pub struct ServerGrant {
     pub deploy: bool,
 }
 
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ServerSettings {
+    pub name: String,
+    pub region: String,
+    pub labels: Vec<String>,
+    pub capacity: i64,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ServerSettingsChange {
+    pub expected: ServerSettings,
+    pub settings: ServerSettings,
+}
+
 pub(super) async fn check_run_server(
     conn: &mut sqlx::SqliteConnection,
     run: &str,
@@ -93,6 +109,102 @@ pub(super) async fn check_run_server(
 }
 
 impl Store {
+    /// Compare the editable fields only. Probes can change while a form is open;
+    /// SSH identity and trust domain stay bound to the original enrollment.
+    pub async fn edit_server(
+        &self,
+        session: &str,
+        id: &str,
+        change: ServerSettingsChange,
+    ) -> Result<ServerSettings, StoreError> {
+        let actor = super::audit_actor();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let allowed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM auth_sessions s
+            JOIN users u ON u.id=s.user_id JOIN auth_accounts a ON a.user_id=u.id
+            WHERE s.token_hash=? AND s.expires_at>CURRENT_TIMESTAMP AND u.id=?
+            AND u.kind='human' AND NOT a.must_change_password AND (u.is_superadmin OR EXISTS(
+                SELECT 1 FROM server_grants g JOIN servers h ON h.id=g.server_id
+                WHERE h.id=? AND h.role!='trusted' AND g.user_id=u.id AND g.manage)))",
+        )
+        .bind(super::hash_token(session))
+        .bind(&actor)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !allowed {
+            return Err(StoreError::Forbidden);
+        }
+        let row: ServerRecord = sqlx::query_as(
+            "SELECT s.*, NULL AS last_probe, NULL AS probed_at FROM servers s WHERE s.id=?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        let old = change.expected;
+        let next = change.settings;
+        if matches!(row.status.as_str(), "revoked" | "revoking")
+            || row.name != old.name
+            || row.region != old.region
+            || row.capacity != old.capacity
+            || serde_json::from_str::<Vec<String>>(&row.labels)
+                .ok()
+                .as_ref()
+                != Some(&old.labels)
+            || sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM server_rotations WHERE server_id=?)",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            return Err(StoreError::Conflict);
+        }
+        if next.name != old.name {
+            Self::check_server_name_in(&mut tx, &next.name).await?;
+        }
+        if !(1..=1024).contains(&next.capacity)
+            || (row.role == "deploy" && next.capacity != 1)
+            || next.region.chars().any(char::is_control)
+            || next
+                .labels
+                .iter()
+                .any(|s| s.trim().is_empty() || s.chars().any(char::is_control))
+        {
+            return Err(StoreError::InvalidValue("server fields".into()));
+        }
+        if next.capacity < old.capacity
+            && sqlx::query_scalar::<_, i64>(
+                "SELECT (SELECT count(*) FROM jobs WHERE runner_server_id=?1 AND state='running')
+             + (SELECT coalesce(sum(slots),0) FROM worker_slots WHERE worker=?1)",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?
+                > next.capacity
+        {
+            return Err(StoreError::InvalidTransition("server_capacity_busy".into()));
+        }
+        if next != old {
+            sqlx::query("UPDATE servers SET name=?,region=?,labels=?,capacity=? WHERE id=?")
+                .bind(&next.name)
+                .bind(&next.region)
+                .bind(serde_json::json!(next.labels).to_string())
+                .bind(next.capacity)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT INTO audit_log(event) VALUES(?)")
+                .bind(serde_json::json!({"event":"server.edited","actor":actor,"server_id":id,
+                    "renamed":old.name!=next.name,"region_changed":old.region!=next.region,
+                    "labels_changed":old.labels!=next.labels,"capacity":next.capacity,"previous_capacity":old.capacity}).to_string())
+                .execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(next)
+    }
+
     pub async fn create_member(
         &self,
         actor: &AuthUserRecord,

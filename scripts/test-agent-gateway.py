@@ -15,6 +15,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
+from urllib.parse import unquote
 from urllib.request import Request, urlopen
 import zlib
 
@@ -62,6 +63,26 @@ class Provider(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        self.server.calls += 1
+        assert self.path.startswith('/prefix/v1/models/org%2Fprobe-') and self.path.count('/') == 4
+        assert '%3F' in self.path and '%23' in self.path and not self.headers.get('Content-Length')
+        model = unquote(self.path.rsplit('/', 1)[1])
+        reply = dict(id=model, secret=KEY, usage=dict(input_tokens=30, output_tokens=8))
+        if 'probe-0-' in model:
+            assert self.headers['Authorization'] == 'Bearer ' + KEY and not self.headers.get('x-api-key')
+            reply['context_length'] = 131072
+        else:
+            assert self.headers['x-api-key'] == KEY and self.headers['anthropic-version']
+            assert not self.headers.get('Authorization')
+            reply['max_input_tokens'] = 200000
+        if model.endswith('-mismatch'):
+            reply['id'] = 'different'
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(json.dumps(reply).encode())
+
     def challenge(self, data, anthropic):
         assert data['max_tokens'] == 256 and len(data['messages']) == 1
         assert (self.headers['x-api-key'] == KEY if anthropic else self.headers['Authorization'] == 'Bearer ' + KEY)
@@ -104,6 +125,12 @@ class Provider(BaseHTTPRequestHandler):
                 answer = ' '.join(reversed(answer.split()))
             reply = (dict(content=[dict(type='text', text=answer)], stop_reason='end_turn') if anthropic else
                      dict(choices=[dict(message=dict(content=answer), finish_reason='stop')]))
+        elif '17 times 23' in prompt:
+            assert not data.get('tools')
+            value = ' ' if data['model'].endswith('-blank') else KEY
+            reply = (dict(content=[dict(type='thinking', thinking=value, signature=KEY), dict(type='text', text='391')],
+                          stop_reason='end_turn') if anthropic else
+                     dict(choices=[dict(message=dict(content='391', reasoning_content=value), finish_reason='stop')]))
         else:
             assert 'parallel' in prompt and len(data['tools']) == 1
             calls = [('one', 'right'), ('one' if data['model'].endswith('-duplicate') else 'two', 'left')]
@@ -169,11 +196,11 @@ class Provider(BaseHTTPRequestHandler):
             assert len(data["messages"]) == 1 and data["messages"][0]["role"] == "user"
             if anthropic:
                 assert self.headers["x-api-key"] == KEY and self.headers["anthropic-version"]
-                reply = dict(content=[dict(type="tool_use", id="a", name="jewel_ping", input={"value":"ready"})])
+                reply = dict(stop_reason='tool_use', content=[dict(type="tool_use", id="a", name="jewel_ping", input={"value":"ready"})])
             else:
                 assert self.headers["Authorization"] == f"Bearer {KEY}"
                 fn = dict(name="jewel_ping", arguments=json.dumps(dict(value="ready")))
-                reply = dict(choices=[dict(message=dict(tool_calls=[dict(id="b", function=fn)]))])
+                reply = dict(choices=[dict(finish_reason='tool_calls', message=dict(tool_calls=[dict(id="b", type='function', function=fn)]))])
             self.send_response(200)
             self.end_headers()
             self.wfile.write(json.dumps(dict(**reply, secret=KEY, usage=dict(input_tokens=30,output_tokens=8))).encode())
@@ -481,25 +508,32 @@ def exercise(directory, provider, node, base):
             assert probe['result'] == 'tool_call' and KEY not in str(probe)
             assert probe['usage'] == dict(input_tokens=30,output_tokens=8)
             expect_error(429, path + '/probe', dict(capability='vision'), token=admin)
-            for mode, invalid in [('streaming', 'incomplete'), ('parallel', 'duplicate'), ('vision', 'wrong')]:
+            for mode, invalid in [('streaming', 'incomplete'), ('parallel', 'duplicate'), ('vision', 'wrong'),
+                                  ('reasoning', 'blank'), ('context', 'mismatch')]:
                 for suffix in ['valid', invalid]:
                     name = f'probe-{index}-{mode}-{suffix}'
-                    item = api('models', dict(name=name, model=name, scope='repository:acme/other', protocol=protocol,
-                               base_url=f'http://127.0.0.1:{provider.server_port}/v1', api_key=KEY))
+                    model = f'org/{name}?#-{suffix}' if mode == 'context' else name
+                    prefix = '/prefix' if mode == 'context' else ''
+                    item = api('models', dict(name=name, model=model, scope='repository:acme/other', protocol=protocol,
+                               base_url=f'http://127.0.0.1:{provider.server_port}{prefix}/v1/', api_key=KEY))
                     endpoint = f"models/{item['id']}/probe"
                     before = provider.calls
                     expect_error(403, endpoint, dict(capability=mode))
                     report = api(endpoint, dict(capability=mode), token=admin)
                     assert report['capability'] == mode and KEY not in str(report)
                     assert report['result'] == (mode if suffix == 'valid' else 'invalid_response'), (mode, suffix)
-                    if suffix == 'valid':
+                    if mode == 'context':
+                        assert report['usage'] is None
+                        limits = dict(input_tokens=200000) if index else dict(context_tokens=131072)
+                        assert report.get('limits') == (limits if suffix == 'valid' else None)
+                    elif suffix == 'valid':
                         assert report['usage'] == dict(input_tokens=30, output_tokens=8)
                     expect_error(429, endpoint, {}, token=admin)
                     assert provider.calls == before + 1
                     with closing(sqlite3.connect(directory / 'jewel.db')) as db:
                         event, = db.execute("SELECT event FROM audit_log WHERE event->>'$.event'='model.probed' AND event->>'$.model_id'=?", (item['id'],)).fetchall()
                         assert KEY not in event[0] and json.loads(event[0])['report'] == report
-            print(protocol, 'tools, SSE, parallel calls, PNG vision, invalid evidence, redaction and shared cooldown OK')
+            print(protocol, 'tools, SSE, parallel calls, PNG vision, reasoning fields, model limits, redaction and shared cooldown OK')
         token = api(path + "/tokens", {"run_id": run})["token"]
         work = directory / run
         work.mkdir()

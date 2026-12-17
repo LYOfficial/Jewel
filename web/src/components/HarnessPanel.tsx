@@ -144,7 +144,7 @@ type Props = {
   reload: () => Promise<void>;
   time: (date: string) => string;
 };
-const capabilities = ["tools", "streaming", "vision", "parallel"] as const;
+const capabilities = ["tools", "streaming", "vision", "parallel", "reasoning", "context"] as const;
 type Capability = (typeof capabilities)[number];
 type ModelProbeResult = {
   capability: Capability;
@@ -152,9 +152,21 @@ type ModelProbeResult = {
   status?: number;
   elapsed_ms: number;
   usage?: { input_tokens: number; output_tokens: number };
+  limits?: { context_tokens?: number; input_tokens?: number };
 };
+function validLimits(limits: ModelProbeResult["limits"]) {
+  const total = limits?.context_tokens;
+  const input = limits?.input_tokens;
+  const valid = (n?: number) => n === undefined || (Number.isInteger(n) && n > 0 && n <= 4294967295);
+  return (
+    (total !== undefined || input !== undefined) &&
+    valid(total) &&
+    valid(input) &&
+    (total === undefined || input === undefined || input <= total)
+  );
+}
 function ModelProbe({ api, base }: { api: Props["api"]; base: string }) {
-  const { tr } = useLanguage();
+  const { tr, locale } = useLanguage();
   const [capability, select] = useState<Capability>("tools");
   const [result, setResult] = useState<ModelProbeResult>();
   const [busy, setBusy] = useState(false);
@@ -170,7 +182,8 @@ function ModelProbe({ api, base }: { api: Props["api"]; base: string }) {
         body: JSON.stringify({ capability }),
         signal: AbortSignal.timeout(35000),
       });
-      if (report.capability !== capability) setError("probeUnconfirmed");
+      if (report.capability !== capability || (report.result === "context" && !validLimits(report.limits)))
+        setError("probeUnconfirmed");
       else setResult(report);
     } catch (e) {
       setError(e instanceof ApiError && e.status === 429 ? "tooManyTestsTryAgainInSeconds" : asError(e));
@@ -183,8 +196,11 @@ function ModelProbe({ api, base }: { api: Props["api"]; base: string }) {
     streaming: tr("probeStream"),
     vision: tr("probeVision"),
     parallel: tr("probeParallel"),
+    reasoning: tr("probeReasoning"),
+    context: tr("probeContext"),
   };
   const success = result?.result === (capability === "tools" ? "tool_call" : capability);
+  const limits = success && capability === "context" ? result?.limits : undefined;
   const messages: Record<string, string> = {
     tool_call: tr("connectedValidToolCallReceived"),
     text_only: tr("connectedTextOnly"),
@@ -219,16 +235,21 @@ function ModelProbe({ api, base }: { api: Props["api"]; base: string }) {
           {busy ? tr("testing") : tr("probeStart")}
         </button>
       </div>
-      <p>{tr("sendsOneFixedRequestWithUpTo")}</p>
+      <p>{tr(capability === "context" ? "probeContextHint" : "sendsOneFixedRequestWithUpTo")}</p>
+      {capability === "reasoning" && <p>{tr("probeReasoningHint")}</p>}
       <div role="status" aria-live="polite">
         {error && <p className="text-[var(--bad)]">{error}</p>}
         {result && (
           <>
             <p className={success ? "text-[var(--ok)]" : "text-[var(--warn)]"}>
-              {success && capability !== "tools"
-                ? tr("probePassed", labels[capability])
-                : (messages[result.result] ?? tr("unknownResponse"))}
+              {limits
+                ? tr("probeAdvertised")
+                : success && capability !== "tools"
+                  ? tr("probePassed", labels[capability])
+                  : (messages[result.result] ?? tr("unknownResponse"))}
             </p>
+            {limits?.context_tokens && <p>{tr("probeTotalTokens", limits.context_tokens.toLocaleString(locale))}</p>}
+            {limits?.input_tokens && <p>{tr("probeInputTokens", limits.input_tokens.toLocaleString(locale))}</p>}
             <p>
               {result.elapsed_ms} {tr("ms")}
               {result.usage && tr("tokenUsage", result.usage.input_tokens, result.usage.output_tokens)}

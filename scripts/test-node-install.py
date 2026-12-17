@@ -27,13 +27,14 @@ printf '%s\\n' '{"id":1,"result":{"pid":1,"status":"ok"}}'
     stage = slot / 'candidate'
     pin = folder / '.jewel-upload-v1'
 
-    def install(data, code, previous=old, *, admitted=True):
+    def install(data, code, previous=old, *, admitted=True, wire=None):
         expected = sha(previous) if previous else ''
         with subprocess.Popen(['sh', '-c', script], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
             p.stdin.write(f'{sha(data)}\n{expected}\n{len(data)}\n'.encode())
             p.stdin.flush()
             assert p.stdout.readline() == (b'ready\n' if admitted else b'')
-            assert p.communicate(data if admitted else None, timeout=40)[0] == b''
+            payload = data if wire is None else wire
+            assert p.communicate(payload if admitted else None, timeout=40)[0] == b''
             assert p.returncode == code, (p.returncode, code)
         if admitted or code == 76:
             assert not slot.exists() and not pin.exists()
@@ -58,6 +59,9 @@ echo '262161 4096'
         install(old, 76, None, admitted=condition == 'drop')
         assert not binary.exists()
         flag.unlink()
+    for broken in (old[:-1], old + b'x', b'x' * len(old)):
+        install(old, 80, None, wire=broken)
+        assert not binary.exists()
     install(old, 0, None)
     original = binary.stat().st_ino
     # Kill the installer during a real upload. Its writer inherits the lock

@@ -89,7 +89,10 @@ fn valid_sha256(value: &str) -> bool {
 impl NodeInstaller {
     pub async fn connect(options: SshConnectOptions) -> Result<Self, SshClientError> {
         tokio::time::timeout(DEADLINE, async {
-            let (session, _) = authenticate(options, false).await?;
+            // A slow upload can block a single transport flush longer than
+            // the handshake timeout. Keep this session alive like a deployment;
+            // inspection and installation still have independent hard deadlines.
+            let (session, _) = authenticate(options, true).await?;
             let output = inspect(&session, b"uname -s && uname -m").await?;
             let arch = NodeArch::from_uname(&output)?;
             Ok(Self { session, arch })
@@ -106,7 +109,9 @@ impl NodeInstaller {
         const CHECK: &[u8] = br#"set -eu
 cd "$HOME"
 test ! -L .jewel && test ! -L .jewel/bin || exit 75
+if test ! -e .jewel || { test -d .jewel && test -x .jewel && test ! -e .jewel/bin; }; then exit 127; fi
 cd .jewel/bin || exit 75
+if test -x . && test ! -e jewel-node && test ! -L jewel-node; then exit 127; fi
 test ! -L jewel-node && test -f jewel-node && test -x jewel-node || exit 75
 test "$(stat -c %s jewel-node)" -le 67108864 || exit 75
 sha256sum jewel-node"#;

@@ -282,7 +282,7 @@ def check_model_choices(call, admin, alice, actor, shared, directory, extra_secr
     assert call('task-runs', request, 201, token=alice) == run
     assert call(f"runs/{run['id']}/models")['items'] == [coder, bindings[1], dict(coder, role='tester')]
     call(url, dict(coder_choice=private), 409, token=alice)
-    for capability in ('tools', 'streaming', 'vision', 'parallel'):
+    for capability in ('tools', 'streaming', 'vision', 'parallel', 'reasoning', 'context'):
         call(f'models/{private}/probe', dict(capability=capability), 403)
     api(f'models/{private}/adapt', token=admin, status=403)
     api(f'models/{private}/harness', dict(harness='minimal@1'), admin, 403, method='PUT')
@@ -340,6 +340,54 @@ def check_budget(call, directory, admin, alice, model, run, extra_secrets):
         events = call('admin/audit/search', dict(q='gateway.budget'))['items']
         assert [r['resource_id'] for r in events] == [model, model]
     print('Gateway pricing: session checks, stale writes, audit rollback, token limit and revocation OK')
+
+
+def check_server_settings(call, directory, admin, alice):
+    original = dict(name='worker-a', region='west', labels=['linux'], capacity=3)
+    row = api('servers', dict(original, host='localhost', user='demo'), admin, 201)
+    path = 'servers/' + row['id'] + '/settings'
+    changed = dict(name='worker-b', region='east', labels=['gpu', 'linux'], capacity=2)
+    request = dict(expected=original, settings=changed)
+    for token, status in [(None, 401), (fixture['STATIC'], 403), (alice, 403)]:
+        api(path, request, token, status, method='PUT')
+    for field in ('role', 'user', 'host', 'port', 'host_key_fingerprint', 'id', 'login', 'status'):
+        api(path, dict(request, settings={**changed, field: 'other'}), admin, 422, method='PUT')
+    for invalid in (dict(capacity=0), dict(capacity=1025), dict(labels=[' ']), dict(name='..')):
+        call(path, dict(request, settings={**changed, **invalid}), 400, method='PUT')
+    api(path, dict(request, padding=' ' * 16384), admin, 413, method='PUT')
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("INSERT INTO server_keys VALUES(?,x'00')", (row['id'],))
+        db.execute("INSERT INTO server_rotations VALUES(?,x'01',0)", (row['id'],))
+        db.commit()
+        assert call(path, request, 409, method='PUT')['error'] == 'server_settings_changed'
+        db.execute('DELETE FROM server_rotations WHERE server_id=?', (row['id'],))
+        for status in ('revoking', 'revoked', 'pending'):
+            db.execute('UPDATE servers SET status=? WHERE id=?', (status, row['id']))
+            db.commit()
+            if status != 'pending':
+                call(path, request, 409, method='PUT')
+        db.execute("""INSERT INTO agent_dispatch(run_id,phase,worker)
+                      SELECT id,'running',? FROM runs WHERE id NOT IN (SELECT run_id FROM agent_dispatch) LIMIT 2""",
+                   (row['id'],))
+        assert db.execute('SELECT sum(slots) FROM worker_slots WHERE worker=?', (row['id'],)).fetchone()[0] >= 2
+        db.commit()
+        lower = dict(request, settings=dict(changed, capacity=1))
+        assert call(path, lower, 409, method='PUT')['error'] == 'server_capacity_busy'
+        db.execute('DELETE FROM agent_dispatch WHERE worker=?', (row['id'],))
+        db.execute("""CREATE TRIGGER fail_edit BEFORE INSERT ON audit_log WHEN NEW.event->>'$.event'='server.edited'
+                      BEGIN SELECT RAISE(ABORT,'test'); END""")
+        db.commit()
+        api(path, request, admin, 500, method='PUT')
+        db.execute('DROP TRIGGER fail_edit')
+        db.commit()
+    assert call(path, request, method='PUT') == changed
+    assert call(path, request, 409, method='PUT')['error'] == 'server_settings_changed'
+    assert call(path, dict(expected=changed, settings=changed), method='PUT') == changed
+    event, = call('admin/audit/search', dict(q='server.edited'))['items']
+    assert event['resource_id'] == row['id'] and event['username'] == 'admin'
+    current = next(s for s in api('bootstrap', token=admin)['servers'] if s['id'] == row['id'])
+    assert current == {**row, **changed, 'labels': '["gpu","linux"]'}
+    print('Host settings: CAS, slot/lifecycle locks, audit rollback and immutable SSH identity OK')
 
 
 def check_audit(call, directory, admin):
@@ -607,7 +655,8 @@ def exercise(spec, directory, admin, extra_secrets):
                                     api_key=secrets.token_hex(16)), 201)['id']
         probe = f'models/{model}/probe'
         for token in (fixture['STATIC'], fresh):
-            call(probe, dict(capability='vision'), 403, token=token)
+            for mode in ('vision', 'reasoning', 'context'):
+                call(probe, dict(capability=mode), 403, token=token)
         call('models/missing/probe', {}, 404)
         for invalid in (dict(capability='unknown'), dict(prompt='custom'), dict(image_url='file:///private')):
             api(probe, invalid, admin, 422)
@@ -615,6 +664,7 @@ def exercise(spec, directory, admin, extra_secrets):
         report = call(probe, method='POST')
         assert report['result'] == 'unavailable' and report['capability'] == 'tools'
         call(probe, dict(capability='streaming'), 429)
+        call(probe, dict(capability='context'), 429)
     call(code + 'models', dict(coder=model), method='PUT')
     models = call(code + 'models')['items']
     task = call('tasks', project, 201)
@@ -718,6 +768,7 @@ def exercise(spec, directory, admin, extra_secrets):
             assert not body.get('required')
             schema = root.evolve(schema=body['content']['application/json']['schema'])
             assert schema.is_valid({}) and not schema.is_valid(None)
+    check_server_settings(call, directory, admin, fresh)
     check_creation(directory, admin, fresh, invite['user']['id'])
     check_audit(call, directory, admin)
     assert len(seen) == len(routes), {op['operationId'] for op in routes.values()} - seen

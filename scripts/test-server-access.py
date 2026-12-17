@@ -3328,6 +3328,15 @@ def exercise(directory, admin, password, browser, extra_secrets):
     assert api(history, token=manager)['items'] == []
     api('servers/' + target + '/probe-history', token=manager, status=403)
     api('servers/' + worker + '/install-node', dict(confirm=True), user, 403)
+    settings_path = 'servers/' + worker + '/settings'
+    old_settings = dict(name='worker', region='west', labels=[], capacity=1)
+    new_settings = dict(name='builder', region='north', labels=['linux', 'x86_64'], capacity=3)
+    edit = dict(expected=old_settings, settings=new_settings)
+    for actor in (user, static):
+        api(settings_path, edit, actor, 403, method='PUT')
+    api('servers/' + target + '/settings', edit, manager, 403, method='PUT')
+    api('servers/' + target + '/settings', dict(expected=dict(old_settings, name='deploy', region='east'),
+        settings=new_settings), admin, 400, method='PUT')
     update = 'servers/' + worker + '/node-update'
     rotation = 'servers/' + worker + '/key-rotation'
     for actor in (user, manager, static):
@@ -3358,17 +3367,124 @@ def exercise(directory, admin, password, browser, extra_secrets):
     api('servers', dedicated, admin, 400)
     api('servers', dict(dedicated, login=dict(method='password', password='unused')), admin, 409)
     api('servers', dict(dedicated, role='arbitrary'), admin, 400)
+    identity_url = base + '/api/v1/servers/identity'
+    assert api('servers/identity', dict(host='duplicate.invalid', port=22, name='..'), admin, 400)['error'] == 'invalid value: server name'
+    api('servers/identity', dict(host='duplicate.invalid', port=22, name='worker'), user, 403)
     for locale, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
         page.set_viewport_size(dict(width=width, height=812))
         page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
         messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
-        page.get_by_role('button', name=messages['addServer']).click()
+        opener = page.get_by_role('button', name=messages['addServer'])
+        opener.click()
         dialog = page.get_by_role('dialog', name=messages['addServer'])
+        name = dialog.get_by_placeholder('worker-a')
+        expect(name).to_be_focused()
+        assert dialog.evaluate('d => d.matches(":modal")')
         dialog.locator('select:has(option[value="trusted"])').select_option('trusted')
         expect(dialog.get_by_text(messages['trustedWorkerHint'])).to_be_visible()
+        name.fill('worker')
+        dialog.get_by_placeholder('10.0.0.11').fill('duplicate.invalid')
+        dialog.get_by_placeholder('jewel', exact=True).fill('runner')
+        dialog.get_by_label(messages['serverLabels']).fill('linux， x86_64, linux, ')
+        read = dialog.get_by_role('button', name=messages['readServerIdentity'])
+        with page.expect_response(identity_url) as preflight:
+            read.click()
+        assert preflight.value.request.post_data_json == dict(host='duplicate.invalid', port=22, name='worker')
+        assert preflight.value.status == 409 and preflight.value.json()['error'] == 'server_name_taken'
+        expect(dialog.get_by_role('alert')).to_have_text(messages['errors']['server_name_taken'])
+        expect(name).to_be_focused()
+        expect(dialog.locator('[name=password]')).to_have_count(0)
+        name.fill('available')
+        expect(dialog.get_by_role('alert')).to_have_count(0)
+        page.route(identity_url, lambda route: route.fulfill(json={'fingerprint': 'SHA256:short'}), times=1)
+        read.click()
+        expect(dialog.get_by_role('alert')).to_have_text(messages['cannotReadServerIdentity'])
+        expect(dialog.locator('[name=password]')).to_have_count(0)
+        # Only the SSH handshake is stubbed here. Exercise a race with another registration at final POST.
+        page.route(identity_url, lambda route: route.fulfill(json={'fingerprint': 'SHA256:' + 'A' * 43}), times=2)
+        read.click()
+        expect(dialog.locator('#server-identity')).to_be_focused()
+        dialog.get_by_role('checkbox').check()
+        dialog.locator('[name=password]').fill('must-be-cleared')
+        name.fill('worker')
+        expect(dialog.locator('[name=password]')).to_have_count(0)
+        read.click()
+        expect(dialog.get_by_role('checkbox')).not_to_be_checked()
+        dialog.get_by_role('checkbox').check()
+        password_field = dialog.locator('[name=password]')
+        password_field.fill('unused')
+        with page.expect_response(base + '/api/v1/servers') as conflict:
+            dialog.get_by_role('button', name=messages['signInAndAdd']).click()
+        assert conflict.value.status == 409 and conflict.value.json()['error'] == 'server_name_taken'
+        assert conflict.value.request.post_data_json['labels'] == ['linux', 'x86_64']
+        expect(dialog.get_by_role('alert')).to_have_text(messages['errors']['server_name_taken'])
+        expect(name).to_be_focused()
+        expect(password_field).to_have_value('')
+        expect(dialog.get_by_placeholder('worker-a')).to_have_value('worker')
         assert dialog.evaluate('d => d.scrollWidth <= d.clientWidth')
-        dialog.get_by_role('button', name=messages['close']).click()
-    print('Dedicated workers: managed enrollment only, host reuse refused, trilingual role prompt OK')
+        page.keyboard.press('Escape')
+        expect(opener).to_be_focused()
+    page.unroute(identity_url)
+    print('Dedicated workers: managed enrollment only, host isolation, trilingual name conflict before SSH OK')
+    card = page.locator('.j-card').filter(has=page.get_by_role('heading', name='worker', exact=True))
+    edit_button = card.get_by_role('button', name=m['editServer'])
+    edit_button.click()
+    dialog = page.get_by_role('dialog')
+    expect(dialog.get_by_label(m['name'], exact=True)).to_have_value('worker')
+    expect(dialog.get_by_role('button', name=m['saveChanges'])).to_be_disabled()
+    dialog.get_by_label(m['name'], exact=True).fill('deploy')
+    dialog.get_by_role('button', name=m['saveChanges']).click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['errors']['server_name_taken'])
+    expect(dialog.get_by_label(m['name'], exact=True)).to_be_focused()
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        dialog.locator('select:has(option[value="zh-TW"])').select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        expect(dialog.get_by_role('alert')).to_have_text(messages['errors']['server_name_taken'])
+        expect(dialog.get_by_text(messages['serverIdentityHint'])).to_be_visible()
+        assert dialog.evaluate('d => d.scrollWidth <= d.clientWidth')
+    dialog.get_by_label(m['name'], exact=True).fill('builder')
+    dialog.get_by_label(m['region'], exact=True).fill('north')
+    dialog.get_by_label(m['serverLabels']).fill('linux， x86_64, linux, ')
+    dialog.get_by_label(m['concurrencyLabel']).fill('3')
+    with page.expect_response(base + '/api/v1/' + settings_path) as saved:
+        dialog.get_by_role('button', name=m['saveChanges']).click()
+    assert saved.value.status == 200 and saved.value.request.post_data_json == edit
+    expect(page.get_by_text(m['serverSaved'])).to_be_visible()
+    changed_card = page.locator('.j-card').filter(has=page.get_by_role('heading', name='builder', exact=True))
+    expect(changed_card.get_by_role('button', name=m['editServer'])).to_be_focused()
+    changed_card.get_by_role('button', name=m['editServer']).click()
+    expect(dialog.get_by_label(m['serverLabels'])).to_have_value('linux, x86_64')
+    assert api(settings_path, dict(expected=new_settings, settings=old_settings), manager, method='PUT') == old_settings
+    dialog.get_by_label(m['region'], exact=True).fill('stale')
+    dialog.get_by_role('button', name=m['saveChanges']).click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['errors']['server_settings_changed'])
+    expect(dialog.get_by_role('alert')).to_be_focused()
+    assert dialog.evaluate('el => el.matches(":modal")')
+    expect(dialog.get_by_role('button', name=m['saveChanges'])).to_be_disabled()
+    page.keyboard.press('Escape')
+    expect(edit_button).to_be_focused()
+    deploy_card = page.locator('.j-card').filter(has=page.get_by_role('heading', name='deploy', exact=True))
+    deploy_card.get_by_role('button', name=m['editServer']).click()
+    expect(dialog.get_by_label(m['concurrencyLabel'])).to_have_count(0)
+    dialog.get_by_label(m['region'], exact=True).fill('lost-receipt')
+    deploy_path = 'servers/' + target + '/settings'
+    original = dict(old_settings, name='deploy', region='east')
+    changed = dict(original, region='lost-receipt')
+
+    def lose_receipt(route):
+        assert route.request.post_data_json == dict(expected=original, settings=changed)
+        assert route.fetch().status == 200
+        route.abort()
+
+    page.route(base + '/api/v1/' + deploy_path, lose_receipt, times=1)
+    with page.expect_response(base + '/api/v1/bootstrap'):
+        dialog.get_by_role('button', name=m['saveChanges']).click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['errors']['server_edit_unknown'])
+    expect(dialog.get_by_role('button', name=m['saveChanges'])).to_be_disabled()
+    page.keyboard.press('Escape')
+    expect(deploy_card.get_by_text('lost-receipt', exact=False)).to_be_visible()
+    assert api(deploy_path, dict(expected=changed, settings=original), admin, method='PUT') == original
+    print('Trilingual server edits, name conflict, delegated management and concurrent change protection OK')
     page.get_by_role('button', name=m['serverPermissions']).first.click()
     selector = page.get_by_label(m['grantMember'])
     selector.select_option(alice)
@@ -3384,6 +3500,7 @@ def exercise(directory, admin, password, browser, extra_secrets):
     member.reload()
     expect(member.get_by_text(m['rightUse'], exact=True)).to_be_visible()
     expect(member.get_by_role('button', name=m['serverPermissions'])).to_have_count(0)
+    expect(member.get_by_role('button', name=m['editServer'])).to_have_count(0)
     # Use the same granted worker with an old, malformed or verified probe.
     view = member.context.new_page()
     view.set_viewport_size(dict(width=360, height=760))
@@ -3672,11 +3789,16 @@ def exercise(directory, admin, password, browser, extra_secrets):
     # must persist a localized diagnostic without trying to log in to a host.
     host = api('servers', dict(name='legacy', role='worker', host='localhost', user='demo',
                host_key_confirmed=True, host_key_fingerprint='SHA256:fixture'), admin, 201)['id']
+    page.goto(base + '/#/servers')
+    page.reload()
+    card = page.locator('.j-card').filter(has=page.get_by_role('heading', name='legacy', exact=True))
+    expect(card.get_by_text(m['nodeFirstInstall'])).to_be_visible()
+    expect(card.get_by_role('button', name=m['installNode'])).to_be_enabled()
     for _ in range(4):
         assert api('servers/' + host + '/probe', {}, admin, 502)['error'] == 'probe_credentials'
     page.goto(base + '/#/servers')
     page.reload()
-    card = page.locator('.j-card').filter(has=page.get_by_role('heading', name='legacy', exact=True))
+    expect(card.get_by_text(m['nodeFirstInstall'])).to_have_count(0)
     card.get_by_role('button', name=m['details'], exact=True).click()
     region = card.locator('section')
     expect(region.get_by_role('listitem')).to_have_count(3)
@@ -3715,7 +3837,8 @@ def exercise(directory, admin, password, browser, extra_secrets):
     expect(card.get_by_role('alert')).to_have_text(m['errors']['node_update_changed'])
     expect(apply).to_have_count(0)
     assert calls == [dict(action='check'), dict(action='apply', confirm=True, **hashes)]
-    for refusal in ((507, 'node_storage_full'), (502, 'node_update_rolled_back'), (409, 'node_update_inspection')):
+    for refusal in ((507, 'node_storage_full'), (502, 'node_update_rolled_back'), (409, 'node_update_inspection'),
+                    (502, 'node_transfer_interrupted'), (502, 'node_upload_incomplete')):
         card.get_by_role('button', name=m['checkNodeUpdate']).click()
         page.once('dialog', lambda dialog: dialog.accept())
         apply.click()
@@ -3820,7 +3943,7 @@ def exercise(directory, admin, password, browser, extra_secrets):
     page.route(base + '/api/v1/bootstrap', offboarding_snapshot)
     page.reload()
     expect(card.get_by_text(m['offboardPending'])).to_be_visible()
-    for button in ('checkNodeUpdate', 'checkServerKey', 'checkCapabilities', 'serverPermissions', 'installNode'):
+    for button in ('checkNodeUpdate', 'checkServerKey', 'checkCapabilities', 'serverPermissions', 'installNode', 'editServer'):
         expect(card.get_by_role('button', name=m[button])).to_have_count(0)
     card.get_by_role('button', name=m['offboardResume']).click()
     field.fill('legacy')

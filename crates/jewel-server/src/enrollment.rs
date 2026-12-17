@@ -156,6 +156,7 @@ pub(super) async fn save_key(
 pub(super) struct Target {
     host: String,
     port: u16,
+    name: Option<String>,
 }
 
 fn error(status: StatusCode, text: &str) -> Response {
@@ -222,6 +223,15 @@ fn install_error(error: SshClientError) -> (StatusCode, &'static str) {
         SshClientError::RemoteExit(76) => (StatusCode::INSUFFICIENT_STORAGE, "node_storage_full"),
         SshClientError::RemoteExit(77) => (StatusCode::BAD_GATEWAY, "node_update_rolled_back"),
         SshClientError::RemoteExit(78) => (StatusCode::CONFLICT, "node_update_inspection"),
+        SshClientError::RemoteExit(127) => (StatusCode::CONFLICT, "node_not_installed"),
+        SshClientError::RemoteExit(80) => (StatusCode::BAD_GATEWAY, "node_upload_incomplete"),
+        SshClientError::Timeout | SshClientError::ChannelClosed | SshClientError::Ssh(_) => {
+            (StatusCode::BAD_GATEWAY, "node_transfer_interrupted")
+        }
+        SshClientError::Authentication
+        | SshClientError::PublicKeyRejected
+        | SshClientError::Decryption
+        | SshClientError::Key(_) => (StatusCode::BAD_GATEWAY, "probe_credentials"),
         _ => (StatusCode::BAD_GATEWAY, "node_install_failed"),
     }
 }
@@ -409,9 +419,14 @@ fn valid(host: &str, port: u16) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b".-_:".contains(&b))
 }
 
-pub(super) async fn identity(Json(target): Json<Target>) -> Response {
+pub(super) async fn identity(State(store): State<Store>, Json(target): Json<Target>) -> Response {
     if !valid(&target.host, target.port) {
         return error(StatusCode::BAD_REQUEST, "SSH 地址或端口无效。");
+    }
+    if let Some(name) = &target.name {
+        if let Err(e) = store.check_server_name(name).await {
+            return store_error(e);
+        }
     }
     match jewel_ssh::host_identity(&target.host, target.port).await {
         Ok(fingerprint) => Json(json!({"fingerprint": fingerprint})).into_response(),

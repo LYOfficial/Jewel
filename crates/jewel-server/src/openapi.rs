@@ -23,7 +23,7 @@ fn accounts_and_servers(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(login::sign_in).layer(axum::Extension(login::Attempts::default())))
         .routes(routes!(login::sign_out))
         .routes(routes!(auth_change_password))
-        .routes(routes!(git_ssh::list, git_ssh::add))
+        .routes(routes!(git_ssh::list, git_ssh::add).layer(DefaultBodyLimit::max(16 * 1024)))
         .routes(routes!(git_ssh::remove))
         .routes(
             routes!(enrollment::list_keys, enrollment::save_key)
@@ -39,9 +39,14 @@ fn accounts_and_servers(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(enrollment::install_node).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(enrollment::update_node).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(server_docker).layer(DefaultBodyLimit::max(4096)))
-        .routes(routes!(git_tokens::list, git_tokens::issue))
+        .routes(
+            routes!(git_tokens::list, git_tokens::issue).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .routes(routes!(git_tokens::revoke))
-        .routes(routes!(git_tokens::agents, git_tokens::issue_agent))
+        .routes(
+            routes!(git_tokens::agents, git_tokens::issue_agent)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .routes(routes!(git_tokens::revoke_agent))
         .routes(routes!(list_users, create_user))
         .routes(routes!(server_access::invite))

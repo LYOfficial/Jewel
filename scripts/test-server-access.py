@@ -3786,6 +3786,65 @@ def check_workflow_values(directory, page, admin, user, repo, extra_secrets):
     print('Workflow vault: three scopes, three locales, write-only values, stale edits, revocation and audit OK')
 
 
+def check_token_recovery(page, card, endpoint, repository, agent):
+    add = card.get_by_role('button', name=m['gitTokenAdd'])
+    refresh = card.get_by_role('button', name=m['refresh'])
+    remove = card.get_by_role('button', name=m['gitTokenRevoke'])
+    add.click()
+    if agent:
+        card.locator('[name=username]').fill('docs-bot')
+        card.locator('[name=scope]').fill('translations')
+    else:
+        card.locator('[name=title]').fill('review grant')
+    card.locator('[name=repository]').select_option(repository)
+    writes = []
+
+    def wrong_receipt(route):
+        assert route.request.method == 'POST'
+        response = route.fetch(timeout=10000)
+        assert response.status == 201
+        result = response.json()
+        writes.append(result['item'])
+        mismatch = dict(prefix='agent/external/docs-bot/other/') if agent else dict(writable=True)
+        route.fulfill(status=201, json=dict(result, item=dict(result['item'], **mismatch)))
+
+    page.route(endpoint, wrong_receipt, times=1)
+    card.get_by_role('button', name=m['gitTokenCreate']).click()
+    expect(card.get_by_role('alert')).to_contain_text(m['gitTokenUnknown'])
+    expect(card.locator('code')).to_have_count(0)
+    expect(add).to_be_disabled()
+    row, = writes
+    invalid = dict(row, prefix='agent/external/another/test/') if agent else dict(row, writable='true')
+    for status, items in [(202, [row]), (200, [invalid]), (200, [row, row])]:
+        page.route(endpoint, json_reply(status, dict(items=items)), times=1)
+        with page.expect_response(endpoint):
+            refresh.click()
+        expect(refresh).to_be_visible()
+        expect(remove).to_have_count(0)
+        expect(add).to_be_disabled()
+    with page.expect_response(endpoint) as restored:
+        refresh.click()
+    assert restored.value.headers['cache-control'] == 'private, no-store'
+    assert restored.value.json()['items'] == [row]
+    expect(card.locator('code')).to_have_count(0)
+    url = endpoint + '/' + row['id'] + '/revoke'
+
+    def lost_revoke(route):
+        assert route.fetch(timeout=10000).status == 204
+        writes.append('revoked')
+        route.abort('connectionreset')
+
+    page.once('dialog', lambda d: d.accept())
+    page.route(url, lost_revoke, times=1)
+    remove.click()
+    expect(card.get_by_role('alert')).to_contain_text(m['gitTokenUnknown'])
+    expect(add).to_be_disabled()
+    with page.expect_response(endpoint) as recovered:
+        refresh.click()
+    assert recovered.value.json()['items'] == [] and writes == [row, 'revoked']
+    expect(add).to_be_enabled()
+
+
 def check_agent_tokens(page, base, repository, admin, user):
     path = 'admin/agent-git-tokens'
     endpoint = base + '/api/v1/' + path
@@ -3827,6 +3886,7 @@ def check_agent_tokens(page, base, repository, admin, user):
     remove.click()
     expect(remove).to_have_count(0)
     assert not api(path, token=admin)['items']
+    check_token_recovery(page, card, endpoint, repository, True)
     print('Agent Git tokens: admin-only, mobile prefix preview, three locales, one-time secret and revoke OK')
 
 
@@ -3869,6 +3929,7 @@ def check_git_tokens(member, base, repository, user, manager):
     remove.click()
     expect(remove).to_have_count(0)
     assert not api('git-tokens', token=user)['items']
+    check_token_recovery(member, card, endpoint, repository, False)
     print('Personal Git tokens: mobile, three locales, one-time display, owner isolation, cancel and revoke OK')
 
 

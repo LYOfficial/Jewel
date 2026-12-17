@@ -209,11 +209,11 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/api/v1/bootstrap` | Authenticated initial view: status, identity, resource lists, the four newest visible `deployments` with full `deploymentCounts`, and `inbox` (first five items with counts, or `null` for automation). Identity, grants and stored lists share one SQLite read snapshot. Live upload progress is added only for authorized managers and superadmins. |
 | GET | `/api/v1/notifications?page=1&limit=12&unread=false` | Human session. Returns `{total,unread,items}` newest first. One-based page, limit 1–50. Counts cover all currently visible items before pagination and filtering. |
 | POST | `/api/v1/notifications/read` | Human session. Up to 16 KiB of JSON: `{ids:[...]}` with 1–50 notification IDs (32 hexadecimal characters each). Rechecks the original session under the write lock. Returns `{changed}`. Already read, retired or inaccessible occurrences are ignored. |
-| GET | `/api/v1/git-keys` | Human session only: own `items` with `id,title,fingerprint,created_at` |
-| POST | `/api/v1/git-keys` | `{title,public_key}` with a single OpenSSH Ed25519 public key. Returns 201, or 409 for duplicate fingerprint or 32-key limit. |
-| POST | `/api/v1/git-keys/{id}/remove` | Remove own key (204); unknown or other user's key returns 404. |
-| GET | `/api/v1/git-tokens` | Own active `items` with `id,title,owner,name,writable,expires_at`. |
-| POST | `/api/v1/git-tokens` | `{title,repository_id,writable,days}`. Single repository, 1–365 days, up to 32 active per user. Requires current read or push access. |
+| GET | `/api/v1/git-keys` | Rechecks the original human session in the read snapshot; own `items` with `id,title,fingerprint,created_at`, `private, no-store`. |
+| POST | `/api/v1/git-keys` | `{title,public_key}` (16 KiB JSON) with a single OpenSSH Ed25519 public key. Returns 201, or 409 for duplicate fingerprint or 32-key limit. Both writes recheck the original human session under the write lock and commit with their audit record. |
+| POST | `/api/v1/git-keys/{id}/remove` | Remove own key (204); unknown or other user's key returns 404. After an uncertain write, reload the list and check the fingerprint before retrying. |
+| GET | `/api/v1/git-tokens` | Own active `items` with `id,title,owner,name,writable,expires_at`. Both token lists use `private, no-store`; list, issue and revoke recheck the original human session in the transaction. |
+| POST | `/api/v1/git-tokens` | `{title,repository_id,writable,days}`. Single repository, 1–365 days, up to 32 active per user. Requires current read or push access. Both token issuance routes accept at most 16 KiB JSON and return the secret once (201). |
 | POST | `/api/v1/git-tokens/{id}/revoke` | Revoke own token (204). |
 | GET | `/api/v1/admin/agent-git-tokens` | Human superadmin: active `items` with `id,username,owner,name,prefix,expires_at`. |
 | POST | `/api/v1/admin/agent-git-tokens` | Human superadmin: `{username,repository_id,scope,days}`. Read the repository, push only under `agent/external/{username}/{scope}/` subject to branch protection. 1–30 days, 256 active per instance. |

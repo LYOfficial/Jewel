@@ -1158,6 +1158,7 @@
   "copyPublicKeyManually": "Expand the public key and copy it manually.",
   "removePersonalKey": "Remove “{0}” from your vault? Enrolled servers keep using their dedicated keys. Remove the public key separately on the target host.",
   "sshPublicKeys": "Git SSH public keys",
+  "gitKeyUnconfirmed": "The change could not be confirmed. Check the name and fingerprint in your Git SSH public keys before retrying.",
   "cloneAndPushRepositoriesWithEdPublic": "Clone and push repositories with Ed25519 public keys.",
   "gitSshIsDisabledOnThisInstance": "Cloning and pushing over SSH are disabled. You can still use your personal vault to sign in to servers.",
   "addPublicKey": "Add public key",

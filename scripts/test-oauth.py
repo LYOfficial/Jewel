@@ -118,6 +118,8 @@ def api(path, data=None, token=None, status=200, *, method=None):
     with response:
         raw = response.read()
         assert response.status == status, (path, response.status, status)
+        if status == 200 and path in ('git-keys', 'git-tokens', 'admin/agent-git-tokens'):
+            assert response.headers.get('Cache-Control') == 'private, no-store', path
         if status in (200, 201) and (path.endswith(('/path-approvals', '/models')) or
                                      re.fullmatch(r'pull-requests(?:/[^/]+(?:/(?:reviews|merge|merge-pool|diff|history))?)?', path)):
             assert response.headers.get('Cache-Control') == 'private, no-store', path

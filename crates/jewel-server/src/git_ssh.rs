@@ -52,29 +52,17 @@ fn fingerprint(key: &PublicKey) -> String {
     key.fingerprint(HashAlg::Sha256).to_string()
 }
 
-async fn human(store: &Store, headers: &HeaderMap) -> Result<String, Response> {
-    match store
-        .session_auth_user(bearer_token(headers).unwrap_or_default())
-        .await
-    {
-        Ok(Some(auth)) if !auth.must_change_password && auth.user.kind == "human" => {
-            Ok(auth.user.id)
-        }
-        Err(error) => Err(store_error(error)),
-        _ => Err(StatusCode::FORBIDDEN.into_response()),
-    }
-}
-
 /// List the current user's Git public key fingerprints.
 #[utoipa::path(get, path = "/api/v1/git-keys", operation_id = "list_git_keys", tag = "Git credentials",
     responses((status = 200, body = openapi::Items<jewel_store::GitKey>)))]
 pub async fn list(
     State(store): State<Store>,
+    auth: server_access::Session,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, Response> {
-    let user = human(&store, &headers).await?;
-    let items = store.git_keys(&user).await.map_err(store_error)?;
-    Ok(Json(json!({"items":items})))
+) -> Result<Response, Response> {
+    let session = server_access::member_session(&auth, &headers)?;
+    let items = store.git_keys(session).await.map_err(store_error)?;
+    Ok(private_json(openapi::Items { items }))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -88,13 +76,16 @@ pub struct AddKey {
 
 /// Register a personal Git SSH public key.
 #[utoipa::path(post, path = "/api/v1/git-keys", operation_id = "add_git_key", tag = "Git credentials", request_body = AddKey,
-    responses((status = 201), (status = 409, description = "Duplicate key or limit reached")))]
+    responses((status = 201), (status = 400, description = "Invalid title or Ed25519 public key"),
+        (status = 409, description = "Duplicate key or limit reached"), (status = 413, description = "Body exceeds 16 KiB"),
+        (status = 422, description = "Invalid key request")))]
 pub async fn add(
     State(store): State<Store>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Json(input): Json<AddKey>,
 ) -> Result<StatusCode, Response> {
-    let user = human(&store, &headers).await?;
+    let session = server_access::member_session(&auth, &headers)?;
     let title = input.title.trim();
     let text = input.public_key.trim();
     let invalid = || {
@@ -117,7 +108,7 @@ pub async fn add(
         return Err(invalid());
     }
     store
-        .add_git_key(&user, title, &fingerprint(&key))
+        .add_git_key(session, title, &fingerprint(&key))
         .await
         .map_err(|err| match err {
             StoreError::Conflict => (
@@ -131,15 +122,17 @@ pub async fn add(
 }
 
 /// Remove a personal Git SSH public key.
-#[utoipa::path(post, path = "/api/v1/git-keys/{id}/remove", operation_id = "remove_git_key", tag = "Git credentials", responses((status = 204)))]
+#[utoipa::path(post, path = "/api/v1/git-keys/{id}/remove", operation_id = "remove_git_key", tag = "Git credentials",
+    responses((status = 204), (status = 404, description = "Unknown key for this account")))]
 pub async fn remove(
     State(store): State<Store>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, Response> {
-    let user = human(&store, &headers).await?;
+    let session = server_access::member_session(&auth, &headers)?;
     store
-        .remove_git_key(&user, &id)
+        .remove_git_key(session, &id)
         .await
         .map_err(store_error)?;
     Ok(StatusCode::NO_CONTENT)

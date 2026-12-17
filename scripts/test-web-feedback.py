@@ -254,6 +254,14 @@ def check_git_keys(page, base, key):
     page.route(url, lambda r: r.fulfill(status=503, json={}), times=1)
     alert.get_by_role('button', name=m['refresh']).click()
     card = page.get_by_role('region', name=m['sshPublicKeys'])
+    expect(card.get_by_role('alert')).to_contain_text('503')
+    invalid = dict(key, title='bad', id='../other')
+    for rows in ([invalid], [key, key], [dict(key, fingerprint='bad')]):
+        page.route(url, lambda r, *, items=rows: r.fulfill(json=dict(items=items)), times=1)
+        with page.expect_response(url):
+            card.get_by_role('button', name=m['retry']).click()
+        expect(card.get_by_role('alert')).to_have_text(m['couldNotLoadDataTryAgain'])
+        expect(card.get_by_role('button', name=m['remove'], exact=True)).to_have_count(0)
     card.get_by_role('button', name=m['retry']).click()
     card.get_by_role('button', name=m['addPublicKey']).click()
     card.locator('[name=title]').fill('test-key')
@@ -281,7 +289,47 @@ def check_git_keys(page, base, key):
         remove.click()
     assert refreshed.value.json()['items'] == []
     expect(fingerprint).to_have_count(0)
-    print('Git SSH keys: deferred script failure, isolated refresh, list retry, mobile locales, add and remove OK')
+    posts = []
+
+    def lost(route):
+        assert route.request.method == 'POST'
+        posts.append(route.fetch(timeout=10000).status)
+        route.abort('connectionreset')
+
+    card.get_by_role('button', name=m['addPublicKey']).click()
+    card.locator('[name=title]').fill('check fingerprint')
+    field.fill(key['public_key'])
+    page.route(url, lambda r: r.fulfill(status=200, json={}), times=1)
+    with page.expect_response(lambda r: r.url == url and r.request.method == 'GET') as unchanged:
+        save.click()
+    assert unchanged.value.json()['items'] == []
+    expect(card.get_by_role('alert')).to_have_text(m['gitKeyUnconfirmed'])
+    card.get_by_role('button', name=m['addPublicKey']).click()
+    expect(card.locator('[name=title]')).to_have_value('check fingerprint')
+    expect(field).to_have_value(key['public_key'].strip())
+    page.route(url, lambda r: r.fulfill(status=503, json={}), times=1)
+    page.route(url, lost, times=1)
+    save.click()
+    expect(card.get_by_role('button', name=m['retry'])).to_be_visible()
+    expect(card.get_by_role('button', name=m['addPublicKey'])).to_have_count(0)
+    with page.expect_response(url) as listed:
+        card.get_by_role('button', name=m['retry']).click()
+    assert listed.value.headers['cache-control'] == 'private, no-store'
+    item, = listed.value.json()['items']
+    for lang, catalog in messages.items():
+        page.locator('select:has(option[value="zh-TW"])').select_option(lang)
+        localized = page.get_by_role('region', name=catalog['sshPublicKeys'])
+        expect(localized.get_by_role('alert')).to_have_text(catalog['gitKeyUnconfirmed'])
+        expect(localized.get_by_text(key['fingerprint'], exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.once('dialog', lambda d: d.accept())
+    page.route(url + '/' + item['id'] + '/remove', lost, times=1)
+    with page.expect_response(url) as listed:
+        remove.click()
+    assert listed.value.json()['items'] == [] and posts == [201, 204]
+    expect(card.get_by_role('alert')).to_have_text(m['gitKeyUnconfirmed'])
+    expect(fingerprint).to_have_count(0)
+    print('Git SSH keys: deferred script, invalid lists, lost receipts, read retry, mobile locales, add and remove OK')
 
 
 def check_engine(page, admin):

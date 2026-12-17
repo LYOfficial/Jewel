@@ -6593,6 +6593,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn git_keys_recheck_the_original_session_under_the_write_lock() -> Result<(), StoreError>
+    {
+        let (store, path) = dispatch_fixture().await?;
+        let owner = issue_owner(&store).await;
+        let other = trigger_admin(&store).await?;
+        let live = store.issue_password_session("owner", "fixture").await?;
+        with_request_actor("owner".into(), async {
+            assert!(matches!(
+                store.git_keys(&other).await,
+                Err(StoreError::Forbidden)
+            ));
+            store.add_git_key(&owner, "keep", "fp1").await?;
+            let (_, id) = store.git_key_registration("fp1").await?.unwrap();
+            let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+                .bind(hash_token(&owner))
+                .execute(&mut *lock)
+                .await?;
+            let writes = async {
+                tokio::join!(
+                    store.add_git_key(&owner, "late", "fp2"),
+                    store.remove_git_key(&owner, &id)
+                )
+            };
+            tokio::pin!(writes);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut writes)
+                    .await
+                    .is_err()
+            );
+            lock.commit().await?;
+            assert!(matches!(
+                writes.await,
+                (Err(StoreError::Forbidden), Err(StoreError::Forbidden))
+            ));
+            assert!(matches!(
+                store.git_keys(&owner).await,
+                Err(StoreError::Forbidden)
+            ));
+            assert_eq!(store.git_keys(&live).await?.len(), 1);
+            assert!(store.git_key_registration("fp2").await?.is_none());
+            store.remove_git_key(&live, &id).await?;
+            assert!(store.git_key_registration("fp1").await?.is_none());
+            Ok::<_, StoreError>(())
+        })
+        .await?;
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn dashboard_rechecks_the_original_session_and_uses_one_snapshot(
     ) -> Result<(), StoreError> {
         let (store, path) = dispatch_fixture().await?;

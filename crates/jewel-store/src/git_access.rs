@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{RepositoryRecord, SqlitePool, Store, StoreError};
+use super::{human_session, RepositoryRecord, SqlitePool, Store, StoreError};
 use jewel_core::policy::RepositoryAccess;
 use serde::Serialize;
 
@@ -93,27 +93,30 @@ impl Store {
         .await?)
     }
 
-    pub async fn git_keys(&self, user: &str) -> Result<Vec<GitKey>, StoreError> {
+    pub async fn git_keys(&self, session: &str) -> Result<Vec<GitKey>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let user = human_session(&mut tx, session, false).await?;
         Ok(sqlx::query_as("SELECT id,title,fingerprint,created_at FROM git_keys WHERE user_id=? ORDER BY rowid DESC")
-            .bind(user).fetch_all(&self.pool).await?)
+            .bind(user).fetch_all(&mut *tx).await?)
     }
 
     pub async fn add_git_key(
         &self,
-        user: &str,
+        session: &str,
         title: &str,
         fingerprint: &str,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let user = human_session(&mut tx, session, false).await?;
         let result = sqlx::query(
             "INSERT OR IGNORE INTO git_keys(id,user_id,title,fingerprint)
             SELECT ?,?,?,? WHERE (SELECT count(*) FROM git_keys WHERE user_id=?) < 32",
         )
         .bind(uuid::Uuid::now_v7().to_string())
-        .bind(user)
+        .bind(&user)
         .bind(title)
         .bind(fingerprint)
-        .bind(user)
+        .bind(&user)
         .execute(&mut *tx)
         .await?;
         if result.rows_affected() != 1 {
@@ -125,12 +128,13 @@ impl Store {
         Ok(())
     }
 
-    pub async fn remove_git_key(&self, user: &str, id: &str) -> Result<(), StoreError> {
+    pub async fn remove_git_key(&self, session: &str, id: &str) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let user = human_session(&mut tx, session, false).await?;
         let fp: String = sqlx::query_scalar(
             "DELETE FROM git_keys WHERE user_id=? AND id=? RETURNING fingerprint",
         )
-        .bind(user)
+        .bind(&user)
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?

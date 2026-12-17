@@ -212,10 +212,12 @@ pub(super) async fn password_changed(
 }
 
 impl Store {
-    pub async fn git_tokens(&self, user: &str) -> Result<Vec<GitToken>, StoreError> {
+    pub async fn git_tokens(&self, session: &str) -> Result<Vec<GitToken>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let user = human_session(&mut tx, session, false).await?;
         Ok(sqlx::query_as("SELECT t.id,t.title,r.owner,r.name,t.writable,t.expires_at FROM git_tokens t
             JOIN repositories r ON r.id=t.repository_id WHERE t.user_id=? AND t.expires_at>CURRENT_TIMESTAMP
-            ORDER BY t.rowid DESC").bind(user).fetch_all(&self.pool).await?)
+            ORDER BY t.rowid DESC").bind(user).fetch_all(&mut *tx).await?)
     }
 
     pub async fn issue_git_token(
@@ -235,16 +237,13 @@ impl Store {
             return Err(StoreError::InvalidValue("git token".into()));
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let (user, owner, name): (String, String, String) = sqlx::query_as(
-            "SELECT s.user_id,r.owner,r.name
-            FROM auth_sessions s JOIN auth_accounts a ON a.user_id=s.user_id JOIN repositories r ON r.id=?
-            WHERE s.token_hash=? AND s.expires_at>CURRENT_TIMESTAMP AND NOT a.must_change_password",
-        )
-        .bind(repo)
-        .bind(hash_token(session))
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(StoreError::Forbidden)?;
+        let user = human_session(&mut tx, session, false).await?;
+        let (owner, name): (String, String) =
+            sqlx::query_as("SELECT owner,name FROM repositories WHERE id=?")
+                .bind(repo)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(StoreError::Forbidden)?;
         if !Self::git_access_in(&mut tx, &user, &owner, &name, writable).await? {
             return Err(StoreError::Forbidden);
         }
@@ -265,11 +264,12 @@ impl Store {
         Ok((token, secret))
     }
 
-    pub async fn revoke_git_token(&self, user: &str, id: &str) -> Result<(), StoreError> {
+    pub async fn revoke_git_token(&self, session: &str, id: &str) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let user = human_session(&mut tx, session, false).await?;
         if sqlx::query("DELETE FROM git_tokens WHERE id=? AND user_id=?")
             .bind(id)
-            .bind(user)
+            .bind(&user)
             .execute(&mut *tx)
             .await?
             .rows_affected()
@@ -317,8 +317,25 @@ mod tests {
             INSERT INTO repositories(id,owner,name,default_branch,visibility) VALUES('r','team','demo','main','private');")
             .execute(store.pool()).await?;
         let session = store.issue_password_session("u", "unused").await?;
-        let issue = || store.issue_git_token(&session, "r", "work", true, 1);
+        let issue = || {
+            with_request_actor(
+                "u".into(),
+                store.issue_git_token(&session, "r", "work", true, 1),
+            )
+        };
+        assert!(matches!(
+            with_request_actor(
+                "other".into(),
+                store.issue_git_token(&session, "r", "work", true, 1)
+            )
+            .await,
+            Err(StoreError::Forbidden)
+        ));
         let (item, secret) = issue().await?;
+        assert!(matches!(
+            with_request_actor("other".into(), store.git_tokens(&session)).await,
+            Err(StoreError::Forbidden)
+        ));
         let grant = store
             .authenticate_git_token(&secret, Some("alice"))
             .await?
@@ -344,8 +361,8 @@ mod tests {
         sqlx::query("UPDATE auth_accounts SET must_change_password=0")
             .execute(store.pool())
             .await?;
-        store.revoke_git_token("u", &item.id).await?;
-        let (_, replacement) = issue().await?;
+        with_request_actor("u".into(), store.revoke_git_token(&session, &item.id)).await?;
+        let (active, replacement) = issue().await?;
         assert!(!grant.check_receive(&path).await?);
         assert!(
             store
@@ -357,6 +374,15 @@ mod tests {
         );
         store.revoke_session(&session).await?;
         assert!(matches!(issue().await, Err(StoreError::Forbidden)));
+        assert!(matches!(
+            with_request_actor("u".into(), store.revoke_git_token(&session, &active.id)).await,
+            Err(StoreError::Forbidden)
+        ));
+        let live = store.issue_password_session("u", "unused").await?;
+        assert_eq!(
+            with_request_actor("u".into(), store.git_tokens(&live)).await?[0].id,
+            active.id
+        );
         store.pool.close().await;
         crate::remove_fixture_files(path);
         Ok(())

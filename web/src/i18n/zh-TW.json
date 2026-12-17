@@ -1158,6 +1158,7 @@
   "copyPublicKeyManually": "請展開公鑰並手動複製。",
   "removePersonalKey": "從個人金鑰庫移除「{0}」？已納管的伺服器繼續使用專用金鑰。目標主機上的公鑰需另行移除。",
   "sshPublicKeys": "Git SSH 公鑰",
+  "gitKeyUnconfirmed": "無法確認公鑰操作結果。請先在 Git SSH 公鑰清單中核對名稱和指紋，再決定是否重試。",
   "cloneAndPushRepositoriesWithEdPublic": "使用 Ed25519 公鑰複製和推送倉庫。",
   "gitSshIsDisabledOnThisInstance": "此執行個體未開啟透過 SSH 複製和推送儲存庫，不影響使用個人金鑰庫登入伺服器。",
   "addPublicKey": "新增公鑰",

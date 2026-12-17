@@ -648,6 +648,37 @@ def check_audit(call, directory, admin):
     print('Audit: immutable rows, live roles, metadata only, client isolation, legacy data and bounded cursor OK')
 
 
+def check_git_keys(call, alice, key):
+    endpoint = 'git-keys'
+    request = dict(title=' Work ', public_key=key.with_suffix('.pub').read_text().strip())
+    for token, status in ((None, 401), (fixture['STATIC'], 403)):
+        call(endpoint, token=token, status=status)
+        call(endpoint, request, status, token=token)
+        call(endpoint + '/unknown/remove', method='POST', token=token, status=status)
+    call(endpoint, dict(request, public_key=request['public_key'] + '\nsecond'), 400, token=alice)
+    api(endpoint, dict(request, public_key='x' * 16384), alice, 413)
+    api(endpoint, dict(request, user_id='admin'), alice, 422)
+    call(endpoint, request, 201, token=alice)
+    call(endpoint, request, 409)
+    assert not call(endpoint)['items']
+    item, = call(endpoint, token=alice)['items']
+    assert item['title'] == 'Work' and re.fullmatch(r'SHA256:[A-Za-z0-9+/]{43}', item['fingerprint'])
+    remove = endpoint + '/' + item['id'] + '/remove'
+    call(remove, method='POST', status=404)
+    with closing(sqlite3.connect(key.parent / 'jewel.db')) as db:
+        db.execute("""CREATE TRIGGER fail_git_key BEFORE INSERT ON audit_log WHEN NEW.event->>'$.kind' LIKE 'git.key.%'
+                      BEGIN SELECT RAISE(ABORT,'test'); END""")
+        try:
+            api(remove, token=alice, status=500, method='POST')
+            assert call(endpoint, token=alice)['items'] == [item]
+        finally:
+            db.execute('DROP TRIGGER fail_git_key')
+    call(remove, method='POST', status=204, token=alice)
+    call(remove, method='POST', status=404, token=alice)
+    assert not call(endpoint, token=alice)['items']
+    print('Git public keys: ownership, duplicate, request limit, audit rollback and removal OK')
+
+
 def check_vault(call, spec, alice, key, extra_secrets):
     schema = spec['components']['schemas']['KeyInput']
     variant, = [item for item in schema['oneOf'] if 'private_key' in item['properties']]
@@ -1477,8 +1508,10 @@ def exercise(spec, directory, admin, extra_secrets, password):
     key = directory / 'contract-key'
     subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True, timeout=10)
     check_vault(call, spec, alice, key, extra_secrets)
+    check_git_keys(call, alice, key)
     call('auth/logout', method='POST', token=alice, status=204)
     call('ssh-keys', token=alice, status=401)
+    call('git-keys', token=alice, status=401)
     api('openapi.json', token=alice, status=401)
     target = 'https://hooks.invalid/' + secrets.token_hex(24)
     subscription = dict(url=target, events=['pr', 'review', 'deploy', 'push', 'run'])
@@ -1494,14 +1527,25 @@ def exercise(spec, directory, admin, extra_secrets, password):
     call(action, dict(action='resume'), 409)
     api(action, dict(action='remove'), fixture['STATIC'], 403)
 
-    call('git-keys', dict(title='key', public_key=key.with_suffix('.pub').read_text().strip()), 201)
-    call('git-keys/' + call('git-keys')['items'][0]['id'] + '/remove', method='POST', status=204)
     for endpoint, grant in [('git-tokens', dict(title='pull', writable=False)),
                             ('admin/agent-git-tokens', dict(username='assistant', scope='test'))]:
-        receipt = call(endpoint, dict(grant, repository_id=repo['id'], days=1), 201)
+        request = dict(grant, repository_id=repo['id'], days=1)
+        for token, status in ((None, 401), (fixture['STATIC'], 403), (alice, 401)):
+            call(endpoint, token=token, status=status)
+            call(endpoint, request, status, token=token)
+            call(endpoint + '/missing/revoke', method='POST', status=status, token=token)
+        api(endpoint, dict(request, days=0), admin, 400)
+        api(endpoint, dict(request, repository_id='x' * 16384), admin, 413)
+        api(endpoint, dict(request, issuer='admin'), admin, 422)
+        receipt = call(endpoint, request, 201)
+        extra_secrets.append(receipt['token'])
+        call(endpoint, request, 409)
         api('openapi.json', token=receipt['token'], status=401)
         assert call(endpoint)['items'] == [receipt['item']]
-        call(endpoint + '/' + receipt['item']['id'] + '/revoke', method='POST', status=204)
+        revoke = endpoint + '/' + receipt['item']['id'] + '/revoke'
+        call(revoke, method='POST', status=204)
+        call(revoke, method='POST', status=404)
+        assert not call(endpoint)['items']
 
     code = 'repositories/admin/demo/'
     call(code + 'tree')

@@ -2509,19 +2509,32 @@ impl Store {
         Self::check_isolation_in(&mut *self.pool.acquire().await?, input).await
     }
 
-    async fn check_isolation_in(
+    pub async fn check_server_name(&self, name: &str) -> Result<(), StoreError> {
+        Self::check_server_name_in(&mut *self.pool.acquire().await?, name).await
+    }
+
+    async fn check_server_name_in(
         db: &mut sqlx::SqliteConnection,
-        input: &CreateServerInput<'_>,
+        name: &str,
     ) -> Result<(), StoreError> {
+        validate_name(name, "server name")?;
         if sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM servers WHERE name=? AND status!='revoked')",
         )
-        .bind(input.name)
-        .fetch_one(&mut *db)
+        .bind(name)
+        .fetch_one(db)
         .await?
         {
             return Err(StoreError::ServerNameTaken);
         }
+        Ok(())
+    }
+
+    async fn check_isolation_in(
+        db: &mut sqlx::SqliteConnection,
+        input: &CreateServerInput<'_>,
+    ) -> Result<(), StoreError> {
+        Self::check_server_name_in(db, input.name).await?;
         // Offboarding does not erase remote workspaces or change trust domains.
         // Allow a dedicated host to re-enroll only in its original trust domain.
         let conflict: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM servers WHERE (role='trusted' OR ?1='trusted')
@@ -2571,9 +2584,10 @@ impl Store {
             .execute(&mut *tx)
             .await
             .map_err(|error| match error {
-                sqlx::Error::Database(database)
-                    if database.message().to_ascii_lowercase().contains("unique") =>
-                {
+                sqlx::Error::Database(database) if database.message() == "UNIQUE constraint failed: servers.name" => {
+                    StoreError::ServerNameTaken
+                }
+                sqlx::Error::Database(database) if database.is_unique_violation() => {
                     StoreError::Conflict
                 }
                 other => StoreError::Database(other),

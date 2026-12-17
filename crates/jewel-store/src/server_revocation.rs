@@ -324,6 +324,15 @@ mod tests {
         assert_eq!(store.server("active").await?.capacity, 1);
         let old = store.server("old").await?;
         assert_eq!(old.name, "machine");
+        store.check_server_name(&old.name).await?;
+        assert!(matches!(
+            store.check_server_name("other").await,
+            Err(StoreError::ServerNameTaken)
+        ));
+        assert!(matches!(
+            store.check_server_name("..").await,
+            Err(StoreError::InvalidValue(_))
+        ));
         assert_eq!(old.last_probe, Some(json!({})));
         assert_eq!(old.host_key_fingerprint, "pin");
         assert!(
@@ -440,6 +449,10 @@ mod tests {
         assert_eq!(store.activity_counts().await?.pending_revocations, 1);
         let pending = store.server("s").await?;
         assert_eq!(pending.status, "revoking");
+        assert!(matches!(
+            store.check_server_name("machine").await,
+            Err(StoreError::ServerNameTaken)
+        ));
         assert!(store.server_key("s").await.is_err());
         assert!(store.update_server_status("s", "offline").await.is_err());
         let resume =
@@ -466,6 +479,7 @@ mod tests {
         assert!(store.server_rotation("s").await.is_err());
         assert!(store.update_server_status("s", "ready").await.is_err());
         assert!(store.servers().await?.is_empty());
+        store.check_server_name("machine").await?;
         assert_eq!(store.activity_counts().await?.servers, 0);
         assert_eq!(store.job("j").await?.runner_server_id.as_deref(), Some("s"));
         assert_eq!(sqlx::query_scalar::<_,String>("SELECT json_extract(event,'$.phase') FROM audit_log WHERE json_extract(event,'$.event')='server.revoke' ORDER BY rowid").fetch_all(store.pool()).await?,["revoking","retry","revoked"]);

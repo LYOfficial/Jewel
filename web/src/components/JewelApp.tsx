@@ -13,7 +13,18 @@ import {
   MessageError,
   parseDate,
 } from "../i18n";
-import { FormEvent, ReactNode, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  FormEvent,
+  ReactNode,
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Icon, type IconName } from "./Icon";
 import type { DiskSample } from "./NodeDisk";
 import { subscribe, type ReplayState } from "./replay";
@@ -43,10 +54,10 @@ const RunPanels = lazy(loadPanels);
 const RunTools = lazy(() => import("./RunTools").then((m) => ({ default: m.RunTools })));
 const RunGuidance = lazy(() => import("./RunGuidance"));
 const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
+const FormModal = lazy(() => import("./FormModal"));
 const TaskDialog = lazy(() => import("./TaskDialog"));
 const CloneModal = lazy(() => import("./CloneModal"));
-const loadKeys = () => import("./PersonalKeys").then((m) => ({ default: m.PersonalKeys }));
-const PersonalKeys = lazy(loadKeys);
+const PersonalKeys = lazy(() => import("./PersonalKeys").then((m) => ({ default: m.PersonalKeys })));
 const GitKeys = lazy(() => import("./GitKeys"));
 const GitTokens = lazy(() => import("./GitTokens"));
 const AdminPage = lazy(() => import("./AdminPage"));
@@ -60,13 +71,9 @@ const OAuthButtons = lazy(() => import("./OAuthPanel").then((m) => ({ default: m
 const WorkflowJobs = lazy(() => import("./WorkflowJobs"));
 const DeploymentDetail = lazy(() => import("./DeploymentDetail"));
 const DeploymentHistory = lazy(() => import("./DeploymentHistory"));
-const NodeDisk = lazy(() => import("./NodeDisk").then((m) => ({ default: m.NodeDisk })));
-const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ProbeHistory })));
-const KeyRotation = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.KeyRotation })));
-const OffboardServer = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.OffboardServer })));
+const ServersPage = lazy(() => import("./ServersPage"));
 const ServerStorage = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ServerStorage })));
 const ReleaseTarget = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ReleaseTarget })));
-const ServerAccess = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ServerAccess })));
 const WorkspaceEditor = lazy(() => import("./WorkspaceEditor"));
 const RepoFile = lazy(() => import("./RepoFile"));
 const NewFile = lazy(() => import("./NewFile"));
@@ -99,9 +106,9 @@ declare global {
   }
 }
 export type ModelSelection = { role: string; model_id: string; model: string; protocol: string; harness: string };
-type NodeUpdate = { installed_sha256: string; bundled_sha256: string };
-type ProbeAction = "probe" | "install" | NodeUpdate;
-type Probe = {
+export type NodeUpdate = { installed_sha256: string; bundled_sha256: string };
+export type ProbeAction = "probe" | "install" | NodeUpdate;
+export type Probe = {
   node: DiskSample & {
     os: string;
     arch: string;
@@ -319,7 +326,7 @@ export type PullRequest = Origin & {
 type Status = { name: string; status: string; version: string; git_ssh?: { port: number; fingerprint: string } | null };
 type User = { id: string; username: string; display_name: string; kind: string; created_at: string };
 type AuthResult = { token: string; user: User; is_superadmin: boolean; must_change_password: boolean };
-type FormModalName = "repo" | "server" | "model";
+export type FormModalName = "repo" | "server" | "model";
 type ModalName = FormModalName | "task" | "issue-task" | "token" | "clone" | "notifications";
 
 export type DataState = {
@@ -2993,341 +3000,6 @@ function PullRequestList({ data, owner, name }: { data: DataState; owner: string
     </div>
   );
 }
-function ServersPage({
-  api,
-  data,
-  onAdd,
-  onProbe,
-  refresh,
-}: {
-  api: Api;
-  data: DataState;
-  onAdd: () => void;
-  onProbe: (id: string, action: ProbeAction) => Promise<Probe>;
-  refresh: () => Promise<void>;
-}) {
-  const { tr } = useLanguage();
-  const [removed, setRemoved] = useState("");
-  return (
-    <>
-      <PageHead
-        title={tr("serverPool")}
-        description={tr("connectOverSshToUseAServer")}
-        action={
-          data.identity?.is_superadmin && (
-            <div className="flex flex-wrap gap-2">
-              <a className="j-btn" href="#/servers/proxy">
-                {tr("domainsAndCertificates")}
-              </a>
-              <button className="j-btn j-btn-primary" onClick={onAdd}>
-                <Icon name="plus" size={16} />
-                {tr("addServer")}
-              </button>
-            </div>
-          )
-        }
-      />
-      {removed && (
-        <p className="mb-3 text-sm text-[var(--ok)]" role="status">
-          {tr("offboardDone", removed)}
-        </p>
-      )}
-      <div className="grid grid-cols-3 gap-4 max-[1180px]:grid-cols-2 max-[820px]:grid-cols-1">
-        {data.servers.length ? (
-          data.servers.map((server) => (
-            <ServerCard
-              api={api}
-              server={server}
-              admin={!!data.identity?.is_superadmin}
-              onProbe={(action) => onProbe(server.id, action)}
-              onOffboard={(done) => {
-                if (done) setRemoved(server.name);
-                void refresh();
-              }}
-              key={server.id}
-            />
-          ))
-        ) : (
-          <div className="j-card col-span-full">
-            <Empty
-              title={tr("noManagedServers")}
-              detail={
-                data.identity?.is_superadmin ? tr("signInOnceWithAPasswordOr") : tr("askASuperAdministratorToAddA")
-              }
-              action={
-                data.identity?.is_superadmin && (
-                  <button className="j-btn j-btn-primary j-btn-sm" onClick={onAdd}>
-                    <Icon name="plus" size={15} />
-                    {tr("addYourFirstServer")}
-                  </button>
-                )
-              }
-            />
-          </div>
-        )}
-      </div>
-    </>
-  );
-}
-function ServerCard({
-  api,
-  server,
-  onProbe,
-  onOffboard,
-  admin,
-}: {
-  api: Api;
-  server: Server;
-  onProbe: (action: ProbeAction) => Promise<Probe>;
-  onOffboard: (done: boolean) => void;
-  admin: boolean;
-}) {
-  const { tr, term, time, locale } = useLanguage();
-  const pending = server.status === "revoking";
-  const manage = !pending && (admin || server.permissions?.manage);
-  const operate = !pending && (admin || server.permissions?.operate);
-  const [permissionsOpen, setPermissionsOpen] = useState(false);
-  const [expanded, setExpanded] = useState(pending);
-  const [latest, setLatest] = useState<Probe | null>(null);
-  const result = server.last_probe ?? latest;
-  const gib = (value?: number | null) =>
-    value == null ? "—" : `${(value / 2 ** 30).toLocaleString(locale, { maximumFractionDigits: 2 })} GiB`;
-  const [busy, setBusy] = useState<"probe" | "install" | "check" | "apply" | "key" | "offboard" | null>(null);
-  const [update, setUpdate] = useState<NodeUpdate>();
-  const [error, setError] = useFeedback();
-  async function probe(action: ProbeAction | "check" = "probe") {
-    const host = `${server.user}@${server.host}:${server.port}`;
-    if (action === "install" && !window.confirm(tr("confirmNodeInstall", host))) return;
-    if (typeof action === "object" && !window.confirm(tr("confirmNodeUpdate", host))) return;
-    setBusy(typeof action === "object" ? "apply" : action);
-    setUpdate(undefined);
-    setError("");
-    setExpanded(true);
-    try {
-      if (action === "check") {
-        setUpdate(
-          await api<NodeUpdate>(`/api/v1/servers/${encodeURIComponent(server.id)}/node-update`, {
-            method: "POST",
-            body: JSON.stringify({ action: "check" }),
-          }),
-        );
-      } else {
-        setLatest(await onProbe(action));
-        if (typeof action === "object") setUpdate({ ...action, installed_sha256: action.bundled_sha256 });
-      }
-    } catch (e) {
-      setError(asError(e));
-    } finally {
-      setBusy(null);
-    }
-  }
-  const online = statusKind(server.status) === "ok" || server.status === "online";
-  return (
-    <div className="j-card flex min-w-0 flex-col gap-3 p-4 [overflow-wrap:anywhere]">
-      <div className="flex items-center justify-between">
-        <h2 className="flex items-center gap-2 text-[15px] font-bold">
-          <span className={`h-2 w-2 rounded-full ${online ? "bg-[var(--ok)]" : "bg-[var(--faint)]"}`} />
-          {server.name}
-        </h2>
-        <Chip value={server.status || "pending"} />
-      </div>
-      <div className="font-mono text-xs text-[var(--muted)]">
-        {server.user}@{server.host}:{server.port}
-      </div>
-      <p className="text-xs text-[var(--muted)]">
-        {server.region || tr("noRegion")} · {term(server.role)}
-      </p>
-      {result && (
-        <div className="space-y-1">
-          <NodeDisk sample={result.node} />
-          {server.probed_at && (
-            <p className="text-xs text-[var(--muted)]">{tr("lastSuccessfulProbe", time(server.probed_at))}</p>
-          )}
-        </div>
-      )}
-      <div className="flex flex-wrap gap-1.5">
-        <span className="j-chip">
-          {server.host_key_confirmed ? tr("identityVerified") : tr("awaitingVerification")}
-        </span>
-        <span className="j-chip">SSH</span>
-        {server.permissions &&
-          (["manage", "operate", "can_use", "deploy"] as const).map(
-            (k) =>
-              server.permissions?.[k] && (
-                <span key={k} className="j-chip">
-                  {tr(
-                    (
-                      {
-                        manage: "rightManage",
-                        operate: "rightOperate",
-                        can_use: "rightUse",
-                        deploy: "rightDeploy",
-                      } as const
-                    )[k],
-                  )}
-                </span>
-              ),
-          )}
-      </div>
-      {server.host_key_fingerprint && (
-        <p className="truncate font-mono text-[10px] text-[var(--faint)]" title={server.host_key_fingerprint}>
-          {server.host_key_fingerprint}
-        </p>
-      )}
-      {expanded && (
-        <div className="space-y-2 rounded-lg bg-[var(--bg2)] p-3 text-xs [overflow-wrap:anywhere]">
-          <p>
-            {tr("concurrency")}
-            {server.capacity} {tr("labels")}
-            {server.labels === "[]" ? tr("noneLabel") : JSON.parse(server.labels).join(" · ")}
-          </p>
-          <p>
-            {tr("hostFingerprint")}
-            {server.host_key_fingerprint || tr("notSet")}
-          </p>
-          {result && (
-            <div className="space-y-2" role="status">
-              <p>
-                jewel-node {result.node.version || "—"} · {result.node.os} / {result.node.arch}
-              </p>
-              <p>{tr("nodeResources", result.node.parallelism, gib(result.node.memory_total_bytes))}</p>
-              <div className="flex flex-wrap gap-1.5">
-                {(
-                  [
-                    ["Git", result.node.git],
-                    [tr("nodeAgentRuntime"), result.node.agent_runtime],
-                    [tr("nodeAgentSandbox"), result.node.agent_sandbox === 1],
-                    ["Docker", result.node.docker],
-                    ["Podman", result.node.podman],
-                    ["Bubblewrap", result.node.bubblewrap],
-                    [tr("nodeSandbox"), result.node.job_sandbox === 1],
-                    [tr("nodeDeadline"), result.node.job_deadline === 1],
-                    [tr("nodeEnvPipe"), result.node.job_env_pipe === 1],
-                    [tr("nodeUserNamespace"), result.node.user_namespace],
-                    [tr("nodeSystemdUser"), result.node.systemd_user],
-                  ] as const
-                ).map(([label, present]) => (
-                  <span key={label} className="j-chip">
-                    {label} · {present == null ? "—" : present ? tr("nodeDetected") : tr("nodeNotDetected")}
-                  </span>
-                ))}
-              </div>
-              {result.link && (
-                <p>
-                  {tr(
-                    "nodeLink",
-                    (result.link.rtt_us / 1000).toFixed(1),
-                    (result.link.bytes_per_second / 1024).toFixed(1),
-                  )}
-                </p>
-              )}
-            </div>
-          )}
-          {manage && !!server.host_key_confirmed && (
-            <div className="space-y-2">
-              <button className="j-btn j-btn-sm" disabled={!!busy} onClick={() => probe("check")}>
-                {busy === "check" ? tr("checking") : busy === "apply" ? tr("nodeUpdating") : tr("checkNodeUpdate")}
-              </button>
-              {update && (
-                <div role="status" className="space-y-2">
-                  <p>
-                    {tr("installedNodeHash")} <code>{update.installed_sha256}</code>
-                  </p>
-                  {update.installed_sha256 === update.bundled_sha256 ? (
-                    <p>{tr("nodeMatches")}</p>
-                  ) : (
-                    <>
-                      <p>
-                        {tr("bundledNodeHash")} <code>{update.bundled_sha256}</code>
-                      </p>
-                      <button className="j-btn j-btn-sm j-btn-primary" disabled={!!busy} onClick={() => probe(update)}>
-                        {tr("applyNodeUpdate")}
-                      </button>
-                    </>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-          {manage && !!server.host_key_confirmed && (
-            <PageBoundary inline>
-              <KeyRotation
-                api={api}
-                server={server}
-                disabled={!!busy}
-                onBusy={(active) => {
-                  if (active) setError("");
-                  setBusy(active ? "key" : null);
-                }}
-              />
-            </PageBoundary>
-          )}
-          {(admin || manage || operate) && (!busy || busy === "key" || busy === "offboard") && (
-            <ProbeHistory api={api} server={server} />
-          )}
-          {admin && !!server.host_key_confirmed && (
-            <PageBoundary inline>
-              <OffboardServer
-                api={api}
-                server={server}
-                disabled={!!busy}
-                onBusy={(active) => {
-                  if (active) setError("");
-                  setBusy(active ? "offboard" : null);
-                }}
-                onResult={onOffboard}
-              />
-            </PageBoundary>
-          )}
-          {error && (
-            <p role="alert" className="text-[var(--bad)]">
-              {error}
-            </p>
-          )}
-        </div>
-      )}
-      <div className="grid grid-cols-2 gap-2">
-        <button
-          className="j-btn j-btn-sm"
-          disabled={busy === "offboard"}
-          aria-expanded={expanded}
-          onClick={() => setExpanded(!expanded)}
-        >
-          {expanded ? tr("collapse") : tr("details")}
-        </button>
-        {(manage || operate) && (
-          <button className="j-btn j-btn-sm" disabled={!!busy || !server.host_key_confirmed} onClick={() => probe()}>
-            {busy === "probe" ? tr("checking") : tr("checkCapabilities")}
-          </button>
-        )}
-        {manage && !!server.host_key_confirmed && !online && (
-          <button className="j-btn j-btn-sm col-span-full" disabled={!!busy} onClick={() => probe("install")}>
-            {busy === "install" ? tr("nodeInstalling") : tr("installNode")}
-          </button>
-        )}
-        {operate && server.role === "deploy" && server.status === "ready" && (
-          <a className="j-btn j-btn-sm col-span-full" href={`#/servers/${server.id}/engine`}>
-            {tr("containersAndImages")}
-          </a>
-        )}
-        {manage && server.role !== "trusted" && (
-          <button
-            className="j-btn j-btn-sm col-span-full"
-            aria-expanded={permissionsOpen}
-            onClick={() => setPermissionsOpen(!permissionsOpen)}
-          >
-            <Icon name="shield" size={14} />
-            {tr("serverPermissions")}
-          </button>
-        )}
-      </div>
-      {manage && server.role !== "trusted" && permissionsOpen && (
-        <ServerAccess api={api} id={server.id} role={server.role} admin={admin} />
-      )}
-    </div>
-  );
-}
-
 function ModelsPage({
   api,
   data,
@@ -3694,434 +3366,69 @@ function TokenModal({
   );
 }
 
-type FormPayload = Record<string, string | number | boolean | { method: string; password?: string; key_id?: string }>;
-function FormModal({
+export type FormPayload = Record<
+  string,
+  string | string[] | number | boolean | { method: string; password?: string; key_id?: string }
+>;
+
+// Keep the dialog and its close button usable even if an old tab loses a lazy chunk.
+function CreateDialog({
   type,
-  api,
-  data,
-  error,
   saving,
-  onClose,
-  onSubmit,
+  close,
+  children,
 }: {
   type: FormModalName;
-  api: Api;
-  error: string;
   saving: boolean;
-  data: DataState;
-  onClose: () => void;
-  onSubmit: (payload: FormPayload) => void;
+  close: () => void;
+  children: ReactNode;
 }) {
-  const { tr, term } = useLanguage();
-  const recipients = useResource<{ items: User[] }>(
-    api,
-    type === "model" && data.identity?.is_superadmin ? "/api/v1/admin/model-recipients" : undefined,
-    data.identity?.user.id,
-    12000,
-  );
-  const [values, setValues] = useState<Record<string, string | number | boolean>>({
-    owner: data.identity?.user.username ?? "",
-    name: "",
-    host: "",
-    port: 22,
-    user: "",
-    role: "worker",
-    region: "",
-    host_key_confirmed: false,
-    host_key_fingerprint: "",
-    base_url: "",
-    model: "",
-    protocol: "openai_compatible",
-    scope: "instance",
-    harness: "jewel-native@1",
-    api_key: "",
-  });
-  const [checking, setChecking] = useState(false);
-  const [identityError, setIdentityError] = useFeedback();
-  const [method, setMethod] = useState("password");
-  const [keyId, setKeyId] = useState("");
-  useEffect(() => {
-    if (type === "server") void loadKeys().catch(() => {});
-  }, [type]);
-  const set = (key: string, value: string | number | boolean) =>
-    setValues((current) => ({
-      ...current,
-      [key]: value,
-      ...(["host", "port", "user", "role"].includes(key)
-        ? { host_key_confirmed: false, host_key_fingerprint: "" }
-        : {}),
-    }));
-  const identify = type === "server" && !values.host_key_fingerprint;
-  const submit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (checking || saving || (type === "server" && method === "private_key" && !keyId)) return;
-    if (identify) {
-      setIdentityError("");
-      setChecking(true);
-      try {
-        const { fingerprint } = await api<{ fingerprint: string }>("/api/v1/servers/identity", {
-          method: "POST",
-          body: JSON.stringify({ host: values.host, port: values.port }),
-        });
-        set("host_key_fingerprint", fingerprint);
-        requestAnimationFrame(() => document.getElementById("server-identity")?.scrollIntoView({ block: "start" }));
-      } catch (e) {
-        setIdentityError(asError(e, "cannotReadServerIdentity"));
-      } finally {
-        setChecking(false);
-      }
-      return;
-    }
-    if (type === "server") {
-      if (!window.isSecureContext || !values.host_key_confirmed) return;
-      const form = new FormData(event.currentTarget);
-      const login =
-        method === "password"
-          ? { method, password: String(form.get("password") ?? "") }
-          : { method: "saved_key", key_id: keyId };
-      for (const input of event.currentTarget.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[name]")) {
-        input.value = "";
-      }
-      onSubmit({ ...values, login });
-      return;
-    }
-    onSubmit(values);
-  };
-  const title = type === "repo" ? tr("newRepository") : type === "server" ? tr("addServer") : tr("addModel");
+  const { tr } = useLanguage();
+  const dialog = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const el = dialog.current!;
+    el.showModal();
+    return () => el.close();
+  }, []);
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-sm">
-      <form
-        role="dialog"
-        aria-label={title}
-        onSubmit={submit}
-        className="j-card flex max-h-[92dvh] w-full max-w-[640px] flex-col overflow-hidden"
-      >
-        <div
-          className="flex items-center justify-between border-b px-6 py-[18px]"
-          style={{ borderColor: "var(--line2)" }}
-        >
-          <h2 className="text-[17px] font-bold">{title}</h2>
+    <dialog
+      ref={dialog}
+      aria-labelledby="create-title"
+      className="j-card m-auto max-h-[94dvh] w-[640px] max-w-[96vw] overflow-hidden p-0 text-[var(--text)] backdrop:bg-slate-950/50 backdrop:backdrop-blur-sm"
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!saving) close();
+      }}
+    >
+      <div className="flex max-h-[calc(94dvh-2px)] flex-col">
+        <header className="j-card-head shrink-0 max-[420px]:gap-2 max-[420px]:px-3 max-[420px]:py-2">
+          <h2 id="create-title" className="mr-auto text-[17px] font-bold">
+            {tr(type === "repo" ? "newRepository" : type === "server" ? "addServer" : "addModel")}
+          </h2>
+          <LanguagePicker />
           <button
             type="button"
             aria-label={tr("close")}
             disabled={saving}
-            className="text-xl text-[var(--muted)]"
-            onClick={onClose}
+            className="grid size-10 shrink-0 place-items-center rounded-lg hover:bg-[var(--bg2)]"
+            onClick={close}
           >
-            ×
+            <Icon name="x" size={18} />
           </button>
-        </div>
-        <div className="grid max-h-[calc(100vh-190px)] grid-cols-2 gap-4 overflow-auto p-6 max-[620px]:grid-cols-1">
-          {type === "repo" && (
-            <>
-              <Field label={tr("owner")}>
-                <input
-                  className="j-input"
-                  required
-                  value={String(values.owner)}
-                  readOnly={data.identity?.is_superadmin === false}
-                  pattern="[A-Za-z0-9_.\-]{1,100}"
-                  title={tr("useOnlyLettersNumbersUnderscoresDotsAnd")}
-                  onChange={(event) => set("owner", event.target.value)}
-                />
-              </Field>
-              <Field label={tr("repositoryName")}>
-                <input
-                  className="j-input"
-                  required
-                  value={String(values.name)}
-                  onChange={(event) => set("name", event.target.value)}
-                />
-              </Field>
-              <Field label={tr("defaultBranchLabel")}>
-                <input
-                  className="j-input font-mono"
-                  required
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  maxLength={128}
-                  value={String(values.default_branch ?? "main")}
-                  onChange={(event) => set("default_branch", event.target.value)}
-                />
-              </Field>
-              <Field label={tr("visibility")}>
-                <select
-                  className="j-input"
-                  value={String(values.visibility || "private")}
-                  onChange={(event) => set("visibility", event.target.value)}
-                >
-                  <option value="private">{tr("privateVisibility")}</option>
-                  <option value="internal">{tr("internalVisibility")}</option>
-                  <option value="public">{tr("publicVisibility")}</option>
-                </select>
-                {values.visibility && values.visibility !== "private" ? <span>{tr("visibilityShared")}</span> : null}
-              </Field>
-            </>
-          )}
-          {type === "server" && (
-            <>
-              <Field label={tr("name")}>
-                <input
-                  className="j-input"
-                  required
-                  value={String(values.name)}
-                  onChange={(event) => set("name", event.target.value)}
-                  placeholder="worker-a"
-                  pattern="[A-Za-z0-9_.\-]{1,100}"
-                  title={tr("useOnlyLettersNumbersUnderscoresDotsAnd")}
-                />
-              </Field>
-              <Field label={tr("host")}>
-                <input
-                  className="j-input"
-                  required
-                  value={String(values.host)}
-                  disabled={checking || saving}
-                  onChange={(event) => set("host", event.target.value)}
-                  placeholder="10.0.0.11"
-                />
-              </Field>
-              <Field label={tr("sshPort")}>
-                <input
-                  className="j-input"
-                  type="number"
-                  min="1"
-                  max="65535"
-                  value={String(values.port)}
-                  disabled={checking || saving}
-                  required
-                  onChange={(event) => set("port", Number(event.target.value))}
-                />
-              </Field>
-              <Field label={tr("users")}>
-                <input
-                  className="j-input"
-                  required
-                  value={String(values.user)}
-                  disabled={checking || saving}
-                  onChange={(event) => set("user", event.target.value)}
-                  placeholder="jewel"
-                />
-              </Field>
-              <Field label={tr("role")}>
-                <select
-                  className="j-input"
-                  value={String(values.role)}
-                  disabled={checking || saving}
-                  onChange={(event) => set("role", event.target.value)}
-                >
-                  <option value="worker">{tr("agentWorker")}</option>
-                  <option value="trusted">{tr("trustedWorker")}</option>
-                  <option value="deploy">{tr("deploymentTarget")}</option>
-                </select>
-              </Field>
-              <Field label={tr("region")}>
-                <input
-                  className="j-input"
-                  value={String(values.region)}
-                  onChange={(event) => set("region", event.target.value)}
-                  placeholder="production"
-                />
-              </Field>
-              {values.role === "trusted" && (
-                <p className="col-span-full text-xs text-[var(--warn)]">{tr("trustedWorkerHint")}</p>
-              )}
-              {values.role !== "deploy" && (
-                <Field label={tr("concurrencyLabel")} full>
-                  <input
-                    className="j-input"
-                    type="number"
-                    min="1"
-                    max="1024"
-                    required
-                    value={String(values.capacity ?? 1)}
-                    onChange={(e) => set("capacity", Number(e.target.value))}
-                  />
-                </Field>
-              )}
-              {values.role === "deploy" && (
-                <p className="col-span-full text-xs text-[var(--warn)]">{tr("membershipInTheDockerGroupGrantsRoot")}</p>
-              )}
-              <Field label={tr("sshSignInMethod")} full>
-                <select
-                  className="j-input"
-                  value={method}
-                  onChange={(e) => {
-                    setMethod(e.target.value);
-                    setKeyId("");
-                  }}
-                  disabled={saving || checking}
-                >
-                  <option value="password">{tr("passwordLabel")}</option>
-                  <option value="private_key">{tr("privateKey")}</option>
-                </select>
-              </Field>
-              {method === "private_key" && (
-                <Suspense fallback={<span role="status">{tr("loadingDetails")}</span>}>
-                  <PersonalKeys
-                    api={api}
-                    selection={{ value: keyId, change: setKeyId, disabled: saving || checking }}
-                  />
-                </Suspense>
-              )}
-              {identify ? (
-                <p className="col-span-full text-xs text-[var(--muted)]">
-                  {tr("checkTheServerIdentityBeforeEnteringCredentials")}
-                </p>
-              ) : (
-                <>
-                  <div id="server-identity" className="col-span-full space-y-2 rounded-lg bg-[var(--bg2)] p-3 text-xs">
-                    <b>{tr("serverIdentitySshHostFingerprint")}</b>
-                    <p>{tr("compareThisFingerprintWithTheServerConsole")}</p>
-                    <code className="block break-all">{values.host_key_fingerprint}</code>
-                    <button
-                      type="button"
-                      disabled={saving}
-                      className="underline"
-                      onClick={() => setValues((v) => ({ ...v, host_key_confirmed: false, host_key_fingerprint: "" }))}
-                    >
-                      {tr("readAgain")}
-                    </button>
-                  </div>
-                  <label className="col-span-full flex items-center gap-2 text-sm">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(values.host_key_confirmed)}
-                      required
-                      onChange={(event) => set("host_key_confirmed", event.target.checked)}
-                    />{" "}
-                    {tr("iVerifiedTheHostFingerprint")}
-                  </label>
-                  {method === "password" && window.isSecureContext && (
-                    <Field full label={tr("sshPassword")}>
-                      <input className="j-input" required type="password" autoComplete="off" name="password" />
-                    </Field>
-                  )}
-                  <p className="col-span-full text-xs text-[var(--muted)]">{tr("credentialsAreUsedOnlyForTheFirst")}</p>
-                  {method === "password" && !window.isSecureContext && (
-                    <p role="alert" className="col-span-full text-xs text-[var(--bad)]">
-                      {tr("thisConnectionIsNotEncryptedOpenJewel")}
-                    </p>
-                  )}
-                </>
-              )}
-            </>
-          )}
-          {type === "model" && (
-            <>
-              <Field label={tr("name")}>
-                <input
-                  className="j-input"
-                  required
-                  value={String(values.name)}
-                  onChange={(event) => set("name", event.target.value)}
-                  placeholder="primary"
-                  pattern="[A-Za-z0-9_.\-]{1,100}"
-                  title={tr("useOnlyLettersNumbersUnderscoresDotsAnd")}
-                />
-              </Field>
-              <Field label={tr("model")}>
-                <input
-                  className="j-input"
-                  required
-                  value={String(values.model)}
-                  onChange={(event) => set("model", event.target.value)}
-                  placeholder="gpt-4.1"
-                />
-              </Field>
-              <Field label={tr("baseUrl")} full>
-                <input
-                  className="j-input"
-                  required
-                  value={String(values.base_url)}
-                  type="url"
-                  onChange={(event) => set("base_url", event.target.value)}
-                  placeholder="https://api.example.com/v1"
-                />
-              </Field>
-              <Field label={tr("protocol")}>
-                <select
-                  className="j-input"
-                  value={String(values.protocol)}
-                  onChange={(event) => set("protocol", event.target.value)}
-                >
-                  <option value="openai_compatible">{tr("openaiCompatible")}</option>
-                  <option value="anthropic">Anthropic</option>
-                </select>
-              </Field>
-              <Field label={tr("apiKey")}>
-                <input
-                  className="j-input"
-                  type="password"
-                  value={String(values.api_key)}
-                  onChange={(event) => set("api_key", event.target.value)}
-                  placeholder={tr("encryptedOnTheServer")}
-                />
-              </Field>
-              <Field label={tr("scope")} full>
-                <select
-                  name="scope"
-                  className="j-input"
-                  value={String(values.scope)}
-                  onChange={(e) => set("scope", e.target.value)}
-                >
-                  <option value="instance">{tr("entireInstance")}</option>
-                  {recipients.value?.items.map((u) => (
-                    <option key={u.id} value={`personal:${u.id}`}>
-                      {term(`personal:${u.username}`)}
-                    </option>
-                  ))}
-                  {data.organizations.map((o) => (
-                    <option key={o.id} value={`organization:${o.slug}`}>
-                      {tr("organization")} {o.name}
-                    </option>
-                  ))}
-                  {data.repositories
-                    .filter((r) => r.project_access)
-                    .map((r) => (
-                      <option key={r.id} value={`repository:${r.owner}/${r.name}`}>
-                        {tr("repository")} · {r.owner}/{r.name}
-                      </option>
-                    ))}
-                </select>
-                {recipients.error && <small role="alert">{recipients.error}</small>}
-              </Field>
-            </>
-          )}
-        </div>
-        {(identityError || error) && (
-          <p role="alert" className="max-h-24 overflow-auto px-6 pb-3 text-sm text-[var(--bad)]">
-            {identityError || error}
-          </p>
-        )}
-        <div className="flex flex-wrap justify-end gap-2 border-t px-6 py-3.5" style={{ borderColor: "var(--line2)" }}>
-          <button type="button" disabled={saving} className="j-btn" onClick={onClose}>
-            {tr("cancel")}
-          </button>
-          <button
-            disabled={
-              saving ||
-              checking ||
-              (type === "server" && ((!identify && !window.isSecureContext) || (method === "private_key" && !keyId)))
+        </header>
+        <PageBoundary inline>
+          <Suspense
+            fallback={
+              <p role="status" className="p-6 text-sm">
+                {tr("loadingDetails")}
+              </p>
             }
-            className="j-btn j-btn-primary max-[420px]:h-auto max-[420px]:min-h-9 max-[420px]:whitespace-normal"
-            type="submit"
           >
-            {checking
-              ? tr("connecting")
-              : identify
-                ? tr("readServerIdentity")
-                : saving
-                  ? tr("creating")
-                  : type === "server"
-                    ? tr("signInAndAdd")
-                    : type === "model" && data.identity?.is_superadmin
-                      ? tr("saveAndChooseAnEvaluationPlan")
-                      : tr("create")}
-          </button>
-        </div>
-      </form>
-    </div>
+            {children}
+          </Suspense>
+        </PageBoundary>
+      </div>
+    </dialog>
   );
 }
 
@@ -4149,7 +3456,7 @@ function Application() {
   const [loaded, setLoaded] = useState(false);
   const [detailError, setDetailError] = useFeedback();
   const [runRetry, retryRun] = useState(0);
-  const [formError, setFormError] = useFeedback();
+  const [formError, setFormError] = useState<Error | null>(null);
   const [saving, setSaving] = useState(false);
   const loadVersion = useRef(0);
   const runVersion = useRef(0);
@@ -4178,7 +3485,7 @@ function Application() {
       setPath("/404");
     }
     setModal(null);
-    setFormError("");
+    setFormError(null);
     setDetailError("");
     window.scrollTo(0, 0);
     setFilter("");
@@ -4461,13 +3768,12 @@ function Application() {
   }, [loadPr, path, token, !!data.status]);
   useEffect(() => {
     if (!modal) {
-      setFormError("");
+      setFormError(null);
       setTokenInput("");
       return;
     }
     const dismiss = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !saving && modal !== "notifications" && modal !== "task" && modal !== "issue-task")
-        setModal(null);
+      if (e.key === "Escape" && !saving && (modal === "clone" || modal === "token")) setModal(null);
     };
     document.body.style.overflow = "hidden";
     window.addEventListener("keydown", dismiss);
@@ -4524,7 +3830,7 @@ function Application() {
   const submit = async (type: FormModalName, payload: FormPayload) => {
     if (saving) return;
     setSaving(true);
-    setFormError("");
+    setFormError(null);
     let destination =
       type === "repo" ? `#/r/${payload.owner}~${payload.name}` : type === "server" ? "#/servers" : "#/models";
     try {
@@ -4543,10 +3849,22 @@ function Application() {
           throw new ApiError("repository_publication_failed", 0);
       }
       if (type === "server") {
-        const { name, host, port, user, region, role, capacity, host_key_fingerprint, host_key_confirmed, login } =
-          payload;
+        const {
+          name,
+          host,
+          port,
+          user,
+          region,
+          role,
+          capacity,
+          labels,
+          host_key_fingerprint,
+          host_key_confirmed,
+          login,
+        } = payload;
         const row = await api<Server>("/api/v1/servers", {
           method: "POST",
+          signal: AbortSignal.timeout(120000),
           body: JSON.stringify({
             name,
             host,
@@ -4555,11 +3873,24 @@ function Application() {
             region,
             role,
             capacity,
+            labels,
             host_key_fingerprint,
             host_key_confirmed,
             login,
           }),
         });
+        if (
+          typeof row?.id !== "string" ||
+          !row.id ||
+          row.name !== name ||
+          row.role !== role ||
+          row.host !== host ||
+          row.port !== port ||
+          row.user !== user ||
+          row.host_key_fingerprint !== host_key_fingerprint ||
+          row.host_key_confirmed !== 1
+        )
+          throw new ApiError("server_registration_unknown", 0);
         setModal(null);
         window.location.hash = destination;
         await load();
@@ -4578,11 +3909,20 @@ function Application() {
       await load();
       window.location.hash = destination;
     } catch (error) {
-      setFormError(
-        type === "repo" && error instanceof ApiError && (!error.status || (error.status >= 500 && error.status !== 507))
-          ? new ApiError("repository_publication_failed", error.status)
-          : asError(error),
-      );
+      if (
+        type === "server" &&
+        error instanceof ApiError &&
+        (!error.status || error.code === "record already exists" || (error.status >= 500 && !error.code))
+      ) {
+        setFormError(new ApiError("server_registration_unknown", error.status));
+        void load();
+      } else if (
+        type === "repo" &&
+        error instanceof ApiError &&
+        (!error.status || (error.status >= 500 && error.status !== 507))
+      ) {
+        setFormError(new ApiError("repository_publication_failed", error.status));
+      } else setFormError(asError(error));
     } finally {
       setSaving(false);
     }
@@ -4891,16 +4231,19 @@ function Application() {
           />
         </PageBoundary>
       )}
-      {modal && ["repo", "server", "model"].includes(modal) && (
-        <FormModal
-          api={api}
-          type={modal as FormModalName}
-          error={formError}
-          saving={saving}
-          data={data}
-          onClose={() => setModal(null)}
-          onSubmit={(payload) => void submit(modal as FormModalName, payload)}
-        />
+      {(modal === "repo" || modal === "server" || modal === "model") && (
+        <CreateDialog key={modal} type={modal} saving={saving} close={() => setModal(null)}>
+          <FormModal
+            api={api}
+            type={modal}
+            error={formError}
+            clearError={() => setFormError(null)}
+            saving={saving}
+            data={data}
+            onClose={() => setModal(null)}
+            onSubmit={(payload) => void submit(modal, payload)}
+          />
+        </CreateDialog>
       )}
       {modal === "clone" && (
         <PageBoundary>

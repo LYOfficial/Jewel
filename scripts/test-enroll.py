@@ -77,6 +77,8 @@ def main(base, role, name, fingerprint):
     assert compose(host, 'cat', path) == before
     # Exercise the exact same name, SSH account and pinned host twice.
     temporary = post('', request, 201)
+    occupied = dict(host='duplicate.invalid', port=22, name=name)
+    assert post('/identity', occupied, 409)['error'] == 'server_name_taken'
     prefix = '/' + temporary['id']
     revoke = prefix + '/revoke'
     preview = post(revoke, dict(action='check'), 200)
@@ -101,6 +103,7 @@ def main(base, role, name, fingerprint):
             assert post(revoke, apply, 409)['error'] == 'revoke_inspect'
             assert revocations() == 1 and compose(host, 'cat', path) == original
             assert post('', request, 409)['error'] == 'server_name_taken'
+            assert post('/identity', occupied, 409)['error'] == 'server_name_taken'
             post(prefix + '/probe', {}, 409)
             post(prefix + '/key-rotation', dict(action='check'), 409)
             assert post(revoke, apply, 409)['error'] == 'revoke_changed'
@@ -124,6 +127,7 @@ def main(base, role, name, fingerprint):
             assert all(s['id'] != temporary['id'] for s in json.load(r)[field])
     if role == 'trusted':
         post('', dict(request, role='worker', name='untrusted-alias'), 409)
+    assert post('/identity', dict(address, name=name), 200) == {'fingerprint': fingerprint}
     post('', dict(request, host_key_fingerprint='SHA256:mismatch'), 409)
     assert compose(host, 'cat', path) == before
     result = post('', request, 201)

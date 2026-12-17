@@ -6,6 +6,7 @@
 - **未实现与已知问题**：规划和测试仍共用编码模型，不能独立选择提供方；旧工作机要更新并重新探测才能领取显式覆盖规划档案的运行。跨提供方及公网群组实测待完成。
 - **测试结果**：本机工作区构建、253 项 Rust 测试、Clippy、fmt、31 项 Python 测试、Ruff、许可头、双协议网关、OpenAPI（57 路径、79 个实测操作、145 个模型）、Chrome 权限及弱网回归通过。TypeScript、生产构建、Prettier、Worker 语法和三语各 1817 条通过，首屏 9 个脚本 gzip 295605 字节。新增群组混合档案、旧会话重放、错误类型探测及原始预览冲突覆盖。Linux Compose 新群组流程待复核。
 - **演示命令**：`cargo test -p jewel-store role_harnesses`、`python -m pytest agent/tests/test_group.py`、`python scripts/test-openapi.py`、`python scripts/test-server-access.py`、`bash scripts/e2e-demo.sh`。
+- **Linux 复核**：`1f4c9f0` 的 Compose 50033010484 通过实际工作机安装、更新和离线作业沙箱后，旧的 `agent.open` 精确断言未包含新增规划能力，停在群组场景之前。同步检查两个能力的值和整数类型，等待重新验收。
 
 ## 2026-12-17 M2/M6 · 节点慢上传与服务器编辑
 

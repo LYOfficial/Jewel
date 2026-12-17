@@ -190,7 +190,9 @@ def agent_channel(cancel):
         listener.settimeout(8)
         params = dict(job_id=job, attempt=1, gateway_port=listener.getsockname()[1])
         call('agent.open', reject=True, **dict(params, gateway_port=0))
-        assert call('agent.open', **params) == {'agent_sandbox': 1}
+        opened = call('agent.open', **params)
+        assert opened == {'agent_sandbox': 1, 'planner_harness': 1}
+        assert all(type(value) is int for value in opened.values())
         roots = list((home / '.jewel/jobs').glob(job + '-1-*'))
         assert len(roots) == 1
         for method in ['agent.open', 'workspace.open', 'agent.start', 'exec.start', 'exec.spawn',

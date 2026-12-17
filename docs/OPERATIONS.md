@@ -1041,7 +1041,11 @@ manual. Set `[probes] interval_seconds` in TOML or
 or 0 to disable. The scheduler checks for due hosts every five seconds, with
 up to four automatic checks at once. Checks and installation share eight slots
 and exclude one another on the same host. Each check has a 45-second SSH
-deadline for login and a valid `node.info`. Workspace cleanup (8 seconds), link
+deadline for login and a valid `node.info`. Within that deadline an automatic
+check retries once after 500 ms if the SSH handshake times out or the connection
+drops before a host key is observed. Both connections use the same pinned
+identity. The check records one final sample. Manual checks, key decisions,
+authentication and node commands are never retried. Workspace cleanup (8 seconds), link
 and cache sampling (5 seconds each), channel close (1 second) and sandbox
 diagnostics (5 seconds) share the time left until second 43. Optional work
 cannot turn a successful capability check into an offline result. An unconfirmed

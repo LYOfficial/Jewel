@@ -299,6 +299,14 @@ impl NodeSession {
         Self::open(options, Transport::Short).await
     }
 
+    /// Periodic checks may retry one lost handshake. The caller bounds the
+    /// whole probe, including both attempts and the capability request.
+    pub async fn connect_scheduled_probe(
+        options: SshConnectOptions,
+    ) -> Result<Self, SshClientError> {
+        Self::open(options, Transport::ScheduledProbe).await
+    }
+
     /// A deployment can remain silent for longer than the handshake timeout.
     /// Keep the channel alive; the caller still bounds each RPC and the lease.
     pub async fn connect_deployment(options: SshConnectOptions) -> Result<Self, SshClientError> {
@@ -407,8 +415,28 @@ async fn connect_transport(
 
 enum Transport {
     Short,
+    ScheduledProbe,
     Persistent,
     Installer,
+}
+
+fn transient_handshake(error: &russh::Error) -> bool {
+    use std::io::ErrorKind;
+    match error {
+        russh::Error::Disconnect
+        | russh::Error::HUP
+        | russh::Error::ConnectionTimeout
+        | russh::Error::InactivityTimeout => true,
+        russh::Error::IO(e) => matches!(
+            e.kind(),
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::BrokenPipe
+                | ErrorKind::TimedOut
+        ),
+        _ => false,
+    }
 }
 
 async fn authenticate(
@@ -417,14 +445,8 @@ async fn authenticate(
 ) -> Result<(client::Handle<ClientHandler>, Forward), SshClientError> {
     options.server.validate()?;
     let expected_fingerprint = normalize_fingerprint(&options.server.host_key_fingerprint);
-    let observed_fingerprint = Arc::new(Mutex::new(None));
     let forward = Arc::new(Mutex::new(None));
-    let handler = ClientHandler {
-        forward: forward.clone(),
-        expected_fingerprint: expected_fingerprint.clone(),
-        observed_fingerprint: observed_fingerprint.clone(),
-    };
-    let persistent = !matches!(transport, Transport::Short);
+    let persistent = matches!(transport, Transport::Persistent | Transport::Installer);
     let mut preferred = russh::Preferred::DEFAULT;
     if matches!(transport, Transport::Installer) {
         // Only this connection carries the public executable. Negotiate
@@ -441,25 +463,46 @@ async fn authenticate(
         ..Default::default()
     });
     let address = (options.server.host.as_str(), options.server.port);
-    let mut session = match tokio::time::timeout(
-        options.connect_timeout,
-        connect_transport(config, address, handler),
-    )
-    .await
-    {
-        Ok(Ok(session)) => session,
-        Ok(Err(error)) => {
-            if let Some(actual) = observed_fingerprint.lock().ok().and_then(|g| g.clone()) {
-                if actual != expected_fingerprint {
-                    return Err(SshClientError::FingerprintMismatch {
-                        expected: expected_fingerprint,
-                        actual,
-                    });
-                }
+    let mut retry = matches!(transport, Transport::ScheduledProbe);
+    let mut session = loop {
+        let observed_fingerprint = Arc::new(Mutex::new(None));
+        let handler = ClientHandler {
+            forward: forward.clone(),
+            expected_fingerprint: expected_fingerprint.clone(),
+            observed_fingerprint: observed_fingerprint.clone(),
+        };
+        let result = tokio::time::timeout(
+            options.connect_timeout,
+            connect_transport(config.clone(), address, handler),
+        )
+        .await;
+        let (error, transient) = match result {
+            Ok(Ok(session)) => break session,
+            Ok(Err(error)) => {
+                let transient = transient_handshake(&error);
+                (SshClientError::Ssh(error), transient)
             }
-            return Err(error.into());
+            Err(_) => (SshClientError::Timeout, true),
+        };
+        // Never retry a host-key decision, authentication or remote command.
+        let observed = observed_fingerprint
+            .lock()
+            .map_err(|_| SshClientError::Authentication)?
+            .clone();
+        if let Some(actual) = observed {
+            if actual != expected_fingerprint {
+                return Err(SshClientError::FingerprintMismatch {
+                    expected: expected_fingerprint,
+                    actual,
+                });
+            }
+            return Err(error);
         }
-        Err(_) => return Err(SshClientError::Timeout),
+        if !retry || !transient {
+            return Err(error);
+        }
+        retry = false;
+        tokio::time::sleep(Duration::from_millis(500)).await;
     };
     let user = options.server.user;
     match options.credential {

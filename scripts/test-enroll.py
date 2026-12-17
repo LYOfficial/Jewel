@@ -5,7 +5,9 @@ import os
 import subprocess
 import sys
 import traceback
+from http.client import HTTPConnection, HTTPSConnection
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -96,6 +98,43 @@ def main(base, role, name, fingerprint):
         assert set(saved) == {'id', 'title', 'fingerprint', 'public_key', 'created_at'}
         post('/ssh-keys', dict(entry, title='duplicate'), 409)
         request['login'] = dict(method='saved_key', key_id=saved['id'])
+        # Pause just after the atomic rename, before the remote command
+        # acknowledges it. Only the disposable SSH account sees this shim.
+        wrapper = '/usr/local/bin/sync'
+        compose(host, 'sh', '-ec', 'set -C; cat > "$1"; chmod 755 "$1"', 'sh', wrapper, data='''#!/bin/sh
+set -eu
+/usr/bin/sync "$@"
+if [ "$1" = . ] && grep -q ' jewel-' authorized_keys; then
+    if [ -e "$HOME/.fail-sync" ]; then exit 1; fi
+    touch "$HOME/.renamed"
+    timeout 10 sh -c 'until [ -e "$HOME/.release" ]; do sleep .05; done'
+fi
+''')
+        url = urlsplit(base)
+        client = (HTTPSConnection if url.scheme == 'https' else HTTPConnection)(url.netloc, timeout=10)
+        try:
+            client.request('POST', url.path + '/api/v1/servers', json.dumps(request),
+                           {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
+            compose(host, 'timeout', '10', 'sh', '-ec', 'until test -e /home/jewel/.renamed; do sleep .05; done')
+            client.close()
+            assert ' jewel-' in compose(host, 'cat', path)
+            post('/ssh-keys/' + saved['id'] + '/remove', {}, 200)
+            compose(host, 'touch', '/home/jewel/.release')
+            compose(host, 'timeout', '12', 'sh', '-ec', 'while grep -q " jewel-" "$1"; do sleep .05; done', 'sh', path)
+            assert compose(host, 'cat', path) == before
+            replacement = post('/ssh-keys', entry, 201)
+            assert replacement['id'] != saved['id']
+            assert post('', request, 404)['error'] == 'ssh_key_missing'
+            saved = replacement
+            request['login']['key_id'] = saved['id']
+            compose(host, 'touch', '/home/jewel/.fail-sync')
+            assert post('', request, 502)['error'] != 'server_registration_unknown'
+            assert compose(host, 'cat', path) == before
+            print('SSH enrollment: client disconnect, removed key and failed final sync compensated OK', file=sys.stderr)
+        finally:
+            client.close()
+            compose(host, 'unlink', wrapper)
+            compose(host, 'rm', '-f', '/home/jewel/.renamed', '/home/jewel/.release', '/home/jewel/.fail-sync')
     assert compose(host, 'cat', path) == before
     # Exercise the exact same name, SSH account and pinned host twice.
     temporary = post('', request, 201)

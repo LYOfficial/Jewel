@@ -2470,7 +2470,8 @@ impl Store {
         .await?)
     }
 
-    pub async fn create_server(
+    #[cfg(test)]
+    async fn create_server(
         &self,
         id: &str,
         input: &CreateServerInput<'_>,
@@ -2509,7 +2510,8 @@ impl Store {
 
     // Check before sending bootstrap credentials and again under the insert lock.
     // The host key also catches aliases, alternate ports and different SSH users.
-    pub async fn check_server_isolation(
+    #[cfg(test)]
+    async fn check_server_isolation(
         &self,
         input: &CreateServerInput<'_>,
     ) -> Result<(), StoreError> {
@@ -2556,14 +2558,70 @@ impl Store {
         Ok(())
     }
 
-    pub async fn register_server(
+    /// Recheck after parsing credentials, after SSH authentication and at commit.
+    /// No database lock spans a network operation.
+    pub async fn check_enrollment(
+        &self,
+        session: &str,
+        input: &CreateServerInput<'_>,
+        saved_key: Option<&str>,
+    ) -> Result<String, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let actor = Self::enrollment_actor(&mut tx, session, saved_key).await?;
+        Self::check_isolation_in(&mut tx, input).await?;
+        tx.commit().await?;
+        Ok(actor)
+    }
+
+    async fn enrollment_actor(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        session: &str,
+        saved_key: Option<&str>,
+    ) -> Result<String, StoreError> {
+        let actor = admin_session(tx, session).await?;
+        if let Some(id) = saved_key {
+            sqlx::query("SELECT 1 FROM personal_ssh_keys WHERE id=? AND user_id=?")
+                .bind(id)
+                .bind(&actor)
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+        }
+        Ok(actor)
+    }
+
+    pub async fn enroll_server(
+        &self,
+        session: &str,
+        id: &str,
+        input: &CreateServerInput<'_>,
+        ciphertext: Option<&[u8]>,
+        saved_key: Option<&str>,
+    ) -> Result<ServerRecord, StoreError> {
+        Self::validate_server(input)?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let actor = Self::enrollment_actor(&mut tx, session, saved_key).await?;
+        Self::insert_server(tx, id, input, ciphertext.map(|key| (key, actor.as_str()))).await
+    }
+
+    #[cfg(test)]
+    async fn register_server(
         &self,
         id: &str,
         input: &CreateServerInput<'_>,
         key: Option<(&[u8], &str)>,
     ) -> Result<ServerRecord, StoreError> {
         Self::validate_server(input)?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::insert_server(tx, id, input, key).await
+    }
+
+    async fn insert_server(
+        mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+        id: &str,
+        input: &CreateServerInput<'_>,
+        key: Option<(&[u8], &str)>,
+    ) -> Result<ServerRecord, StoreError> {
         if input.role == "trusted" {
             if !input.host_key_confirmed || key.is_none_or(|(k, _)| k.is_empty()) {
                 return Err(StoreError::InvalidValue("managed SSH key required".into()));
@@ -4231,13 +4289,26 @@ async fn admin_session(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     session: &str,
 ) -> Result<String, StoreError> {
-    let actor = schedules::admin(tx).await?;
-    if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM auth_sessions s JOIN auth_accounts a USING(user_id)
-        WHERE s.user_id=? AND s.token_hash=? AND s.expires_at>CURRENT_TIMESTAMP AND NOT a.must_change_password)")
-        .bind(&actor).bind(hash_token(session)).fetch_one(&mut **tx).await? {
-        return Err(StoreError::Forbidden);
-    }
-    Ok(actor)
+    human_session(tx, session, true).await
+}
+
+async fn human_session(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session: &str,
+    require_admin: bool,
+) -> Result<String, StoreError> {
+    sqlx::query_scalar(
+        "SELECT u.id FROM auth_sessions s JOIN auth_accounts a USING(user_id)
+        JOIN users u ON u.id=s.user_id WHERE s.user_id=? AND s.token_hash=?
+        AND s.expires_at>CURRENT_TIMESTAMP AND NOT a.must_change_password
+        AND u.kind='human' AND (NOT ? OR u.is_superadmin)",
+    )
+    .bind(audit_actor())
+    .bind(hash_token(session))
+    .bind(require_admin)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(StoreError::Forbidden)
 }
 
 fn hash_token(token: &str) -> String {

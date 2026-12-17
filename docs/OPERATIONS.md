@@ -909,6 +909,21 @@ selected key was removed, select a key again from the refreshed list.
 Sign in once. The browser then requests a
 capability check. Only ready nodes run work.
 
+An enrollment requires a signed-in human superadmin through commit. If the
+session expires, the administrator loses this role or the chosen vault key is
+removed, registration is refused. Re-importing a key creates a new ID. Once
+remote editing starts, disconnecting the browser leaves the controller to
+finish registration or remove just the new public key over the original SSH
+connection. Avoid restarting the controller during this step.
+
+For a lost response or 502 `server_registration_unknown`, refresh the pool
+and check `server.enrolled` in the audit log before retrying. When database
+commit cannot be ruled out, the controller leaves the key in place. If there
+is no registration, check the controller warning for the server ID and
+inspect the matching account's `authorized_keys` with the host administrator.
+Confirm the key is unused before removing it. A 404 `ssh_key_missing` requires
+selecting a current vault key.
+
 **Edit server** lets a host manager or superadmin rename a server or adjust
 region, scheduling labels and concurrency. Changes apply to subsequent
 scheduling decisions. A lower limit must cover running jobs and reserved

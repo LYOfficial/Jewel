@@ -20,44 +20,61 @@ pub(super) enum Login {
     },
 }
 
-type Session = Option<axum::Extension<jewel_store::AuthUserRecord>>;
-
-fn owner(auth: &Session) -> Option<&str> {
-    auth.as_ref()
-        .filter(|a| a.user.kind == "human" && !a.must_change_password)
-        .map(|a| a.user.id.as_str())
+#[derive(Serialize, utoipa::ToSchema)]
+struct KeyVault {
+    items: Vec<jewel_store::PersonalKey>,
+    enabled: bool,
 }
 
-pub(super) async fn list_keys(State(store): State<Store>, auth: Session) -> Response {
-    let Some(user) = owner(&auth) else {
+#[derive(Serialize, utoipa::ToSchema)]
+struct KeyRemoval {
+    removed: bool,
+}
+
+/// List public metadata for the current human's SSH bootstrap keys.
+#[utoipa::path(get, path = "/api/v1/ssh-keys", tag = "SSH vault",
+    responses((status = 200, body = KeyVault)))]
+pub(super) async fn list_keys(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(session) = server_access::member_session(&auth, &headers) else {
         return error(StatusCode::FORBIDDEN, "ssh_key_session");
     };
-    match store.personal_keys(user).await {
+    match store.personal_keys(session).await {
         Ok(items) => (
             [(header::CACHE_CONTROL, "private, no-store")],
-            Json(json!({"items":items,"enabled":configured_master_key().is_ok()})),
+            Json(KeyVault {
+                items,
+                enabled: configured_master_key().is_ok(),
+            }),
         )
             .into_response(),
         Err(e) => store_error(e),
     }
 }
 
+/// Remove a bootstrap key without affecting independently enrolled hosts.
+#[utoipa::path(post, path = "/api/v1/ssh-keys/{id}/remove", tag = "SSH vault",
+    responses((status = 200, body = KeyRemoval), (status = 404, description = "No such key in this vault")))]
 pub(super) async fn remove_key(
     State(store): State<Store>,
-    auth: Session,
+    auth: server_access::Session,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let Some(user) = owner(&auth) else {
+    let Ok(session) = server_access::member_session(&auth, &headers) else {
         return error(StatusCode::FORBIDDEN, "ssh_key_session");
     };
-    match store.remove_personal_key(user, &id).await {
-        Ok(()) => Json(json!({"removed":true})).into_response(),
+    match store.remove_personal_key(session, &id).await {
+        Ok(()) => Json(KeyRemoval { removed: true }).into_response(),
         Err(StoreError::NotFound) => error(StatusCode::NOT_FOUND, "ssh_key_missing"),
         Err(e) => store_error(e),
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum KeyInput {
     Generate {
@@ -65,7 +82,11 @@ pub(super) enum KeyInput {
     },
     Import {
         title: String,
+        /// Up to 65536 bytes. Never returned.
+        #[schema(write_only)]
         private_key: String,
+        /// Up to 4096 bytes. Used only to unlock the imported key.
+        #[schema(write_only)]
         passphrase: Option<String>,
     },
 }
@@ -94,12 +115,19 @@ async fn parse_key(text: String, phrase: Option<String>) -> Result<PrivateKey, R
     .ok_or_else(invalid)
 }
 
+/// Generate an Ed25519 key or import a private key into the caller's encrypted vault.
+#[utoipa::path(post, path = "/api/v1/ssh-keys", tag = "SSH vault", request_body = KeyInput,
+    responses((status = 201, body = jewel_store::PersonalKey), (status = 400, description = "Invalid title or key"),
+        (status = 409, description = "Duplicate title, fingerprint or 32-key limit"),
+        (status = 413, description = "Body exceeds 128 KiB"), (status = 422, description = "Invalid request fields"),
+        (status = 429, description = "Key parser busy"), (status = 503, description = "Master key unavailable")))]
 pub(super) async fn save_key(
     State(store): State<Store>,
-    auth: Session,
+    auth: server_access::Session,
+    headers: HeaderMap,
     Json(input): Json<KeyInput>,
 ) -> Response {
-    let Some(user) = owner(&auth) else {
+    let Ok(session) = server_access::member_session(&auth, &headers) else {
         return error(StatusCode::FORBIDDEN, "ssh_key_session");
     };
     let Ok(master) = configured_master_key() else {
@@ -137,7 +165,7 @@ pub(super) async fn save_key(
         .fingerprint(keys::HashAlg::Sha256)
         .to_string();
     match store
-        .save_personal_key(user, title, &fp, &public, secret.as_bytes(), &master)
+        .save_personal_key(session, title, &fp, &public, secret.as_bytes(), &master)
         .await
     {
         Ok(row) => (
@@ -560,25 +588,39 @@ async fn connection_options(
     Ok(SshConnectOptions::with_default_timeout(server, path.into()))
 }
 
+fn enrollment_error(e: StoreError) -> Response {
+    match e {
+        StoreError::NotFound => error(StatusCode::NOT_FOUND, "ssh_key_missing"),
+        other => store_error(other),
+    }
+}
+
 pub(super) async fn create(
     store: Store,
     id: String,
-    input: CreateServerInput<'_>,
+    request: CreateServerRequest,
     login: Login,
-    actor: &str,
+    session: &str,
 ) -> Response {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let labels = serde_json::to_string(&request.labels).unwrap_or_else(|_| "[]".into());
+    let input = request.input(&labels);
     if let Err(e) = Store::validate_server(&input) {
         return store_error(e);
     }
     if !input.host_key_confirmed || !valid(input.host, input.port) {
         return error(StatusCode::BAD_REQUEST, "请核对并确认服务器身份。");
     }
-    if let Err(e) = store.check_server_isolation(&input).await {
+    if let Err(e) = store.check_enrollment(session, &input, None).await {
         return store_error(e);
     }
+    let Ok(slot) = SLOTS.try_acquire() else {
+        return error(StatusCode::TOO_MANY_REQUESTS, "node_install_busy");
+    };
     let Ok(master) = configured_master_key() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "ssh_key_master");
     };
+    let mut saved_key = None;
     let bootstrap = match login {
         Login::Password { password } if !password.is_empty() && password.len() <= 4096 => {
             jewel_ssh::Login::Password(password)
@@ -591,13 +633,11 @@ pub(super) async fn create(
             Err(e) => return e,
         },
         Login::SavedKey { key_id } => {
-            let secret = match store.personal_key(actor, &key_id, &master).await {
+            let secret = match store.personal_key(session, &key_id, &master).await {
                 Ok(key) => key,
-                Err(StoreError::NotFound) => {
-                    return error(StatusCode::NOT_FOUND, "ssh_key_missing")
-                }
-                Err(e) => return store_error(e),
+                Err(e) => return enrollment_error(e),
             };
+            saved_key = Some(key_id);
             let Ok(key) = PrivateKey::from_openssh(&secret) else {
                 return store_error(StoreError::Encryption);
             };
@@ -623,6 +663,12 @@ pub(super) async fn create(
         return store_error(StoreError::Encryption);
     };
     drop(encoded);
+    if let Err(e) = store
+        .check_enrollment(session, &input, saved_key.as_deref())
+        .await
+    {
+        return enrollment_error(e);
+    }
     let connection = match Enrollment::connect(server.clone(), bootstrap, &key).await {
         Ok(session) => session,
         Err(SshClientError::FingerprintMismatch { .. }) => {
@@ -640,36 +686,71 @@ pub(super) async fn create(
         Err(_) => return error(StatusCode::BAD_GATEWAY, "无法连接 SSH 服务器。"),
     };
     drop(key);
-    if connection.install().await.is_err() {
-        return error(
-            StatusCode::BAD_GATEWAY,
-            "无法写入专用公钥，请检查用户目录权限。",
-        );
-    }
-    let options = managed(server, ciphertext.clone(), master);
-    let result = if matches!(
-        timeout(Duration::from_secs(20), LoopbackSession::connect(options)).await,
-        Ok(Ok(_))
-    ) {
-        store
-            .register_server(&id, &input, Some((&ciphertext, actor)))
-            .await
-            .map_err(store_error)
-    } else {
-        Err(error(
-            StatusCode::BAD_GATEWAY,
-            "专用密钥验证失败，请检查服务器是否允许公钥登录。",
-        ))
+    // From the first remote mutation through commit or compensation, the
+    // operation must outlive a disconnected HTTP client. Carry the original
+    // actor explicitly: Tokio task-local values are not inherited by spawn.
+    let actor = match store
+        .check_enrollment(session, &input, saved_key.as_deref())
+        .await
+    {
+        Ok(actor) => actor,
+        Err(e) => return enrollment_error(e),
     };
-    match result {
-        Ok(row) => (StatusCode::CREATED, Json(row)).into_response(),
-        Err(response) => {
-            if connection.undo().await.is_err() {
-                tracing::warn!(server_id=%id,"could not remove unused enrollment key");
+    let session = session.to_owned();
+    tokio::spawn(jewel_store::with_request_actor(actor, async move {
+        let _slot = slot;
+        let input = request.input(&labels);
+        let result = if connection.install().await.is_err() {
+            // The final sync or SSH reply may have failed after rename.
+            Err(error(
+                StatusCode::BAD_GATEWAY,
+                "无法写入专用公钥，请检查用户目录权限。",
+            ))
+        } else if matches!(
+            timeout(
+                Duration::from_secs(20),
+                LoopbackSession::connect(managed(server, ciphertext.clone(), master))
+            )
+            .await,
+            Ok(Ok(_))
+        ) {
+            let enrolled = store
+                .enroll_server(
+                    &session,
+                    &id,
+                    &input,
+                    Some(&ciphertext),
+                    saved_key.as_deref(),
+                )
+                .await;
+            // A database failure may have lost the COMMIT receipt. Never
+            // remove a key unless a fresh read confirms the ID is absent.
+            if matches!(enrolled, Err(StoreError::Database(_)))
+                && !matches!(store.server(&id).await, Err(StoreError::NotFound))
+            {
+                tracing::warn!(server_id=%id, "could not confirm enrollment commit");
+                return error(StatusCode::BAD_GATEWAY, "server_registration_unknown");
             }
-            response
+            enrolled.map_err(enrollment_error)
+        } else {
+            Err(error(
+                StatusCode::BAD_GATEWAY,
+                "专用密钥验证失败，请检查服务器是否允许公钥登录。",
+            ))
+        };
+        match result {
+            Ok(row) => (StatusCode::CREATED, Json(row)).into_response(),
+            Err(response) => {
+                if connection.undo().await.is_err() {
+                    tracing::warn!(server_id=%id,"could not remove unused enrollment key");
+                    return error(StatusCode::BAD_GATEWAY, "server_registration_unknown");
+                }
+                response
+            }
         }
-    }
+    }))
+    .await
+    .unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "server_registration_unknown"))
 }
 
 #[cfg(test)]

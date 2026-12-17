@@ -23,6 +23,11 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         .routes(routes!(auth_change_password))
         .routes(routes!(git_ssh::list, git_ssh::add))
         .routes(routes!(git_ssh::remove))
+        .routes(
+            routes!(enrollment::list_keys, enrollment::save_key)
+                .layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .routes(routes!(enrollment::remove_key))
         .routes(routes!(git_tokens::list, git_tokens::issue))
         .routes(routes!(git_tokens::revoke))
         .routes(routes!(git_tokens::agents, git_tokens::issue_agent))
@@ -101,7 +106,7 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
     let components = api.components.get_or_insert_default();
     // utoipa 6 does not propagate deny_unknown_fields to tagged enum variants.
     // Externally tagged LinkTarget also accepts exactly one key in serde.
-    for name in ["TagRequest", "PullRequestChange", "LinkTarget"] {
+    for name in ["TagRequest", "PullRequestChange", "LinkTarget", "KeyInput"] {
         if let Some(RefOr::T(Schema::OneOf(variants))) = components.schemas.get_mut(name) {
             for variant in &mut variants.items {
                 if let RefOr::T(Schema::Object(object)) = variant {

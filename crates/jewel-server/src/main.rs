@@ -238,11 +238,6 @@ async fn serve() -> Result<()> {
         .route("/metrics", get(metrics::scrape))
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
-        .route(
-            "/api/v1/ssh-keys",
-            get(enrollment::list_keys).post(enrollment::save_key),
-        )
-        .route("/api/v1/ssh-keys/{id}/remove", post(enrollment::remove_key))
         .route("/api/v1/audit", post(audit))
         .route("/api/v1/admin/storage", get(data_disk::report))
         .route(
@@ -2270,28 +2265,41 @@ async fn list_servers(
     }
 }
 
+impl CreateServerRequest {
+    fn input<'a>(&'a self, labels: &'a str) -> CreateServerInput<'a> {
+        CreateServerInput {
+            name: &self.name,
+            host: &self.host,
+            port: self.port,
+            user: &self.user,
+            role: &self.role,
+            region: &self.region,
+            host_key_confirmed: self.host_key_confirmed,
+            host_key_fingerprint: &self.host_key_fingerprint,
+            labels,
+            capacity: self.capacity,
+        }
+    }
+}
+
 async fn create_server(
     State(store): State<Store>,
-    axum::Extension(auth): axum::Extension<jewel_store::AuthUserRecord>,
-    Json(request): Json<CreateServerRequest>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    Json(mut request): Json<CreateServerRequest>,
 ) -> impl IntoResponse {
+    let session = match server_access::admin(&auth, &headers) {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
     let id = uuid::Uuid::now_v7().to_string();
-    let input = CreateServerInput {
-        name: &request.name,
-        host: &request.host,
-        port: request.port,
-        user: &request.user,
-        role: &request.role,
-        region: &request.region,
-        host_key_confirmed: request.host_key_confirmed,
-        host_key_fingerprint: &request.host_key_fingerprint,
-        labels: &serde_json::to_string(&request.labels).unwrap_or_else(|_| "[]".into()),
-        capacity: request.capacity,
-    };
-    let result = match request.login {
-        Some(login) => return enrollment::create(store, id, input, login, &auth.user.id).await,
-        None => store.create_server(&id, &input).await,
-    };
+    if let Some(login) = request.login.take() {
+        return enrollment::create(store, id, request, login, session).await;
+    }
+    let labels = serde_json::to_string(&request.labels).unwrap_or_else(|_| "[]".into());
+    let result = store
+        .enroll_server(session, &id, &request.input(&labels), None, None)
+        .await;
     match result {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
         Err(error) => store_error(error),

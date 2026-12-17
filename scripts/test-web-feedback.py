@@ -140,6 +140,24 @@ def exercise(page, base, password):
         assert dialog.evaluate('d => d.scrollWidth <= d.clientWidth')
     assert calls.count(register) == 2
     dialog.get_by_role('button', name=m['close'], exact=True).click()
+    # A structured uncertain result also requires a fresh server list. The
+    # response cannot tell us whether the controller committed the new row.
+    page.get_by_role('button', name=m['addServer'], exact=True).click()
+    page.route(register + '/identity', lambda r: r.fulfill(json=dict(fingerprint=fingerprint)), times=1)
+    dialog.get_by_placeholder('worker-a').fill(identity['name'])
+    dialog.get_by_placeholder('10.0.0.11').fill(identity['host'])
+    dialog.get_by_placeholder('jewel', exact=True).fill('runner')
+    method.select_option('private_key')
+    select.select_option(key['id'])
+    dialog.get_by_role('button', name=m['readServerIdentity']).click()
+    dialog.get_by_role('checkbox').check()
+    page.route(register, lambda r: r.fulfill(status=502, json=dict(error='server_registration_unknown')), times=1)
+    with page.expect_response(base + '/api/v1/bootstrap'):
+        dialog.get_by_role('button', name=m['signInAndAdd']).click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['errors']['server_registration_unknown'])
+    expect(dialog.locator('button[type=submit]')).to_be_disabled()
+    assert calls.count(register) == 3
+    dialog.get_by_role('button', name=m['close'], exact=True).click()
     page.goto(base + '/#/settings')
     vault = page.locator('section').filter(has_text=m['personalKeyVault']).filter(has_text='fixture')
     expect(vault.get_by_text(key['fingerprint'], exact=True)).to_be_visible()

@@ -23,7 +23,8 @@ automation token. The document is identical across roles. Access to the
 document does not grant access to the operations it describes.
 
 The Forge subset covers password sessions, identities, organization and
-repository membership, visibility, Git keys and tokens, code browsing and
+repository membership, visibility, Git keys and tokens, the personal SSH vault,
+server settings, code browsing and
 editing, branches, tags, issues, pull requests, reviews, path approvals,
 merge, webhooks, repository model selection, capability probes, basic task and run operations,
 audit search, gateway spending limits, credential issuance and revocation, and usage reports.
@@ -291,7 +292,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/jobs/{id}/execute` | Execute an eligible manual Job in its worker sandbox; secrets and custom working directories are denied |
 | GET/POST | `/api/v1/admin/workflow-values/{scope}` | Signed-in human superadmin only. `scope` is `instance`, `organization:<id>` or `repository:<id>`. GET returns `{items}` containing only `{scope,kind,name,revision,updated_at}`. POST `{kind:"secret" or "variable",name,value,expected_revision?}` returns the new metadata. Omit the revision to create; supply the current revision to replace. Names match `[A-Z_][A-Z0-9_]{0,63}` except `JEWEL_*`; values are 1–4096 UTF-8 bytes without NUL, CR or LF. Up to 128 entries per scope, unique by kind and name. Duplicate, limit or stale revision: 409. |
 | POST | `/api/v1/admin/workflow-values/{scope}/{revision}/remove` | Same session requirement. Delete the exact revision in this scope; returns `{removed:true}` or 409 if stale. No plaintext read endpoint. |
-| GET/POST | `/api/v1/ssh-keys` | Personal session only. List `{items,enabled}` or save `{method:"generate",title}` / `{method:"import",title,private_key,passphrase?}`. Returns only ID, title, fingerprint, public key and creation time. Up to 32 distinct keys per user. |
+| GET/POST | `/api/v1/ssh-keys` | Personal human session only. List `{items,enabled}` or save `{method:"generate",title}` / `{method:"import",title,private_key,passphrase?}`. POST accepts at most 128 KiB, no extra fields; private key and passphrase are write-only (65536 and 4096 bytes). Returns only ID, title, fingerprint, public key and creation time. Up to 32 distinct keys per user. |
 | POST | `/api/v1/ssh-keys/{id}/remove` | Remove your own key from the vault. Other owners' IDs return 404. |
 | POST | `/api/v1/servers/identity` | `{host,port,name?}` → `{fingerprint}` from SSH key exchange, without user authentication on the node. An optional enrollment name is validated before connecting; a live or revoking name returns 409 `server_name_taken`. This check does not reserve a name. Compare the fingerprint with a trusted source. |
 | GET/POST | `/api/v1/servers/{id}/permissions` | Superadmin or host manager. GET returns `{users,items}`; POST replaces `{user_id,manage,operate,can_use,deploy}` with all four booleans required. All false removes the grant. |
@@ -332,6 +333,16 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/git/{owner}/{repo}[.git]/git-upload-pack` | Git Smart HTTP fetch transport |
 | POST | `/git/{owner}/{repo}[.git]/git-receive-pack` | Git Smart HTTP push transport |
 | GET | `/` | Embedded dashboard shell |
+
+### SSH enrollment and uncertain responses
+
+`POST /api/v1/servers` requires a current human superadmin session. Managed
+enrollment admits eight concurrent attempts per process (429 when busy).
+Jewel verifies the original session and any selected vault key again when
+registering the server. A missing or replaced key returns 404 `ssh_key_missing`.
+After the first remote edit starts, client disconnect does not cancel commit
+or cleanup. If the outcome is unclear (including 502 `server_registration_unknown`),
+check the server list, audit and host before submitting another request.
 
 ### Long-running node installation and updates
 

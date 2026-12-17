@@ -9,10 +9,17 @@ keys in the personal vault are separately encrypted using the master key,
 with the owner and key IDs as authenticated data. Only the owner can select
 or remove a key; the API never exports private material. Removing it does
 not remove remote public keys or affect existing dedicated connections.
+Vault operations bind the original request actor to the exact unexpired
+human session inside the transaction. Decryption for enrollment also requires
+current superadmin rights. A key-use audit records access to the bootstrap
+credential, not successful enrollment. The controller rechecks the original
+session, host isolation, name and any selected key ID before SSH login, before
+remote mutation and at registration commit. Network I/O holds no database lock.
 Use TLS or a local tunnel for the
 browser and API, and disable request body logging at the reverse proxy.
-After a crash or interrupted enrollment, check for an unused `jewel-<server-id>`
-key on the host. Remove the matching line on the host to revoke access.
+After a crash or uncertain enrollment, reconcile the server ID, host and
+dedicated public key before removing an unused line on the host. Never select a
+line for deletion by its `jewel-<server-id>` comment alone.
 
 The disposable Compose acceptance run checks its own generated credentials and
 fixture markers in API responses, joined job logs, checkpoints, service logs,

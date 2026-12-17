@@ -236,6 +236,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn enrollment_requires_the_original_session_and_bootstrap_key_at_commit(
+    ) -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("enroll-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await?;
+        sqlx::raw_sql("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('a','admin','Admin',1);
+            INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('a','unused',0);")
+            .execute(store.pool()).await?;
+        let first = store.issue_password_session("a", "unused").await?;
+        let other = store.issue_password_session("a", "unused").await?;
+        let master = crate::MasterKey::generate();
+        let input = machine();
+        with_request_actor("a".into(), async {
+            let save = || store.save_personal_key(&first, "test", "fp", "public", b"key", &master);
+            let key = save().await?;
+            store.check_enrollment(&first, &input, Some(&key.id)).await?;
+            store.remove_personal_key(&other, &key.id).await?;
+            let replacement = save().await?;
+            assert!(matches!(store.enroll_server(&first, "s", &input, Some(b"managed"), Some(&key.id)).await, Err(StoreError::NotFound)));
+            let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?").bind(crate::hash_token(&first)).execute(&mut *tx).await?;
+            store.check_enrollment(&first, &input, Some(&replacement.id)).await?;
+            let pending = store.enroll_server(&first, "s", &input, Some(b"managed"), Some(&replacement.id));
+            tokio::pin!(pending);
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending).await.is_err());
+            tx.commit().await?;
+            assert!(matches!(pending.await, Err(StoreError::Forbidden)));
+            assert!(matches!(store.enroll_server(&first, "s", &input, None, None).await, Err(StoreError::Forbidden)));
+            assert!(matches!(store.personal_keys(&first).await, Err(StoreError::Forbidden)));
+            assert!(matches!(save().await, Err(StoreError::Forbidden)));
+            assert!(matches!(store.remove_personal_key(&first, &replacement.id).await, Err(StoreError::Forbidden)));
+            assert!(matches!(store.personal_key(&first, &replacement.id, &master).await, Err(StoreError::Forbidden)));
+            sqlx::query("UPDATE users SET is_superadmin=0").execute(store.pool()).await?;
+            assert_eq!(store.personal_keys(&other).await?.len(), 1);
+            assert!(matches!(store.personal_key(&other, &replacement.id, &master).await, Err(StoreError::Forbidden)));
+            assert!(matches!(store.check_enrollment(&other, &input, None).await, Err(StoreError::Forbidden)));
+            assert!(store.servers().await?.is_empty());
+            assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_log WHERE event->>'$.kind'='ssh.key.use' OR event->>'$.event'='server.enrolled'").fetch_one(store.pool()).await?, 0);
+            Ok::<_, StoreError>(())
+        }).await?;
+        store.pool.close().await;
+        std::fs::remove_file(path).unwrap();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn legacy_migration_fails_closed_and_rolls_back_rebuild() -> Result<(), StoreError> {
         let path = std::env::temp_dir().join(format!("revoke-{}.db", uuid::Uuid::now_v7()));
         let pool = SqlitePool::connect_with(

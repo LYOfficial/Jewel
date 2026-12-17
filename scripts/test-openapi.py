@@ -461,6 +461,55 @@ def check_audit(call, directory, admin):
     print('Audit: immutable rows, live roles, metadata only, client isolation, legacy data and bounded cursor OK')
 
 
+def check_vault(call, spec, alice, key, extra_secrets):
+    schema = spec['components']['schemas']['KeyInput']
+    variant, = [item for item in schema['oneOf'] if 'private_key' in item['properties']]
+    assert all(variant['properties'][field]['writeOnly'] for field in ('private_key', 'passphrase'))
+    assert all(item['additionalProperties'] is False for item in schema['oneOf'])
+    assert call('ssh-keys', token=alice) == {'enabled': True, 'items': []}
+    call('ssh-keys', token=fixture['STATIC'], status=403)
+    generate = dict(method='generate', title='machine')
+    call('ssh-keys', generate, 403, token=fixture['STATIC'])
+    api('ssh-keys', dict(generate, private_key='extra'), alice, 422)
+    api('ssh-keys', dict(method='import', title='missing'), alice, 422)
+    call('ssh-keys', dict(generate, title='  '), 400, token=alice)
+    generated = call('ssh-keys', generate, 201, token=alice)
+    assert generated['public_key'].startswith('ssh-ed25519 ')
+    call('ssh-keys', generate, 409, token=alice)
+    assert call('ssh-keys', token=alice)['items'] == [generated]
+    assert not call('ssh-keys')['items']
+    remove = 'ssh-keys/' + generated['id'] + '/remove'
+    with closing(sqlite3.connect(key.parent / 'jewel.db')) as db:
+        db.execute("""CREATE TRIGGER fail_vault BEFORE INSERT ON audit_log WHEN NEW.event->>'$.kind' LIKE 'ssh.key.%'
+                      BEGIN SELECT RAISE(ABORT,'test'); END""")
+        try:
+            api('ssh-keys', dict(generate, title='rollback'), alice, 500)
+            api(remove, token=alice, status=500, method='POST')
+            assert call('ssh-keys', token=alice)['items'] == [generated]
+        finally:
+            db.execute('DROP TRIGGER fail_vault')
+    call(remove, status=403, method='POST', token=fixture['STATIC'])
+    assert call(remove, status=404, method='POST')['error'] == 'ssh_key_missing'
+    assert call(remove, token=alice, method='POST') == {'removed': True}
+    call(remove, status=404, method='POST', token=alice)
+    private = key.read_text()
+    extra_secrets.append(private.splitlines()[-3])
+    imported = call('ssh-keys', dict(method='import', title='machine', private_key=private, passphrase=None), 201)
+    assert set(imported) == set(generated) == {'id', 'title', 'fingerprint', 'public_key', 'created_at'}
+    assert imported['public_key'].split() == key.with_suffix('.pub').read_text().split()[:2]
+    assert call('ssh-keys')['items'] == [imported]
+    call('ssh-keys', dict(method='import', title='other', private_key=private), 409)
+    call('ssh-keys/' + imported['id'] + '/remove', method='POST')
+    assert not call('ssh-keys')['items']
+    with closing(sqlite3.connect(key.parent / 'jewel.db')) as db:
+        events = [json.loads(row[0]) for row in db.execute(
+            "SELECT event FROM audit_log WHERE event->>'$.kind' LIKE 'ssh.key.%' ORDER BY id")]
+        assert all(set(ev) == {'actor', 'kind', 'key_id'} for ev in events)
+        assert [(ev['kind'], ev['key_id']) for ev in events] == [
+            (kind, row['id']) for row in (generated, imported) for kind in ('ssh.key.add', 'ssh.key.remove')]
+    print('SSH vault: ownership, import, generation, audit rollback and redaction OK')
+
+
 def exercise(spec, directory, admin, extra_secrets):
     api('openapi.json', status=401)
     assert api('openapi.json', token=admin) == spec
@@ -511,6 +560,7 @@ def exercise(spec, directory, admin, extra_secrets):
     invite = call('admin/members', dict(username='alice'), 201)
     alice = call('auth/login', dict(username='alice', password=invite['initial_password']), token=None)['token']
     api('openapi.json', token=alice, status=403)
+    call('ssh-keys', token=alice, status=403)
     alice_password = secrets.token_hex(20)
     call('auth/change-password', dict(username='alice', password=alice_password), token=alice)
     assert api('openapi.json', token=alice) == spec
@@ -543,7 +593,11 @@ def exercise(spec, directory, admin, extra_secrets):
         call(hooks, dict(url=url, events=['pr']), 400)
     api(hooks, token=fixture['STATIC'], status=403)
     api(hooks, token=alice, status=403)
+    key = directory / 'contract-key'
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True, timeout=10)
+    check_vault(call, spec, alice, key, extra_secrets)
     call('auth/logout', method='POST', token=alice, status=204)
+    call('ssh-keys', token=alice, status=401)
     api('openapi.json', token=alice, status=401)
     target = 'https://hooks.invalid/' + secrets.token_hex(24)
     subscription = dict(url=target, events=['pr', 'review', 'deploy', 'push', 'run'])
@@ -559,8 +613,6 @@ def exercise(spec, directory, admin, extra_secrets):
     call(action, dict(action='resume'), 409)
     api(action, dict(action='remove'), fixture['STATIC'], 403)
 
-    key = directory / 'contract-key'
-    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True, timeout=10)
     call('git-keys', dict(title='key', public_key=key.with_suffix('.pub').read_text().strip()), 201)
     call('git-keys/' + call('git-keys')['items'][0]['id'] + '/remove', method='POST', status=204)
     for endpoint, grant in [('git-tokens', dict(title='pull', writable=False)),
@@ -764,7 +816,7 @@ def exercise(spec, directory, admin, extra_secrets):
         assert call(custom+'commits')['head'] == call(custom+'commits?ref_name='+reference)['head'] == oid
         assert call(custom+'branches', dict(name='topic'), 201)['object_id'] == oid
         assert call('pull-requests', dict(project, repository=name, source_branch='topic'), 201)['target_branch'] == default
-    for route, size, method in [(code + 'search', 8192, 'POST'), (code + 'tags', 32768, 'POST'),
+    for route, size, method in [('ssh-keys', 128 * 1024, 'POST'), (code + 'search', 8192, 'POST'), (code + 'tags', 32768, 'POST'),
                                 (code + 'new-file', 8192, 'POST'), (members, 4096, 'POST'),
                                  (prefix + '/visibility', 4096, 'POST'), (hooks, 4096, 'POST'),
                                 (pr, 640 * 1024, 'PATCH'), (pr + '/merge', 4096, 'POST')]:

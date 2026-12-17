@@ -418,9 +418,12 @@ impl Enrollment {
             credential,
             connect_timeout: DEADLINE,
         };
-        let (session, _) = tokio::time::timeout(DEADLINE, authenticate(options, Transport::Short))
-            .await
-            .map_err(|_| SshClientError::Timeout)??;
+        // Keep the bootstrap connection available for undo while a separate
+        // login verifies the new key. Each edit still has its own deadline.
+        let (session, _) =
+            tokio::time::timeout(DEADLINE, authenticate(options, Transport::Persistent))
+                .await
+                .map_err(|_| SshClientError::Timeout)??;
         Ok(Self { session, line })
     }
 

@@ -3942,7 +3942,10 @@ function Application() {
       if (
         type === "server" &&
         error instanceof ApiError &&
-        (!error.status || error.code === "record already exists" || (error.status >= 500 && !error.code))
+        (!error.status ||
+          error.code === "server_registration_unknown" ||
+          error.code === "record already exists" ||
+          (error.status >= 500 && !error.code))
       ) {
         setFormError(new ApiError("server_registration_unknown", error.status));
         void load();

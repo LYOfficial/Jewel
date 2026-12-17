@@ -29,15 +29,19 @@ probes and history, node installation and updates, managed key rotation,
 offboarding, control-plane storage, the Docker action envelope, code browsing and
 editing, branches, tags, issues, pull requests, reviews, path approvals,
 merge, webhooks, repository model selection, capability probes, basic task and run operations,
+agent dispatch, manual and `jewel.run` workflow previews, manual launches, workflow values,
+post-merge grant preview and revocation, UTC timers and push checks, direct workflow
+submission, full and paginated Run jobs, job details, manual execution,
+cancellation, single and group retries, Run events and Job logs (JSON and SSE), artifact lists and transfers,
 audit search, gateway spending limits, credential issuance and revocation, and usage reports.
 The handlers and document share route registrations. Other endpoints,
-including OAuth, Git transport, live events, job execution
+including OAuth, Git transport
 and delivery, are described separately below. Error bodies vary by endpoint;
 check HTTP status and content type before decoding them.
 
 After `cargo build --workspace --locked`, run `uv run --no-project --with
 openapi-spec-validator==0.8.5 python scripts/test-openapi.py` to validate the
-document, exercise the local operations and check denial paths for six remote
+document, exercise the local operations and check denial paths for nine remote
 operations. For the latter's successful requests and responses, install
 `jsonschema==4.26.0` for Python 3 and run `JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`
 on a Linux Compose host. CI runs both suites. The Compose checks use the live
@@ -287,7 +291,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/runs/{id}/release/preview` | Preview `{"server_id":"…"}` as a signed-in superadmin or personal repository owner with deployment rights. Human superadmins may request `"transport":"git-build"` or `"auto"`. No SSH or reservation. |
 | POST | `/api/v1/runs/{id}/release` | Bind `{"server_id":"…","require_approval":true,"expected":{…}}` to one Run with the same rights. The returned `require_approval` is the effective policy (request OR repository). |
 | GET | `/api/v1/runs/{id}/release` | Read the target, config digest, phase, deployment ID and optional follow-up Task ID |
-| GET | `/api/v1/runs/{id}/events` | Read the replayable Run event log |
+| GET | `/api/v1/runs/{id}/events` | Read Run events after an optional exclusive `after` sequence |
 | GET | `/api/v1/runs/{id}/events/stream` | Stream Run events as Server-Sent Events |
 | POST | `/api/v1/runs/{id}/checkpoints` | Append a native Agent bundle: `business_commit` must be the full current `agent/{id}` SHA; `expected_commit` is null on creation and the current checkpoint SHA thereafter. Supply `files` as five `{path,content}` objects: `transcript.ndjson`, `tools.ndjson`, `usage.json`, `manifest.json`, `plan.md`. Stale heads return 409, invalid bundles 422. |
 | GET | `/api/v1/runs/{id}/checkpoints/history` | Current private head and newest-first checkpoint history, optional `limit` |
@@ -302,7 +306,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET, POST | `/api/v1/jobs/{id}/retry-group` | Preview and atomically retry failed and cancelled members of the same workflow invocation |
 | POST | `/api/v1/runs/{id}/transition` | Apply a validated state transition |
 | POST | `/api/v1/runs/{id}/workflow` | Apply a persisted workflow gate (`advance`, `approve`, `fail-health`, or `rollback`) |
-| POST | `/api/v1/jobs/{id}/execute` | Execute an eligible manual Job in its worker sandbox; secrets and custom working directories are denied |
+| POST | `/api/v1/jobs/{id}/execute` | Claim an inline Job with `{expected_version,argv}` and execute one command in its worker sandbox |
 | GET/POST | `/api/v1/admin/workflow-values/{scope}` | Signed-in human superadmin only. `scope` is `instance`, `organization:<id>` or `repository:<id>`. GET returns `{items}` containing only `{scope,kind,name,revision,updated_at}`. POST `{kind:"secret" or "variable",name,value,expected_revision?}` returns the new metadata. Omit the revision to create; supply the current revision to replace. Names match `[A-Z_][A-Z0-9_]{0,63}` except `JEWEL_*`; values are 1–4096 UTF-8 bytes without NUL, CR or LF. Up to 128 entries per scope, unique by kind and name. Duplicate, limit or stale revision: 409. |
 | POST | `/api/v1/admin/workflow-values/{scope}/{revision}/remove` | Same session requirement. Delete the exact revision in this scope; returns `{removed:true}` or 409 if stale. No plaintext read endpoint. |
 | GET/POST | `/api/v1/ssh-keys` | Personal human session only. List `{items,enabled}` or save `{method:"generate",title}` / `{method:"import",title,private_key,passphrase?}`. POST accepts at most 128 KiB, no extra fields; private key and passphrase are write-only (65536 and 4096 bytes). Returns only ID, title, fingerprint, public key and creation time. Up to 32 distinct keys per user. |
@@ -771,6 +775,8 @@ The first scan is due immediately, subsequent ones about 15 seconds after proces
 
 Only signed-in human superadmins can manage these subscriptions. They are disabled by default. A Run holds the results even after it ends.
 
+For both push checks and UTC timers, GET reads current subscriptions and verifies the original session in one transaction after Git discovery. Responses use `Cache-Control: no-store`. Enabling and stopping verify that same session under the database writer lock. Enable requests are limited to 16 KiB of JSON (413 if larger). If an acknowledgement is missing or inconsistent, read the list before acting again. Logging out does not cancel a committed subscription.
+
 - `GET /api/v1/runs/{id}/pushes` returns `{branch,revision,items,grants}`. Preview entries contain `{path,jobs}` or `{path,reason}` from the default branch. Each grant includes `pending` (all outstanding receipts), `unconfirmed` (waiting for proof of a Git update) and `retrying` (waiting after a read failure). The last two are subsets of `pending`. If discovery fails, `unavailable:true` replaces the branch and revision; existing grants remain removable.
 - `POST /api/v1/runs/{id}/pushes` with exactly `{branch,revision,path,watch}` creates a grant (201). Use the preview values and one exact short branch name in `watch` (up to 255 UTF-8 bytes, no leading dash, excluding the default branch and `main`). Branch creation is supported. A stale preview, duplicate repository/branch/path or a 33rd grant on the repository returns 409. The definition's SHA-256, actor and preview version are recorded.
 - `POST /api/v1/runs/{id}/pushes/{grant}/stop` returns `{stopped:true}` and drops pending receipts. A wrong Run or missing grant returns 404. Already queued jobs continue.
@@ -781,17 +787,19 @@ Only pushes by the enabling account via Git SSH or session-authenticated Smart H
 
 ### Dispatch-time checks
 
+Every agent dispatch, including an empty POST, requires the original human session to remain valid when the database writer lock is acquired. The server rechecks administrator status or delegated worker access in that transaction. HTTP 202 with an empty body indicates acceptance. The web client waits up to 30 seconds and re-reads the Run on an uncertain response instead of repeating the dispatch.
+
 Preview `GET /api/v1/runs/{id}/workflows?event=jewel.run` using the same credentials and response format as manual workflows below. Pass only the returned `branch` and `revision` in `run_checks` on the initial `POST /api/v1/runs/{id}/dispatch`. Omitting `run_checks` skips discovery. The server re-reads the default branch, builds all matching graphs and rechecks the tip before opening the write transaction. A stale preview or repeat dispatch returns 409. An unreadable or invalid definition, no match, or a combined plan above 256 jobs or 8 MiB prevents dispatch. Refresh the preview to see affected files.
 
 The agent reservation, subscriptions, graphs and one `workflow.requested` audit per definition commit together. `agent.queued` records `run_checks` and `run_oid`. Jobs carry `run_oid`, are secret-free `presubmit` jobs, and cannot use `/execute` overrides. Checkout uses the previewed commit even if the agent later starts on a newer tip. These checks are independent of PR and deployment gates. Rework, resuming and restarting do not trigger another batch. If the response is lost, inspect the Run and its jobs.
 
 ### Manual repository workflows
 
-`GET /api/v1/runs/{id}/workflows` requires a signed-in human superadmin or the personal repository owner with worker use rights. It reads the Run repository's default branch, using the same three directories and file limits as PR discovery. Returns `{branch,revision,items}`. Entries with `on: workflow_dispatch` include `{path,jobs}` (expanded count including skipped jobs). Invalid definitions show `{path,reason}`; valid unrelated triggers are omitted.
+`GET /api/v1/runs/{id}/workflows` requires a signed-in human superadmin or the personal repository owner with worker use rights. It reads the Run repository's default branch, using the same three directories and file limits as PR discovery. Returns `{branch,revision,items}`. Entries with `on: workflow_dispatch` include `{path,jobs}` (expanded count including skipped jobs). Invalid definitions show `{path,reason}`; valid unrelated triggers are omitted. The only query parameter is `event`: `workflow_dispatch` (default) or `jewel.run`. The original session and access are rechecked after Git discovery. Previews and launch receipts use `Cache-Control: no-store`.
 
 `POST` to that endpoint with `{branch,revision,path,request_id}`. Use the preview's exact values and a fresh 32-digit hexadecimal ID for each intentional launch. A changed branch tip returns 409; refresh before resubmitting. A missing file returns 404. The server reads the definition from that revision, pins any checkout to it and enqueues a separate `presubmit` graph. No caller-supplied inputs, secrets, runner selection or `/execute` overrides. The Run is the log container; its state and PR checks do not change.
 
-Returns 201 `{workflow,items}`. Jobs carry `dispatch_oid` here and on subsequent job detail and Run job list reads. After a lost response, repeat the same request as the same user. The stored receipt returns the original job IDs in submission order with current states, even after the branch moves. Access is rechecked. Reusing the ID for different fields or another Run returns 409. Job creation, the receipt and `workflow.requested` audit (`trigger: workflow_dispatch`) commit together.
+Requests over 16 KiB return 413. Success returns 201 `{workflow,items}`. Jobs carry `dispatch_oid` here and on subsequent job detail and Run job list reads. After a lost response, repeat the same request as the same user. The stored receipt returns the original job IDs in submission order with current states, even after the branch moves or disappears. Each request's session is checked in the receipt read and again inside the enqueue transaction if needed. Reusing the ID for different fields or another Run returns 409. Job creation, the receipt and `workflow.requested` audit (`trigger: workflow_dispatch`) commit together.
 
 ### Scheduled repository workflows
 
@@ -813,6 +821,8 @@ The same aggregate limits, retry policy and discovery outcomes apply. Each defin
 
 ### Post-merge access
 
+The workflow vault, grant preview, grant creation at dispatch and revocation require a human superadmin session. The server checks the original session inside each vault or grant transaction, and again before returning the preview after reading Git. A different login for the same account cannot authorize an expired request. Logging out does not revoke an already committed grant. Vault writes accept up to 32 KiB of JSON (including escapes); the decoded value is limited to 4096 UTF-8 bytes. Malformed inputs return 400 without parser details, oversized requests return 413. After an uncertain write, read the metadata and compare revisions before retrying.
+
 `GET /api/v1/runs/{id}/workflow-grant` returns `{branch,revision,items}`. Each candidate contains `path` and either `bindings` or `reason` (`invalid_definition` or `unavailable`). Valid definitions without references are omitted. Each binding specifies `{job,env,kind,name,scope,revision}`. The outer revision is the default-branch commit; each inner revision identifies a stored value. A matching repository value wins over its organization, then the instance. Resolution is by name **and** kind.
 
 At first dispatch only, include `post_merge_checks:true` and `workflow_grant:{branch,revision,path,bindings}` for one candidate. Send the entire ordered array unchanged (1–128 bindings). Missing opt-in returns 400. A changed target, modified mapping, different precedence or stale value returns 409; refresh before confirming again. Grant, subscription and agent reservation commit together. No permission is inferred from a job label, a previous Run or the presence of a reference.
@@ -827,7 +837,9 @@ Repository YAML may use `jobs.<job>.secrets` with up to 16 environment names per
 
 `items` omits commands, environment, step environments and worker labels. `counts` by trust level, `queued` (any waiting job) and `workers` (distinct assigned servers with a started job) cover **all** visible jobs in that Run, independent of the filter or cursor. The page, totals and any `post_merge_discovery` come from the same read transaction. Delegated access is checked on every request.
 
-`POST /api/v1/runs/{id}/jobs` accepts a YAML `workflow` string, optional `workflow_name`, `labels`, `runner_server_id` and `trust_level` (default `presubmit`). It commits all instances together after checking the member's current grant. `201` returns `{workflow,items}` in dependency order. A duplicate Job key in the same Run, even under another workflow name, returns `409 workflow_job_conflict`; no partial batch is visible. The expanded workflow is limited to 256 instances and 8 MiB of serialized plan fields. An include-only matrix creates just its listed combinations.
+Both list formats use `private, no-store`. Session validity, personal Run ownership, delegated job visibility and the returned records share one database snapshot. The compact format omits commands, environment and required labels. A static automation token does not receive `workflow_grant`.
+
+`POST /api/v1/runs/{id}/jobs` accepts a YAML `workflow` string, optional `workflow_name`, `labels`, `runner_server_id` and `trust_level` (default `presubmit`). The request limit is 2 MiB. Members can submit only `presubmit`; direct submissions cannot bind vault secrets. Direct submissions and user-requested PR checks recheck the original session and current authorization after acquiring the write lock. The direct graph and its `workflow.requested` audit (`trigger: direct`, ordered job IDs, no commands or environment) commit together. `201` returns `{workflow,items}` in dependency order. A duplicate Job key in the same Run, even under another workflow name, returns `409 workflow_job_conflict`; no partial batch is visible. The expanded workflow is limited to 256 instances and 8 MiB of serialized plan fields. An include-only matrix creates just its listed combinations.
 
 The submitted YAML is limited to 256 KiB. Each matrix row resolves `${{ matrix.axis }}` in `runs-on` (one label), `env`, `run` and checkout `ref`/`path`. Step env overrides job env, which overrides workflow env. In a script, substitutions must be nonempty and use only ASCII letters, digits or `_./:+-`; pass other data through env and quote shell variables. `if` on jobs and steps supports `true`, `false`, `success()` or a case-sensitive `matrix.axis == literal` / `!=` comparison, optionally inside `${{ }}`. Literals are quoted strings, booleans or integers. `success()` uses the normal dependency and step success gates.
 
@@ -855,13 +867,21 @@ The defaults are 360 minutes per graph and 30 minutes per attempt. Each command 
 
 ### Cancelling and retrying jobs
 
+Job details, previews and controls recheck the original human session and current privileges in the transaction that reads or updates the job. Members need a job delegated to them and a current worker grant. The automation token can read details and operate on ordinary jobs. Controlling a trusted job requires a human superadmin. Successful responses are private and not cached. Single-job writes accept at most 4 KiB; group writes accept 32 KiB.
+
 Job records carry an integer `state_version`. Send `{"expected_version": 0}` (using the version actually displayed) to `POST /api/v1/jobs/{id}/cancel` or `/retry`. The legacy `/state` endpoint requires the same guard with `state:"cancelled"`. A missing or null version in a JSON object, or an empty cancellation request, returns 428 `job_version_required`. An intervening state change returns 409, even if the job was cancelled and queued again before its first attempt. Re-read the job before deciding whether to act again. Heartbeats do not invalidate the version.
+
+For `/execute`, send e.g. `{"expected_version":0,"argv":["python3","--version"]}` (32 KiB JSON; 1–256 nonempty arguments without NUL). Only queued inline jobs can accept this one-attempt override. Protected plans, stale versions, unmet prerequisites and unavailable capacity return 409; an otherwise eligible job without a version returns 428. The original session, live delegation, worker selection, claim and `job.execute` audit share a write transaction. The override is not stored in the audit or reused by the scheduler. Normal retries use the original plan.
+
+HTTP 200 returns `{job,result:{status,stdout,stderr}}`; inspect `status` for command failure. Output is private and requires renewed access checks on the original session. A disconnect does not cancel the attempt. After a lost reply or 502 `job_execution_interrupted`, read the job and its logs before acting again.
 
 Cancellation applies to queued or running jobs. A retry requeues the saved plan without resetting the attempt count or extending the workflow deadline. `force:true` only labels the audit event; it does not override these limits or the `/retest` requirement for platform checks. A successful response contains the updated job, including any pinned dispatch or merge revision. The state change, checkout revocation and operator audit commit together.
 
 For a failed or cancelled job with `grouped:true` in paged history, GET `/api/v1/jobs/{id}/retry-group`. `expected` is the ordered list of `{id,state_version}` for **every** job in that invocation (2–256), even outside the current page. `targets` lists only failed and cancelled jobs, with `job_key`, `state`, `attempts`, `max_attempts`, `trusted` and the same identity fields. The response is private and not cached. Historical jobs without an invocation ID, singletons and platform checks have no group preview.
 
-POST `{"expected":[...]}` to the same URL with the exact vector from the preview. A missing entry, reordered vector, changed sibling, expired workflow or exhausted target returns 409 with no changes. Every member must still be authorized (403); a group containing trusted jobs requires a signed-in human superadmin and live bindings. Success returns `{"queued":[{"id":"…","state_version":3},...]}` for the retried jobs only. Individual `job.retry` and collective `workflow.retry` audit entries commit with the updates. Plans, pinned commits, logs, dependency gates, remaining attempts and deadlines are preserved. Successful, skipped, queued and running siblings are left alone. A new invocation of the same workflow has a separate graph.
+POST `{"expected":[...],"target_ids":[...]}` to the same URL with the exact version vector and the IDs of the displayed targets, both in preview order (ascending job ID). A missing entry, reordered list, changed sibling, expired workflow or exhausted target returns 409 with no changes. Legacy clients may omit `target_ids` to retry all eligible targets using only the version vector; explicit `null` is invalid. Every member must still be authorized (403); a group containing trusted jobs requires a signed-in human superadmin and live bindings.
+
+Success returns HTTP 200 and `{"queued":[{"id":"…","state_version":3},...]}` for the retried jobs only. Each version advances by one. Individual `job.retry` and collective `workflow.retry` audit entries commit with the updates. Plans, pinned commits, logs, dependency gates, remaining attempts and deadlines are preserved. Successful, skipped, queued and running siblings are left alone. A new invocation of the same workflow has a separate graph. If the receipt is missing or inconsistent, refresh history before deciding whether to retry.
 
 ### Ordinary pull request changes
 
@@ -900,13 +920,27 @@ The created review and history expose `findings:[{severity,file,line,message,sug
 
 For a PR from `agent/<run_id>` into the same repository's default branch, a `request_changes` review while `Reviewing` sends the Run to `Rework`. Its event references the review and both Git revisions. Concurrent rejections in the same review round spend one attempt. A reviewed merge that conflicts returns HTTP 409 with `{"error":"merge conflict","paths":[...]}` (up to 64 paths, 512 characters each). Both branches and the open PR are preserved. Run events record `MergeConflict` and then `Rework`, or `NeedsHuman` if the Task's shared rework budget is exhausted. A changed branch requires fresh approval.
 
+### Job artifact transfers
+
+POST one JSON chunk at a time to `/api/v1/jobs/{id}/artifacts`. The outer request limit is 2 MiB **including** Base64 and JSON. `encoding` is `identity` (default) or `zstd` before Base64. Each decoded chunk must contain 1–4194304 bytes within `total_size` (1–4294967296 bytes). `offset` starts at zero. `name` is a nonblank basename of at most 255 UTF-8 bytes. `media_type` defaults to `application/octet-stream` and `retention_days` to 30 (1–3650). Send `complete:true` to request verification and publication; the default is false. A 200 returns `{artifact,transfer:{digest,received,complete}}`. `received` is the staged file length, not proof that all earlier ranges were received. Only final verification publishes a binding.
+
+The server rechecks the original session, delegation, runner and Job version when recording the upload intent and when accepting the reply. A rejected or missing receipt cannot grant download access. On `409 artifact_job_changed`, reread the Job and its artifact list before deciding whether to upload again. A lost reply may leave a file on the worker until cleanup.
+
+GET `/api/v1/jobs/{id}/artifacts/{digest}?offset=0&length=262144` returns `{digest,offset,total_size,data,complete}`. `length` defaults to 4194304 bytes (range 1–4194304). At EOF the response has empty Base64 `data` and `complete:true`. The controller rechecks access to the original worker before and after the read and rejects changed bindings (`409 artifact_source_changed`) and invalid replies (502). Successful transfers use `Cache-Control: private, no-store`.
+
+Verify SHA-256 over all decoded bytes before using a file. The controller can check the entire hash only when a single response contains the entire file. In a secure browser context, the Job panel downloads files up to 32 MiB in 256 KiB ranges, verifies the full hash and saves `jewel-<digest>.bin`. An interrupted transfer can resume in the open panel. Cancellation, refreshing the list or leaving the panel discards the in-memory bytes.
+
 ### Event replay
+
+The JSON event, log and artifact lists return `{items:[...]}` with `Cache-Control: private, no-store`. Artifact metadata appears once per digest even when several names bind the same content. Its order is first binding time, then digest. Members must still own the personal Run and have a live delegation for the Job when reading its logs or artifacts.
+
+Both replay streams check the original session and current access in the same read transaction as each page (up to 16 records), including idle polls. The first check precedes HTTP 200. Logout, expiry or loss of access closes the stream at a subsequent check; already buffered records can still arrive. A different session for the same account cannot keep the old stream alive. Resume only after checking the new session's access.
 
 Run events and Job logs use their persisted `sequence` as the SSE `id`, starting at `0`. Use `?after=N` for an exclusive cursor. On reconnect a nonempty `Last-Event-ID` header takes precedence over `after` and must be a nonnegative integer. The server drains historical pages before waiting for new records. SSE responses send `X-Accel-Buffering: no` and `Cache-Control: private, no-store, no-transform`. Disable response buffering for these routes if your proxy ignores the upstream hint; otherwise the last frame may not arrive until a heartbeat.
 
 Job logs only: when retention expires earlier segments, JSON and SSE return a persisted boundary `{job_id, sequence, stream:"expired", content:"", created_at}` at the next unused sequence. `created_at` is the cleanup time. For the selected job, discard earlier displayed segments and advance to this boundary even across a gap. A cursor equal to the boundary skips it. Later attempts continue with increasing IDs. Treat other gaps as incomplete delivery and resume from the last complete frame. Workers cannot append this reserved stream.
 
-The web client advances only after delivering complete, contiguous records. It ignores repeated records, reconnects from the last delivered sequence on gaps, truncation or 45 seconds without data or keep-alives, and retries after 1–30 seconds or immediately when connectivity returns. HTTP 400/401/403/404 stop the subscription. Import progress uses snapshots numbered from 1, not a persisted history of intermediate states.
+The web client advances only after delivering complete, contiguous records with one matching SSE `id` and, for Job logs, the selected `job_id`. It ignores repeated records, reconnects from the last delivered sequence on gaps, truncation or 45 seconds without data or keep-alives, and retries after 1–30 seconds or immediately when connectivity returns. HTTP 400/401/403/404 stop the subscription and clear the affected Run detail or Job logs and artifact panel. Import progress uses snapshots numbered from 1, not a persisted history of intermediate states.
 
 New `run.created` and `run.transition` audit rows reference the exact event (including its reason) by `run_id` and `sequence`. The server records the authenticated user ID, `api-token` for static automation or `system` for background schedulers. Treat the message as user content, not proof of who performed the action. `pull_request.reviewed` records the review ID, decision and revision pair; `pull_request.merged` records the merge actor separately from the approver. Existing rows without attribution remain historical.
 

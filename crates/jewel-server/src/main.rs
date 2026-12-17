@@ -29,7 +29,7 @@ use jewel_store::{
     CreateArtifactInput, CreateDeploymentInput, CreateIssueCommentInput, CreateIssueInput,
     CreateJobInput, CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput,
     CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput, JobAction, MasterKey,
-    RunOptions, ServerAccess, Store, StoreError, UpdateIssueInput,
+    ReplayReader, RunOptions, ServerAccess, Store, StoreError, UpdateIssueInput,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -239,14 +239,6 @@ async fn serve() -> Result<()> {
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
         .route("/api/v1/audit", post(audit))
-        .route(
-            "/api/v1/admin/workflow-values/{scope}",
-            get(workflow_values::list).post(workflow_values::write),
-        )
-        .route(
-            "/api/v1/admin/workflow-values/{scope}/{revision}/remove",
-            post(workflow_values::remove),
-        )
         .route("/api/v1/external-identities", get(oauth::links))
         .route(
             "/api/v1/external-identities/{provider}/unlink",
@@ -288,20 +280,6 @@ async fn serve() -> Result<()> {
             get(merge_pool::configuration).post(merge_pool::confirm),
         )
         .route(
-            "/api/v1/runs/{id}/pushes",
-            get(pushes::list).post(pushes::start),
-        )
-        .route("/api/v1/runs/{id}/pushes/{grant}/stop", post(pushes::stop))
-        .route(
-            "/api/v1/runs/{id}/schedules",
-            get(schedules::list).post(schedules::start),
-        )
-        .route(
-            "/api/v1/runs/{id}/schedules/{schedule}/stop",
-            post(schedules::stop),
-        )
-        .route("/api/v1/runs/{id}/dispatch", post(agents::dispatch))
-        .route(
             "/api/v1/runs/{id}/guidance",
             post(agents::guide).layer(axum::extract::DefaultBodyLimit::max(8192)),
         )
@@ -316,8 +294,6 @@ async fn serve() -> Result<()> {
             get(releases::get).post(releases::bind),
         )
         .route("/api/v1/runs/{id}/release/preview", post(releases::preview))
-        .route("/api/v1/runs/{id}/events", get(run_events_json))
-        .route("/api/v1/runs/{id}/events/stream", get(run_events_stream))
         .route("/api/v1/runs/{id}/checkpoints", post(checkpoints::append))
         .route(
             "/api/v1/runs/{id}/checkpoints/{commit}",
@@ -353,41 +329,6 @@ async fn serve() -> Result<()> {
             post(release_run_takeover),
         )
         .route("/api/v1/runs/{id}/workflow", post(run_workflow))
-        .route(
-            "/api/v1/runs/{id}/workflow-grant",
-            get(workflow_values::preview),
-        )
-        .route(
-            "/api/v1/runs/{id}/workflow-grant/revoke",
-            post(workflow_values::revoke),
-        )
-        .route(
-            "/api/v1/runs/{id}/workflows",
-            get(workflow_dispatch::list).post(workflow_dispatch::start),
-        )
-        .route(
-            "/api/v1/runs/{id}/jobs",
-            get(list_run_jobs).post(create_run_jobs),
-        )
-        .route("/api/v1/jobs/{id}", get(get_job))
-        .route("/api/v1/jobs/{id}/logs", get(get_job_logs))
-        .route("/api/v1/jobs/{id}/logs/stream", get(job_logs_stream))
-        .route("/api/v1/jobs/{id}/state", post(update_job_state))
-        .route("/api/v1/jobs/{id}/cancel", post(cancel_job))
-        .route("/api/v1/jobs/{id}/retry", post(retry_job))
-        .route(
-            "/api/v1/jobs/{id}/retry-group",
-            get(preview_group_retry).post(retry_group),
-        )
-        .route(
-            "/api/v1/jobs/{id}/artifacts",
-            get(list_job_artifacts).post(upload_job_artifact),
-        )
-        .route(
-            "/api/v1/jobs/{id}/artifacts/{digest}",
-            get(download_job_artifact),
-        )
-        .route("/api/v1/jobs/{id}/execute", post(execute_job))
         .route(
             "/api/v1/models/{id}/adapt",
             get(adaptation::plan).post(adaptation::start),
@@ -3748,13 +3689,15 @@ async fn get_run(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct CreateRunJobsRequest {
+    /// Inline YAML. Submitted workflows cannot request vault secrets.
     workflow: String,
     #[serde(default)]
     workflow_name: Option<String>,
     #[serde(default = "default_job_trust_level")]
+    #[schema(default = "presubmit", pattern = "^(presubmit|postsubmit|periodic)$")]
     trust_level: String,
     #[serde(default)]
     runner_server_id: Option<String>,
@@ -3762,21 +3705,31 @@ struct CreateRunJobsRequest {
     labels: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Default, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct JobExecutionRequest {
+    expected_version: Option<i64>,
     #[serde(default)]
     allow_secrets: bool,
-    #[serde(default)]
+    #[schema(min_items = 1, max_items = 256, write_only)]
     argv: Vec<String>,
     #[serde(default)]
     cwd: Option<String>,
+    /// Ignored on manual requests.
     #[serde(default)]
     env: HashMap<String, String>,
+    /// Ignored on manual requests.
     #[serde(default)]
     step_env: Vec<HashMap<String, String>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+struct JobExecutionReceipt {
+    job: jewel_store::JobRecord,
+    result: jewel_node::ExecSpawnResponse,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct RetryJobRequest {
     #[serde(default)]
@@ -3784,7 +3737,7 @@ struct RetryJobRequest {
     expected_version: Option<i64>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct CancelJobRequest {
     expected_version: Option<i64>,
@@ -3794,43 +3747,62 @@ fn default_job_trust_level() -> String {
     "presubmit".into()
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+enum RunJobs {
+    Full(jewel_store::FullJobs),
+    Page(jewel_store::JobHistory),
+}
+
+/// List saved plans, or compact history if any query parameter is provided.
+#[utoipa::path(get, path = "/api/v1/runs/{id}/jobs", tag = "Jobs", params(jewel_store::JobQuery),
+    responses((status = 200, body = RunJobs), (status = 400), (status = 404)))]
 async fn list_run_jobs(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Query(query): Query<jewel_store::JobQuery>,
-) -> impl IntoResponse {
-    if query.limit.is_some()
+) -> Result<impl IntoResponse, Response> {
+    let session = server_access::optional_session(&auth, &headers)?;
+    let result = if query.limit.is_some()
         || query.level.is_some()
         || query.before.is_some()
         || query.after.is_some()
         || query.focus.is_some()
     {
-        return match store.job_history(&id, auth.as_deref(), &query).await {
-            Ok(page) => {
-                ([(header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response()
-            }
-            Err(error) => store_error(error),
-        };
-    }
-    match store.visible_jobs(&id, server_access::member(&auth)).await {
-        Ok((items, discovery)) => {
-            let mut result = json!({"items":items});
-            if let Some(outcome) = discovery {
-                result["post_merge_discovery"] = outcome.into();
-            }
-            Json(result).into_response()
-        }
-        Err(error) => store_error(error),
-    }
+        RunJobs::Page(
+            store
+                .job_history(&id, session, &query)
+                .await
+                .map_err(store_error)?,
+        )
+    } else {
+        RunJobs::Full(
+            store
+                .visible_jobs(&id, session)
+                .await
+                .map_err(store_error)?,
+        )
+    };
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(result)))
 }
 
+/// Submit an inline workflow. Delegated users may enqueue presubmits only.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/jobs", tag = "Jobs", request_body = CreateRunJobsRequest,
+    responses((status = 201, body = workflow_dispatch::WorkflowReceipt), (status = 400), (status = 404),
+    (status = 409), (status = 413), (status = 415), (status = 422)))]
 async fn create_run_jobs(
     State(store): State<Store>,
     Path(run_id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<CreateRunJobsRequest>,
 ) -> impl IntoResponse {
+    let session = match server_access::optional_session(&auth, &headers) {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
     let delegated_by = server_access::member(&auth).map(|u| u.user.id.as_str());
     if delegated_by.is_some() && request.trust_level != "presubmit" {
         return store_error(StoreError::Forbidden);
@@ -3878,7 +3850,7 @@ async fn create_run_jobs(
         rows,
         trust: &request.trust_level,
         runner: request.runner_server_id.as_deref(),
-        source: None,
+        source: jewel_store::WorkflowSource::Direct { session },
     }
     .enqueue(&store, &run_id, delegated_by)
     .await
@@ -3951,7 +3923,7 @@ struct WorkflowBatch<'a> {
     rows: Vec<WorkflowRow>,
     trust: &'a str,
     runner: Option<&'a str>,
-    source: Option<jewel_store::WorkflowSource<'a>>,
+    source: jewel_store::WorkflowSource<'a>,
 }
 
 impl WorkflowBatch<'_> {
@@ -4004,7 +3976,11 @@ impl WorkflowBatch<'_> {
         match self.persist(store, run_id, delegated_by).await {
             Ok(created) => (
                 StatusCode::CREATED,
-                Json(json!({"workflow": self.name, "items": created})),
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(workflow_dispatch::WorkflowReceipt {
+                    workflow: self.name.to_owned(),
+                    items: created,
+                }),
             )
                 .into_response(),
             Err(StoreError::Conflict) => (
@@ -4044,42 +4020,69 @@ impl WorkflowRow {
     }
 }
 
-async fn get_job(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    match store.job(&id).await {
-        Ok(job) => (StatusCode::OK, Json(job)).into_response(),
-        Err(error) => store_error(error),
-    }
+/// Read the saved plan and current execution state for one job.
+#[utoipa::path(get, path = "/api/v1/jobs/{id}", tag = "Jobs", responses(
+    (status = 200, body = jewel_store::JobRecord), (status = 404)))]
+async fn get_job(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let job = store
+        .job_detail(&id, server_access::optional_session(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(job)))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct JobStateRequest {
+    /// Only cancelled is allowed. The dispatcher owns execution results.
     state: String,
     expected_version: Option<i64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct ReplayQuery {
+    /// Exclusive sequence cursor. A negative value starts at the first retained row.
     #[serde(default)]
     after: Option<i64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct UploadJobArtifactRequest {
+    #[schema(pattern = "^[0-9a-fA-F]{64}$")]
     digest: String,
+    #[schema(min_length = 1, max_length = 255)]
     name: String,
+    #[schema(minimum = 1, maximum = 4294967296u64)]
     total_size: u64,
     #[serde(default = "default_artifact_media_type")]
+    #[schema(min_length = 1, max_length = 255, default = "application/octet-stream")]
     media_type: String,
     #[serde(default = "default_artifact_retention_days")]
+    #[schema(minimum = 1, maximum = 3650, default = 30)]
     retention_days: i64,
     #[serde(default)]
     offset: u64,
     #[serde(default)]
     complete: bool,
+    /// Base64 of a raw or zstd-compressed chunk. Decoded length: 1 to 4194304 bytes.
+    #[schema(min_length = 1, write_only)]
     data: String,
     #[serde(default)]
+    #[schema(pattern = "^(identity|zstd)$")]
     encoding: Option<String>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct ArtifactTransfer {
+    artifact: jewel_store::ArtifactRecord,
+    transfer: jewel_node::ArtifactPutChunkResponse,
 }
 
 fn default_artifact_media_type() -> String {
@@ -4090,11 +4093,15 @@ const fn default_artifact_retention_days() -> i64 {
     30
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
 struct DownloadJobArtifactQuery {
     #[serde(default)]
+    #[param(required = false, default = 0)]
     offset: u64,
     #[serde(default = "default_artifact_chunk_size")]
+    #[param(required = false, minimum = 1, maximum = 4194304, default = 4194304)]
     length: u64,
 }
 
@@ -4102,25 +4109,47 @@ fn default_artifact_chunk_size() -> u64 {
     4 * 1024 * 1024
 }
 
+/// Read retained log segments in sequence order.
+#[utoipa::path(get, path = "/api/v1/jobs/{id}/logs", tag = "Jobs", params(ReplayQuery),
+    responses((status = 200, body = openapi::Items<jewel_store::JobLogRecord>), (status = 400), (status = 404)))]
 async fn get_job_logs(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
     Query(query): Query<ReplayQuery>,
-) -> impl IntoResponse {
-    match store.job_logs(&id, query.after.unwrap_or(-1).max(-1)).await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
-        Err(error) => store_error(error),
-    }
+) -> Result<impl IntoResponse, Response> {
+    let reader = ReplayReader::capture(server_access::optional_session(&auth, &headers)?)
+        .map_err(store_error)?;
+    let items = store
+        .job_log_page(&id, query.after.unwrap_or(-1).max(-1), -1, &reader)
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(openapi::Items { items }),
+    ))
 }
 
+/// List verified artifacts by digest, in first binding order.
+#[utoipa::path(get, path = "/api/v1/jobs/{id}/artifacts", tag = "Jobs",
+    responses((status = 200, body = openapi::Items<jewel_store::ArtifactRecord>), (status = 404)))]
 async fn list_job_artifacts(
     State(store): State<Store>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
-    match store.artifacts_for_job(&id).await {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
-        Err(error) => store_error(error),
-    }
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let reader = ReplayReader::capture(server_access::optional_session(&auth, &headers)?)
+        .map_err(store_error)?;
+    let items = store
+        .job_artifacts(&id, &reader)
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(openapi::Items { items }),
+    ))
 }
 
 // serve() owns the data directory exclusively. Fence collection against an
@@ -4135,22 +4164,22 @@ fn artifact_gate(digest: &str) -> &'static tokio::sync::Mutex<()> {
     &GATES[usize::from(index)]
 }
 
+/// Relay one chunk to the current runner. Only a verified final receipt binds the digest.
+#[utoipa::path(post, path = "/api/v1/jobs/{id}/artifacts", tag = "Jobs", request_body = UploadJobArtifactRequest,
+    responses((status = 200, body = ArtifactTransfer), (status = 400), (status = 404),
+        (status = 409, description = "Missing or changed runner, changed job or incompatible node"),
+        (status = 413, description = "JSON body exceeds 2 MiB"), (status = 422), (status = 502), (status = 507)))]
 async fn upload_job_artifact(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<UploadJobArtifactRequest>,
 ) -> impl IntoResponse {
-    match base64::engine::general_purpose::STANDARD.decode(request.data.as_bytes()) {
-        Ok(_) => {}
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response()
-        }
-    }
+    let session = match server_access::optional_session(&auth, &headers) {
+        Ok(session) => session,
+        Err(error) => return error,
+    };
     let total_size = match i64::try_from(request.total_size) {
         Ok(size) => size,
         Err(_) => {
@@ -4173,8 +4202,20 @@ async fn upload_job_artifact(
     if let Err(error) = Store::validate_artifact_name(&request.name) {
         return store_error(error);
     }
+    let chunk = ArtifactPutChunkRequest {
+        digest: request.digest.to_ascii_lowercase(),
+        offset: request.offset,
+        total_size: request.total_size,
+        data: request.data,
+        encoding: request.encoding,
+        complete: request.complete,
+    };
+    let end = match chunk.checked_end() {
+        Ok(end) => end,
+        Err(_) => return store_error(StoreError::InvalidValue("artifact chunk".into())),
+    };
     let _gate = artifact_gate(&request.digest).lock().await;
-    let job = match store.job(&id).await {
+    let job = match store.job_detail(&id, session).await {
         Ok(job) => job,
         Err(error) => return store_error(error),
     };
@@ -4188,14 +4229,6 @@ async fn upload_job_artifact(
                 .into_response()
         }
     };
-    if let Some(user) = server_access::member(&auth) {
-        if let Err(error) = store
-            .check_run_server(&job.run_id, &user.user.id, Some(server_id), false)
-            .await
-        {
-            return store_error(error);
-        }
-    }
     match store.artifact(&request.digest).await {
         Ok(record) if record.size != total_size => {
             return store_error(StoreError::InvalidValue("artifact size mismatch".into()));
@@ -4203,21 +4236,7 @@ async fn upload_job_artifact(
         Ok(_) | Err(StoreError::NotFound) => (),
         Err(error) => return store_error(error),
     }
-    let result = relay_artifact_chunk(
-        &store,
-        &job,
-        auth.as_deref(),
-        &input,
-        ArtifactPutChunkRequest {
-            digest: request.digest.clone(),
-            offset: request.offset,
-            total_size: request.total_size,
-            data: request.data,
-            encoding: request.encoding,
-            complete: request.complete,
-        },
-    )
-    .await;
+    let result = relay_artifact_chunk(&store, &job, session, &input, chunk, end).await;
     match result {
         Ok((value, receipt)) => {
             let artifact = match store
@@ -4231,11 +4250,21 @@ async fn upload_job_artifact(
                 .await
             {
                 Ok(artifact) => artifact,
+                Err(StoreError::Conflict) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({"error":"artifact_job_changed"})),
+                    )
+                        .into_response()
+                }
                 Err(error) => return store_error(error),
             };
             (
-                StatusCode::OK,
-                Json(json!({"artifact": artifact, "transfer": value})),
+                [(header::CACHE_CONTROL, "private, no-store")],
+                Json(ArtifactTransfer {
+                    artifact,
+                    transfer: value,
+                }),
             )
                 .into_response()
         }
@@ -4243,33 +4272,70 @@ async fn upload_job_artifact(
     }
 }
 
+/// Read a verified binding from the original worker, even if a retry moved the job.
+#[utoipa::path(get, path = "/api/v1/jobs/{id}/artifacts/{digest}", tag = "Jobs", params(DownloadJobArtifactQuery),
+    responses((status = 200, body = jewel_node::ArtifactGetChunkResponse), (status = 400), (status = 404),
+        (status = 409, description = "Artifact source changed"), (status = 502)))]
 async fn download_job_artifact(
     State(store): State<Store>,
     Path((id, digest)): Path<(String, String)>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Query(query): Query<DownloadJobArtifactQuery>,
-) -> impl IntoResponse {
-    let digest = digest.to_ascii_lowercase();
-    let member = server_access::member(&auth).map(|user| user.user.id.as_str());
-    let (server_id, tracked) = match store.artifact_source(&id, &digest, member).await {
-        Ok(source) => source,
-        Err(error) => return store_error(error),
-    };
-    match relay_artifact_get_chunk(
-        &store,
-        &server_id,
-        tracked,
-        ArtifactGetChunkRequest {
-            digest,
-            offset: query.offset,
-            length: query.length,
-        },
-    )
-    .await
+) -> Result<impl IntoResponse, Response> {
+    let session = server_access::optional_session(&auth, &headers)?;
+    if digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || !(1..=default_artifact_chunk_size()).contains(&query.length)
     {
-        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({"error": error}))).into_response(),
+        return Err(store_error(StoreError::InvalidValue(
+            "artifact range or digest".into(),
+        )));
     }
+    let digest = digest.to_ascii_lowercase();
+    let source = || store.artifact_source(&id, &digest, session);
+    let original = source().await.map_err(store_error)?;
+    let size = u64::try_from(original.size).map_err(|_| artifact_relay_failed())?;
+    if query.offset > size {
+        return Err(store_error(StoreError::InvalidValue(
+            "artifact offset".into(),
+        )));
+    }
+    let request = ArtifactGetChunkRequest {
+        digest: digest.clone(),
+        offset: query.offset,
+        length: query.length,
+    };
+    let _access =
+        server_revocation::access(&original.server_id).ok_or_else(artifact_relay_failed)?;
+    let mut node = node_session_for_server(&store, &original.server_id)
+        .await
+        .map_err(|_| artifact_relay_failed())?;
+    let changed = || {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"artifact_source_changed"})),
+        )
+            .into_response()
+    };
+    if source().await.map_err(store_error)? != original {
+        return Err(changed());
+    }
+    let value = relay_artifact_get_chunk(&mut node, original.receipt.is_some(), &request, size)
+        .await
+        .ok_or_else(artifact_relay_failed)?;
+    if source().await.map_err(store_error)? != original {
+        return Err(changed());
+    }
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(value)))
+}
+
+fn artifact_relay_failed() -> Response {
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({"error":"artifact relay failed"})),
+    )
+        .into_response()
 }
 
 async fn node_session_for_server(store: &Store, server_id: &str) -> Result<NodeSession, String> {
@@ -4308,10 +4374,17 @@ async fn trusted_job_session(store: &Store, server_id: &str) -> Result<NodeSessi
 async fn relay_artifact_chunk(
     store: &Store,
     job: &jewel_store::JobRecord,
-    actor: Option<&jewel_store::AuthUserRecord>,
+    token: Option<&str>,
     input: &CreateArtifactInput<'_>,
     request: ArtifactPutChunkRequest,
-) -> Result<(jewel_node::ArtifactPutChunkResponse, String), (StatusCode, &'static str)> {
+    end: u64,
+) -> Result<
+    (
+        jewel_node::ArtifactPutChunkResponse,
+        jewel_store::ArtifactUpload,
+    ),
+    (StatusCode, &'static str),
+> {
     let failed = (StatusCode::BAD_GATEWAY, "artifact relay failed");
     let server_id = job.runner_server_id.as_deref().ok_or(failed)?;
     let _access = server_revocation::access(server_id).ok_or(failed)?;
@@ -4320,14 +4393,14 @@ async fn relay_artifact_chunk(
         .map_err(|_| failed)?;
     let mut params = serde_json::to_value(&request).map_err(|_| failed)?;
     let receipt = store
-        .begin_artifact_upload(input, job, actor)
+        .begin_artifact_upload(input, job, token)
         .await
         .map_err(|error| match error {
             StoreError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
             StoreError::Conflict => (StatusCode::CONFLICT, "artifact_job_changed"),
             _ => (StatusCode::INTERNAL_SERVER_ERROR, "artifact intent failed"),
         })?;
-    params["receipt"] = json!(receipt);
+    params["receipt"] = json!(receipt.receipt());
     let response = session
         .request(RpcRequest {
             id: 1,
@@ -4337,12 +4410,15 @@ async fn relay_artifact_chunk(
         .await
         .map_err(|_| failed)?;
     let _ = session.close().await;
+    if response.result.is_some() && response.error.is_some() {
+        return Err(failed);
+    }
     if let Some(error) = response.error {
         // Only these errors prove the node never started writing. A generic
         // failure may have happened after rename (e.g. directory fsync).
         if matches!(error.code, jewel_node::STORAGE_FULL | -32601) {
             if let Err(e) = store
-                .dismiss_artifact_upload(input.digest, server_id, &receipt)
+                .dismiss_artifact_upload(input.digest, server_id, receipt.receipt())
                 .await
             {
                 tracing::warn!(error=%e, "could not retire rejected artifact upload");
@@ -4357,14 +4433,14 @@ async fn relay_artifact_chunk(
         });
     }
     let mut result = response.result.ok_or(failed)?;
-    if result["receipt"] != receipt {
+    if result["receipt"] != receipt.receipt() {
         return Err(failed);
     }
     let ack: jewel_node::ArtifactPutChunkResponse =
         serde_json::from_value(result["transfer"].take()).map_err(|_| failed)?;
-    if !ack.digest.eq_ignore_ascii_case(&request.digest)
+    if ack.digest != request.digest
         || ack.complete != request.complete
-        || ack.received <= request.offset
+        || ack.received < end
         || ack.received > request.total_size
         || (ack.complete && ack.received != request.total_size)
     {
@@ -4374,13 +4450,12 @@ async fn relay_artifact_chunk(
 }
 
 async fn relay_artifact_get_chunk(
-    store: &Store,
-    server_id: &str,
+    session: &mut NodeSession,
     tracked: bool,
-    request: ArtifactGetChunkRequest,
-) -> Result<serde_json::Value, String> {
-    let _access = server_revocation::access(server_id).ok_or("worker unavailable")?;
-    let mut session = node_session_for_server(store, server_id).await?;
+    request: &ArtifactGetChunkRequest,
+    size: u64,
+) -> Option<jewel_node::ArtifactGetChunkResponse> {
+    use sha2::{Digest, Sha256};
     let response = session
         .request(RpcRequest {
             id: 1,
@@ -4390,16 +4465,34 @@ async fn relay_artifact_get_chunk(
                 "artifact.get_chunk"
             }
             .into(),
-            params: serde_json::to_value(request).map_err(|error| error.to_string())?,
+            params: serde_json::to_value(request).ok()?,
         })
         .await
-        .map_err(|error| error.to_string())?;
+        .ok()?;
     let _ = session.close().await;
-    response.result.ok_or_else(|| {
-        response
-            .error
-            .map_or_else(|| "artifact relay failed".into(), |error| error.message)
-    })
+    if response.error.is_some() {
+        return None;
+    }
+    let value: jewel_node::ArtifactGetChunkResponse =
+        serde_json::from_value(response.result?).ok()?;
+    let length = request.length.min(size.checked_sub(request.offset)?);
+    if value.digest != request.digest
+        || value.offset != request.offset
+        || value.total_size != size
+        || value.complete != (request.offset + length == size)
+        || value.data.len() as u64 != length.div_ceil(3) * 4
+    {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&value.data)
+        .ok()?;
+    if bytes.len() as u64 != length
+        || (length == size && hex::encode(Sha256::digest(&bytes)) != request.digest)
+    {
+        return None;
+    }
+    Some(value)
 }
 
 async fn relay_artifact_remove(
@@ -4435,87 +4528,130 @@ async fn relay_artifact_remove(
     Ok(())
 }
 
+/// SSE: each data field is one JobLogRecord, with its sequence as id.
+#[utoipa::path(get, path = "/api/v1/jobs/{id}/logs/stream", tag = "Jobs",
+    params(ReplayQuery, ("Last-Event-ID" = Option<String>, Header, description = "Nonnegative sequence; nonempty values override after")),
+    responses((status = 200, body = String, content_type = "text/event-stream"), (status = 400), (status = 404)))]
 async fn job_logs_stream(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
     Query(query): Query<ReplayQuery>,
     headers: HeaderMap,
-) -> Response {
-    if let Err(error) = store.job(&id).await {
-        return store_error(error);
-    }
-    let member = server_access::member(&auth).map(|u| u.user.id.clone());
-    replay_stream(store, ReplayLog::Job(id, member), query, headers)
+) -> Result<Response, Response> {
+    replay_stream(store, ReplayLog::Job(id), query, &auth, &headers).await
 }
 
+/// Cancel a job via the legacy state endpoint.
+#[utoipa::path(post, path = "/api/v1/jobs/{id}/state", tag = "Jobs", request_body = JobStateRequest,
+    responses((status = 200, body = jewel_store::JobRecord), (status = 400), (status = 404), (status = 409),
+    (status = 413), (status = 415), (status = 422), (status = 428, description = "Job version required")))]
 async fn update_job_state(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<JobStateRequest>,
-) -> impl IntoResponse {
+) -> Result<Response, Response> {
     if request.state != "cancelled" {
-        return store_error(StoreError::InvalidTransition(
+        return Err(store_error(StoreError::InvalidTransition(
             "only the dispatcher can publish execution results".into(),
-        ));
+        )));
     }
     control_job(
         &store,
         &id,
-        auth,
+        server_access::optional_session(&auth, &headers)?,
         JobAction::Cancel,
         request.expected_version,
     )
     .await
 }
 
+/// Preview all sibling versions and the subset eligible for a group retry.
+#[utoipa::path(get, path = "/api/v1/jobs/{id}/retry-group", tag = "Jobs",
+    responses((status = 200, body = jewel_store::RetryGroup), (status = 409)))]
 async fn preview_group_retry(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
-) -> Response {
-    match store.preview_group_retry(&id, auth.as_deref()).await {
-        Ok(preview) => (
-            [(header::CACHE_CONTROL, "private, no-store")],
-            Json(preview),
-        )
-            .into_response(),
-        Err(error) => store_error(error),
-    }
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let preview = store
+        .preview_group_retry(&id, server_access::optional_session(&auth, &headers)?)
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(preview),
+    ))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct RetryGroupRequest {
+    /// Exact ordered version vector from the preview, including untouched jobs.
+    #[schema(min_items = 2, max_items = 256)]
     expected: Vec<jewel_store::JobVersion>,
+    /// Exact targets displayed to the operator, in preview order. Legacy clients may omit this field.
+    #[serde(default, deserialize_with = "provided_targets")]
+    #[schema(value_type = Vec<String>, required = false, min_items = 1, max_items = 256)]
+    target_ids: Option<Vec<String>>,
 }
 
+fn provided_targets<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(d).map(Some)
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct RetryGroupReceipt {
+    #[schema(min_items = 1, max_items = 256)]
+    queued: Vec<jewel_store::JobVersion>,
+}
+
+/// Atomically requeue failed and cancelled jobs from the previewed invocation.
+#[utoipa::path(post, path = "/api/v1/jobs/{id}/retry-group", tag = "Jobs", request_body = RetryGroupRequest,
+    responses((status = 200, body = RetryGroupReceipt), (status = 400), (status = 409),
+    (status = 413), (status = 415), (status = 422)))]
 async fn retry_group(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<RetryGroupRequest>,
-) -> Response {
-    match store
-        .retry_group(&id, &request.expected, auth.as_deref())
+) -> Result<impl IntoResponse, Response> {
+    let queued = store
+        .retry_group(
+            &id,
+            &request.expected,
+            request.target_ids.as_deref(),
+            server_access::optional_session(&auth, &headers)?,
+        )
         .await
-    {
-        Ok(queued) => Json(json!({"queued":queued})).into_response(),
-        Err(error) => store_error(error),
-    }
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(RetryGroupReceipt { queued }),
+    ))
 }
 
+/// Retry one job without extending the workflow deadline or resetting attempts.
+#[utoipa::path(post, path = "/api/v1/jobs/{id}/retry", tag = "Jobs", request_body = RetryJobRequest,
+    responses((status = 200, body = jewel_store::JobRecord), (status = 400), (status = 404), (status = 409),
+    (status = 413), (status = 415), (status = 422), (status = 428, description = "Job version required")))]
 async fn retry_job(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<RetryJobRequest>,
-) -> impl IntoResponse {
+) -> Result<Response, Response> {
     control_job(
         &store,
         &id,
-        auth,
+        server_access::optional_session(&auth, &headers)?,
         JobAction::Retry {
             force: request.force,
         },
@@ -4524,24 +4660,29 @@ async fn retry_job(
     .await
 }
 
+/// Cancel a queued or running job at its displayed version.
+#[utoipa::path(post, path = "/api/v1/jobs/{id}/cancel", tag = "Jobs", request_body = CancelJobRequest,
+    responses((status = 200, body = jewel_store::JobRecord), (status = 400), (status = 404), (status = 409),
+    (status = 413), (status = 428, description = "Job version required")))]
 async fn cancel_job(
     State(store): State<Store>,
     Path(id): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     body: axum::body::Bytes,
-) -> Response {
+) -> Result<Response, Response> {
     // Treat legacy empty requests as missing a precondition, not as wildcards.
     let request = if body.is_empty() {
         CancelJobRequest::default()
     } else if let Ok(request) = serde_json::from_slice(&body) {
         request
     } else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return Err(StatusCode::BAD_REQUEST.into_response());
     };
     control_job(
         &store,
         &id,
-        auth,
+        server_access::optional_session(&auth, &headers)?,
         JobAction::Cancel,
         request.expected_version,
     )
@@ -4551,84 +4692,107 @@ async fn cancel_job(
 async fn control_job(
     store: &Store,
     id: &str,
-    auth: server_access::Session,
+    session: Option<&str>,
     action: JobAction,
     version: Option<i64>,
-) -> Response {
-    let Some(version) = version else {
-        return (
-            StatusCode::PRECONDITION_REQUIRED,
-            Json(json!({"error":"job_version_required"})),
-        )
-            .into_response();
-    };
-    match store
-        .control_job(id, action, version, auth.as_deref())
+) -> Result<Response, Response> {
+    let version = version.ok_or_else(|| store_error(StoreError::JobVersionRequired))?;
+    let job = store
+        .control_job(id, action, version, session)
         .await
-    {
-        Ok(job) => (StatusCode::OK, Json(job)).into_response(),
-        Err(error) => store_error(error),
-    }
+        .map_err(store_error)?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(job)).into_response())
 }
 
+/// Claim a queued inline job at its displayed version and run one secret-free command.
+#[utoipa::path(post, path = "/api/v1/jobs/{id}/execute", tag = "Jobs", request_body = JobExecutionRequest,
+    responses((status = 200, body = JobExecutionReceipt), (status = 400), (status = 404), (status = 409),
+    (status = 413), (status = 415), (status = 422), (status = 428, description = "Job version required"),
+    (status = 502, description = "Execution interrupted; inspect the recorded attempt")))]
 async fn execute_job(
     State(store): State<Store>,
     Path(id): Path<String>,
-    Json(mut request): Json<JobExecutionRequest>,
-) -> impl IntoResponse {
-    if let Err(response) = merge_pool::allow_manual_job(&store, &id).await {
-        return response;
-    }
-    match store.is_workflow_check(&id).await {
-        Ok(true) => {
-            return store_error(StoreError::InvalidTransition(
-                "repository checks use the committed plan".into(),
-            ))
-        }
-        Err(error) => return store_error(error),
-        Ok(false) => (),
-    }
+    auth: server_access::Session,
+    headers: HeaderMap,
+    Json(request): Json<JobExecutionRequest>,
+) -> Result<impl IntoResponse, Response> {
+    let reader = ReplayReader::capture(server_access::optional_session(&auth, &headers)?)
+        .map_err(store_error)?;
     if request.allow_secrets {
-        return (
+        return Err((
             StatusCode::FORBIDDEN,
             Json(json!({"error": "manual jobs cannot request secrets"})),
         )
-            .into_response();
+            .into_response());
     }
-    if request.argv.is_empty() || request.argv[0] == "__jewel_checkout__" {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "argv must contain a program"})),
-        )
-            .into_response();
+    if request.argv.len() > 256
+        || request
+            .argv
+            .first()
+            .is_none_or(|v| v.trim().is_empty() || v == "__jewel_checkout__")
+        || request
+            .argv
+            .iter()
+            .any(|v| v.is_empty() || v.contains('\0'))
+    {
+        return Err(store_error(StoreError::InvalidValue(
+            "manual job argv".into(),
+        )));
     }
     if request.cwd.is_some() {
-        return (
+        return Err((
             StatusCode::BAD_REQUEST,
             Json(json!({"error":"manual jobs use the attempt workspace"})),
         )
-            .into_response();
+            .into_response());
     }
-    request.step_env.clear();
-    request.env.clear();
-    let job = match store.claim_job(&id).await {
-        Ok(job) => job,
-        Err(StoreError::Conflict) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({"error":"job_not_claimable"})),
+    // Own the claim too: a disconnect during COMMIT must not abandon a running
+    // attempt. Only the hashed session and the override command cross tasks.
+    let receipt = tokio::spawn(async move {
+        let job = store
+            .claim_manual_job(&id, request.expected_version, &reader)
+            .await
+            .map_err(|e| match e {
+                StoreError::Conflict => (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error":"job_not_claimable"})),
+                )
+                    .into_response(),
+                other => store_error(other),
+            })?;
+        let attempt = job.attempts;
+        let outcome = execute_job_claimed(
+            store.clone(),
+            job,
+            vec![request.argv],
+            JobExecutionRequest::default(),
+            true,
+        )
+        .await;
+        let current = store.read_job(&id, &reader).await.map_err(store_error)?;
+        let (job, result) = outcome.map_err(|_| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error":"job_execution_interrupted"})),
             )
                 .into_response()
+        })?;
+        if job.attempts != attempt
+            || job.state == "cancelled"
+            || job.state_version != current.state_version
+        {
+            return Err(store_error(StoreError::InvalidTransition(
+                "job changed".into(),
+            )));
         }
-        Err(error) => return store_error(error),
-    };
-    let commands = vec![std::mem::take(&mut request.argv)];
-    // A disconnected HTTP client must not abandon the worker or its heartbeat.
-    match tokio::spawn(execute_job_claimed(store, job, commands, request, true)).await {
-        Ok(Ok((job, result))) => Json(json!({"job":job, "result":result})).into_response(),
-        Ok(Err(error)) => (StatusCode::BAD_GATEWAY, Json(json!({"error":error}))).into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
+        Ok(JobExecutionReceipt { job, result })
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())??;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(receipt),
+    ))
 }
 
 /// Claim and dispatch only runnable jobs, recovering expired attempts after restart.
@@ -4683,11 +4847,9 @@ async fn job_scheduler(store: Store) {
                     continue;
                 };
                 let execution = JobExecutionRequest {
-                    allow_secrets: false,
-                    argv: Vec::new(),
-                    cwd: None,
                     env,
                     step_env,
+                    ..Default::default()
                 };
                 let execution_store = store.clone();
                 tokio::spawn(async move {
@@ -4889,6 +5051,9 @@ async fn execute_job_claimed(
             Some("workspace limit".into())
         }
         Ok(output) => Some(format!("job command exited with status {}", output.status)),
+        Err(message) if capture && message != "job timeout" => {
+            Some("manual execution interrupted".into())
+        }
         Err(message) => Some(message.clone()),
     };
     let updated = store
@@ -5714,47 +5879,73 @@ async fn update_deployment_state(
     }
 }
 
-async fn run_events_json(State(store): State<Store>, Path(id): Path<String>) -> impl IntoResponse {
-    match store.run_events(&id).await {
-        Ok(events) => (StatusCode::OK, Json(json!({ "items": events }))).into_response(),
-        Err(error) => store_error(error),
-    }
+/// Read Run events in sequence order.
+#[utoipa::path(get, path = "/api/v1/runs/{id}/events", tag = "Tasks", params(ReplayQuery),
+    responses((status = 200, body = openapi::Items<jewel_store::RunEventRecord>), (status = 400), (status = 404)))]
+async fn run_events_json(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    Query(query): Query<ReplayQuery>,
+) -> Result<impl IntoResponse, Response> {
+    let reader = ReplayReader::capture(server_access::optional_session(&auth, &headers)?)
+        .map_err(store_error)?;
+    let items = store
+        .run_event_page(&id, query.after.unwrap_or(-1).max(-1), -1, &reader)
+        .await
+        .map_err(store_error)?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(openapi::Items { items }),
+    ))
 }
 
+/// SSE: each data field is one RunEventRecord, with its sequence as id.
+#[utoipa::path(get, path = "/api/v1/runs/{id}/events/stream", tag = "Tasks",
+    params(ReplayQuery, ("Last-Event-ID" = Option<String>, Header, description = "Nonnegative sequence; nonempty values override after")),
+    responses((status = 200, body = String, content_type = "text/event-stream"), (status = 400), (status = 404)))]
 async fn run_events_stream(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
     Query(query): Query<ReplayQuery>,
     headers: HeaderMap,
-) -> Response {
-    if let Err(error) = store.run(&id).await {
-        return store_error(error);
-    }
-    replay_stream(store, ReplayLog::Run(id), query, headers)
+) -> Result<Response, Response> {
+    replay_stream(store, ReplayLog::Run(id), query, &auth, &headers).await
 }
 
 enum ReplayLog {
     Run(String),
-    Job(String, Option<String>),
+    Job(String),
 }
 
 impl ReplayLog {
-    async fn page(&self, store: &Store, after: i64, limit: i64) -> Result<Vec<(i64, Event)>> {
-        fn encode(sequence: i64, value: impl Serialize) -> Result<(i64, Event)> {
+    async fn page(
+        &self,
+        store: &Store,
+        reader: &ReplayReader,
+        after: i64,
+        limit: i64,
+    ) -> Result<Vec<(i64, Event)>, StoreError> {
+        fn encode(sequence: i64, value: impl Serialize) -> Result<(i64, Event), StoreError> {
             Ok((
                 sequence,
-                Event::default().id(sequence.to_string()).json_data(value)?,
+                Event::default()
+                    .id(sequence.to_string())
+                    .json_data(value)
+                    .map_err(|_| StoreError::InvalidValue("event encoding".into()))?,
             ))
         }
         match self {
             Self::Run(id) => store
-                .run_event_page(id, after, limit)
+                .run_event_page(id, after, limit, reader)
                 .await?
                 .into_iter()
                 .map(|row| encode(row.sequence, row))
                 .collect(),
-            Self::Job(id, _) => store
-                .job_log_page(id, after, limit)
+            Self::Job(id) => store
+                .job_log_page(id, after, limit, reader)
                 .await?
                 .into_iter()
                 .map(|row| encode(row.sequence, row))
@@ -5763,32 +5954,38 @@ impl ReplayLog {
     }
 }
 
-fn replay_stream(store: Store, log: ReplayLog, query: ReplayQuery, headers: HeaderMap) -> Response {
+async fn replay_stream(
+    store: Store,
+    log: ReplayLog,
+    query: ReplayQuery,
+    auth: &server_access::Session,
+    headers: &HeaderMap,
+) -> Result<Response, Response> {
+    let reader = ReplayReader::capture(server_access::optional_session(auth, headers)?)
+        .map_err(store_error)?;
     // EventSource keeps the original URL on reconnect, so its cursor supersedes ?after=.
     let mut sequence = match headers.get("last-event-id") {
         Some(raw) if !raw.is_empty() => match raw.to_str().ok().and_then(|s| s.parse::<i64>().ok())
         {
             Some(id) if id >= 0 => id,
-            _ => return store_error(StoreError::InvalidValue("Last-Event-ID".into())),
+            _ => {
+                return Err(store_error(StoreError::InvalidValue(
+                    "Last-Event-ID".into(),
+                )))
+            }
         },
         _ => query.after.unwrap_or(-1).max(-1),
     };
     const PAGE: i64 = 16;
+    // Authorize and read the first page before committing HTTP 200. Every
+    // later page, including idle polls, takes a fresh authorization snapshot.
+    let mut page = log
+        .page(&store, &reader, sequence, PAGE)
+        .await
+        .map_err(store_error)?;
     let (sender, receiver) = mpsc::channel(16);
     tokio::spawn(async move {
         loop {
-            if let ReplayLog::Job(id, Some(user)) = &log {
-                if store.check_job_owner(id, user).await.is_err() {
-                    return;
-                }
-            }
-            let page = match log.page(&store, sequence, PAGE).await {
-                Ok(page) => page,
-                Err(error) => {
-                    tracing::warn!(%error, "SSE replay interrupted");
-                    return;
-                }
-            };
             let caught_up = page.len() < PAGE as usize;
             for (id, item) in page {
                 if sender
@@ -5806,6 +6003,14 @@ fn replay_stream(store: Store, log: ReplayLog, query: ReplayQuery, headers: Head
                     _ = tokio::time::sleep(Duration::from_secs(1)) => (),
                 }
             }
+            page = match log.page(&store, &reader, sequence, PAGE).await {
+                Ok(page) => page,
+                Err(StoreError::Forbidden | StoreError::NotFound) => return,
+                Err(error) => {
+                    tracing::warn!(%error, "SSE replay interrupted");
+                    return;
+                }
+            };
         }
     });
     // A buffering reverse proxy can hold the last partial buffer until the
@@ -5819,7 +6024,7 @@ fn replay_stream(store: Store, log: ReplayLog, query: ReplayQuery, headers: Head
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store, no-transform"),
     );
-    response
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize)]
@@ -6147,6 +6352,7 @@ fn store_error(error: StoreError) -> Response {
     let status = match &error {
         StoreError::GatewayBudgetExceeded => StatusCode::TOO_MANY_REQUESTS,
         StoreError::GitStorageFull => StatusCode::INSUFFICIENT_STORAGE,
+        StoreError::JobVersionRequired => StatusCode::PRECONDITION_REQUIRED,
         StoreError::PasswordBusy => {
             return login::limited(Duration::from_secs(1), "password_service_busy")
         }

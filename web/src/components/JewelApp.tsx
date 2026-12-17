@@ -28,7 +28,7 @@ import {
 import { Icon, type IconName } from "./Icon";
 import type { DiskSample } from "./NodeDisk";
 import { readServers, validProbe, validServers } from "./serverRead";
-import { subscribe, type ReplayState } from "./replay";
+import type { ReplayState, RunEvent } from "./replay";
 import { finishOAuth, saveSession, sessionToken } from "./session";
 import { CardHead, Chip, Empty, Field, IconBox, PageHead, shortId, statusKind, StreamNotice } from "./RunShared";
 import { useResource, type Resource } from "./useResource";
@@ -100,7 +100,7 @@ export type Repository = {
   created_at: string;
 };
 type TreeEntry = { name: string; kind: string; mode: string; object_id: string };
-export type Api = <T>(path: string, init?: RequestInit) => Promise<T>;
+export type Api = <T>(path: string, init?: RequestInit, expectedStatus?: number) => Promise<T>;
 declare global {
   interface Window {
     jewelBootstrap?: (token: string | null) => Promise<Response | null> | null;
@@ -171,7 +171,6 @@ type Run = {
   takeover_preview?: TakeoverPreview;
   guidance?: { attempt: string; roles: string[] };
 };
-type RunEvent = { sequence: number; state: string; message: string; created_at: string };
 type RunTakeover = {
   id: string;
   run_id: string;
@@ -189,16 +188,16 @@ export type Job = {
   grouped?: boolean;
   trusted?: boolean;
   id: string;
-  merge_oid?: string;
-  dispatch_oid?: string;
-  run_oid?: string;
-  schedule_oid?: string;
+  merge_oid?: string | null;
+  dispatch_oid?: string | null;
+  run_oid?: string | null;
+  schedule_oid?: string | null;
   push_oid?: string;
   push_branch?: string;
   check_pr_id?: string;
   check_source_oid?: string;
   check_target_oid?: string;
-  scheduled_at?: number;
+  scheduled_at?: number | null;
   state_version: number;
   max_attempts: number;
   attempts: number;
@@ -238,30 +237,52 @@ function useJobHistory(api: Api, run: Run, initial: string) {
   const [result, setResult] = useState<{ query: JobWindow; page: JobPage }>();
   const [failure, setFailure] = useState<JobWindow>();
   const [version, retry] = useState(0);
+  const refresh = useRef<() => void>(() => {});
   useEffect(() => {
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
-    // Keep an open log in view even when a full matrix arrives between refreshes.
-    const pin = reading.current;
-    const params = new URLSearchParams({ limit: "25", ...query });
-    if (pin?.query === query) {
-      params.delete("before");
-      params.delete("after");
-      params.set("focus", pin.first);
-    }
-    void api<JobPage>(`/api/v1/runs/${encodeURIComponent(run.id)}/jobs?${params}`, { signal })
-      .then((page) => {
+    // A ten-second Run refresh must not starve a slower history read. Coalesce
+    // updates into one trailing read; changing the window still aborts immediately.
+    let busy = false;
+    let again = false;
+    refresh.current = async () => {
+      if (busy) {
+        again = true;
+        return;
+      }
+      busy = true;
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+      const pin = reading.current;
+      const params = new URLSearchParams({ limit: "25", ...query });
+      if (pin?.query === query) {
+        params.delete("before");
+        params.delete("after");
+        params.set("focus", pin.first);
+      }
+      try {
+        const [page, { validHistory }] = await Promise.all([
+          api<JobPage>(`/api/v1/runs/${encodeURIComponent(run.id)}/jobs?${params}`, { signal }, 200),
+          import("./workflowTriggers"),
+        ]);
         if (controller.signal.aborted) return;
-        if (!Array.isArray(page.items) || !page.counts || !Array.isArray(page.workers)) throw new Error();
+        if (signal.aborted || !validHistory(page, run.id, params)) throw new Error();
         setResult({ query, page });
         setFailure(undefined);
-      })
-      .catch((error) => {
+      } catch (error) {
         if (controller.signal.aborted) return;
         if (error instanceof ApiError && [401, 403, 404].includes(error.status)) setResult(undefined);
         setFailure(query);
-      });
+      } finally {
+        busy = false;
+        if (again && !controller.signal.aborted) {
+          again = false;
+          refresh.current();
+        }
+      }
+    };
     return () => controller.abort();
+  }, [api, run.id, query, version]);
+  useEffect(() => {
+    refresh.current();
   }, [api, run, query, version]);
   return {
     page: result?.query === query ? result.page : undefined,
@@ -1051,9 +1072,12 @@ type WorkflowGrant = WorkflowTarget & {
   path: string;
   bindings: { job: string; env: string; kind: string; name: string; scope: string; revision: string }[];
 };
-type GrantPreview = WorkflowTarget & {
+export type GrantPreview = WorkflowTarget & {
   items: { path: string; bindings?: WorkflowGrant["bindings"]; reason?: string }[];
 };
+
+const validateBaseline = async (v: WorkflowPreview) => (await import("./workflowTriggers")).validBaseline(v);
+const validateGrant = async (v: GrantPreview) => (await import("./workflowTriggers")).validGrantPreview(v);
 
 type Activity = {
   kind: string;
@@ -1756,6 +1780,8 @@ function RunDetailPage({
     api,
     canDispatch && runChecks ? `/api/v1/runs/${encodeURIComponent(run.id)}/workflows?event=jewel.run` : undefined,
     checkVersion,
+    15000,
+    validateBaseline,
   );
   const target =
     runChecks && baseline.value?.items.length && baseline.value.items.every((item) => item.jobs && !item.reason)
@@ -1775,6 +1801,8 @@ function RunDetailPage({
     api,
     showGrants ? `/api/v1/runs/${encodeURIComponent(run.id)}/workflow-grant` : undefined,
     grantVersion,
+    15000,
+    validateGrant,
   );
   const bindings = grants.value?.items.find((item) => item.path === grantPath)?.bindings;
   const grant = showGrants && confirmedGrant?.bindings === bindings ? confirmedGrant : undefined;
@@ -1900,7 +1928,7 @@ function RunDetailPage({
                 </div>
                 <button
                   className="j-btn j-btn-sm j-btn-primary"
-                  disabled={busy || (runChecks && !target) || (!!grantPath && !grant)}
+                  disabled={busy || (runChecks && !target) || (showGrants && !grants.value) || (!!grantPath && !grant)}
                   onClick={() =>
                     act(() => onTransition(run.id, "dispatch", autoChecks, admin && postMergeChecks, target, grant))
                   }
@@ -3516,40 +3544,45 @@ function Application() {
     setFilter("");
   }, []);
 
-  const api = useCallback(async <T,>(endpoint: string, options: RequestInit = {}): Promise<T> => {
-    const headers = new Headers(options.headers);
-    headers.set("accept", "application/json");
-    if (options.body) headers.set("content-type", "application/json");
-    const currentToken = sessionToken();
-    if (currentToken) headers.set("authorization", `Bearer ${currentToken}`);
-    let early: Promise<Response | null> | null | undefined;
-    if (endpoint === "/api/v1/bootstrap") {
-      early = window.jewelBootstrap?.(currentToken);
-      delete window.jewelBootstrap;
-    }
-    const response =
-      (await early) ??
-      (await fetch(endpoint, { ...options, headers }).catch((error) => {
-        if (error instanceof TypeError) throw new ApiError("Failed to fetch", 0);
-        if (error?.name === "TimeoutError") throw new ApiError("signal timed out", 0);
-        throw error;
-      }));
-    const body = await response.json().catch(() => ({}));
-    if (currentToken !== sessionToken()) throw new MessageError("sessionChanged");
-    if (!response.ok) {
-      if (response.status === 401 && body.error === "authentication required") {
-        setData(EMPTY_DATA);
-        setModal(null);
-        setDetail(null);
-        setPrDetail(null);
-        setToken("");
-        if (currentToken) saveSession(null);
-        window.location.hash = "/login";
+  const api = useCallback(
+    async <T,>(endpoint: string, options: RequestInit = {}, expectedStatus?: number): Promise<T> => {
+      const headers = new Headers(options.headers);
+      headers.set("accept", "application/json");
+      if (options.body) headers.set("content-type", "application/json");
+      const currentToken = sessionToken();
+      if (currentToken) headers.set("authorization", `Bearer ${currentToken}`);
+      let early: Promise<Response | null> | null | undefined;
+      if (endpoint === "/api/v1/bootstrap") {
+        early = window.jewelBootstrap?.(currentToken);
+        delete window.jewelBootstrap;
       }
-      throw new ApiError(body.error, response.status, response.status === 409 ? body : undefined);
-    }
-    return body as T;
-  }, []);
+      const response =
+        (await early) ??
+        (await fetch(endpoint, { ...options, headers }).catch((error) => {
+          if (error instanceof TypeError) throw new ApiError("Failed to fetch", 0);
+          if (error?.name === "TimeoutError") throw new ApiError("signal timed out", 0);
+          throw error;
+        }));
+      const body = await response.json().catch(() => ({}));
+      if (currentToken !== sessionToken()) throw new MessageError("sessionChanged");
+      if (!response.ok) {
+        if (response.status === 401 && body.error === "authentication required") {
+          setData(EMPTY_DATA);
+          setModal(null);
+          setDetail(null);
+          setPrDetail(null);
+          setToken("");
+          if (currentToken) saveSession(null);
+          window.location.hash = "/login";
+        }
+        throw new ApiError(body.error, response.status, response.status === 409 ? body : undefined);
+      }
+      if (expectedStatus && response.status !== expectedStatus)
+        throw new ApiError("unexpected_status", response.status);
+      return body as T;
+    },
+    [],
+  );
 
   const notifications = useInbox(api, data.inbox, modal === "notifications");
   const updateVisibility = useCallback((id: string, visibility: string) => {
@@ -3726,16 +3759,17 @@ function Application() {
       void (async () => {
         try {
           const initial = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
-          const [{ items }, run, takeover] = await Promise.all([
-            api<{ items: RunEvent[] }>(`${url}/events`, { signal: initial }),
-            api<Run>(url, { signal: initial }),
-            api<LeaseState>(`${url}/takeover`, { signal: initial }),
+          const [{ items }, run, takeover, { subscribe, validEvent }] = await Promise.all([
+            api<{ items: RunEvent[] }>(`${url}/events`, { signal: initial }, 200),
+            api<Run>(url, { signal: initial }, 200),
+            api<LeaseState>(`${url}/takeover`, { signal: initial }, 200),
+            import("./replay"),
           ]);
           if (signal.aborted) return;
           if (
             !Array.isArray(items) ||
             !items.length ||
-            items.some((item, i) => item?.sequence !== i) ||
+            items.some((item, i) => item?.sequence !== i || !validEvent(item)) ||
             run.id !== id ||
             !("takeover" in takeover)
           )
@@ -3760,17 +3794,27 @@ function Application() {
                 }, 250);
             },
             (stream) => {
+              if (signal.aborted) return;
+              if (stream === "stopped") {
+                setDetail(null);
+                setDetailError("streamStopped");
+                controller.abort();
+                window.clearTimeout(refresh);
+                return;
+              }
               setDetail((current) =>
                 current?.run.id === id && current.stream !== stream ? { ...current, stream } : current,
               );
             },
+            undefined,
+            validEvent,
           );
         } catch (error) {
           if (!signal.aborted) setDetailError(asError(error));
         }
       })();
       const timer = window.setInterval(() => {
-        if (stop && !document.hidden) void loadRun(id, signal);
+        if (stop && !signal.aborted && !document.hidden) void loadRun(id, signal);
       }, 10000);
       return () => {
         window.clearInterval(timer);
@@ -3963,24 +4007,38 @@ function Application() {
   ) => {
     try {
       if (state === "Cancelled" && !window.confirm(tr("cancelThisRunThisCannotBeUndone"))) return;
-      if (state === "dispatch")
-        await api(`/api/v1/runs/${encodeURIComponent(id)}/dispatch`, {
-          method: "POST",
-          body: JSON.stringify({
-            auto_checks: autoChecks,
-            post_merge_checks: postMergeChecks || undefined,
-            run_checks: target,
-            workflow_grant: grant,
-          }),
-        });
-      else
+      if (state === "dispatch") {
+        await api(
+          `/api/v1/runs/${encodeURIComponent(id)}/dispatch`,
+          {
+            method: "POST",
+            signal: AbortSignal.timeout(30000),
+            body: JSON.stringify({
+              auto_checks: autoChecks,
+              post_merge_checks: postMergeChecks || undefined,
+              run_checks: target,
+              workflow_grant: grant,
+            }),
+          },
+          202,
+        );
+      } else
         await api(`/api/v1/runs/${encodeURIComponent(id)}/transition`, {
           method: "POST",
           body: JSON.stringify({ state, message: JSON.stringify({ kind: "ui.transition", state }) }),
         });
       await load();
-      await loadRun(id);
+      await loadRun(id, AbortSignal.timeout(15000));
     } catch (error) {
+      if (
+        state === "dispatch" &&
+        !(error instanceof MessageError) &&
+        (!(error instanceof ApiError) || error.status < 400 || error.status >= 500 || error.status === 408)
+      ) {
+        setApiError("dispatchUnconfirmed");
+        await loadRun(id, AbortSignal.timeout(15000));
+        return;
+      }
       setApiError(error instanceof Error ? error : "couldNotUpdateStatus");
     }
   };

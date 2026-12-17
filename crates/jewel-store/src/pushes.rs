@@ -2,10 +2,7 @@
 //! An explicit grant binds one writer, feature branch and reviewed workflow.
 //! Reserve delivery order under Git's ref lock. Only confirmed updates may
 //! enter the scheduler. Job creation and consumption are one transaction.
-use super::{
-    schedules::{admin, audit},
-    CreateJobInput, Store, StoreError,
-};
+use super::{admin_session, schedules::audit, CreateJobInput, Store, StoreError, WorkflowPin};
 use serde::Serialize;
 use serde_json::json;
 use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection, SqlitePool};
@@ -83,7 +80,8 @@ pub(super) async fn migrate(pool: &SqlitePool, columns: &[String]) -> Result<(),
     Ok(())
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
+#[schema(as = PushGrant)]
 pub struct Grant {
     pub id: String,
     pub run_id: String,
@@ -93,7 +91,9 @@ pub struct Grant {
     pub path: String,
     pub watch: String,
     pub paused: bool,
+    #[schema(required = true)]
     pub last_oid: Option<String>,
+    #[schema(required = true)]
     pub outcome: Option<String>,
     #[sqlx(default)]
     pub pending: i64,
@@ -141,29 +141,37 @@ pub enum Outcome<'a> {
 }
 
 impl Store {
-    pub async fn push_grants(&self, run: &str) -> Result<Vec<Grant>, StoreError> {
-        Ok(sqlx::query_as(
+    pub async fn push_grants(&self, run: &str, session: &str) -> Result<Vec<Grant>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        admin_session(&mut tx, session).await?;
+        let grants = sqlx::query_as(
             "SELECT g.*,count(e.id) pending,count(e.id) FILTER (WHERE e.confirmed=0) unconfirmed,
                 count(e.id) FILTER (WHERE e.failures>0) retrying FROM push_grants g
                 LEFT JOIN pending_pushes e ON e.grant_id=g.id AND e.done=0
                 WHERE g.run_id=? GROUP BY g.id ORDER BY g.path,g.watch",
         )
         .bind(run)
-        .fetch_all(&self.pool)
-        .await?)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(grants)
     }
 
     pub async fn enable_push(
         &self,
         run: &str,
-        branch: &str,
-        revision: &str,
-        path: &str,
-        digest: &str,
+        session: &str,
+        pin: WorkflowPin<'_>,
         watch: &str,
     ) -> Result<Grant, StoreError> {
+        let WorkflowPin {
+            branch,
+            revision,
+            path,
+            digest,
+        } = pin;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let actor = admin(&mut tx).await?;
+        let actor = admin_session(&mut tx, session).await?;
         let grant:Grant=sqlx::query_as("INSERT INTO push_grants(id,repository_id,run_id,actor,branch,revision,path,digest,watch)
             SELECT ?,p.id,r.id,?,p.default_branch,?,?,?,? FROM runs r JOIN tasks t ON t.id=r.task_id JOIN repositories p ON p.id=t.repository_id
             WHERE r.id=? AND p.default_branch=? AND ? NOT IN ('main',p.default_branch)
@@ -179,9 +187,9 @@ impl Store {
         Ok(grant)
     }
 
-    pub async fn stop_push(&self, run: &str, id: &str) -> Result<(), StoreError> {
+    pub async fn stop_push(&self, run: &str, session: &str, id: &str) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let actor = admin(&mut tx).await?;
+        let actor = admin_session(&mut tx, session).await?;
         let grant: Grant =
             sqlx::query_as("DELETE FROM push_grants WHERE run_id=? AND id=? RETURNING *")
                 .bind(run)

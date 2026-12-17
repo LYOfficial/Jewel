@@ -70,6 +70,7 @@ pub struct ExecSpawnRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ExecSpawnResponse {
     pub status: i32,
     pub stdout: String,
@@ -526,6 +527,7 @@ pub struct ArtifactPutChunkRequest {
     pub complete: bool,
 }
 
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtifactPutChunkResponse {
     pub digest: String,
@@ -541,6 +543,7 @@ pub struct ArtifactGetChunkRequest {
     pub length: u64,
 }
 
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtifactGetChunkResponse {
     pub digest: String,
@@ -2056,6 +2059,13 @@ fn artifact_put_chunk(
         Publication::Archive(receipt),
     )
     .map_err(NodeRequestError::Deployment)
+}
+
+impl ArtifactPutChunkRequest {
+    /// Validate the same bounded decoded range at both sides of the relay.
+    pub fn checked_end(&self) -> Result<u64, String> {
+        decode_chunk(self).map(|data| self.offset + data.len() as u64)
+    }
 }
 
 fn decode_chunk(request: &ArtifactPutChunkRequest) -> Result<Vec<u8>, String> {
@@ -3834,7 +3844,7 @@ mod tests {
                 method: "deploy.proxy_plan".into(),
                 params: json!({"deployment_id":id,"plan":{
                     "plan_id":format!("release-{id}"),"revision":"r1",
-                    "timeout_seconds":if id == "timeout" { 1 } else { 30 },
+                    "timeout_seconds":if id == "timeout" { 10 } else { 30 },
                     "steps":[{"id":"switch","command":command_that_exits(0)}],
                     "rollback_steps":[{"id":"restore","command":command_that_exits(0)}],
                     "health_check":{"kind":"command","command":command_that_exits(i32::from(id == "local")),"attempts":1},
@@ -3847,7 +3857,10 @@ mod tests {
                 assert!(channel.gate.is_none());
                 continue;
             }
-            assert_eq!(started["pending_action"]["phase"], "verify_proxy");
+            assert_eq!(
+                started["pending_action"]["phase"], "verify_proxy",
+                "{id}: {started}"
+            );
             assert!(started.get("proxy_verified").is_none());
             let result = RpcRequest {
                 id: 2,
@@ -3864,7 +3877,13 @@ mod tests {
                 "cancel" => {
                     deploy_cancel(id).unwrap();
                 }
-                "timeout" => tokio::time::sleep(Duration::from_millis(1100)).await,
+                "timeout" => {
+                    // Advance only after the real child processes have finished.
+                    // Expire the plan before the proxy's own 20-second timeout.
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(11)).await;
+                    tokio::time::resume();
+                }
                 "expire" => {
                     let path = deployment_path(id).unwrap();
                     let _lock = journal_lock(&path).unwrap();
@@ -3890,6 +3909,9 @@ mod tests {
                 assert_eq!(journal.state, "rolled_back");
                 assert_eq!(journal.completed_rollback_steps, ["restore"]);
                 assert_eq!(journal.failure_phase.as_deref(), Some("verify"));
+                if id == "timeout" {
+                    assert_eq!(journal.last_error.as_deref(), Some("deployment timed out"));
+                }
             }
             assert!(channel.dispatch(result).await.error.is_some());
             assert_eq!(other.dispatch(plan).await.result.unwrap(), json!(journal));

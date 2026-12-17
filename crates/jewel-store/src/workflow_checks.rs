@@ -48,9 +48,10 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[derive(Debug, serde::Deserialize, Serialize)]
+#[derive(Debug, serde::Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManualWorkflow {
+    #[schema(pattern = "^[a-fA-F0-9]{32}$")]
     pub request_id: String,
     pub branch: String,
     pub revision: String,
@@ -59,8 +60,49 @@ pub struct ManualWorkflow {
 
 #[derive(Clone, Copy)]
 pub enum WorkflowSource<'a> {
+    Direct {
+        session: Option<&'a str>,
+    },
+    RequestedCheck {
+        check: &'a CheckSource,
+        session: Option<&'a str>,
+    },
     Check(&'a CheckSource),
-    Manual(&'a ManualWorkflow, &'a str),
+    Manual {
+        request: &'a ManualWorkflow,
+        batch: &'a str,
+        session: &'a str,
+    },
+}
+
+async fn workflow_access(
+    tx: &mut Transaction<'_, Sqlite>,
+    run: &str,
+    member: Option<&str>,
+    session: &str,
+) -> Result<String, StoreError> {
+    let actor = super::human_session(tx, session, member.is_none()).await?;
+    if let Some(user) = member {
+        if user != actor {
+            return Err(StoreError::Forbidden);
+        }
+        super::server_access::check_run_server(tx, run, user, None, false).await?;
+    }
+    Ok(actor)
+}
+
+impl Store {
+    pub async fn check_workflow_access(
+        &self,
+        run: &str,
+        member: Option<&str>,
+        session: &str,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        workflow_access(&mut tx, run, member, session).await?;
+        tx.commit().await?;
+        Ok(())
+    }
 }
 
 impl ManualWorkflow {
@@ -71,25 +113,12 @@ impl ManualWorkflow {
         tx: &mut Transaction<'_, Sqlite>,
         run: &str,
         delegated_by: Option<&str>,
+        session: &str,
     ) -> Result<Option<Vec<JobRecord>>, StoreError> {
         if self.request_id.len() != 32 || !self.request_id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(StoreError::InvalidValue("workflow request_id".into()));
         }
-        let actor = audit_actor();
-        if let Some(user) = delegated_by {
-            if user != actor {
-                return Err(StoreError::Forbidden);
-            }
-            super::server_access::check_run_server(tx, run, user, None, false).await?;
-        } else if !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND is_superadmin AND kind='human')",
-        )
-        .bind(&actor)
-        .fetch_one(&mut **tx)
-        .await?
-        {
-            return Err(StoreError::Forbidden);
-        }
+        let actor = workflow_access(tx, run, delegated_by, session).await?;
         let previous: Option<(String,bool)> = sqlx::query_as("SELECT batch,run_id=? AND branch=? AND revision=? AND path=? FROM workflow_dispatches WHERE actor=? AND request_id=?")
             .bind(run).bind(&self.branch).bind(&self.revision).bind(&self.path).bind(&actor).bind(&self.request_id).fetch_optional(&mut **tx).await?;
         let Some((batch, same)) = previous else {
@@ -116,9 +145,10 @@ impl ManualWorkflow {
         store: &Store,
         run: &str,
         member: Option<&str>,
+        session: &str,
     ) -> Result<Option<Vec<JobRecord>>, StoreError> {
         let mut tx = store.pool.begin().await?;
-        self.receipt_in(&mut tx, run, member).await
+        self.receipt_in(&mut tx, run, member, session).await
     }
 
     pub(super) async fn record(
@@ -550,11 +580,18 @@ impl Store {
         Ok((checks, pending))
     }
 
-    pub async fn is_workflow_check(&self, job: &str) -> Result<bool, StoreError> {
+    pub(super) async fn is_workflow_check_in(
+        tx: &mut Transaction<'_, Sqlite>,
+        job: &str,
+    ) -> Result<bool, StoreError> {
         Ok(
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workflow_checks WHERE job_id=?1 UNION ALL SELECT 1 FROM merge_check_jobs WHERE job_id=?1 UNION ALL SELECT 1 FROM dispatched_jobs WHERE job_id=?1 UNION ALL SELECT 1 FROM jobs WHERE id=?1 AND (run_oid IS NOT NULL OR schedule_oid IS NOT NULL OR push_oid IS NOT NULL))")
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workflow_checks WHERE job_id=?1
+                UNION ALL SELECT 1 FROM merge_check_jobs WHERE job_id=?1
+                UNION ALL SELECT 1 FROM trusted_jobs WHERE job_id=?1
+                UNION ALL SELECT 1 FROM dispatched_jobs WHERE job_id=?1
+                UNION ALL SELECT 1 FROM jobs WHERE id=?1 AND (run_oid IS NOT NULL OR schedule_oid IS NOT NULL OR push_oid IS NOT NULL))")
                 .bind(job)
-                .fetch_one(&self.pool)
+                .fetch_one(&mut **tx)
                 .await?,
         )
     }

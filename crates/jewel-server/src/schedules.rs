@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Only a human administrator can authorize an exact workflow definition.
 use super::*;
-use jewel_store::WorkflowSchedule;
+use jewel_store::{WorkflowPin, WorkflowSchedule};
 use sha2::{Digest, Sha256};
-use workflow_dispatch::Target;
+use workflow_dispatch::{Target, WorkflowStopped};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = ScheduleRequest)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RequestBody {
     branch: String,
@@ -38,49 +39,90 @@ fn plan(target: &Target, path: &str) -> Result<Option<Plan>, String> {
     }))
 }
 
-pub(super) fn authorized(auth: &server_access::Session) -> bool {
-    auth.as_ref()
-        .is_some_and(|u| u.is_superadmin && u.user.kind == "human")
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+enum ScheduleCandidate {
+    Ready {
+        path: String,
+        cron: String,
+        jobs: usize,
+    },
+    Invalid {
+        path: String,
+        reason: String,
+    },
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+enum SchedulePreview {
+    Available {
+        branch: String,
+        revision: String,
+        items: Vec<ScheduleCandidate>,
+        schedules: Vec<WorkflowSchedule>,
+    },
+    Unavailable {
+        unavailable: bool,
+        items: Vec<ScheduleCandidate>,
+        schedules: Vec<WorkflowSchedule>,
+    },
+}
+
+/// Preview UTC timers and list existing schedules even if Git is unavailable.
+#[utoipa::path(get, path = "/api/v1/runs/{id}/schedules", operation_id = "list_schedules", tag = "Workflows",
+    responses((status = 200, body = SchedulePreview), (status = 404, description = "Unknown Run")))]
 pub(super) async fn list(
     State(store): State<Store>,
     Path(run): Path<String>,
     auth: server_access::Session,
-) -> Result<Json<serde_json::Value>, Response> {
-    if !authorized(&auth) {
-        return Err(store_error(StoreError::Forbidden));
-    }
-    store.run(&run).await.map_err(store_error)?;
-    let schedules = store.schedules(&run).await.map_err(store_error)?;
-    // Keep stop available even if the branch is gone or discovery fails.
-    let Ok(target) = Target::load(&store, &run).await else {
-        return Ok(Json(
-            json!({"schedules":schedules,"items":[],"unavailable":true}),
-        ));
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let session = server_access::admin(&auth, &headers)?;
+    let found = Target::discover(&store, &run, |target, path| match plan(target, path) {
+        Ok(Some(p)) => Some(ScheduleCandidate::Ready {
+            path: path.into(),
+            cron: p.cron,
+            jobs: p.rows.len(),
+        }),
+        Ok(None) => None,
+        Err(reason) => Some(ScheduleCandidate::Invalid {
+            path: path.into(),
+            reason,
+        }),
+    })
+    .await?;
+    let schedules = store.schedules(&run, session).await.map_err(store_error)?;
+    let preview = match found {
+        Some((target, items)) => SchedulePreview::Available {
+            branch: target.branch,
+            revision: target.revision,
+            items,
+            schedules,
+        },
+        None => SchedulePreview::Unavailable {
+            unavailable: true,
+            items: vec![],
+            schedules,
+        },
     };
-    tokio::task::spawn_blocking(move || {
-        let mut items = Vec::new();
-        for path in &target.files {
-            match plan(&target,path) {
-                Ok(Some(p))=>items.push(json!({"path":path,"cron":p.cron,"jobs":p.rows.len()})),
-                Ok(None)=>(),
-                Err(reason)=>items.push(json!({"path":path,"reason":reason})),
-            }
-        }
-        Json(json!({"branch":target.branch,"revision":target.revision,"items":items,"schedules":schedules}))
-    }).await.map_err(|_|StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(preview)))
 }
 
+/// Enable a reviewed timer on the exact default-branch revision.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/schedules", operation_id = "enable_schedule", tag = "Workflows",
+    request_body = RequestBody, responses((status = 201, body = WorkflowSchedule),
+        (status = 400, description = "Invalid workflow or event"), (status = 404, description = "Run, branch or file missing"),
+        (status = 409, description = "Stale revision or existing timer"), (status = 413, description = "Request or workflow limit exceeded"),
+        (status = 422, description = "Invalid fields or Git read failed")))]
 pub(super) async fn start(
     State(store): State<Store>,
     Path(run): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(body): Json<RequestBody>,
 ) -> Result<impl IntoResponse, Response> {
-    if !authorized(&auth) {
-        return Err(store_error(StoreError::Forbidden));
-    }
+    let session = server_access::admin(&auth, &headers)?;
     let target = Target::load(&store, &run).await?;
     if body.branch != target.branch || body.revision != target.revision {
         return Err(git_edit_error(GitError::CasRejected));
@@ -102,27 +144,35 @@ pub(super) async fn start(
     let timer = store
         .start_schedule(
             &run,
-            &body.branch,
-            &body.revision,
-            &body.path,
+            session,
+            WorkflowPin {
+                branch: &body.branch,
+                revision: &body.revision,
+                path: &body.path,
+                digest: &p.digest,
+            },
             &p.cron,
-            &p.digest,
         )
         .await
         .map_err(store_error)?;
     Ok((StatusCode::CREATED, Json(timer)))
 }
 
+/// Remove one exact timer without cancelling previous jobs.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/schedules/{schedule}/stop", operation_id = "stop_schedule", tag = "Workflows",
+    responses((status = 200, body = WorkflowStopped), (status = 404, description = "Unknown timer for this Run")))]
 pub(super) async fn stop(
     State(store): State<Store>,
     Path((run, id)): Path<(String, String)>,
     auth: server_access::Session,
-) -> Result<Json<serde_json::Value>, Response> {
-    if !authorized(&auth) {
-        return Err(store_error(StoreError::Forbidden));
-    }
-    store.stop_schedule(&run, &id).await.map_err(store_error)?;
-    Ok(Json(json!({"stopped":true})))
+    headers: HeaderMap,
+) -> Result<Json<WorkflowStopped>, Response> {
+    let session = server_access::admin(&auth, &headers)?;
+    store
+        .stop_schedule(&run, session, &id)
+        .await
+        .map_err(store_error)?;
+    Ok(Json(WorkflowStopped { stopped: true }))
 }
 
 async fn tick(store: &Store, timer: &WorkflowSchedule) -> Result<()> {

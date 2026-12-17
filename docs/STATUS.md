@@ -1,5 +1,73 @@
 # Jewel 状态
 
+## 2026-12-18 M0/M3/M7 · 手动作业认领与输出授权
+
+- **已实现**：`POST /api/v1/jobs/{id}/execute` 接入 OpenAPI，限制 32 KiB 和 256 个参数。写锁内核对原会话、有效委派、计划来源和 `expected_version`，与调度共享依赖、选机及截止时间判断。认领和 `job.execute` 元数据审计同事务。独立任务负责认领至收尾，返回输出前重新核对权限与尝试版本。
+- **未实现与已知问题**：手动命令只用于本次尝试；断开后需核查详情和日志，自动重试使用原计划。新增真实 SSH 命令、注销及断开用例待 Linux Compose 验证。
+- **测试结果**：本机工作区构建、Rust 263/263（Store 101）、Clippy、格式、Ruff、Bash 语法、Gateway 双协议通过。OpenAPI 93 条路径、117 项本机成功、9 项远端拒绝、238 个模型。覆盖等待写锁时注销、独立会话、降权、委派失效、审计回滚、并发认领、过期版本及受保护计划拒绝。上一批 `9e2e815` 的 Compose 50107809945 已通过 16/16，含上传下载成功契约、失权、损坏回执、孤儿回收和指标归零。
+- **演示命令**：`cargo test -p jewel-store --lib manual_job_claim`、`python scripts/test-openapi.py`、`JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`。
+
+## 2026-12-18 M6/M7 · 浏览器下载验收兼容性
+
+- **已实现**：下载次数检查使用同一个具名函数注册、移除监听，保留未校验不保存、续传只保存一次及逐字节断言。
+- **未实现与已知问题**：`9e2e815` 的 CI 50107809795 在 Playwright 1.65.2 给内置 `list.append` 写入包装器属性时失败，本机默认 1.66.0 未复现。该提交未发布。
+- **测试结果**：固定为 CI 同版本 Playwright 1.65.2 后，本机完整 Chrome 反馈套件及 Ruff 通过。
+- **演示命令**：`uv run --no-project --with playwright==1.65.2 python scripts/test-web-feedback.py`。
+
+## 2026-12-18 M0/M3/M6 · 产物传输授权与浏览器校验
+
+- **已实现**：产物上传与下载接入 OpenAPI。提交上传意图与接收回执时分别复核原会话、角色、委派、作业版本和工作机就绪状态。下载前后核对原工作机使用权、大小和副本回执。校验分块边界及完整响应摘要，未知写入结果保留清理凭证。网页单次下载上限 32 MiB，每块 256 KiB，支持取消和在当前面板续传，完整 SHA-256 校验成功后才保存。
+- **未实现与已知问题**：网页尚不支持大文件流式保存和跨刷新续传。分段下载需客户端校验完整文件。首次 Chrome 回归在 OpenSSL 生成夹具证书时触发 30 秒期限；独立临时目录重跑通过。新增真实 SSH 传输中注销、损坏回执及孤儿回收场景待 Compose 验证。
+- **测试结果**：工作区构建、Rust 262 项、Clippy、fmt、Ruff、259 项许可头、网关双协议、TypeScript、Prettier、三语各 1850 条、Next.js、Worker 语法和 Chrome 反馈套件通过。OpenAPI 92 条路径、235 个模型、117 项本机成功、八项远端拒绝。首屏 gzip 299025 字节。浏览器拦截测试确认取消、偏移错误、内容损坏均未下载，断网重试仅请求剩余 3 字节，保存结果与原始二进制逐字节一致。
+- **发布复核**：`fafd801` CI 50102313057、Compose 50102313018 成功，六项远端契约、16/16 与零高危、严重镜像发现。208 生产健康，备份 761 项与 `a58c161` 回滚摘要已核验，磁盘可用 65G、构建缓存 0B。公网契约 91 条路径，事件 48→49、日志 2→3 的 JSON 与 SSE 续读一致，产物列表 200，四台节点摘要检查均为 200。
+- **演示命令**：`cargo test -p jewel-store --lib artifact`、`python scripts/test-openapi.py`、`python scripts/test-web-feedback.py`、`JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`。
+
+## 2026-12-18 M0/M3/M6 · 实时日志权限与断线恢复
+
+- **已实现**：运行事件、作业日志（JSON 与 SSE）及产物列表接入 OpenAPI。首次读取及每页（含空闲轮询）均在同一事务复核原会话与当前授权。网页核对事件编号、作业归属和过期边界，终止订阅时清除相关详情。产物按摘要去重，读取失败可单独重试。分组注册路由，修复 Windows 调试版启动时主线程栈溢出。
+- **未实现与已知问题**：撤权不追回已缓冲的记录。产物上传下载仍需补齐原会话复核。代理超时回归曾在真实子进程完成前耗尽一秒预算，现仅在到达代理检查后推进测试时钟并断言超时原因。
+- **测试结果**：工作区构建、Rust 262 项、Clippy、fmt、Ruff、TypeScript、Prettier、三语各 1845 条、Next.js 和 Worker 语法通过。首屏 gzip 298789 字节。OpenAPI 91 条路径、231 个模型、117 项本机成功、六项远端拒绝。Chrome 反馈回归通过；300 ms 延迟、200 kB/s 下首次骨架 1192 ms，运行面板 3576 ms，静默断流 46.36 秒后从编号 0 恢复，两条变化各回放一次。
+- **发布复核**：前序 `a58c161` CI 50097206934、Compose 50097206701 通过，含真实 SSH、Docker、16/16 与零高危、严重镜像发现。208 生产健康，核验 749 项备份与 `4314a4a` 回滚镜像。公网契约 86 条路径，服务器池、作业详情、完整及分页历史均为 200，已成功的单项作业整批重试预览为 409。磁盘可用 65G，构建缓存 0B。
+- **演示命令**：`cargo test -p jewel-node proxy_gate_is_channel_bound`、`python scripts/test-openapi.py`、`python scripts/test-web-feedback.py`、`python scripts/test-web-network.py`。
+
+## 2026-12-18 M0/M3/M6 · 作业历史与直接工作流提交
+
+- **已实现**：完整作业列表和分页历史在同一读事务内复核原会话、个人运行归属、作业委派和合并检查回执。直接提交和手动拉取请求检查在写锁内复核身份与授权，直接提交审计随整批作业原子落库。网页校验作业版本、来源、顺序、计数和分页，合并同一页刷新，切页时取消旧请求。
+- **未实现与已知问题**：直接提交未提供独立的幂等回执。首屏 gzip 299504 字节。前序 `e2a36b5` 的 CI 50093686044 在刷新成员权限后导航到标签页时超时，未发布；回归改为等待新权限显示后点击实际分支链接。
+- **测试结果**：工作区构建、Rust 262 项、Clippy、fmt、Ruff、258 项许可头、TypeScript、Prettier、三语各 1845 条、Next.js 及 Worker 语法通过。OpenAPI 86 条路径、225 个模型、112 个本机成功操作、六项远端拒绝。网关双协议、直接提交及拉取请求审计通过。Chrome 反馈回归覆盖 1006 项历史、损坏回执、慢请求期间刷新及迟到响应。
+- **演示命令**：`cargo test -p jewel-store workflow_graph_is_atomic_across_conflicts_and_matrix_dependencies`、`python scripts/test-openapi.py`、`python scripts/test-web-feedback.py`、`python scripts/test-server-access.py`。
+
+## 2026-12-17 M0/M3/M6 · 作业控制与整批重试
+
+- **已实现**：详情、取消、兼容状态接口、单项重试和整批预览与提交共六项操作接入 OpenAPI。事务内复核原会话、管理员身份与委派范围。网页同时提交整个批次的版本和用户实际确认的目标编号，服务端拒绝目标缺失、重复、换序或替换。网页核对单项作业、固定版本及每个重试目标的回执，异常时重读状态。
+- **未实现与已知问题**：兼容旧客户端省略 `target_ids` 时仅按完整版本向量保护。作业操作尚无独立幂等回执，网页不会自动重放。首屏 gzip 299412 字节。
+- **测试结果**：工作区构建、262 项 Rust 测试、Clippy、fmt、Ruff、258 项许可头、TypeScript、Prettier、Next.js 及 Worker 语法通过。OpenAPI 85 条路径、219 个模型、110 个本机成功操作、六个远端拒绝。前序 `4314a4a` Compose 50089388168 通过真实 SSH、Docker、16/16，镜像高危和严重发现均为零。
+- **浏览器与发布复核**：完整 Chrome 回归通过，含三语 360px、31 项跨页预览、截短目标清单后真实提交返回 409、错误身份与状态、重复或错版回执。前序 `4314a4a` CI 50089388111 通过，已发布至 208；核验 737 项备份和 `3388226` 回滚镜像，公网两类预览、历史、容量、服务器池和契约均返回 200，磁盘可用 65G，构建缓存 0B。
+- **演示命令**：`cargo test -p jewel-store retry_group_fences_siblings_and_rolls_back_with_audit`、`python scripts/test-openapi.py`、`python scripts/test-web-feedback.py`。
+
+## 2026-12-17 M0/M3/M6 · 手动工作流与智能体派发
+
+- **已实现**：手动工作流和 `jewel.run` 预览、手动提交接入 OpenAPI，提交限 16 KiB，预览和回执禁止缓存。Git 发现后、幂等回执读取和取得写锁时复核原会话及授权。普通、可信和附带检查的智能体派发共用事务入口。网页校验预览、授权与批次身份，智能体派发仅接受 202，超时或回执不确定时重读运行状态。
+- **未实现与已知问题**：手动工作流可用同一请求编号找回回执；智能体派发尚无相同的幂等回执，客户端不自动重发。首屏 gzip 299411 字节，接近 300000 字节预算。
+- **测试结果**：工作区构建、262 项 Rust 测试、Clippy、fmt、Ruff、258 项许可头、TypeScript、Prettier、Next.js 及 Worker 语法通过。OpenAPI 80 条路径、211 个模型、104 个本机成功操作、六个远端拒绝。完整 Chrome 回归通过，覆盖重复绑定、错误撤销结果、损坏的作业身份与数量、基线超限、异常 200 派发及刷新恢复。前序 `3388226` CI 50084933172、Compose 50084933463 通过，含真实 SSH、Docker、16/16 和零高危、严重镜像发现。
+- **演示命令**：`cargo test -p jewel-store manual_workflow_receipt_survives_races_and_restart`、`cargo test -p jewel-store run_checks_commit_once_with_dispatch_and_survive_restart`、`python scripts/test-openapi.py`、`python scripts/test-server-access.py`。
+
+## 2026-12-17 M0/M3/M6 · 定时计划和推送检查
+
+- **已实现**：预览、启用、停止共六项操作接入 OpenAPI。Git 发现后在读取授权的事务中核验原管理员会话，写入时在取得写锁后复核。启用请求上限 16 KiB，预览禁止缓存。网页读取限时 15 秒，核对运行、版本、时间、数量及启停回执，异常时提供三语重读入口。
+- **未实现与已知问题**：注销不会删除已提交的定时计划和推送授权。默认分支不可用时保留停止入口，已排队作业不会随之取消。
+- **测试结果**：工作区构建、262 项 Rust 测试、Clippy、fmt、Ruff、258 项许可头、TypeScript、Prettier、Next.js 和 Worker 语法通过。首屏 gzip 299126 字节。OpenAPI 79 条路径、207 个模型、102 个本机真实成功操作、六个远端拒绝；实际移除默认分支后成功列出并停止两类授权。前序 `eca783e` CI 50078754868、Compose 50078754927 均通过；`2c31a46` Compose 50081530745 通过 16/16，镜像高危和严重发现均为零。
+- **浏览器验证**：完整 Chrome 回归通过。覆盖三语移动端、超限时间、重复计划、错误运行、矛盾待处理数、真实启用后损坏的版本或分支、真实停止后矛盾的回执及重新读取。
+- **演示命令**：`cargo test -p jewel-store trigger_changes_require_the_original_admin_session`、`python scripts/test-openapi.py`、`python scripts/test-server-access.py`。
+
+## 2026-12-17 M0/M3/M6 · 工作流密钥和可信派发
+
+- **已实现**：三级密钥与变量读写、授权预览、可信派发和撤销在事务内核验原管理员会话，预览在读取 Git 后再次核验。六项操作接入 OpenAPI，写入值只写，错误隐藏解析细节。网页核对作用域、名称、类型、版本、更新时间和删除回执，冲突或回执异常时清除输入、等待刷新，不自动重发。
+- **未实现与已知问题**：注销不会主动撤销已提交的授权；需按原分支、提交与文件显式撤销。公网尚无通过隔离检查的可信工作机，可信作业验收依赖隔离环境。
+- **测试结果**：工作区构建、261 项 Rust 测试、Clippy、fmt、Ruff、257 项许可头、TypeScript、Prettier、Next.js 和 Worker 语法通过。覆盖等待写锁期间注销、同账号其他会话、降权、可信派发失败回滚。OpenAPI 75 条路径、198 个模型，96 个本机真实成功操作和六个远端拒绝；真实 Git 定义预览、轮换、撤销和 32 KiB 请求限制通过。三语各 1844 条，首屏 gzip 299124 字节。
+- **浏览器验证**：完整 Chrome 回归通过，含三语、错误作用域、重复记录、非法版本、实际写入后收到旧版本、删除成功但回执矛盾、重新读取和审计计数；数据库、WAL 和服务日志未检出测试秘密。
+- **演示命令**：`python scripts/test-openapi.py`、`python scripts/test-server-access.py`、`cargo test -p jewel-store logout_while_waiting_for_vault_writer_blocks_mutations`。
+
 ## 2026-12-17 M0/M2/M6 · 服务器与存储读取恢复
 
 - **已实现**：服务器池、通知深链与首次加载共用列表校验，按请求发起顺序保留最新成功结果。轮询失败保留带提示的上次状态，联网及恢复可见时刷新。管理或操作权限变化时重建卡片，清除旧确认和草稿。探测历史与容量读取限时 12 秒，拒绝矛盾样本并支持局部重试。控制端容量加入 OpenAPI，测量后复核原管理员会话。

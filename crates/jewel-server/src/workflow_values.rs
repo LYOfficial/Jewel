@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use jewel_store::workflow_values::{Approval, Reference, Write};
+use jewel_store::workflow_values::{Approval, Binding, Metadata, Reference, Write};
 use workflow_dispatch::Target;
 
 // Re-read Git at dispatch. Never derive a binding from the client payload.
@@ -29,12 +29,44 @@ fn references(target: &Target, path: &str) -> Result<Vec<Reference>, String> {
     Ok(refs)
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct WorkflowGrantPreview {
+    branch: String,
+    revision: String,
+    items: Vec<WorkflowGrantItem>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+enum WorkflowGrantItem {
+    Ready {
+        path: String,
+        bindings: Vec<Binding>,
+    },
+    Blocked {
+        path: String,
+        reason: WorkflowGrantReason,
+    },
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum WorkflowGrantReason {
+    InvalidDefinition,
+    Unavailable,
+}
+
+/// Preview post-merge bindings on the default branch without disclosing values.
+#[utoipa::path(get, path = "/api/v1/runs/{id}/workflow-grant", operation_id = "preview_workflow_grant", tag = "Workflows",
+    responses((status = 200, body = WorkflowGrantPreview), (status = 404, description = "Run or branch missing"),
+        (status = 413, description = "Too many definitions"), (status = 422, description = "Git read failed")))]
 pub(super) async fn preview(
     State(store): State<Store>,
     Path(run): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, Response> {
-    authorize(&auth)?;
+    let session = server_access::admin(&auth, &headers)?;
     let target = Target::load(&store, &run).await?;
     let (target, files) = tokio::task::spawn_blocking(move || {
         let files = target
@@ -52,31 +84,40 @@ pub(super) async fn preview(
             Ok(r) if r.is_empty() => continue,
             Ok(r) => r,
             Err(_) => {
-                items.push(json!({"path":path,"reason":"invalid_definition"}));
+                items.push(WorkflowGrantItem::Blocked {
+                    path,
+                    reason: WorkflowGrantReason::InvalidDefinition,
+                });
                 continue;
             }
         };
-        match store.preview_bindings(&run, &refs).await {
-            Ok(bindings) => items.push(json!({"path":path,"bindings":bindings})),
+        match store.preview_bindings(&run, session, &refs).await {
+            Ok(bindings) => items.push(WorkflowGrantItem::Ready { path, bindings }),
             Err(StoreError::InvalidTransition(_) | StoreError::InvalidValue(_)) => {
-                items.push(json!({"path":path,"reason":"unavailable"}))
+                items.push(WorkflowGrantItem::Blocked {
+                    path,
+                    reason: WorkflowGrantReason::Unavailable,
+                })
             }
             Err(e) => return Err(store_error(e)),
         }
     }
+    // Empty and invalid definitions also spend time reading Git.
+    store
+        .check_admin_session(session)
+        .await
+        .map_err(store_error)?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({"branch":target.branch,"revision":target.revision,"items":items})),
+        Json(WorkflowGrantPreview {
+            branch: target.branch,
+            revision: target.revision,
+            items,
+        }),
     ))
 }
 
-pub(super) async fn verify(
-    store: &Store,
-    run: &str,
-    auth: &server_access::Session,
-    approval: &Approval,
-) -> Result<(), Response> {
-    authorize(auth)?;
+pub(super) async fn verify(store: &Store, run: &str, approval: &Approval) -> Result<(), Response> {
     let target = Target::load(store, run).await?;
     let changed = || {
         store_error(StoreError::InvalidTransition(
@@ -97,22 +138,16 @@ pub(super) async fn verify(
         .map_err(|_| changed())?
         .map_err(|_| changed())?;
     if !refs
-        .iter()
-        .eq(approval.bindings.iter().map(|b| &b.reference))
+        .into_iter()
+        .eq(approval.bindings.iter().map(Binding::reference))
     {
         return Err(changed());
     }
     Ok(())
 }
 
-fn authorize(auth: &server_access::Session) -> Result<(), Response> {
-    if !schedules::authorized(auth) {
-        return Err(store_error(StoreError::Forbidden));
-    }
-    Ok(())
-}
-
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = WorkflowGrantRevoke)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Revoke {
     branch: String,
@@ -120,60 +155,104 @@ pub(super) struct Revoke {
     path: String,
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct WorkflowGrantRevoked {
+    revoked: bool,
+}
+
+/// Revoke the exact grant issued for this Run.
+#[utoipa::path(post, path = "/api/v1/runs/{id}/workflow-grant/revoke", operation_id = "revoke_workflow_grant", tag = "Workflows",
+    request_body = Revoke, responses((status = 200, body = WorkflowGrantRevoked), (status = 409, description = "Stale grant"),
+        (status = 422, description = "Invalid fields")))]
 pub(super) async fn revoke(
     State(store): State<Store>,
     Path(run): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(input): Json<Revoke>,
 ) -> Result<impl IntoResponse, Response> {
-    authorize(&auth)?;
+    let session = server_access::admin(&auth, &headers)?;
     store
-        .revoke_workflow_grant(&run, &input.branch, &input.revision, &input.path)
+        .revoke_workflow_grant(&run, session, &input.branch, &input.revision, &input.path)
         .await
         .map_err(store_error)?;
-    Ok(Json(json!({"revoked":true})))
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(WorkflowGrantRevoked { revoked: true }),
+    ))
 }
 
+/// List metadata only. Scope: instance, organization:<id> or repository:<id>.
+#[utoipa::path(get, path = "/api/v1/admin/workflow-values/{scope}", operation_id = "list_workflow_values", tag = "Workflows",
+    responses((status = 200, body = openapi::Items<Metadata>), (status = 404, description = "Unknown scope")))]
 pub(super) async fn list(
     State(store): State<Store>,
     Path(scope): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, Response> {
-    authorize(&auth)?;
-    let items = store.workflow_values(&scope).await.map_err(store_error)?;
+    let session = server_access::admin(&auth, &headers)?;
+    let items = store
+        .workflow_values(&scope, session)
+        .await
+        .map_err(store_error)?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({"items":items})),
+        Json(openapi::Items { items }),
     ))
 }
 
+/// Create or replace one write-only value. At most 128 entries per scope.
+#[utoipa::path(post, path = "/api/v1/admin/workflow-values/{scope}", operation_id = "write_workflow_value", tag = "Workflows",
+    request_body = Write, responses((status = 200, body = Metadata), (status = 400, description = "Invalid workflow value"),
+        (status = 404, description = "Unknown scope"), (status = 409, description = "Duplicate, stale revision or scope full"),
+        (status = 413, description = "Body exceeds 32 KiB")))]
 pub(super) async fn write(
     State(store): State<Store>,
     Path(scope): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     body: Result<Json<Write>, axum::extract::rejection::JsonRejection>,
 ) -> Result<impl IntoResponse, Response> {
-    authorize(&auth)?;
+    let session = server_access::admin(&auth, &headers)?;
     // Never include a parser diagnostic containing the submitted value.
-    let Json(input) =
-        body.map_err(|_| store_error(StoreError::InvalidValue("workflow_value".into())))?;
+    let Json(input) = body.map_err(|e| {
+        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            StatusCode::PAYLOAD_TOO_LARGE.into_response()
+        } else {
+            store_error(StoreError::InvalidValue("workflow_value".into()))
+        }
+    })?;
     let key = configured_master_key().map_err(store_error)?;
     let item = store
-        .write_workflow_value(&scope, &input, &key)
+        .write_workflow_value(&scope, session, &input, &key)
         .await
         .map_err(store_error)?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(item)))
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct WorkflowValueRemoved {
+    removed: bool,
+}
+
+/// Delete one exact revision in this scope.
+#[utoipa::path(post, path = "/api/v1/admin/workflow-values/{scope}/{revision}/remove", operation_id = "remove_workflow_value", tag = "Workflows",
+    responses((status = 200, body = WorkflowValueRemoved), (status = 404, description = "Unknown scope"),
+        (status = 409, description = "Stale revision")))]
 pub(super) async fn remove(
     State(store): State<Store>,
     Path((scope, revision)): Path<(String, String)>,
     auth: server_access::Session,
-) -> Result<Json<serde_json::Value>, Response> {
-    authorize(&auth)?;
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    let session = server_access::admin(&auth, &headers)?;
     store
-        .remove_workflow_value(&scope, &revision)
+        .remove_workflow_value(&scope, session, &revision)
         .await
         .map_err(store_error)?;
-    Ok(Json(json!({"removed":true})))
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(WorkflowValueRemoved { removed: true }),
+    ))
 }

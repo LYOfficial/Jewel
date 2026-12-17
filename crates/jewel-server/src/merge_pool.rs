@@ -63,15 +63,6 @@ pub(super) async fn status(
     ))
 }
 
-pub(super) async fn allow_manual_job(store: &Store, id: &str) -> Result<(), Response> {
-    if store.required_job(id).await.map_err(store_error)? {
-        return Err(store_error(StoreError::InvalidTransition(
-            "platform check: use /retest on the PR".into(),
-        )));
-    }
-    Ok(())
-}
-
 pub(super) async fn scheduler(store: Store) {
     let holder = uuid::Uuid::now_v7().to_string();
     loop {

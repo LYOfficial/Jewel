@@ -2,17 +2,92 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { ApiError, type Message, type Translator, useFeedback, useLanguage } from "../i18n";
 import { Icon } from "./Icon";
-import type { Api, Job, JobHistory, JobList, JobPage, WorkflowPreview, WorkflowTarget } from "./JewelApp";
+import type { Api, Job, JobHistory, JobList, JobPage, WorkflowPreview } from "./JewelApp";
+import {
+  matchesManual,
+  matchesTrigger,
+  validManual,
+  validPushes,
+  validSchedules,
+  type PushPreview,
+  type SchedulePreview,
+} from "./workflowTriggers";
 import { CardHead, Chip, Empty, IconBox, shortId, statusKind, StreamNotice } from "./RunShared";
 import { subscribe, type ReplayState } from "./replay";
 import { requestId } from "./requestId";
+import ArtifactList, { type JobArtifact } from "./ArtifactList";
 import { useResource } from "./useResource";
 import { VirtualLog } from "./VirtualLog";
 
 const RetryGroup = lazy(() => import("./RetryGroup"));
 
 type JobLog = { job_id: string; sequence: number; stream: string; content: string; created_at: string };
-type JobArtifact = { digest: string; size: number; media_type: string; retention_until: string; created_at: string };
+
+function validArtifacts(list: { items: JobArtifact[] }) {
+  const seen = new Set<string>();
+  return (
+    Array.isArray(list?.items) &&
+    list.items.every((item) => {
+      if (typeof item?.digest !== "string" || !/^[a-f0-9]{64}$/.test(item.digest) || seen.has(item.digest))
+        return false;
+      seen.add(item.digest);
+      return (
+        Number.isSafeInteger(item.size) &&
+        item.size > 0 &&
+        item.size <= 2 ** 32 &&
+        typeof item.media_type === "string" &&
+        !!item.media_type.trim() &&
+        item.media_type.length <= 255 &&
+        [item.created_at, item.retention_until].every(
+          (value) => typeof value === "string" && Number.isFinite(Date.parse(value)),
+        )
+      );
+    })
+  );
+}
+
+function JobArtifacts({ api, job }: { api: Api; job: Job }) {
+  const { tr } = useLanguage();
+  const [revision, reload] = useState(0);
+  const { value, error } = useResource<{ items: JobArtifact[] }>(
+    api,
+    `/api/v1/jobs/${encodeURIComponent(job.id)}/artifacts`,
+    `${job.state_version}:${revision}`,
+    15000,
+    validArtifacts,
+  );
+  return (
+    <section
+      aria-label={tr("artifacts")}
+      className="mt-2 rounded-lg border px-3 py-2 text-xs"
+      style={{ borderColor: "var(--line2)" }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <b className="text-[var(--muted)]">{tr("artifacts")}</b>
+        <button
+          className="j-btn j-btn-sm max-[820px]:min-h-11"
+          disabled={!value && !error}
+          onClick={() => reload((n) => n + 1)}
+        >
+          {tr(error ? "retry" : "refresh")}
+        </button>
+      </div>
+      {error ? (
+        <p role="alert" className="mt-1 break-words text-[var(--warn)]">
+          {error}
+        </p>
+      ) : !value ? (
+        <p role="status" className="j-muted mt-1">
+          {tr("loadingDetails")}
+        </p>
+      ) : value.items.length ? (
+        <ArtifactList api={api} job={job.id} items={value.items} />
+      ) : (
+        <p className="j-muted mt-1">{tr("noLinkedArtifacts")}</p>
+      )}
+    </section>
+  );
+}
 
 // Repository check batches have a server-generated namespace. Display the
 // workflow path and matrix instance, while keeping the exact job ID for logs.
@@ -42,19 +117,6 @@ function jobMeta(job: Job, { tr, term }: Translator) {
   }
 }
 
-type SchedulePreview = WorkflowTarget & {
-  unavailable?: boolean;
-  items: { path: string; jobs?: number; reason?: string; cron?: string }[];
-  schedules: {
-    id: string;
-    path: string;
-    cron: string;
-    due: number | null;
-    last_at: number | null;
-    outcome: string | null;
-  }[];
-};
-
 function WorkflowSchedules({ api, run }: { api: Api; run: string }) {
   const { tr, time, diagnostic } = useLanguage();
   const [open, setOpen] = useState(false);
@@ -62,7 +124,9 @@ function WorkflowSchedules({ api, run }: { api: Api; run: string }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useFeedback();
   const url = `/api/v1/runs/${encodeURIComponent(run)}/schedules`;
-  const { value, error: readError } = useResource<SchedulePreview>(api, open ? url : undefined, version);
+  const read = useResource<SchedulePreview>(api, open ? url : undefined, version, 15000);
+  const value = read.value && validSchedules(read.value, run) ? read.value : undefined;
+  const readError = "value" in read && !value ? tr("couldNotLoadDataTryAgain") : read.error;
   const date = (n: number) => time(new Date(n * 1000).toISOString());
   const button = "j-btn j-btn-sm max-[820px]:min-h-11";
   const next = value?.schedules.reduce((n, s) => Math.min(n, s.due ?? Infinity), Infinity);
@@ -79,11 +143,14 @@ function WorkflowSchedules({ api, run }: { api: Api; run: string }) {
     setBusy(true);
     setError(null);
     try {
-      await api(id ? `${url}/${encodeURIComponent(id)}/stop` : url, {
+      const signal = AbortSignal.timeout(30000);
+      const result = await api<{ stopped?: boolean }>(id ? `${url}/${encodeURIComponent(id)}/stop` : url, {
         method: "POST",
         body: id ? undefined : JSON.stringify({ branch: value.branch, revision: value.revision, path }),
-        signal: AbortSignal.timeout(30000),
+        signal,
       });
+      signal.throwIfAborted();
+      if (id ? result?.stopped !== true : !matchesTrigger(result, run, value, path)) throw new Error();
     } catch (e) {
       setError(
         e instanceof ApiError && e.status === 409
@@ -194,21 +261,6 @@ function WorkflowSchedules({ api, run }: { api: Api; run: string }) {
   );
 }
 
-type PushPreview = WorkflowPreview & {
-  unavailable?: boolean;
-  grants: {
-    id: string;
-    path: string;
-    watch: string;
-    paused: boolean;
-    pending: number;
-    unconfirmed: number;
-    retrying: number;
-    last_oid: string | null;
-    outcome: string | null;
-  }[];
-};
-
 const pushOutcomes = new Map<string, Message>([
   ["queued", "scheduleQueued"],
   ["filtered", "pushFiltered"],
@@ -225,7 +277,9 @@ function PushWorkflows({ api, run }: { api: Api; run: string }) {
   const [watch, setWatch] = useState("");
   const [error, setError] = useFeedback();
   const url = `/api/v1/runs/${encodeURIComponent(run)}/pushes`;
-  const { value, error: readError } = useResource<PushPreview>(api, open ? url : undefined, version);
+  const read = useResource<PushPreview>(api, open ? url : undefined, version, 15000);
+  const value = read.value && validPushes(read.value, run) ? read.value : undefined;
+  const readError = "value" in read && !value ? tr("couldNotLoadDataTryAgain") : read.error;
   const button = "j-btn j-btn-sm max-[820px]:min-h-11";
   function refresh() {
     setError(null);
@@ -236,11 +290,14 @@ function PushWorkflows({ api, run }: { api: Api; run: string }) {
     setBusy(true);
     setError(null);
     try {
-      await api(id ? `${url}/${encodeURIComponent(id)}/stop` : url, {
+      const signal = AbortSignal.timeout(30000);
+      const result = await api<{ stopped?: boolean }>(id ? `${url}/${encodeURIComponent(id)}/stop` : url, {
         method: "POST",
         body: id ? undefined : JSON.stringify({ branch: value.branch, revision: value.revision, path, watch: branch }),
-        signal: AbortSignal.timeout(30000),
+        signal,
       });
+      signal.throwIfAborted();
+      if (id ? result?.stopped !== true : !matchesTrigger(result, run, value, path, branch)) throw new Error();
     } catch (e) {
       const status = e instanceof ApiError ? e.status : 0;
       setError(
@@ -394,7 +451,11 @@ function ManualWorkflows({ api, run, refresh }: { api: Api; run: string; refresh
   const [error, setError] = useFeedback();
   const [receipt, setReceipt] = useState<{ path: string; count: number }>();
   const url = `/api/v1/runs/${encodeURIComponent(run)}/workflows`;
-  const { value, error: readError, status } = useResource<WorkflowPreview>(api, open ? url : undefined, version);
+  const {
+    value,
+    error: readError,
+    status,
+  } = useResource<WorkflowPreview>(api, open ? url : undefined, version, 15000, validManual);
   async function launch(path: string) {
     if (!value || busy || (retry && retry.path !== path)) return;
     const body =
@@ -403,17 +464,15 @@ function ManualWorkflows({ api, run, refresh }: { api: Api; run: string; refresh
     setError(null);
     setReceipt(undefined);
     try {
-      const result = await api<JobList>(url, { method: "POST", body, signal: AbortSignal.timeout(30000) });
-      if (
-        !result.items?.length ||
-        !result.items.every((j) => j.dispatch_oid === value.revision && j.workflow_name === path)
-      )
-        throw new Error();
+      const signal = AbortSignal.timeout(30000);
+      const result = await api<JobList & { workflow: string }>(url, { method: "POST", body, signal });
+      signal.throwIfAborted();
+      if (!matchesManual(result, run, value, path)) throw new Error();
       setReceipt({ path, count: result.items.length });
       setRetry(undefined);
       void refresh();
     } catch (e) {
-      if (!retry && e instanceof ApiError && [400, 403, 404, 409, 422].includes(e.status)) {
+      if (!retry && e instanceof ApiError && [400, 403, 404, 409, 413, 422].includes(e.status)) {
         if (e.status === 409 || e.status === 404) {
           setError("workflowChanged");
           reload((v) => v + 1);
@@ -535,11 +594,14 @@ function GrantReceipt({
     setBusy(true);
     setFailed(false);
     try {
-      await api(`/api/v1/runs/${encodeURIComponent(run)}/workflow-grant/revoke`, {
+      const signal = AbortSignal.timeout(15000);
+      const result = await api<{ revoked: boolean }>(`/api/v1/runs/${encodeURIComponent(run)}/workflow-grant/revoke`, {
         method: "POST",
         body: JSON.stringify({ branch, revision, path }),
-        signal: AbortSignal.timeout(15000),
+        signal,
       });
+      signal.throwIfAborted();
+      if (result?.revoked !== true) throw new Error();
     } catch {
       setFailed(true);
     } finally {
@@ -594,13 +656,39 @@ function JobControls({ job, api, refresh }: { job: Job; api: Api; refresh: () =>
     setError(null);
     setReceipt(undefined);
     try {
-      const result = await api<Job>(`/api/v1/jobs/${encodeURIComponent(job.id)}/${cancel ? "cancel" : "retry"}`, {
-        method: "POST",
-        body: JSON.stringify({ expected_version: job.state_version }),
-        signal: AbortSignal.timeout(30000),
-      });
-      if (result.id !== job.id || !(result.state_version > job.state_version)) throw new Error();
-      setReceipt(result);
+      const result = await api<Job>(
+        `/api/v1/jobs/${encodeURIComponent(job.id)}/${cancel ? "cancel" : "retry"}`,
+        {
+          method: "POST",
+          body: JSON.stringify({ expected_version: job.state_version }),
+          signal: AbortSignal.timeout(30000),
+        },
+        200,
+      );
+      if (
+        result.id !== job.id ||
+        result.run_id !== job.run_id ||
+        result.job_key !== job.job_key ||
+        result.workflow_name !== job.workflow_name ||
+        result.trust_level !== job.trust_level ||
+        result.timeout_minutes !== job.timeout_minutes ||
+        result.created_at !== job.created_at ||
+        result.matrix !== job.matrix ||
+        result.needs !== job.needs ||
+        result.runner_server_id !== job.runner_server_id ||
+        (result.scheduled_at ?? null) !== (job.scheduled_at ?? null) ||
+        result.state !== (cancel ? "cancelled" : "queued") ||
+        !Number.isSafeInteger(result.state_version) ||
+        result.state_version !== job.state_version + 1 ||
+        result.attempts !== job.attempts ||
+        result.max_attempts !== job.max_attempts ||
+        (job.workflow_deadline !== null && result.workflow_deadline !== job.workflow_deadline) ||
+        (["dispatch_oid", "merge_oid", "run_oid", "schedule_oid", "push_oid", "push_branch"] as const).some(
+          (pin) => (result[pin] ?? null) !== (job[pin] ?? null),
+        )
+      )
+        throw new Error();
+      setReceipt({ state: result.state, state_version: result.state_version });
     } catch (e) {
       setError(
         e instanceof ApiError && e.status === 409
@@ -638,8 +726,7 @@ function JobControls({ job, api, refresh }: { job: Job; api: Api; refresh: () =>
         <Suspense fallback={<span>{tr("working")}</span>}>
           <RetryGroup
             api={api}
-            id={job.id}
-            version={job.state_version}
+            job={job}
             busy={busy}
             setBusy={setBusy}
             close={() => setPreview(undefined)}
@@ -722,10 +809,8 @@ export default function WorkflowJobs({
   }, [page]);
   const [logs, setLogs] = useState<JobLog[]>([]);
   const [stream, setStream] = useState<ReplayState>();
-  const [artifacts, setArtifacts] = useState<JobArtifact[]>([]);
   function selectJob(id: string | null) {
     setLogs([]);
-    setArtifacts([]);
     setStream(undefined);
     setSelected(id);
   }
@@ -737,12 +822,6 @@ export default function WorkflowJobs({
   useEffect(() => {
     if (!selected) return;
     const url = `/api/v1/jobs/${encodeURIComponent(selected)}`;
-    const controller = new AbortController();
-    void api<{ items: JobArtifact[] }>(`${url}/artifacts`, { signal: controller.signal })
-      .then(({ items }) => {
-        if (!controller.signal.aborted) setArtifacts(items);
-      })
-      .catch(() => {});
     const expired = (row: JobLog) => row.job_id === selected && row.stream === "expired" && row.content === "";
     const stop = subscribe<JobLog>(
       `${url}/logs/stream`,
@@ -751,14 +830,20 @@ export default function WorkflowJobs({
         const boundary = rows.findLastIndex(expired);
         setLogs((current) => (boundary < 0 ? current.concat(rows) : rows.slice(boundary)));
       },
-      setStream,
+      (state) => {
+        if (state === "stopped") setLogs([]);
+        setStream(state);
+      },
       expired,
+      (row) =>
+        row.job_id === selected &&
+        typeof row.created_at === "string" &&
+        !!row.created_at &&
+        typeof row.content === "string" &&
+        (expired(row) || ["stdout", "stderr", "system"].includes(row.stream)),
     );
-    return () => {
-      controller.abort();
-      stop();
-    };
-  }, [selected, api]);
+    return stop;
+  }, [selected]);
   return (
     <div className="j-card mb-4">
       <CardHead icon="play" title={tr("workflowJobs")} link={total ? String(total) : undefined} />
@@ -951,25 +1036,7 @@ export default function WorkflowJobs({
                     ) : stream === "live" ? (
                       <p className="j-muted py-3 text-xs">{tr("noLogSegmentsYet")}</p>
                     ) : null}
-                    <div className="mt-2 rounded-lg border px-3 py-2 text-xs" style={{ borderColor: "var(--line2)" }}>
-                      <b className="text-[var(--muted)]">{tr("artifacts")}</b>
-                      {artifacts.length ? (
-                        <div className="mt-1 space-y-1">
-                          {artifacts.map((artifact) => (
-                            <div className="flex flex-wrap gap-2" key={artifact.digest}>
-                              <span className="font-mono">{artifact.digest.slice(0, 12)}…</span>
-                              <span>{artifact.media_type}</span>
-                              <span className="text-[var(--muted)]">
-                                {Math.ceil(artifact.size / 1024)} {tr("retentionUntil")}{" "}
-                                {time(artifact.retention_until)}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      ) : (
-                        <div className="mt-1 text-[var(--muted)]">{tr("noLinkedArtifacts")}</div>
-                      )}
-                    </div>
+                    {stream !== "stopped" && <JobArtifacts api={api} job={job} />}
                   </>
                 )}
               </div>

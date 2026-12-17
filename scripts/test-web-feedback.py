@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise locale changes against a disposable Jewel instance and Chromium."""
+import base64
 import hashlib
 import json
 import os
@@ -795,6 +796,17 @@ def check_job_controls(page, admin, run):
     current = next(j for j in latest.value.json()['items'] if j['id'] == job['id'])
     assert current['state'] == 'queued' and current['attempts'] == 0
     expect(page.get_by_text(m['jobChanged'], exact=True)).to_be_visible()
+    reply = dict(current, state='cancelled', state_version=current['state_version']+1)
+    for status, bad in [(200, dict(reply, run_id='unrelated')), (200, dict(reply, state='queued')),
+                        (200, dict(reply, state_version=reply['state_version']+1)),
+                        (200, dict(reply, dispatch_oid='a'*40)), (202, reply)]:
+        page.route(url + '/cancel', lambda route, _req, code=status, data=bad: route.fulfill(status=code, json=data), times=1)
+        page.once('dialog', lambda dialog: dialog.accept())
+        with page.expect_response(listing):
+            cancel.click()
+        expect(page.get_by_text(m['jobUnconfirmed'], exact=True)).to_be_visible()
+        expect(page.get_by_text(m['jobCancelled'], exact=True)).to_have_count(0)
+        expect(cancel).to_be_enabled()
     page.once('dialog', lambda dialog: dialog.accept())
     with page.expect_response(url + '/cancel') as stopped:
         cancel.click()
@@ -825,6 +837,22 @@ def check_job_history(page, directory, admin, run):
     page.goto(url)
     expect(page.locator('.j-run-panels')).to_be_visible()
     alert = page.get_by_role('alert').filter(has_text=messages['zh-CN']['couldNotLoadDataTryAgain'])
+    data = api(jobs+'?limit=25', token=admin)
+    first, *rest = data['items']
+    rows = page.locator('button[aria-expanded]').filter(has_text='history-')
+    for status, bad in [(202, data), (200, dict(data, items=[first, first, *rest[1:]])),
+                        (200, dict(data, items=[dict(first, run_id='other'), *rest])),
+                        (200, dict(data, items=[dict(first, scheduled_at=10**14), *rest])),
+                        (200, dict(data, items=[dict(first, state_version=-1), *rest])),
+                        (200, dict(data, items=[dict(first, check_pr_id='partial'), *rest])),
+                        (200, dict(data, items=data['items'][::-1])), (200, dict(data, counts={'periodic': 23})),
+                        (200, dict(data, older=False)), (200, dict(data, workers=[None])),
+                        (200, dict(data, workflow_grant=dict(revoked=False)))]:
+        page.route(endpoint, lambda r, _req, code=status, body=bad: r.fulfill(status=code, json=body), times=1)
+        with page.expect_response(endpoint):
+            alert.get_by_role('button').click()
+        expect(alert).to_be_visible()
+        expect(rows).to_have_count(0)
     with page.expect_response(endpoint) as retried:
         alert.get_by_role('button').click()
     response = retried.value
@@ -832,9 +860,29 @@ def check_job_history(page, directory, admin, run):
     assert len(data['items']) == 25 and data['counts'] == dict(periodic=1001, presubmit=4, postsubmit=1)
     assert 'no-store' in response.headers['cache-control'] and len(response.body()) < 25000
     assert all(not {'commands', 'env', 'step_env', 'required_labels'}.intersection(j) for j in data['items'])
-    rows = page.locator('button[aria-expanded]').filter(has_text='history-')
     expect(rows).to_have_count(25)
     expect(rows.first).to_contain_text('history-0999')
+    # While a page is in flight, a Run event queues a single follow-up instead
+    # of cancelling the request. Switching filters must still discard late data.
+    pending = []
+    older = endpoint + '&before=h0975'
+    page.route(older, lambda route: pending.append(route))
+    m = messages['zh-CN']
+    with page.expect_request(older):
+        page.get_by_role('navigation', name=m['jobHistory']).get_by_role('button', name=m['olderJobs']).click()
+    with page.expect_response(root + '/api/v1/runs/' + run), closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("INSERT INTO run_events(run_id,sequence,state,message) "
+                   "SELECT ?,max(sequence)+1,'Created','history-refresh' FROM run_events WHERE run_id=?", (run, run))
+    assert len(pending) == 1
+    with page.expect_request(older):
+        pending.pop().continue_()
+    expect(rows.first).to_contain_text('history-0974')
+    with page.expect_response(endpoint):
+        page.get_by_role('navigation', name=m['jobHistory']).get_by_role('button', name=m['latestJobs']).click()
+    pending.pop().fulfill(json=dict(data, items=[]))
+    page.unroute(older)
+    expect(rows.first).to_contain_text('history-0999')
+    expect(alert).to_have_count(0)
     for lang, m in messages.items():
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
         nav = page.get_by_role('navigation', name=m['jobHistory'])
@@ -918,11 +966,48 @@ jobs:
         panel.get_by_role('button', name=m['confirmRetryGroup'].format(2)).click()
     assert stale.value.status == 409
     expect(page.get_by_text(m['jobChanged'], exact=True)).to_be_visible()
+    path = 'jobs/' + job + '/retry-group'
+    live = api(path, token=admin)
+    expected, targets = live['expected'], live['targets']
+    first, second, third = targets
+    for bad in [dict(live, expected=expected+[expected[0]]), dict(live, targets=targets+[second]),
+                dict(live, expected=expected[::-1]), dict(live, targets=targets[::-1]),
+                dict(live, expected=[*expected, dict(id='wrong', state_version=0)]),
+                dict(live, targets=[first, dict(second, job_key=first['job_key']), third]),
+                dict(live, targets=[first, dict(second, state='running'), third]),
+                dict(live, targets=[first, dict(second, trusted='false'), third]),
+                dict(live, targets=[first, dict(second, state_version=second['state_version']+1), third])]:
+        page.route(endpoint, lambda route, _req, data=bad: route.fulfill(json=data), times=1)
+        preview.click()
+        expect(panel.get_by_role('alert')).to_have_text(m['couldNotLoadDataTryAgain'])
+        expect(panel.get_by_role('button')).to_have_count(1)
+        panel.get_by_role('button', name=m['close']).click()
+    # A truncated target list can still have the complete version vector.
+    # Make a real POST; the server must refuse to enqueue unconfirmed siblings.
+    shown = [row for row in targets if row['id'] == job]
+    page.route(endpoint, lambda route: route.fulfill(json=dict(live, targets=shown)), times=1)
+    preview.click()
+    expect(panel.get_by_role('listitem')).to_have_count(1)
+    with page.expect_response(lambda r: r.url == endpoint and r.request.method == 'POST') as mismatch:
+        panel.get_by_role('button', name=m['confirmRetryGroup'].format(1)).click()
+    assert mismatch.value.status == 409, mismatch.value.status
+    assert mismatch.value.request.post_data_json['target_ids'] == [job]
+    assert api(path, token=admin) == live
+    queued = [dict(id=t['id'], state_version=t['state_version']+1) for t in targets]
+    for bad in ([queued[0]]*3, [*queued[:2], dict(queued[2], id='other')],
+                [*queued[:2], dict(queued[2], state_version=queued[2]['state_version']+1)]):
+        preview.click()
+        expect(panel.get_by_role('listitem')).to_have_count(3)
+        page.route(endpoint, lambda route, _req, data=bad: route.fulfill(json=dict(queued=data)), times=1)
+        panel.get_by_role('button', name=m['confirmRetryGroup'].format(3)).click()
+        expect(page.get_by_text(m['jobUnconfirmed'], exact=True)).to_be_visible()
+        expect(page.get_by_text(m['groupRequeued'].format(3), exact=True)).to_have_count(0)
     preview.click()
     expect(panel.get_by_role('listitem')).to_have_count(3)
     with page.expect_response(endpoint) as accepted:
         panel.get_by_role('button', name=m['confirmRetryGroup'].format(3)).click()
     assert len(accepted.value.json()['queued']) == 3
+    assert accepted.value.request.post_data_json == dict(expected=expected, target_ids=[j['id'] for j in targets])
     expect(page.get_by_text(m['groupRequeued'].format(3), exact=True)).to_be_visible()
     expect(page.get_by_role('button', name=m['cancelJob'], exact=True)).to_be_enabled()
     assert api('jobs/' + rows[1]['id'], token=admin) == rows[1]
@@ -965,6 +1050,74 @@ def check_log_retention(page, directory, admin, run):
     print('Job log expiry: trilingual notice, active reader reset, restart, exclusive JSON/SSE cursors and fresh replay OK')
 
 
+def check_artifact_download(page, files, panel, item):
+    m = messages['zh-CN']
+    data = bytes(range(256)) * 1024 + b'\x00\xff\n'
+    digest = hashlib.sha256(data).hexdigest()
+    artifact = dict(item, digest=digest, size=len(data), media_type='text/html')
+    page.route(files, lambda r: r.fulfill(json={'items': [artifact, dict(item, size=2**25+1)]}), times=1)
+    panel.get_by_role('button', name=m['refresh']).click()
+    expect(panel.get_by_text(m['artifactLimit'])).to_be_visible()
+    first = files + '/' + digest + '?offset=0&length=262144'
+    second = files + '/' + digest + '?offset=262144&length=3'
+    block = dict(digest=digest, total_size=len(data), data=base64.b64encode(data[:-3]).decode(), offset=0, complete=False)
+    tail = dict(block, offset=262144, data=base64.b64encode(data[-3:]).decode(), complete=True)
+    seen, downloads, held = [], [], []
+
+    def receive(route):
+        assert route.request.headers['authorization'].startswith('Bearer ')
+        seen.append(route.request.url)
+        if len(seen) == 1:
+            held.append(route)
+        elif len(seen) == 2:
+            route.fulfill(json=dict(block, offset=1))
+        elif route.request.url == first:
+            route.fulfill(json=block)
+        elif len(seen) == 4:
+            route.fulfill(json=dict(tail, data='AAAA'))
+        elif len(seen) == 6:
+            route.abort()
+        else:
+            route.fulfill(json=tail)
+
+    # Playwright caches its wrapper on the callable; built-ins cannot store it.
+    def record_download(download):
+        downloads.append(download)
+
+    page.on('download', record_download)
+    page.route(first, receive)
+    page.route(second, receive)
+    start = panel.get_by_role('button', name=m['artifactDownload'], exact=True)
+    with page.expect_request(first):
+        start.click()
+    panel.get_by_role('button', name=m['cancel'], exact=True).click()
+    held.pop().fulfill(json=block)
+    start.click()
+    for _ in range(2):
+        expect(panel.get_by_text(m['artifactInvalid'])).to_be_visible()
+        assert not downloads
+        panel.get_by_role('button', name=m['retry'], exact=True).click()
+    expect(panel.get_by_text(m['artifactInterrupted'])).to_be_visible()
+    assert not downloads and seen == [first, first, first, second, first, second]
+    for lang, labels in messages.items():
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        region = page.get_by_role('region', name=labels['artifacts'], exact=True)
+        expect(region.get_by_text(labels['artifactInterrupted'])).to_be_visible()
+        expect(region.get_by_role('progressbar')).to_have_attribute('value', '262144')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    with page.expect_download(timeout=10000) as download:
+        panel.get_by_role('button', name=m['resume'], exact=True).click()
+    expect(panel.get_by_text(m['artifactVerified'])).to_be_visible()
+    assert len(seen) == 7 and seen[-1] == second and len(downloads) == 1
+    assert download.value.suggested_filename == 'jewel-' + digest + '.bin'
+    assert download.value.path().read_bytes() == data
+    download.value.delete()
+    page.remove_listener('download', record_download)
+    page.unroute(first, receive)
+    page.unroute(second, receive)
+    print('Artifact download: cancel, offset, SHA-256, trilingual resume without duplicate bytes and binary save OK')
+
+
 def check_reconnect(page, directory, admin, run):
     api = fixture['api']
     base = api.__globals__['base'] + '/api/v1/'
@@ -975,6 +1128,12 @@ def check_reconnect(page, directory, admin, run):
     page.route(events, lambda r: r.fulfill(status=503, json={'error': 'Failed to fetch'}), times=1)
     page.reload()
     expect(page.get_by_text(m['cannotLoadRun'], exact=True)).to_be_visible()
+    original = api(path, token=admin)['items']
+    for status, payload in [(202, original), (200, [dict(original[0], message=None)])]:
+        page.route(events, lambda r, _, code=status, rows=payload: r.fulfill(status=code, json={'items': rows}), times=1)
+        with page.expect_response(events):
+            page.get_by_role('button', name=m['retry'], exact=True).click()
+        expect(page.get_by_text(m['cannotLoadRun'], exact=True)).to_be_visible()
     with page.expect_request(events + '/stream') as initial:
         page.get_by_role('button', name=m['retry'], exact=True).click()
     last = api(path, token=admin)['items'][-1]['sequence']
@@ -1015,6 +1174,31 @@ def check_reconnect(page, directory, admin, run):
     for i in range(4):
         expect(job_log.locator(f'[data-sequence="{first+i}"]')).to_have_count(1)
     page.unroute(logs, interrupt)
+    files = base + 'jobs/legacy/artifacts'
+    item = dict(digest='a'*64, media_type='application/'+'x'*170, size=2049,
+                created_at='2026-12-18 00:00:00', retention_until='2027-01-10 00:00:00')
+    panel = page.get_by_role('region', name=m['artifacts'], exact=True)
+    expect(panel.get_by_text(m['noLinkedArtifacts'])).to_be_visible()
+    for i, (code, items) in enumerate([(202, []), (200, [item, item]), (200, [dict(item, size=-1)]),
+                                       (200, [dict(item, digest='partial')]), (200, [dict(item, retention_until=None)])]):
+        page.route(files, lambda r, _, s=code, data=items: r.fulfill(status=s, json={'items': data}), times=1)
+        with page.expect_response(files):
+            panel.get_by_role('button', name=m['retry' if i else 'refresh']).click()
+        expect(panel.get_by_role('alert')).to_be_visible()
+        expect(panel.get_by_text(m['noLinkedArtifacts'])).to_have_count(0)
+    page.route(files, lambda r: r.fulfill(json={'items': [item]}), times=1)
+    panel.get_by_role('button', name=m['retry']).click()
+    expect(panel.get_by_text('a'*12+'…')).to_be_visible()
+    for lang, labels in messages.items():
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        localized = page.get_by_role('region', name=labels['artifacts'], exact=True)
+        expect(localized).to_contain_text('3 '+labels['retentionUntil'])
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    check_artifact_download(page, files, panel, item)
+    panel.get_by_role('button', name=m['refresh']).click()
+    expect(panel.get_by_text(m['noLinkedArtifacts'])).to_be_visible()
+    expect(job_log).to_be_visible()
+    print('Artifacts: isolated retry, malformed/duplicate digests, wrong status, trilingual refresh and long media type OK')
     try:
         page.context.set_offline(True)
         expect(notice).to_have_count(2)
@@ -1038,10 +1222,25 @@ def check_reconnect(page, directory, admin, run):
         expect(run_log.locator(f'[data-sequence="{last+i+1}"]')).to_have_count(1)
         expect(job_log.locator(f'[data-sequence="{first+i+4}"]')).to_have_count(1)
     button.click()
+    for status, body in [(200, frame(dict(rows[0], job_id='other'))), (200, 'id: 0\r\n'+frame(rows[0])),
+                         (200, frame(dict(rows[0], stream='expired', content='invalid'))),
+                         (202, frame(rows[0])), (200, frame(rows[0]).replace('id: 0', 'id: 1'))]:
+        page.route(logs, lambda r, _, s=status, b=body: r.fulfill(status=s, content_type='text/event-stream', body=b), times=1)
+        button.click()
+        expect(notice).to_be_visible()
+        expect(page.locator('[role=region]').filter(has_text=rows[0]['content'] or m['jobLogsExpired'].split('{0}')[0])).to_have_count(0)
+        button.click()
     page.route(logs, lambda r: r.fulfill(status=403), times=1)
     button.click()
     expect(page.get_by_text(m['streamStopped'], exact=True)).to_be_visible()
     expect(job_log).to_have_count(0)
+    expect(panel).to_have_count(0)
+    page.route(events+'/stream', lambda r: r.fulfill(status=403), times=1)
+    page.reload()
+    expect(page.get_by_text(m['cannotLoadRun'], exact=True)).to_be_visible()
+    expect(page.locator('.j-run-panels')).to_have_count(0)
+    page.get_by_role('button', name=m['retry'], exact=True).click()
+    expect(run_log.locator(f'[data-sequence="{last+3}"]')).to_have_count(1)
     print('Run initial retry, truncated and skipped frames, offline Run/Job resume, deduplication and 403 stop OK')
 
 

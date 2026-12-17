@@ -2,7 +2,7 @@
 """Validate the exported contract against the actual server and disposable Git repositories."""
 import json
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from http.client import HTTPConnection
 import os
 from pathlib import Path
@@ -20,7 +20,7 @@ from urllib.request import Request, urlopen
 from jsonschema import Draft202012Validator
 from openapi_spec_validator import validate
 
-from remote_contract import REMOTE
+from remote_contract import REMOTE, ROUTES
 
 
 fixture = runpy.run_path(str(Path(__file__).with_name('test-oauth.py')))
@@ -663,7 +663,295 @@ def check_vault(call, spec, alice, key, extra_secrets):
     print('SSH vault: ownership, import, generation, audit rollback and redaction OK')
 
 
-def exercise(spec, directory, admin, extra_secrets):
+def check_workflow_triggers(call, directory, admin, member, replay):
+    call('repositories', dict(owner='admin', name='triggers'), 201)
+    task = call('tasks', dict(owner='admin', repository='triggers', title='Authorize triggers'), 201)['id']
+    run = call('tasks/'+task+'/runs', {}, 201)['id']
+    root = 'runs/'+run+'/'
+    assert call(root+'jobs') == dict(items=[])
+    assert call(root+'jobs?limit=25') == dict(items=[], counts={}, queued=False, workers=[], newer=False,
+                                             older=False, missing=False)
+    path = '.jewel/workflows/trigger.yml'
+    cron = '13 04 * * *'
+    definition = (f"on:\n  workflow_dispatch:\n  jewel.run:\n  push:\n  schedule:\n    - cron: '{cron}'\n"
+                  'jobs:\n  verify:\n    steps:\n      - run: echo ok\n')
+    bad = '.jewel/workflows/bad.yml'
+    change = dict(branch='main', expected_head='', initialize=True, message='Verify triggers',
+                  changes=[dict(path=path, content=definition, create_only=True),
+                           dict(path=bad, content='jobs: [', create_only=True)])
+    oid = call('repositories/admin/triggers/commit', change, 201)['commit_id']
+    repo = directory/'repos'/'admin'/'triggers.git'
+    target = dict(branch='main', revision=oid, path=path)
+    for name, key, request in [('schedules', 'schedules', target), ('pushes', 'grants', dict(target, watch='topic'))]:
+        url = root + name
+        call('runs/missing/'+name, status=404)
+        preview = call(url)
+        assert preview[key] == [] and preview['revision'] == oid
+        invalid, valid = sorted(preview['items'], key=lambda row: row['path'])
+        assert invalid['path'] == bad and invalid['reason']
+        assert valid == dict(path=path, jobs=1, **({'cron': cron} if name == 'schedules' else {}))
+        call(url, dict(request, path=bad), 400)
+        call(url, dict(request, path='missing'), 404)
+        call(url, dict(request, revision='0'*40), 409)
+        call(url, dict(request, branch='a'*16384), 413)
+        api(url, dict(request, actor='forged'), admin, 422)
+        if name == 'pushes':
+            call(url, dict(request, watch='main'), 400)
+        saved = call(url, request, 201)
+        assert saved['run_id'] == run and all(saved[k] == v for k, v in request.items())
+        assert call(url)[key] == [saved]
+        call(url, request, 409)
+        stop = url+'/'+saved['id']+'/stop'
+        for token, status in ((None, 401), (member, 403), (fixture['STATIC'], 403)):
+            call(url, token=token, status=status)
+            call(url, request, status, token=token)
+            call(stop, method='POST', status=status, token=token)
+        # A disappeared default ref must never prevent stopping an existing trigger.
+        ref = ['git', '-C', repo, 'update-ref']
+        subprocess.run([*ref, '-d', 'refs/heads/main', oid], check=True, timeout=10)
+        try:
+            assert call(url) == {'items': [], 'unavailable': True, key: [saved]}
+            assert call(stop, method='POST') == {'stopped': True}
+            call(stop, method='POST', status=404)
+        finally:
+            subprocess.run([*ref, 'refs/heads/main', oid, '0'*40], check=True, timeout=10)
+        assert call(url) == preview
+    print('Workflow triggers: exact revisions, UTC timers, push grants, unavailable Git and stop receipts OK')
+    url = root+'workflows'
+    preview = call(url)
+    assert preview == call(url+'?event=workflow_dispatch') == call(url+'?event=jewel.run')
+    assert preview['branch'] == 'main' and preview['revision'] == oid
+    invalid, valid = sorted(preview['items'], key=lambda row: row['path'])
+    assert invalid['path'] == bad and invalid['reason'] and valid == dict(path=path, jobs=1)
+    call(url+'?event=push', status=400)
+    call(url+'?extra=1', status=400)
+    request = dict(target, request_id=secrets.token_hex(16))
+    call(url, dict(request, path=bad), 400)
+    call(url, dict(request, path='missing'), 404)
+    call(url, dict(request, branch='a'*16384), 413)
+    call(url, dict(request, revision='0'*40), 409)
+    api(url, dict(request, request_id='bad'), admin, 400)
+    api(url, dict(request, trust_level='postsubmit'), admin, 422)
+    receipt = call(url, request, 201)
+    job, = receipt['items']
+    assert receipt['workflow'] == job['workflow_name'] == path
+    assert job['run_id'] == run and job['dispatch_oid'] == oid and job['trust_level'] == 'presubmit'
+    for token, status in ((None, 401), (member, 403), (fixture['STATIC'], 403)):
+        call(url, token=token, status=status)
+        call(url, request, status, token=token)
+    call(url, dict(request, path=bad), 409)
+    # The authorization is live, but replay is independent of the current default tip.
+    subprocess.run([*ref, '-d', 'refs/heads/main', oid], check=True, timeout=10)
+    try:
+        call(url, status=404)
+        assert call(url, request, 201)['items'][0]['id'] == job['id']
+        call(url, dict(request, request_id=secrets.token_hex(16)), 404)
+    finally:
+        subprocess.run([*ref, 'refs/heads/main', oid, '0'*40], check=True, timeout=10)
+    print('Manual workflows: preview events, immutable job identity, authorization and replay without Git OK')
+    replay(run, job['id'], member)
+    check_job_controls(call, run, job, admin, member)
+
+
+def check_outer_limit(path, admin):
+    # The outer limit rejects Content-Length before reading any body. Sending
+    # the entire 2 MiB can race the early close and hide the 413 on Windows.
+    server = urlsplit(api.__globals__['base'])
+    with closing(HTTPConnection(server.hostname, server.port, timeout=10)) as http:
+        http.request('POST', '/api/v1/' + path, headers={
+            'Authorization': 'Bearer ' + admin, 'Content-Type': 'application/json',
+            'Content-Length': str(2 * 1024 * 1024 + 1), 'Expect': '100-continue'})
+        assert http.getresponse().status == 413
+
+
+def check_job_controls(call, run, job, admin, member):
+    path = 'jobs/' + job['id']
+    assert call(path) == call(path, token=fixture['STATIC']) == job
+    call('jobs/missing', status=404)
+    start = dict(expected_version=job['state_version'])
+    # A pinned manual workflow cannot be overridden even with the right version.
+    call(path+'/execute', dict(start, argv=['true']), 409)
+    for token, status in [(None, 401), (member, 403)]:
+        call(path, token=token, status=status)
+        for action in ('cancel', 'retry', 'state'):
+            body = dict(start, state='cancelled') if action == 'state' else start
+            call(path+'/'+action, body, status, token=token)
+    for action in ('cancel', 'retry', 'state'):
+        url = path+'/'+action
+        body = dict(state='cancelled') if action == 'state' else {}
+        assert call(url, body, 428)['error'] == 'job_version_required'
+        call(url, dict(body, expected_version=None), 428)
+        api(url, dict(body, **start, unknown=True), admin, 400 if action == 'cancel' else 422)
+        api(url, dict(body, payload='x'*4096), admin, 413)
+    call(path+'/state', dict(start, state='succeeded'), 409)
+    stopped = call(path+'/cancel', start)
+    assert stopped['state'] == 'cancelled' and stopped['state_version'] == job['state_version']+1
+    call(path+'/retry', start, 409)
+    call(path+'/retry-group', status=409)
+    queued = call(path+'/retry', dict(expected_version=stopped['state_version'], force=True))
+    assert queued['state'] == 'queued' and queued['state_version'] == stopped['state_version']+1
+    assert all(queued[k] == job[k] for k in ('id', 'run_id', 'dispatch_oid', 'attempts', 'workflow_deadline'))
+    call(path+'/cancel', start, 409)
+    legacy = call(path+'/state', dict(state='cancelled', expected_version=queued['state_version']), token=fixture['STATIC'])
+    assert legacy['state'] == 'cancelled' and legacy == call(path)
+    workflow = 'jobs:\n  verify:\n    strategy:\n      matrix:\n        variant: [a, b, c]\n    steps: [{run: echo ok}]'
+    url = 'runs/'+run+'/jobs'
+    body = dict(workflow=workflow, workflow_name='Matrix', labels=['linux'])
+    for token, status in [(None, 401), (member, 403)]:
+        call(url, token=token, status=status)
+        call(url+'?limit=1', token=token, status=status)
+        call(url, body, status, token=token)
+    for query in ('level=unknown', 'extra=1', 'limit=0', 'limit=101', 'before=a&after=b', 'focus=', 'focus='+'x'*129):
+        call(url+'?'+query, status=400)
+    call('runs/missing/jobs', body, 404)
+    call(url, dict(body, runner_server_id='missing'), 404)
+    call(url, dict(workflow='jobs: ['), 400)
+    call(url, dict(workflow='jobs:\n  test:\n    secrets:\n      KEY: ${{ secrets.KEY }}\n    steps: [{run: echo ok}]'), 400)
+    api(url, dict(body, extra=True), admin, 422)
+    api(url, dict(body, trust_level='invalid'), admin, 400)
+    check_outer_limit(url, admin)
+    assert call(url) == dict(items=[legacy])
+    receipt = call(url, body, 201)
+    assert receipt['workflow'] == 'Matrix'
+    rows = receipt['items']
+    assert len(rows) == 3
+    execute = 'jobs/'+rows[0]['id']+'/execute'
+    override = dict(argv=['true'], expected_version=rows[0]['state_version'])
+    for token, status in [(None, 401), (member, 403)]:
+        call(execute, override, status, token=token)
+    call('jobs/missing/execute', override, 404)
+    for request in [dict(argv=['true']), dict(override, expected_version=None)]:
+        assert call(execute, request, 428)['error'] == 'job_version_required'
+    call(execute, dict(override, expected_version=override['expected_version']+1), 409)
+    call(execute, dict(override, allow_secrets=True), 403)
+    call(execute, dict(override, cwd='/tmp'), 400)
+    for argv in [['__jewel_checkout__'], [' '], ['echo', ''], ['echo', 'a\x00b']]:
+        call(execute, dict(override, argv=argv), 400)
+    for argv in [[], ['a']*257]:
+        api(execute, dict(override, argv=argv), admin, 400)
+    api(execute, dict(override, extra=True), admin, 422)
+    api(execute, dict(override, argv=['x'*32768]), admin, 413)
+    for token in (admin, fixture['STATIC']):
+        assert call(execute, override, 409, token=token)['error'] == 'job_not_claimable'
+    assert call('jobs/'+rows[0]['id']) == rows[0]
+    print('Manual execution: protected plan, versions, argv, body limits and no worker side effects OK')
+    call(url, body, 409)
+    other = call(url, dict(workflow='jobs:\n  other:\n    steps: [{run: echo ok}]', trust_level='periodic'),
+                 201, token=fixture['STATIC'])['items'][0]
+    full = call(url)
+    assert full == call(url, token=fixture['STATIC'])
+    assert {j['id'] for j in full['items']} == {j['id'] for j in [legacy, other, *rows]}
+    page = call(url+'?level=presubmit&limit=2')
+    assert page['counts'] == dict(presubmit=4, periodic=1) and page['queued'] and page['older'] and not page['newer']
+    assert all(j['run_id'] == run and j['trust_level'] == 'presubmit' and not {'env', 'commands', 'step_env'} & j.keys()
+               for j in page['items'])
+    older = call(url+'?level=presubmit&limit=2&before='+page['items'][-1]['id'])
+    assert older['newer'] and not older['older'] and len(older['items']) == 2
+    assert page == call(url+'?level=presubmit&limit=2&after='+older['items'][0]['id'], token=fixture['STATIC'])
+    assert older == call(url+'?level=presubmit&limit=2&focus='+older['items'][0]['id'])
+    assert dict(page, missing=True) == call(url+'?level=presubmit&limit=2&focus='+other['id'])
+    print('Run jobs: full plans, summary windows, hidden cursors, direct submission, automation and conflicts OK')
+    group = 'jobs/'+rows[0]['id']+'/retry-group'
+    for row in rows[:2]:
+        call('jobs/'+row['id']+'/cancel', dict(expected_version=row['state_version']))
+    preview = call(group)
+    expected = preview['expected']
+    assert [j['id'] for j in expected] == sorted(j['id'] for j in rows)
+    assert [j['id'] for j in preview['targets']] == sorted(j['id'] for j in rows[:2])
+    assert all(j.keys() == {'id', 'state_version', 'state', 'job_key', 'attempts', 'max_attempts', 'trusted'}
+               and not j['trusted'] and j['state'] == 'cancelled' for j in preview['targets'])
+    for token, status in [(None, 401), (member, 403)]:
+        call(group, token=token, status=status)
+        call(group, dict(expected=expected), status, token=token)
+    api(group, dict(payload='x'*32768), admin, 413)
+    for bad in (expected[::-1], expected[:2], [expected[0]]*3):
+        call(group, dict(expected=bad), 409)
+    ids = [j['id'] for j in preview['targets']]
+    for bad in (ids[:1], ids[::-1], ids[:1]*2, [ids[0], rows[2]['id']]):
+        call(group, dict(expected=expected, target_ids=bad), 409)
+    api(group, dict(expected=expected, target_ids=None), admin, 422)
+    api(group, dict(expected=[dict(expected[0], unknown=True), *expected[1:]]), admin, 422)
+    assert call(group, token=fixture['STATIC']) == preview
+    receipt = call(group, dict(expected=expected, target_ids=ids))
+    assert receipt == dict(queued=[dict(id=j['id'], state_version=j['state_version']+1) for j in preview['targets']])
+    call(group, dict(expected=expected), 409)
+    assert call('jobs/'+rows[2]['id']) == rows[2]
+    print('Job controls: original pins, versions, automation, authorization, exact group vector and atomic retry OK')
+
+
+def check_workflow_values(call, spec, admin, member, org, model, extra_secrets):
+    repo = call('repositories', dict(owner='admin', name='workflow'), 201)['repository']['id']
+    schema = spec['components']['schemas']['WorkflowValueWrite']
+    assert schema['additionalProperties'] is False and schema['properties']['value']['writeOnly']
+    write = Draft202012Validator(schema)
+    prefix = 'admin/workflow-values/'
+    secret = secrets.token_hex(30)
+    extra_secrets.append(secret)
+    entry = dict(name='RELEASE_KEY', kind='secret', value=secret)
+    for invalid in [dict(value=''), dict(value='a\rb'), dict(value='\0'), dict(name='JEWEL_INTERNAL'),
+                    dict(name='1BAD'), dict(kind='unknown'), {secret: 'bad'}]:
+        body = dict(entry, **invalid)
+        assert not write.is_valid(body)
+        assert api(prefix+'instance', body, admin, 400) == {'error': 'invalid value: workflow_value'}
+    api(prefix+'instance', dict(entry, value=secret+'x'*32768), admin, 413)
+    call(prefix+'repository:missing', entry, 404)
+    call(prefix+'instance', dict(entry, value='界'*1366), 400)
+    for scope in ('instance', 'organization:'+org, 'repository:'+repo):
+        path = prefix + scope.replace(':', '%3A')
+        assert call(path) == {'items': []}
+        item = call(path, dict(entry, kind='variable', value='\x01'*4096))
+        assert set(item) == {'scope', 'kind', 'name', 'revision', 'updated_at'} and item['scope'] == scope
+        assert call(path)['items'] == [item]
+        change = dict(entry, kind='variable', expected_revision=item['revision'])
+        remove = path+'/'+item['revision']+'/remove'
+        for token, status in ((None, 401), (member, 403), (fixture['STATIC'], 403)):
+            call(path, token=token, status=status)
+            call(path, change, status, token=token)
+            call(remove, token=token, method='POST', status=status)
+        replaced = call(path, change)
+        assert replaced['revision'] != item['revision'] and secret not in json.dumps(replaced)
+        call(path, change, 409)
+        call(remove, method='POST', status=409)
+        assert call(path+'/'+replaced['revision']+'/remove', method='POST') == {'removed': True}
+    path = '.jewel/workflows/release.yml'
+    definition = ('on: jewel.merged\njobs:\n  verify:\n    secrets:\n      KEY: ${{ secrets.RELEASE_KEY }}\n'
+                  '    steps:\n      - run: echo ok\n')
+    code = 'repositories/admin/workflow/'
+    change = dict(branch='main', expected_head='', initialize=True, message='Verify bindings',
+                  changes=[dict(path=path, content=definition, create_only=True)])
+    oid = call(code+'commit', change, 201)['commit_id']
+    call(code+'models', dict(coder=model), method='PUT')
+    task = call('tasks', dict(owner='admin', repository='workflow', title='Verify bindings'), 201)['id']
+    run = 'runs/' + call('tasks/'+task+'/runs', {}, 201)['id']
+    preview = run+'/workflow-grant'
+    dispatch = run+'/dispatch'
+    target = dict(branch='main', revision=oid, path=path)
+    assert call(preview)['items'] == [dict(path=path, reason='unavailable')]
+    vault = prefix+'instance'
+    saved = call(vault, entry)
+    binding = dict(job='verify', env='KEY', kind='secret', name=entry['name'], scope='instance', revision=saved['revision'])
+    assert call(preview) == dict(branch='main', revision=oid, items=[dict(path=path, bindings=[binding])])
+    grant = dict(post_merge_checks=True, workflow_grant=dict(target, bindings=[binding]))
+    bad = dict(binding, unexpected=True)
+    assert not Draft202012Validator(spec['components']['schemas']['WorkflowBinding']).is_valid(bad)
+    api(dispatch, dict(grant, workflow_grant=dict(target, bindings=[bad])), admin, 422)
+    for token in (member, fixture['STATIC']):
+        call(preview, token=token, status=403)
+        call(dispatch, grant, 403, token=token)
+        call(preview+'/revoke', target, 403, token=token)
+    call(dispatch, dict(grant, post_merge_checks=False), 400)
+    replaced = call(vault, dict(entry, expected_revision=saved['revision']))
+    call(dispatch, grant, 409)
+    binding['revision'] = replaced['revision']
+    call(dispatch, grant, 202)
+    call(preview+'/revoke', dict(target, branch='other'), 409)
+    assert call(preview+'/revoke', target) == {'revoked': True}
+    call(preview+'/revoke', target, 409)
+    call(vault+'/'+binding['revision']+'/remove', method='POST')
+    print('Workflow values: three scopes, redaction, exact post-merge dispatch, rotation and revocation OK')
+
+
+def exercise(spec, directory, admin, extra_secrets, password):
     api('openapi.json', status=401)
     assert api('openapi.json', token=admin) == spec
     assert api('openapi.json', token=fixture['STATIC']) == spec
@@ -707,6 +995,91 @@ def exercise(spec, directory, admin, extra_secrets):
         if status < 300:
             seen.add(label)
         return value
+
+    def replay(run, job, member):
+        # Real streams must close on logout even with another administrator
+        # session alive. Write after logout so a stale reader would leak a row.
+        token = call('auth/login', dict(username='admin', password=password), token=None)['token']
+        extra_secrets.append(token)
+        base = api.__globals__['base'] + '/api/v1/'
+        with ExitStack() as stack:
+            db = stack.enter_context(closing(sqlite3.connect(directory/'jewel.db')))
+            insert = "INSERT INTO job_logs(job_id,sequence,stream,content) VALUES(?,?,'stdout',?)"
+            artifacts = 'jobs/'+job+'/artifacts'
+            call(artifacts, token=None, status=401)
+            call(artifacts, token=member, status=403)
+            call('jobs/missing/artifacts', status=404)
+            assert call(artifacts)['items'] == []
+            digest = 'a'*64
+            with db:
+                db.executemany(insert, [(job, 0, 'first'), (job, 1, 'second\n续传')])
+                db.execute("INSERT INTO artifacts(digest,size,media_type,retention_until) VALUES(?,42,'text/plain',datetime('now','+1 day'))", (digest,))
+                db.executemany('INSERT INTO job_artifacts(job_id,digest,name) VALUES(?,?,?)', [(job, digest, name) for name in ['one', 'two']])
+            item, = call(artifacts, token=fixture['STATIC'])['items']
+            assert item['digest'] == digest and item['size'] == 42
+            with urlopen(Request(base+artifacts, headers={'Authorization': 'Bearer '+token}), timeout=5) as response:
+                assert 'private, no-store' in response.headers['Cache-Control'] and json.load(response)['items'] == [item]
+            download = artifacts + '/' + digest
+            upload = dict(name='test.txt', digest=digest, total_size=42, data='YQ==')
+            for caller, status in ((None, 401), (member, 403)):
+                call(artifacts, upload, status, token=caller)
+                call(download, token=caller, status=status)
+            for caller in (admin, fixture['STATIC']):
+                call(artifacts, upload, 409, token=caller)
+                call(download, token=caller, status=404)
+            call('jobs/missing/artifacts', upload, 404)
+            call(artifacts, dict(upload, data='invalid'), 400)
+            call(artifacts, dict(upload, offset=42), 400)
+            call(artifacts, dict(upload, encoding='zstd'), 400)
+            call(artifacts, dict(upload, name='../invalid'), 400)
+            for changes in [dict(total_size=0), dict(retention_days=3651), dict(encoding='gzip'), dict(digest='bad')]:
+                api(artifacts, dict(upload, **changes), admin, 400)
+            for body in [{}, dict(upload, receipt='forged')]:
+                api(artifacts, body, admin, 422)
+            check_outer_limit(artifacts, admin)
+            for suffix in ['?offset=-1', '?length=0', '?length=4194305', '?length=1&length=2', '?unknown=1']:
+                call(download + suffix, status=400)
+            call(artifacts + '/bad', status=400)
+            assert not db.execute('SELECT 1 FROM artifact_uploads WHERE job_id=?', (job,)).fetchall()
+            streams = []
+            for path in ['runs/'+run+'/events', 'jobs/'+job+'/logs']:
+                live = path + '/stream'
+                for url in (path, live):
+                    call(url, token=None, status=401)
+                    call(url, token=member, status=403)
+                    call(url.replace(run, 'missing').replace(job, 'missing'), status=404)
+                    call(url+'?after=no', status=400)
+                items = call(path)['items']
+                assert items and items == call(path+'?after=-1', token=fixture['STATIC'])['items']
+                assert call(path+'?after=0')['items'] == items[1:]
+                headers = {'Authorization': 'Bearer '+token}
+                with urlopen(Request(base+path, headers=headers), timeout=5) as response:
+                    assert 'private, no-store' in response.headers['Cache-Control']
+                op, = [op for (m, p), op in routes.items() if m == 'get' and re.fullmatch(p, live)]
+                assert {('header', 'Last-Event-ID'), ('query', 'after')} <= {(p['in'], p['name']) for p in op['parameters']}
+                if len(items) > 1:
+                    headers['Last-Event-ID'] = '0'
+                    live += '?after=999'
+                response = stack.enter_context(urlopen(Request(base+live, headers=headers), timeout=5))
+                assert response.status == 200 and response.headers.get_content_type() == 'text/event-stream'
+                schema = op['responses']['200']['content']['text/event-stream']['schema']
+                for item in items[1:] if 'Last-Event-ID' in headers else items:
+                    frame = ''
+                    while (line := response.readline()) != b'\n':
+                        assert line and len(frame) < 8192, 'truncated or oversized fixture frame'
+                        frame += line.decode()
+                    check(schema, frame, op['operationId'])
+                    fields = dict(line.split(':', 1) for line in frame.splitlines())
+                    assert int(fields['id']) == item['sequence'] and json.loads(fields['data']) == item
+                streams.append(response)
+                seen.add(op['operationId'])
+            call('auth/logout', method='POST', token=token, status=204)
+            with db:
+                db.execute(insert, (job, 2, 'after logout'))
+            for stream in streams:
+                assert stream.readline() == b''
+            assert call('jobs/'+job+'/logs?after=1')['items'][0]['content'] == 'after logout'
+        print('JSON/SSE: exclusive cursors, header precedence, live frames, logout and other session isolation OK')
 
     call('auth/status', token=None)
     call('auth/me')
@@ -955,6 +1328,8 @@ def exercise(spec, directory, admin, extra_secrets):
     call(action, dict(action='remove'), 204)
     call(action, dict(action='test'), 404)
     assert not call(hooks)['items']
+    check_workflow_values(call, spec, admin, fresh, org['id'], model, extra_secrets)
+    check_workflow_triggers(call, directory, admin, fresh, replay)
     check_model_choices(call, admin, fresh, invite['user']['id'], model, directory, extra_secrets)
     for key, field in [('RepositoryBranchRequest', 'from_branch'), ('CreatePullRequestRequest', 'target_branch')]:
         model = spec['components']['schemas'][key]
@@ -983,21 +1358,11 @@ def exercise(spec, directory, admin, extra_secrets):
                                  (prefix + '/visibility', 4096, 'POST'), (hooks, 4096, 'POST'),
                                 (pr, 640 * 1024, 'PATCH'), (pr + '/merge', 4096, 'POST')]:
         api(route, dict(payload='x' * size), admin, 413, method=method)
-    # The outer limit rejects Content-Length before reading any body. Sending
-    # the entire 2 MiB can race the early close and hide the 413 on Windows.
-    server = urlsplit(api.__globals__['base'])
-    http = HTTPConnection(server.hostname, server.port, timeout=10)
-    try:
-        http.request('POST', '/api/v1/' + code + 'commit', headers={
-            'Authorization': 'Bearer ' + admin, 'Content-Type': 'application/json',
-            'Content-Length': str(2 * 1024 * 1024 + 1), 'Expect': '100-continue'})
-        assert http.getresponse().status == 413
-    finally:
-        http.close()
+    check_outer_limit(code + 'commit', admin)
     file_schema = root.evolve(schema=spec['components']['schemas']['RepositoryFileChange'])
     assert file_schema.is_valid(dict(path='a', content=None)) and not file_schema.is_valid(dict(path='a'))
     for op in routes.values():
-        if op['operationId'] in ('create_run', 'merge_pull_request', 'probe'):
+        if op['operationId'] in ('create_run', 'merge_pull_request', 'probe', 'dispatch_agent'):
             body = op['requestBody']
             assert not body.get('required')
             schema = root.evolve(schema=body['content']['application/json']['schema'])
@@ -1008,7 +1373,7 @@ def exercise(spec, directory, admin, extra_secrets):
     check_audit(call, directory, admin)
     ids = {op['operationId'] for op in routes.values()}
     assert len(ids) == len(routes)
-    compose = {spec['paths']['/api/v1/servers/{id}/' + name]['post']['operationId'] for name in REMOTE}
+    compose = {spec['paths'][path][verb]['operationId'] for path, verb in ROUTES.values()}
     assert ids - seen == compose, ids - seen
     print(f"OpenAPI {spec['openapi']}: {len(spec['paths'])} paths, {len(seen)} live operations, "
           f"{len(compose)} remote denials (success requires Compose), {len(spec['components']['schemas'])} schemas; "
@@ -1021,5 +1386,5 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         host = Path(tmp) / 'host'
         subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', host], check=True, timeout=10)
-        with fixture['instance'](git_host_key=host, extra_secrets=extra_secrets) as (directory, admin, _):
-            exercise(contract, directory, admin, extra_secrets)
+        with fixture['instance'](git_host_key=host, extra_secrets=extra_secrets) as (directory, admin, password):
+            exercise(contract, directory, admin, extra_secrets, password)

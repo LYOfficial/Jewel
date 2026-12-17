@@ -178,7 +178,7 @@ def exercise(directory, admin):
 
 
 @contextmanager
-def instance(handler=Provider, *, git_host_key=None):
+def instance(handler=Provider, *, git_host_key=None, extra_secrets=()):
     global base
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0), handler) as provider:
         directory = Path(temp)
@@ -240,7 +240,7 @@ def instance(handler=Provider, *, git_host_key=None):
                 provider.shutdown()
         for path in (directory / 'server.log', *directory.glob('jewel.db*')):
             data = path.read_bytes()
-            assert not any(v.encode() in data for v in (SECRET, ACCESS, admin, password)), path.name
+            assert not any(v.encode() in data for v in (SECRET, ACCESS, admin, password, *extra_secrets)), path.name
         print('No fixture OAuth secrets in SQLite, WAL or server output')
 
 

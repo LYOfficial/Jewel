@@ -5,6 +5,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { asError, useFeedback, useLanguage } from "../i18n";
 import type { Api, DataState, ModelSelection, Repository } from "./JewelApp";
 import { CardHead, Empty, Field } from "./RunShared";
+import Webhooks from "./Webhooks";
 
 function PathPolicyEditor({ endpoint, api }: { endpoint: string; api: Api }) {
   type Policy = { revision: number; rules: string };
@@ -147,7 +148,12 @@ export default function RepoSettings({
   const sections = [
     ["repo-general", tr("repositorySettings")],
     ["repo-models", tr("agentModels")],
-    ...(admin ? [["repo-policy", tr("pathApprovals")]] : []),
+    ...(admin
+      ? [
+          ["repo-policy", tr("pathApprovals")],
+          ["repo-hooks", tr("hooksTitle")],
+        ]
+      : []),
     ...(repo.can_manage_members
       ? [
           ["repo-access", tr("visibility")],
@@ -277,6 +283,7 @@ export default function RepoSettings({
             endpoint={`/api/v1/repositories/${repo.owner}/${repo.name}/path-approvals`}
           />
         )}
+        {admin && <Webhooks key={repo.id} api={api} repository={repo.id} />}
       </div>
     </>
   );

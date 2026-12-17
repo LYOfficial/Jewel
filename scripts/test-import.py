@@ -337,6 +337,9 @@ def check_grants(directory, admin, plan):
         stage = directory / 'imports' / paused['job']['id']
         assert stage.is_dir()
         if mode == 'cancel':
+            # The import owns this name even before it renames the bare repository.
+            api('repositories', dict(owner='team', name='Grant'), admin, 400)
+            assert not dest.exists() and not dest.with_name('Grant.git').exists()
             api(path + '/cancel', {}, token, 204)
             Forge.restart()
             assert api(path, token=token)['job']['state'] == 'cancelled'
@@ -476,7 +479,7 @@ def exercise(directory, admin):
         for table in ['import_queue', 'import_pages', 'import_installs', 'tasks', 'runs', 'jobs', 'reviews', 'deployments',
                       'notification_items', 'check_subscriptions', 'pending_checks', 'workflow_checks',
                       'merge_check_subscriptions', 'merge_check_jobs', 'workflow_dispatches', 'dispatched_jobs',
-                      'workflow_schedules', 'push_grants', 'pending_pushes']:
+                      'workflow_schedules', 'push_grants', 'pending_pushes', 'webhook_deliveries']:
             assert db.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0] == 0, table
         assert db.execute("SELECT COUNT(*) FROM repositories WHERE visibility='private'").fetchone()[0] == 6
     db.close()

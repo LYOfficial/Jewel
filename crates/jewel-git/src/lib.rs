@@ -9,6 +9,7 @@ mod handoff;
 mod linear;
 mod review_diff;
 mod tag_edit;
+mod tag_page;
 pub use handoff::{handoff_base, handoff_checkout, prepare_handoff, HandoffCommit};
 pub use linear::prepare_linear;
 pub use review_diff::{child_diff, DiffFile};
@@ -152,11 +153,48 @@ pub fn init_bare_with_branch(
     default_branch: &str,
 ) -> Result<PathBuf, GitError> {
     let path = bare_repo_path(data_dir, owner, name)?;
+    init_bare_at(&path, default_branch)?;
+    Ok(path)
+}
+
+/// Initialize a fresh bare repository at a caller-controlled staging path.
+pub fn init_bare_at(path: &Path, default_branch: &str) -> Result<(), GitError> {
     validate_branch(default_branch)?;
     std::fs::create_dir_all(path.parent().ok_or(GitError::PathEscape)?)
         .map_err(|e| GitError::Operation(e.to_string()))?;
-    let output = Command::new("git")
-        .args(["init", "--bare", "--", path.to_string_lossy().as_ref()])
+    std::fs::create_dir(path).map_err(|e| GitError::Operation(e.to_string()))?;
+    // In particular, inherited GIT_DIR, object storage and init templates
+    // must not redirect writes outside the private staging directory.
+    let mut git = Command::new("git");
+    git.env_clear();
+    for key in [
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "COMSPEC",
+        "PATHEXT",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            git.env(key, value);
+        }
+    }
+    let output = git
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .args([
+            "init",
+            "--bare",
+            "--template=",
+            "--initial-branch",
+            default_branch,
+            "--",
+        ])
+        .arg(path)
         .output()
         .map_err(|e| GitError::Operation(e.to_string()))?;
     if !output.status.success() {
@@ -164,21 +202,7 @@ pub fn init_bare_with_branch(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         ));
     }
-    let head = Command::new("git")
-        .args([
-            "symbolic-ref",
-            "HEAD",
-            &format!("refs/heads/{default_branch}"),
-        ])
-        .current_dir(&path)
-        .output()
-        .map_err(|e| GitError::Operation(e.to_string()))?;
-    if !head.status.success() {
-        return Err(GitError::Operation(
-            String::from_utf8_lossy(&head.stderr).trim().to_owned(),
-        ));
-    }
-    Ok(path)
+    Ok(())
 }
 
 pub fn validate_branch(branch: &str) -> Result<(), GitError> {
@@ -1673,11 +1697,25 @@ pub fn tags(
     limit: usize,
     query: &str,
 ) -> Result<(Vec<TagSummary>, bool), GitError> {
-    use std::io::BufReader;
-    use std::process::Stdio;
     if query.chars().count() > 128 || query.chars().any(char::is_control) {
         return Err(GitError::InvalidRef);
     }
+    let query = query.trim().to_lowercase();
+    let limit = limit.clamp(1, 100);
+    if let Some(page) = tag_page::grouped(repo, offset, limit, &query) {
+        return Ok(page);
+    }
+    sorted_tags(repo, offset, limit, &query)
+}
+
+fn sorted_tags(
+    repo: &Path,
+    offset: usize,
+    limit: usize,
+    query: &str,
+) -> Result<(Vec<TagSummary>, bool), GitError> {
+    use std::io::BufReader;
+    use std::process::Stdio;
     let format = concat!(
         "--format=%(if)%(symref)%(then)%(else)%(refname:strip=2)%00%(objectname)%00",
         "%(objecttype)%00%(*objecttype)%00%(*objectname)%00%(creatordate:iso8601-strict)%(end)"
@@ -1699,12 +1737,7 @@ pub fn tags(
         .spawn()
         .map_err(|e| GitError::Operation(e.to_string()))?;
     let mut reader = BufReader::new(child.stdout.take().unwrap());
-    let page = read_tag_page(
-        &mut reader,
-        offset,
-        limit.clamp(1, 100),
-        &query.trim().to_lowercase(),
-    );
+    let page = read_tag_page(&mut reader, offset, limit, query);
     // When we saw EOF, require a successful exit. Otherwise we already
     // have the lookahead or a parser error; stop and reap the producer.
     let stopped = !matches!(page, Ok((_, false))) && child.kill().is_ok();
@@ -1754,23 +1787,27 @@ fn read_tag_page(
         if items.len() == limit {
             return Ok((items, true));
         }
-        let fields: Vec<_> = row.split('\0').collect();
-        let [name, oid, kind, target, peeled, date] = fields[..] else {
-            return Err(GitError::InvalidRef);
-        };
-        let commit_id = match (kind, target) {
-            ("commit", _) => Some(oid.into()),
-            ("tag", "commit") => Some(peeled.into()),
-            _ => None,
-        };
-        items.push(TagSummary {
-            name: name.into(),
-            object_id: oid.into(),
-            annotated: kind == "tag",
-            commit_id,
-            created_at: (!date.is_empty()).then(|| date.into()),
-        });
+        items.push(parse_tag(row)?);
     }
+}
+
+fn parse_tag(row: &str) -> Result<TagSummary, GitError> {
+    let fields: Vec<_> = row.split('\0').collect();
+    let [name, oid, kind, target, peeled, date] = fields[..] else {
+        return Err(GitError::InvalidRef);
+    };
+    let commit_id = match (kind, target) {
+        ("commit", _) => Some(oid.into()),
+        ("tag", "commit") => Some(peeled.into()),
+        _ => None,
+    };
+    Ok(TagSummary {
+        name: name.into(),
+        object_id: oid.into(),
+        annotated: kind == "tag",
+        commit_id,
+        created_at: (!date.is_empty()).then(|| date.into()),
+    })
 }
 
 pub fn branch_head(repo: &Path, branch: &str) -> Result<String, GitError> {
@@ -1801,6 +1838,19 @@ fn direct_ref(repo: &Path, name: &str) -> Result<String, GitError> {
     }
     check_oid(oid)?;
     Ok(oid.into())
+}
+
+/// Shorten a direct branch only when `browse_commit` will still read the same ref.
+pub fn browse_branch_name(head: &str) -> Result<&str, GitError> {
+    let branch = head
+        .strip_prefix("refs/heads/")
+        .ok_or(GitError::InvalidRef)?;
+    validate_branch(branch)?;
+    Ok(if branch.starts_with("refs/") || full_oid(branch) {
+        head
+    } else {
+        branch
+    })
 }
 
 /// Resolve only code visible on a direct branch or tag. A known object ID

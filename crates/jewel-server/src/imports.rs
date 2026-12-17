@@ -14,7 +14,7 @@ use std::{collections::HashSet, fs};
 use tokio::time::sleep;
 
 mod git;
-mod install;
+pub(super) mod install;
 mod provider;
 pub(super) use git::askpass;
 pub(super) use install::{recover, MARKER};
@@ -332,7 +332,14 @@ pub(super) async fn events(
 }
 
 pub(super) async fn scheduler(store: Store) {
+    let mut cleanup = std::time::Instant::now();
     loop {
+        if cleanup.elapsed() >= Duration::from_secs(60) {
+            if repository_creation::recover(&store).await.is_err() {
+                tracing::warn!("repository creation recovery unavailable");
+            }
+            cleanup = std::time::Instant::now();
+        }
         if let Ok(Some(id)) = store.next_import().await {
             let _ = run(&store, &id).await;
             // Outside the job timeout: a cancelled future may have already

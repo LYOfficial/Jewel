@@ -344,6 +344,11 @@ Select **Remove** to end membership. Signed-in users keep baseline read access t
 
 ## First commit in the browser
 
+Under **Repositories → New repository**, keep `main` or enter another default
+branch such as `release/start`. Open **Clone** to check the branch name and
+copy the Git URL. Creating the repository sets its symbolic `HEAD`; the branch
+itself appears after the first commit.
+
 In an empty repository, choose **New file** on the Code page, enter a path
 such as `README.md` and write the content. Add other files if needed, enter
 a commit message and choose **Create first commit**. This creates the default
@@ -351,6 +356,33 @@ branch and protects it from subsequent direct edits. An empty file is valid.
 If another user starts a push or initializes the repository, copy any drafts
 before refreshing. Check the new branch before trying again. You can also
 initialize the default branch by pushing with Git.
+
+## Repository creation recovery
+
+The repository volume must support hard links and atomic, same-filesystem
+directory renames that refuse to replace existing targets (Linux `RENAME_NOREPLACE`).
+Jewel initializes an empty bare repository without host Git templates
+in `repos/<owner>/.jewel-create-<nonce>/repo`. The sibling `jewel-import-id`
+is a private hard link to the repository marker. Git HTTP, SSH and code
+browsing reject marked directories. Offline backup and restore refuse a
+staging directory or pending marker.
+
+After a disconnect or process exit, check the repository list and
+`jewel_repository_creations_pending`. Jewel reconciles each recorded intent
+before serving requests and retries during the import scheduler's idle cycles
+after a minute. It waits for any SQLite writer to finish. A committed
+repository is retained; an uncommitted installation is moved back into
+private staging only with matching identity, branch and hard-link evidence.
+The service only removes the known empty Git layout from private staging
+before clearing the intent. Unexpected files, objects or refs block cleanup.
+
+If the gauge persists, check the `repository creation needs inspection` log
+for the repository ID. Stop Jewel and preserve the database with its WAL
+and the repository volume, including hard links. Compare the corresponding
+`repository_creations` and `repositories` rows with the directory, symbolic
+`HEAD` and marker file identities. A copied marker is insufficient. Do not
+recreate links or delete a repository based on its name. Restore a known
+consistent snapshot if ownership cannot be established.
 
 ## Moving and deleting files in the browser
 
@@ -371,8 +403,12 @@ editable, copy your draft before refreshing. Drafts live only in the open tab.
 Open **Repository → Branches** to filter branches by name or switch to **Tags**.
 The tag filter searches names across pages, including nested names like
 `releases/v2`. It ignores case and treats `*` literally. Clear the field to
-return to the first page. Jewel streams the sorted results, retaining only the
-requested page. Git still sorts all tags; deep pages and rare matches can take longer.
+return to the first page. Jewel filters direct names before looking up each
+distinct matching object once. This optimization uses a per-request scan under
+4 MiB with at most 65,536 matches and 512 distinct objects. If a representative
+ref changes, or a size limit is exceeded, Jewel streams Git's full date sort
+instead. Deep pages on repositories with many distinct objects can take longer.
+Up to four tag requests run concurrently; retry a 429 after other reads finish.
 The short object ID copies the full ID. On an annotated tag this is the tag
 object itself. **Commits** expands the history of the target commit shown when
 the list was loaded. Tree and file tags have no commit history. A lightweight
@@ -507,6 +543,49 @@ port). Only `git` with Ed25519 authentication is supported. The first push can
 initialize the default branch. Push subsequent work to a topic branch and open
 a PR. An SSH transfer is limited to ten minutes and a 1 GiB input pack. Run
 `python scripts/test-git-ssh.py` after a debug build to exercise both protocols.
+
+## Webhook delivery
+
+In repository settings, a human superadmin can add up to eight [signed
+callbacks](API.md#repository-webhooks) per repository (128 per instance).
+Use an HTTPS session. Back up `JEWEL_MASTER_KEY` separately: it encrypts
+the destination URL and signing secret. The host, event set, delivery IDs,
+ref names, OIDs and state are visible in the database. Keep secrets out of
+ref names. The receiver must be reachable on public TCP 443. Every attempt
+checks all resolved addresses, rejects mixed public/private results, pins
+the first validated address and verifies the original TLS name. Clients do
+not follow redirects or use environment proxies. Send a test after setup;
+204 from the management endpoint only means the test was queued.
+
+The dispatcher rotates among due destinations, with four concurrent attempts,
+60-second leases, a 12-second overall timeout and an 8-second HTTP timeout.
+Non-2xx and transport failures retry after 5, 30, 120 and 600 seconds. Check
+the last HTTP status or error category in the recent deliveries. No response
+body is stored. Failed deliveries stop after five attempts. Removal cannot
+recall a request already sent. Ordinary restarts retain the queue. Offline
+`restore` pauses all hooks and clears pending sends and push reservations;
+review the destination before resuming on the intended host only.
+
+Monitor `jewel_webhook_pending`, `jewel_webhook_failed` and `jewel_webhook_dropped`.
+These gauges cover existing hooks only. Each retains 100 terminal rows and at
+most 1024 pending rows. A full queue counts excess events as dropped without
+blocking other destinations. Investigate sustained backlog and any increase
+in drops. Reconcile missing events from repository and run history; there is
+no automatic backfill or manual redelivery.
+
+PR, review, run and deployment changes enqueue in the transaction that writes
+them. Imported history and internal Git writes do not emit push events.
+For subscribed Git receives, quarantine reserves a receipt before publication.
+At most 256 concurrent reservations are allowed; failures here reject the
+receive. Normal exit releases reservations and interrupted ones expire after
+11 minutes. Git's `committed` and `post-receive` callbacks consume the same
+requested update fingerprints, so either callback can confirm an ordinary
+direct update. Only UTF-8 branch and tag refs of at most 512 bytes with changed
+SHA-1 OIDs qualify. Above 1024 requested updates only `post-receive` is used;
+the first 1024 accepted updates are eligible and excess ones count as dropped.
+A crash or database failure before any positive confirmation can lose a push
+notification. This gap is not measured by the overflow gauge. A later matching
+OID is not proof that a particular writer succeeded.
 
 ## Git push storage and hooks
 
@@ -1418,6 +1497,9 @@ Except for the gateway histogram, proxy counters and data volume, samples come f
 - `jewel_import_installs_unresolved` counts outstanding installation intents
   for expired jobs or jobs no longer in the queue. Investigate a persistent
   nonzero value using the [import recovery procedure](#one-time-repository-imports).
+- `jewel_repository_creations_pending` includes active creations and interrupted
+  installations. See [repository creation recovery](#repository-creation-recovery)
+  if the gauge stays nonzero after the next idle recovery cycle.
 - `jewel_data_disk_unknown`, `jewel_data_disk_low` and
   `jewel_data_disk_below_reserve` are 0/1 gauges sampled from `data.dir` at
   scrape time. Low means below 2 GiB, 10% or the configured reserve. Alert

@@ -24,7 +24,7 @@ pub(super) fn install() -> Result<tempfile::TempDir> {
     for (name, phase) in [
         ("pre-receive", "capacity"),
         ("reference-transaction", "$1"),
-        ("post-receive", "committed"),
+        ("post-receive", "post"),
     ] {
         let script = dir.path().join(name);
         fs::write(
@@ -37,7 +37,7 @@ pub(super) fn install() -> Result<tempfile::TempDir> {
             fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
         }
     }
-    for name in ["pre-receive", "reference-transaction"] {
+    for name in ["pre-receive", "reference-transaction", "post-receive"] {
         fs::copy(
             dir.path().join(name),
             dir.path().join("capacity-only").join(name),
@@ -51,18 +51,15 @@ pub(super) fn install() -> Result<tempfile::TempDir> {
 }
 
 pub(super) struct Hook {
+    receipt: uuid::Uuid,
+    store: Store,
     ids: Vec<String>,
+    watches: Vec<String>,
+    webhooks: Vec<String>,
     transport: &'static str,
 }
 
 impl Hook {
-    pub(super) fn agent() -> Self {
-        Self {
-            ids: vec![],
-            transport: "agent",
-        }
-    }
-
     pub(super) async fn load(
         store: &Store,
         owner: &str,
@@ -70,14 +67,45 @@ impl Hook {
         actor: &str,
         transport: &'static str,
     ) -> Result<Self> {
-        let ids = store.push_ids(owner, name, actor).await?;
-        Ok(Self { ids, transport })
+        let (ids, watches) = if matches!(transport, "http" | "ssh") {
+            store
+                .push_watches(owner, name, actor)
+                .await?
+                .into_iter()
+                .unzip()
+        } else {
+            (vec![], vec![])
+        };
+        let webhooks = store.push_webhooks(owner, name).await?;
+        Ok(Self {
+            receipt: uuid::Uuid::now_v7(),
+            store: store.clone(),
+            ids,
+            watches,
+            webhooks,
+            transport,
+        })
+    }
+
+    // A rejected receive may never invoke post-receive. Retire its reservation
+    // after Git exits; the expiry sweep covers transport aborts and crashes.
+    pub(super) async fn finished(grant: Option<Self>) {
+        if let Some(grant) = grant.filter(|g| !g.webhooks.is_empty()) {
+            if grant
+                .store
+                .end_webhook_receive(grant.receipt)
+                .await
+                .is_err()
+            {
+                tracing::warn!("cannot release webhook receive reservation");
+            }
+        }
     }
 
     pub(super) async fn attach(
         git: &mut TokioCommand,
         repo: &FsPath,
-        grant: Option<Self>,
+        grant: Option<&Self>,
     ) -> Result<()> {
         // Never silently bypass an administrator's policy by overriding the
         // repository's hooksPath. Jewel manages the receive hooks exclusively.
@@ -114,7 +142,10 @@ impl Hook {
         }
         // Git silently ignores a hook without execute access, including on
         // a noexec mount. Reject the push before Git accepts any objects.
-        let required = if grant.as_ref().is_none_or(|g| g.ids.is_empty()) {
+        let required = if grant
+            .as_ref()
+            .is_none_or(|g| g.ids.is_empty() && g.webhooks.is_empty())
+        {
             &["pre-receive", "reference-transaction"][..]
         } else {
             &["pre-receive", "reference-transaction", "post-receive"][..]
@@ -143,12 +174,24 @@ impl Hook {
                 (config::get().data.reserve_mib << 20).to_string(),
             )
             .env_remove("JEWEL_RECEIVE_TOKEN_PIN")
+            .env_remove("JEWEL_RECEIVE_WEBHOOKS")
+            .env_remove("JEWEL_RECEIVE_WATCHES")
             .env("JEWEL_RECEIVE_TRANSPORT", "static")
             .env_remove("JEWEL_RECEIVE_GRANTS");
         if let Some(grant) = grant {
+            if !grant.webhooks.is_empty() {
+                git.env(
+                    "JEWEL_RECEIVE_WEBHOOKS",
+                    serde_json::to_string(&grant.webhooks)?,
+                );
+            }
             git.env("JEWEL_RECEIVE_GRANTS", grant.ids.join(","))
+                .env(
+                    "JEWEL_RECEIVE_WATCHES",
+                    serde_json::to_string(&grant.watches)?,
+                )
                 .env("JEWEL_RECEIVE_TRANSPORT", grant.transport)
-                .env("JEWEL_RECEIPT", uuid::Uuid::now_v7().to_string());
+                .env("JEWEL_RECEIPT", grant.receipt.to_string());
         }
         Ok(())
     }
@@ -224,12 +267,62 @@ async fn check_writer(db: &FsPath, transport: &str) -> Result<()> {
     Ok(())
 }
 
+fn collect_updates(
+    input: impl BufRead,
+    watches: &std::collections::HashSet<String>,
+    published: &mut jewel_store::webhooks::PushBatch,
+    collect_hooks: bool,
+) -> Result<HashMap<String, (String, String)>> {
+    let mut updates = HashMap::new();
+    for line in input.split(b'\n') {
+        let line = line?;
+        let Ok(line) = std::str::from_utf8(&line) else {
+            continue;
+        };
+        let mut fields = line.split(' ');
+        let (Some(old), Some(new), Some(reference)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if fields.next().is_some()
+            || old == new
+            || reference.len() > 512
+            || ![old, new]
+                .iter()
+                .all(|oid| oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            continue;
+        }
+        let branch = reference.strip_prefix("refs/heads/");
+        if collect_hooks && (branch.is_some() || reference.starts_with("refs/tags/")) {
+            published.add(reference, old, new);
+        }
+        if let Some(watch) =
+            branch.filter(|s| watches.contains(*s) && !new.bytes().all(|b| b == b'0'))
+        {
+            updates.insert(watch.to_owned(), (old.to_owned(), new.to_owned()));
+        }
+    }
+    Ok(updates)
+}
+
 pub(super) async fn receive() -> Result<()> {
     let phase_name = env::args().nth(2).context("missing phase")?;
     let transport = env::var("JEWEL_RECEIVE_TRANSPORT").unwrap_or_default();
     let agent = transport == "agent";
     let workflows = env::var_os("JEWEL_RECEIVE_GRANTS").is_some_and(|v| !v.is_empty());
-    if !workflows && matches!(phase_name.as_str(), "aborted" | "committed" | "preparing") {
+    let hooks = if matches!(phase_name.as_str(), "capacity" | "committed" | "post") {
+        env::var("JEWEL_RECEIVE_WEBHOOKS").ok()
+    } else {
+        None
+    };
+    if !workflows
+        && hooks.is_none()
+        && matches!(
+            phase_name.as_str(),
+            "aborted" | "committed" | "preparing" | "post"
+        )
+    {
         std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
         return Ok(());
     }
@@ -239,6 +332,7 @@ pub(super) async fn receive() -> Result<()> {
         // rejection itself, including cleanup of the quarantine directory.
         "capacity" | "prepared" if !workflows || phase_name == "capacity" => {
             let db = PathBuf::from(env::var_os("JEWEL_RECEIVE_DB").context("missing database")?);
+            let mut requested = jewel_store::webhooks::PushBatch::default();
             if agent {
                 let grant: jewel_store::GitGrant =
                     serde_json::from_str(&env::var("JEWEL_RECEIVE_TOKEN_PIN")?)?;
@@ -254,8 +348,25 @@ pub(super) async fn receive() -> Result<()> {
                     grant.check_receive(&db).await?,
                     "Git token no longer authorized"
                 );
+                if hooks.is_some() {
+                    collect_updates(
+                        updates.as_bytes(),
+                        &Default::default(),
+                        &mut requested,
+                        true,
+                    )?;
+                }
             } else {
-                std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
+                if hooks.is_some() {
+                    collect_updates(
+                        std::io::stdin().lock(),
+                        &Default::default(),
+                        &mut requested,
+                        true,
+                    )?;
+                } else {
+                    std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
+                }
                 check_writer(&db, &transport).await?;
                 if phase_name == "prepared" {
                     return Ok(());
@@ -267,6 +378,10 @@ pub(super) async fn receive() -> Result<()> {
                 eprintln!("Jewel: insufficient storage for push");
                 anyhow::bail!("insufficient storage");
             }
+            if hooks.is_some() {
+                let receipt = uuid::Uuid::parse_str(&env::var("JEWEL_RECEIPT")?)?;
+                requested.reserve(&db, receipt).await?;
+            }
             return Ok(());
         }
         // Git >= 2.54 also invokes us before it locks or resolves refs. Drain
@@ -276,43 +391,39 @@ pub(super) async fn receive() -> Result<()> {
             return Ok(());
         }
         "prepared" => Phase::Prepared,
-        "committed" => Phase::Committed,
+        "committed" | "post" => Phase::Committed,
         "aborted" => Phase::Aborted,
         _ => anyhow::bail!("unknown reference transaction phase"),
     };
     let db = PathBuf::from(env::var_os("JEWEL_RECEIVE_DB").context("missing receipt database")?);
-    let ids = env::var("JEWEL_RECEIVE_GRANTS")?
+    let ids = env::var("JEWEL_RECEIVE_GRANTS")
+        .unwrap_or_default()
         .split(',')
+        .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let receipt = uuid::Uuid::parse_str(&env::var("JEWEL_RECEIPT")?)?;
     let repo = env::current_dir()?;
-    let mut updates = HashMap::new();
-    // Git supplies these lines, not the transport client.
-    for line in std::io::stdin().lock().split(b'\n') {
-        let line = line?;
-        let Ok(line) = std::str::from_utf8(&line) else {
-            continue;
-        };
-        let mut fields = line.split(' ');
-        let (Some(old), Some(new), Some(branch)) = (
-            fields.next(),
-            fields.next(),
-            fields.next().and_then(|r| r.strip_prefix("refs/heads/")),
-        ) else {
-            continue;
-        };
-        if fields.next().is_some()
-            || old == new
-            || new == "0".repeat(40)
-            || branch.len() > 255
-            || ![old, new]
-                .iter()
-                .all(|oid| oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+    let watches: std::collections::HashSet<String> = if workflows {
+        serde_json::from_str(&env::var("JEWEL_RECEIVE_WATCHES")?)?
+    } else {
+        Default::default()
+    };
+    let mut published = jewel_store::webhooks::PushBatch::default();
+    let updates = collect_updates(
+        std::io::stdin().lock(),
+        &watches,
+        &mut published,
+        hooks.is_some(),
+    )?;
+    if let Some(hooks) = hooks {
+        if published
+            .confirm(&db, &hooks, receipt, phase_name == "post")
+            .await
+            .is_err()
         {
-            continue;
+            eprintln!("Jewel: Git accepted the push but could not queue webhook notifications");
         }
-        updates.insert(branch.to_owned(), (old.to_owned(), new.to_owned()));
     }
     // Even deletions, tags and unwatched branches require a live writer.
     if phase == Phase::Prepared {

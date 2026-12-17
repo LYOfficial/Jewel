@@ -229,6 +229,48 @@ def check_engine(page, admin):
     print('Docker storage: old node, zero vs unknown, three locales, mobile preview and stale confirmation OK')
 
 
+def check_webhooks(page):
+    base = fixture['api'].__globals__['base']
+    page.set_viewport_size(dict(width=360, height=800))
+    page.goto(base + '/#/r/admin~review/settings')
+    card = page.locator('#repo-hooks')
+    field = card.locator('input[type=url]')
+    field.fill('http://127.0.0.1/')
+    card.locator('form button').click()
+    for lang, catalog in messages.items():
+        page.locator('select:has(option[value="zh-TW"])').select_option(lang)
+        expect(card.get_by_role('alert')).to_have_text(catalog['hooksHelp'])
+        expect(field).to_have_value('http://127.0.0.1/')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    m = messages['zh-CN']
+    field.fill('https://receiver.invalid/secret-path')
+    card.get_by_role('checkbox', name=m['reviews']).check()
+    card.locator('form button').click()
+    key = card.locator('[role=status] code')
+    expect(key).to_be_visible()
+    secret = key.inner_text()
+    assert len(secret) == 64 and 'secret-path' not in card.inner_text()
+    card.get_by_role('button', name=m['close'], exact=True).click()
+    card.get_by_role('button', name=m['hooksTest']).click()
+    card.locator('summary').click()
+    expect(card.locator('details code')).to_have_count(1)
+    for lang, catalog in messages.items():
+        page.locator('select:has(option[value="zh-TW"])').select_option(lang)
+        expect(card.locator('summary')).to_have_text(catalog['hooksHistory'])
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.reload()
+    expect(card.get_by_text('receiver.invalid', exact=True)).to_be_visible()
+    assert secret not in card.inner_text() and not page.evaluate('s=>JSON.stringify([localStorage,sessionStorage]).includes(s)', secret)
+    remove = card.get_by_role('button', name=m['remove'], exact=True)
+    page.once('dialog', lambda d: d.dismiss())
+    remove.click()
+    page.once('dialog', lambda d: d.accept())
+    remove.click()
+    expect(field).to_be_enabled()
+    expect(card.locator('article')).to_have_count(0)
+    print('Webhooks: three locales at 360px, rejected destination, one-time key, signed ping queue and removal OK')
+
+
 def check_lazy_routes(page):
     base = fixture['api'].__globals__['base']
     m = messages['zh-CN']
@@ -1027,7 +1069,66 @@ def check_first_commit(page, directory, admin):
     api = fixture['api']
     base = api.__globals__['base']
     branch = 'release/start'
-    api('repositories', dict(owner='admin', name='initial', default_branch=branch), admin, 201)
+    page.goto(base + '/#/repos')
+    page.set_viewport_size(dict(width=360, height=820))
+    picker = page.locator('select:has(option[value="zh-TW"])').first
+    picker.select_option('zh-CN')
+    page.locator('#view').get_by_role('button', name=messages['zh-CN']['newRepository'], exact=True).first.click()
+    form = page.get_by_role('dialog')
+    form.get_by_label(messages['zh-CN']['repositoryName'], exact=True).fill('initial')
+    default = form.get_by_label(messages['zh-CN']['defaultBranchLabel'], exact=True)
+    expect(default).to_have_value('main')
+    default.fill('agent/reserved')
+    with page.expect_response(base + '/api/v1/repositories') as rejected:
+        form.locator('[type=submit]').click()
+    assert rejected.value.status == 400 and not (directory / 'repos/admin/initial.git').exists()
+    for lang in ['en', 'zh-TW', 'zh-CN']:
+        picker.select_option(lang, force=True)
+        m = messages[lang]
+        expect(form.get_by_role('alert')).to_have_text(m['errors']['invalid value: default branch'])
+        expect(form.get_by_label(m['defaultBranchLabel'], exact=True)).to_have_value('agent/reserved')
+        assert form.evaluate('el => el.scrollWidth <= el.clientWidth')
+    default.fill(branch)
+    # Drop the reply after a real commit. The browser cannot infer failure or safely retry.
+    endpoint = base + '/api/v1/repositories'
+    name = form.get_by_label(m['repositoryName'], exact=True)
+    name.fill('lost-reply')
+
+    def disconnect(route):
+        response = route.fetch()
+        assert response.status == 201
+        response.dispose()
+        route.abort('connectionreset')
+
+    page.route(endpoint, disconnect, times=1)
+    form.locator('[type=submit]').click()
+    expect(form.get_by_role('alert')).to_have_text(m['errors']['repository_publication_failed'])
+    expect(name).to_have_value('lost-reply')
+    assert (directory / 'repos/admin/lost-reply.git/HEAD').is_file()
+    name.fill('initial')
+    page.route(endpoint, lambda route: route.fulfill(status=201, body='{'), times=1)
+    with page.expect_response(endpoint) as broken:
+        form.locator('[type=submit]').click()
+    assert broken.value.status == 201
+    expect(form.get_by_role('alert')).to_have_text(m['errors']['repository_publication_failed'])
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        db.executescript('''CREATE TRIGGER reject_publication BEFORE INSERT ON audit_log
+            WHEN NEW.event LIKE '%repository.created%' BEGIN SELECT RAISE(ABORT,'interrupt'); END;''')
+        with page.expect_response(base + '/api/v1/repositories') as failed:
+            form.locator('[type=submit]').click()
+        assert failed.value.status == 500 and not (directory / 'repos/admin/initial.git').exists()
+        db.execute('DROP TRIGGER reject_publication')
+    for lang in ['en', 'zh-TW', 'zh-CN']:
+        picker.select_option(lang, force=True)
+        m = messages[lang]
+        expect(form.get_by_role('alert')).to_have_text(m['errors']['repository_publication_failed'])
+        expect(form.get_by_label(m['defaultBranchLabel'], exact=True)).to_have_value(branch)
+        expect(form.get_by_label(m['repositoryName'], exact=True)).to_have_value('initial')
+        assert form.evaluate('el => el.scrollWidth <= el.clientWidth')
+    with page.expect_response(base + '/api/v1/repositories') as created:
+        form.locator('[type=submit]').click()
+    assert created.value.status == 201 and created.value.json()['repository']['default_branch'] == branch
+    expect(page).to_have_url(base + '/#/r/admin~initial')
     api('repositories', dict(owner='admin', name='initial-race'), admin, 201)
     page.goto(base + '/#/r/admin~initial')
     page.reload()
@@ -1046,6 +1147,12 @@ def check_first_commit(page, directory, admin):
         picker.select_option(lang)
         m = messages[lang]
         expect(page.get_by_text(m['noCommitsYet'], exact=True)).to_be_visible()
+        page.get_by_role('button', name=m['clone'], exact=True).click()
+        clone = page.get_by_role('dialog', name=m['cloneRepository'])
+        expect(clone).to_contain_text(branch)
+        expect(clone.get_by_label('Git Smart HTTP')).to_have_value(base + '/git/admin/initial.git')
+        clone.get_by_role('button', name=m['close'], exact=True).press('Escape')
+        expect(clone).to_have_count(0)
         page.get_by_role('button', name=m['newFile'], exact=True).click()
         path = page.get_by_role('dialog').get_by_label(m['workspacePath'])
         path.fill('README.md')
@@ -2094,6 +2201,7 @@ if __name__ == '__main__':
             check_editor(page, directory, admin)
             check_code_search(page, directory, admin)
             check_review(page, directory, admin)
+            check_webhooks(page)
             check_lazy_routes(page)
             check_offline_app(page)
             check_logout(page, admin)

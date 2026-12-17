@@ -65,6 +65,16 @@ pub(super) fn member_session<'a>(
         .ok_or_else(|| store_error(StoreError::Forbidden))
 }
 
+/// For endpoints which also permit the static API token. Storage rechecks the actor.
+pub(super) fn optional_session<'a>(
+    auth: &Session,
+    headers: &'a HeaderMap,
+) -> Result<Option<&'a str>, Response> {
+    auth.as_ref()
+        .map(|_| member_session(auth, headers))
+        .transpose()
+}
+
 /// Change code visibility using the members revision. Public still requires login.
 #[utoipa::path(post, path = "/api/v1/repositories/{id}/visibility", tag = "Repositories", request_body = jewel_store::VisibilityChange,
     responses((status = 200, body = jewel_store::RepositoryRoster), (status = 409, description = "repository_visibility_changed")))]

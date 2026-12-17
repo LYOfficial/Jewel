@@ -1463,9 +1463,10 @@ def check_pull_changes(directory, base, member, admin, user, path, diff):
     with closing(sqlite3.connect(directory / 'jewel.db')) as db:
         events = [json.loads(e) for e, in db.execute('SELECT event FROM audit_log WHERE event LIKE ? ORDER BY id',
                   ('%'+path.split('/')[-1]+'%',)) if 'pull_request.reviewed' not in e and 'edit_revision' in e]
-        assert [e['event'] for e in events] == ['pull_request.edited']*2 + ['pull_request.closed', 'pull_request.reopened']
-        assert [e['edit_revision'] for e in events] == [1, 2, 3, 4]
-        assert events[0]['actor'] != events[1]['actor'] and 'updated description' not in str(events)
+        assert [e['event'] for e in events] == ['pull_request.created'] + ['pull_request.edited']*2 + [
+            'pull_request.closed', 'pull_request.reopened']
+        assert [e['edit_revision'] for e in events] == [0, 1, 2, 3, 4]
+        assert events[1]['actor'] != events[2]['actor'] and 'updated description' not in str(events)
     print('Ordinary PR: mobile edits, three locales, stale draft, audit rollback, close/reopen and expired approvals OK')
 
 

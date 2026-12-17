@@ -115,11 +115,12 @@ async fn platform_and_tree_rules_accumulate_and_recheck_revisions() -> Result<()
     store
         .create_pull_request(
             "pr",
+            None,
             &CreatePullRequestInput {
                 owner: "alice",
                 repository: "api",
                 source_branch: "topic",
-                target_branch: "main",
+                target_branch: None,
                 title: "Add file",
                 body: "",
             },

@@ -93,6 +93,10 @@ fn copy_tree(
         .to_str()
         .context("expected UTF-8 repository path")?
         .replace(std::path::MAIN_SEPARATOR, "/");
+    if relative.components().count() == 3 && relative.starts_with("repos") {
+        ensure!(!super::repository_creation::is_stage_name(key.rsplit('/').next().unwrap()),
+            "pending repository creation: recover or inspect the repository before backup or restore");
+    }
     // Snapshotting repos/ alone would discard the private hard-link proof
     // under imports/. Recover first, including for pre-journal markers.
     if relative.components().count() == 4 && relative.starts_with("repos") {
@@ -248,6 +252,7 @@ pub async fn restore(input: &Path) -> Result<()> {
     let repos = Store::offline_snapshot(&snapshot, None).await?;
     verify_repos(&stage.0, &repos)?;
     Store::preflight_migrations(&snapshot).await?;
+    Store::pause_restored_webhooks(&snapshot).await?;
     // Fail closed across the activation renames, including after an abrupt exit.
     let marker = root.join(RESTORE);
     File::create_new(&marker)?.sync_all()?;

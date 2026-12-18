@@ -102,8 +102,6 @@ fn dashboard_routes(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(notifications))
         .routes(routes!(read_notifications).layer(DefaultBodyLimit::max(16384)))
         .routes(routes!(run_children))
-        .routes(routes!(list_deployments))
-        .routes(routes!(get_deployment))
         .routes(routes!(proxy::list, proxy::create).layer(DefaultBodyLimit::max(256 * 1024)))
         .routes(routes!(proxy::change).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(proxy::proposals))
@@ -111,6 +109,20 @@ fn dashboard_routes(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(releases::preview).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(releases::decide).layer(DefaultBodyLimit::max(16 * 1024)))
         .routes(routes!(releases::inspect).layer(DefaultBodyLimit::max(16 * 1024)))
+}
+
+fn deployment_routes(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
+    router
+        .routes(
+            routes!(list_deployments, create_deployment).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .routes(routes!(get_deployment))
+        .routes(routes!(generate_deployment_plan).layer(DefaultBodyLimit::max(512 * 1024)))
+        .routes(routes!(execute_deployment).layer(DefaultBodyLimit::max(1024 * 1024)))
+        .routes(routes!(update_deployment_state).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(deployment_node_status))
+        .routes(routes!(cancel_deployment))
+        .routes(routes!(renew_deployment).layer(DefaultBodyLimit::max(4096)))
 }
 
 fn workflows(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
@@ -268,6 +280,7 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
     let router = oauth_routes(router);
     let router = import_routes(router);
     let router = dashboard_routes(router);
+    let router = deployment_routes(router);
     let router = workflows(router);
     let router = gateway_and_tasks(router);
     let router = handoffs(router);

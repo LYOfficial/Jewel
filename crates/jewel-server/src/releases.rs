@@ -574,9 +574,10 @@ async fn transfer(
     };
     jewel_node::validate_deployment_plan(&request).map_err(anyhow::Error::msg)?;
     let git_build = binding.transport == "git-build";
-    let retention =
+    let capabilities =
         require_deployment_capabilities(session, &request.plan, git_build, verification.is_some())
             .await?;
+    let retention = capabilities["archive_retention"] == 1;
     let data = timeout(
         Duration::from_secs(30),
         archive(repo.clone(), &deployment.revision),
@@ -762,6 +763,7 @@ fn checked_journal(
             && journal.revision == deployment.revision,
         "deployment journal identity mismatch"
     );
+    journal_progress(&journal)?;
     Ok(journal)
 }
 
@@ -867,7 +869,7 @@ async fn process(
                     })
                     .await?;
                 checked_journal(renewal, &deployment)?;
-                let _ = other.close().await;
+                let _ = timeout(Duration::from_secs(3), other.close()).await;
             }
         }
     };
@@ -899,7 +901,7 @@ async fn process(
             }))
         || (proxy_required && journal.state == "succeeded" && journal.proxy_verified != Some(true))
     {
-        let _ = session.close().await;
+        let _ = timeout(Duration::from_secs(3), session.close()).await;
         store
             .hold_interrupted_release(
                 id,
@@ -921,7 +923,7 @@ async fn process(
             .await?;
         checked_journal(response, &deployment)?;
     }
-    let _ = session.close().await;
+    let _ = timeout(Duration::from_secs(3), session.close()).await;
     let outcome = match journal.state.as_str() {
         "succeeded" => ReleaseOutcome::Healthy,
         "rolled_back" => ReleaseOutcome::RolledBack,

@@ -36,6 +36,8 @@ pub mod default_branch;
 pub use dashboard::DashboardRead;
 mod deployment_history;
 pub use deployment_history::{DeploymentCounts, DeploymentPage, DeploymentQuery};
+mod manual_deployments;
+pub use manual_deployments::{DeploymentAccess, DeploymentControl};
 mod agent_git;
 mod gateway_budget;
 pub use gateway_budget::{GatewayBudget, GatewayBudgetChange, GatewayRates};
@@ -940,6 +942,7 @@ impl Store {
         sqlx::query("CREATE TABLE IF NOT EXISTS deployments (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), server_id TEXT NOT NULL REFERENCES servers(id), revision TEXT NOT NULL, state TEXT NOT NULL, health TEXT NOT NULL, rollback_revision TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS run_releases (run_id TEXT PRIMARY KEY REFERENCES runs(id), server_id TEXT NOT NULL REFERENCES servers(id), config_digest TEXT NOT NULL, deployment_id TEXT UNIQUE REFERENCES deployments(id), follow_up_task_id TEXT UNIQUE REFERENCES tasks(id), phase TEXT NOT NULL DEFAULT 'bound')").execute(&pool).await?;
         releases::migrate(&pool).await?;
+        manual_deployments::migrate(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), workflow_name TEXT NOT NULL, job_key TEXT NOT NULL, needs TEXT NOT NULL DEFAULT '[]', matrix TEXT NOT NULL DEFAULT '{}', commands TEXT NOT NULL DEFAULT '[]', env TEXT NOT NULL DEFAULT '{}', step_env TEXT NOT NULL DEFAULT '[]', required_labels TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL DEFAULT 'queued', trust_level TEXT NOT NULL, runner_server_id TEXT REFERENCES servers(id), error TEXT, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 1, heartbeat_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, started_at TEXT, finished_at TEXT, UNIQUE(run_id, job_key))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS job_logs (job_id TEXT NOT NULL REFERENCES jobs(id), sequence INTEGER NOT NULL, stream TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(job_id, sequence))").execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS artifacts (digest TEXT PRIMARY KEY, size INTEGER NOT NULL, media_type TEXT NOT NULL, retention_until TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)").execute(&pool).await?;
@@ -2984,13 +2987,22 @@ impl Store {
             .ok_or(StoreError::NotFound)
     }
 
-    pub async fn create_deployment(
+    #[cfg(test)]
+    async fn create_deployment(
         &self,
         id: &str,
         input: &CreateDeploymentInput<'_>,
     ) -> Result<DeploymentRecord, StoreError> {
-        self.run(input.run_id).await?;
-        if self.server(input.server_id).await?.role != "deploy" {
+        Self::insert_deployment(&mut *self.pool.acquire().await?, id, input).await
+    }
+
+    async fn insert_deployment(
+        db: &mut sqlx::SqliteConnection,
+        id: &str,
+        input: &CreateDeploymentInput<'_>,
+    ) -> Result<DeploymentRecord, StoreError> {
+        Self::run_in(db, input.run_id).await?;
+        if Self::server_in(db, input.server_id).await?.role != "deploy" {
             return Err(StoreError::InvalidValue("deployment target role".into()));
         }
         if input.revision.trim().is_empty()
@@ -3007,18 +3019,25 @@ impl Store {
             .bind(input.revision)
             .bind(input.health)
             .bind(input.rollback_revision)
-            .execute(&self.pool)
+            .execute(&mut *db)
             .await?;
         if created.rows_affected() != 1 {
             return Err(StoreError::Conflict);
         }
-        self.deployment(id).await
+        Self::deployment_in(db, id).await
     }
 
     pub async fn deployment(&self, id: &str) -> Result<DeploymentRecord, StoreError> {
+        Self::deployment_in(&mut *self.pool.acquire().await?, id).await
+    }
+
+    async fn deployment_in(
+        db: &mut sqlx::SqliteConnection,
+        id: &str,
+    ) -> Result<DeploymentRecord, StoreError> {
         sqlx::query_as("SELECT id, run_id, server_id, revision, state, health, rollback_revision, created_at, updated_at FROM deployments WHERE id = ?")
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(db)
             .await?
             .ok_or(StoreError::NotFound)
     }
@@ -3066,8 +3085,17 @@ impl Store {
             .await?)
     }
 
-    pub async fn update_deployment_state(
+    #[cfg(test)]
+    async fn update_deployment_state(
         &self,
+        id: &str,
+        state: &str,
+    ) -> Result<DeploymentRecord, StoreError> {
+        Self::set_deployment_state(&mut *self.pool.acquire().await?, id, state).await
+    }
+
+    async fn set_deployment_state(
+        db: &mut sqlx::SqliteConnection,
         id: &str,
         state: &str,
     ) -> Result<DeploymentRecord, StoreError> {
@@ -3085,13 +3113,13 @@ impl Store {
         )
         .bind(state)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *db)
         .await?;
         if changed.rows_affected() == 0 {
-            self.deployment(id).await?;
+            Self::deployment_in(db, id).await?;
             return Err(StoreError::Conflict);
         }
-        self.deployment(id).await
+        Self::deployment_in(db, id).await
     }
 
     /// Atomically claim a queued deployment.  A target server has one active
@@ -3099,13 +3127,32 @@ impl Store {
     /// can be retried after the active deployment reaches a terminal state.
     pub async fn claim_deployment(&self, id: &str) -> Result<DeploymentRecord, StoreError> {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let current: DeploymentRecord = sqlx::query_as(
-            "SELECT id, run_id, server_id, revision, state, health, rollback_revision, created_at, updated_at FROM deployments WHERE id = ?",
+        let current = Self::deployment_in(&mut transaction, id).await?;
+        Self::claim_target(&mut transaction, &current).await?;
+        let managed = sqlx::query("UPDATE run_releases SET phase = 'transferring' WHERE deployment_id = ? AND phase = 'queued'")
+            .bind(id).execute(&mut *transaction).await?;
+        if managed.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
+        sqlx::query("UPDATE deployments SET rollback_revision=(SELECT d.revision FROM deployments d JOIN run_releases b ON b.deployment_id=d.id JOIN runs r ON r.id=d.run_id JOIN tasks t ON t.id=r.task_id WHERE d.server_id=? AND d.state='succeeded' AND t.repository_id=(SELECT t.repository_id FROM tasks t JOIN runs r ON r.task_id=t.id WHERE r.id=?) ORDER BY d.rowid DESC LIMIT 1) WHERE id=?")
+            .bind(&current.server_id).bind(&current.run_id).bind(id).execute(&mut *transaction).await?;
+        Self::transition_in(
+            &mut transaction,
+            &current.run_id,
+            jewel_core::RunState::Deploying,
+            "SSH transfer: SHA-256 verified chunks",
         )
-        .bind(id)
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(StoreError::NotFound)?;
+        .await?;
+        let receipt = Self::deployment_in(&mut transaction, id).await?;
+        transaction.commit().await?;
+        Ok(receipt)
+    }
+
+    async fn claim_target(
+        db: &mut sqlx::SqliteConnection,
+        current: &DeploymentRecord,
+    ) -> Result<(), StoreError> {
+        let id = &current.id;
         if current.state != "queued" {
             return Err(StoreError::InvalidTransition(format!(
                 "deployment cannot be claimed from {}",
@@ -3117,7 +3164,7 @@ impl Store {
         )
         .bind(&current.server_id)
         .bind(id)
-        .fetch_optional(&mut *transaction)
+        .fetch_optional(&mut *db)
         .await?;
         if active.is_some() {
             return Err(StoreError::Conflict);
@@ -3126,26 +3173,9 @@ impl Store {
             "UPDATE deployments SET state = 'deploying', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = 'queued'",
         )
         .bind(id)
-        .execute(&mut *transaction)
+        .execute(db)
         .await?;
-        let managed = sqlx::query("UPDATE run_releases SET phase = 'transferring' WHERE deployment_id = ? AND phase = 'queued'")
-            .bind(id).execute(&mut *transaction).await?;
-        if managed.rows_affected() == 1 {
-            sqlx::query("UPDATE deployments SET rollback_revision=(SELECT d.revision FROM deployments d JOIN run_releases b ON b.deployment_id=d.id JOIN runs r ON r.id=d.run_id JOIN tasks t ON t.id=r.task_id WHERE d.server_id=? AND d.state='succeeded' AND t.repository_id=(SELECT t.repository_id FROM tasks t JOIN runs r ON r.task_id=t.id WHERE r.id=?) ORDER BY d.rowid DESC LIMIT 1) WHERE id=?")
-                .bind(&current.server_id).bind(&current.run_id).bind(id).execute(&mut *transaction).await?;
-            Self::transition_in(
-                &mut transaction,
-                &current.run_id,
-                jewel_core::RunState::Deploying,
-                "SSH transfer: SHA-256 verified chunks",
-            )
-            .await?;
-        } else {
-            proxy::check_release(&mut transaction, &current.server_id, &current.run_id, None)
-                .await?;
-        }
-        transaction.commit().await?;
-        self.deployment(id).await
+        Ok(())
     }
 
     pub async fn append_run_event(

@@ -28,8 +28,9 @@ use jewel_ssh::{NodeSession, SshConnectOptions, SshServer};
 use jewel_store::{
     CreateArtifactInput, CreateDeploymentInput, CreateIssueCommentInput, CreateIssueInput,
     CreateJobInput, CreateModelProfileInput, CreateOrganizationInput, CreatePullRequestInput,
-    CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput, JobAction, MasterKey,
-    ReplayReader, RunOptions, ServerAccess, Store, StoreError, UpdateIssueInput,
+    CreateReviewInput, CreateServerInput, CreateTaskInput, CreateUserInput, DeploymentAccess,
+    DeploymentControl, JobAction, MasterKey, ReplayReader, RunOptions, ServerAccess, Store,
+    StoreError, UpdateIssueInput,
 };
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -240,22 +241,6 @@ async fn serve() -> Result<()> {
         .route("/metrics", get(metrics::scrape))
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
-        .route("/api/v1/deployments", post(create_deployment))
-        .route(
-            "/api/v1/deployments/{id}/state",
-            post(update_deployment_state),
-        )
-        .route("/api/v1/deployments/{id}/execute", post(execute_deployment))
-        .route(
-            "/api/v1/deployments/{id}/plan",
-            post(generate_deployment_plan),
-        )
-        .route(
-            "/api/v1/deployments/{id}/status",
-            post(deployment_node_status),
-        )
-        .route("/api/v1/deployments/{id}/cancel", post(cancel_deployment))
-        .route("/api/v1/deployments/{id}/renew", post(renew_deployment))
         .route("/assets/{*path}", get(asset))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             2 * 1024 * 1024,
@@ -5321,7 +5306,8 @@ async fn run_job_steps(
     Ok(output)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct CreateDeploymentRequest {
     run_id: String,
     server_id: String,
@@ -5372,14 +5358,32 @@ async fn get_deployment(
     Ok(private_json(item))
 }
 
+fn deployment_error(error: StoreError) -> Response {
+    match error {
+        StoreError::Conflict => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"deployment_changed"})),
+        )
+            .into_response(),
+        StoreError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        other => store_error(other),
+    }
+}
+
+/// Create a queued manual deployment as a human superadmin.
+#[utoipa::path(post, path="/api/v1/deployments",tag="Deployments",request_body=CreateDeploymentRequest,
+    responses((status=201,body=jewel_store::DeploymentRecord<String>),(status=400),(status=404),(status=409),(status=413),(status=415),(status=422),(status=500)))]
 async fn create_deployment(
     State(store): State<Store>,
-    Json(request): Json<CreateDeploymentRequest>,
-) -> impl IntoResponse {
-    let id = uuid::Uuid::now_v7().to_string();
-    match store
-        .create_deployment(
-            &id,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    body: Result<Json<CreateDeploymentRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response, Response> {
+    let token = server_access::admin(&auth, &headers)?;
+    let Json(request) = deployment_json(body)?;
+    let item = store
+        .create_manual_deployment(
+            token,
             &CreateDeploymentInput {
                 run_id: &request.run_id,
                 server_id: &request.server_id,
@@ -5389,15 +5393,36 @@ async fn create_deployment(
             },
         )
         .await
-    {
-        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
-        Err(error) => store_error(error),
-    }
+        .map_err(deployment_error)?;
+    Ok((StatusCode::CREATED, private_json(item)).into_response())
 }
 
-#[derive(Debug, Deserialize)]
+fn deployment_json<T>(
+    body: Result<Json<T>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<T>, Response> {
+    body.map_err(|e| {
+        (
+            e.status(),
+            private_json(json!({"error":"invalid_deployment_request"})),
+        )
+            .into_response()
+    })
+}
+
+// The original ID must also fit into a 4 KiB inspection, even with JSON escaping.
+fn valid_manual_plan_id(plan: &str, id: &str) -> bool {
+    !plan.trim().is_empty() && plan.len() <= 512 && plan != format!("release-{id}")
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct DeploymentStateRequest {
     state: String,
+    /// Only for marking a claimed deployment failed after checking the target.
+    #[serde(default)]
+    inspected: bool,
+    /// Original plan ID for an inspection. Defaults to deployment-{id}.
+    plan_id: Option<String>,
 }
 
 async fn deployment_node_session(
@@ -5412,13 +5437,16 @@ async fn deployment_node_session(
     ),
     Response,
 > {
-    let deployment = store.deployment(deployment_id).await.map_err(store_error)?;
+    let deployment = store
+        .deployment(deployment_id)
+        .await
+        .map_err(deployment_error)?;
     let access = server_revocation::access(&deployment.server_id)
-        .ok_or_else(|| store_error(StoreError::Conflict))?;
+        .ok_or_else(|| deployment_error(StoreError::Conflict))?;
     let server = store
         .server(&deployment.server_id)
         .await
-        .map_err(store_error)?;
+        .map_err(deployment_error)?;
     if server.role != "deploy" {
         return Err((
             StatusCode::CONFLICT,
@@ -5435,27 +5463,30 @@ async fn deployment_node_session(
     }
     let options = enrollment::options(store, &server)
         .await
-        .map_err(store_error)?;
+        .map_err(deployment_error)?;
     let session = NodeSession::connect_deployment(options)
         .await
-        .map_err(|error| {
+        .map_err(|_| {
             (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error": error.to_string(), "status": "offline"})),
+                Json(json!({"error": "deployment_target_unavailable", "status": "offline"})),
             )
                 .into_response()
         })?;
     Ok((deployment, server, session, access))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct ExecuteDeploymentRequest {
     plan: jewel_node::DeploymentPlan,
     #[serde(default = "default_deployment_lease")]
+    #[schema(minimum = 1, maximum = 86400, default = 300)]
     lease_seconds: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct GenerateDeploymentPlanRequest {
     #[serde(default)]
     config: Option<String>,
@@ -5471,65 +5502,72 @@ fn deployment_step(config: DeployCommandConfig) -> DeployStep {
     }
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct DeploymentPreview {
+    deployment: jewel_store::DeploymentRecord<String>,
+    plan: DeploymentPlan,
+    require_approval: bool,
+}
+
+/// Generate a plan from inline configuration or the recorded Git revision.
+#[utoipa::path(post,path="/api/v1/deployments/{id}/plan",tag="Deployments",request_body=GenerateDeploymentPlanRequest,
+    responses((status=200,body=DeploymentPreview),(status=400),(status=404),(status=409),(status=413),(status=415),(status=422),(status=500)))]
 async fn generate_deployment_plan(
     State(store): State<Store>,
     Path(id): Path<String>,
-    Json(request): Json<GenerateDeploymentPlanRequest>,
-) -> impl IntoResponse {
-    let deployment = match store.deployment(&id).await {
-        Ok(deployment) => deployment,
-        Err(error) => return store_error(error),
+    auth: server_access::Session,
+    headers: HeaderMap,
+    body: Result<Json<GenerateDeploymentPlanRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response, Response> {
+    let session = server_access::admin(&auth, &headers)?;
+    let Json(request) = deployment_json(body)?;
+    let pin = store
+        .deployment_access(session, &id)
+        .await
+        .map_err(deployment_error)?;
+    let deployment = pin.deployment;
+    let source = if request.config.is_none() {
+        let task = store
+            .task_for_run(&deployment.run_id)
+            .await
+            .map_err(deployment_error)?;
+        let repo = browse_repository_path(&task.repository_owner, &task.repository_name)
+            .map_err(IntoResponse::into_response)?;
+        Some((repo, deployment.revision.clone()))
+    } else {
+        None
     };
-    let config =
-        match request.config {
-            Some(config) => config,
-            None => {
-                let task = match store.task_for_run(&deployment.run_id).await {
-                    Ok(task) => task,
-                    Err(error) => return store_error(error),
-                };
-                let repository_path =
-                    match browse_repository_path(&task.repository_owner, &task.repository_name) {
-                        Ok(path) => path,
-                        Err(status) => {
-                            return (
-                                status,
-                                Json(json!({"error": "deployment repository not found"})),
-                            )
-                                .into_response()
-                        }
-                    };
-                match read_blob(
-                    &repository_path,
-                    &deployment.revision,
-                    ".jewel/jewel.yml",
-                    256 * 1024,
-                ) {
-                    Ok(config) => config,
-                    Err(error) => return (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({
-                            "error": format!("could not read .jewel/jewel.yml at revision: {error}")
-                        })),
-                    )
-                        .into_response(),
-                }
+    let result = tokio::task::spawn_blocking(move || {
+        let config = match source {
+            Some((repo, revision)) => {
+                read_blob(&repo, &revision, ".jewel/jewel.yml", 256 * 1024).ok()?
             }
+            None => request.config?,
         };
-    let generated = match parse_deployment_config(&config) {
-        Ok(plan) => plan,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response()
-        }
+        parse_deployment_config(&config).ok()
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    if store
+        .deployment_access(session, &id)
+        .await
+        .map_err(deployment_error)?
+        .deployment
+        != deployment
+    {
+        return Err(deployment_error(StoreError::Conflict));
+    }
+    let generated = result.ok_or_else(|| {
+        deployment_error(StoreError::InvalidValue("deployment configuration".into()))
+    })?;
+    let plan_id = request
+        .plan_id
+        .unwrap_or_else(|| format!("deployment-{id}"));
+    if !valid_manual_plan_id(&plan_id, &id) {
+        return Err(deployment_error(StoreError::InvalidValue("plan_id".into())));
     };
     let plan = DeploymentPlan {
-        plan_id: request
-            .plan_id
-            .unwrap_or_else(|| format!("deployment-{}", deployment.id)),
+        plan_id,
         revision: deployment.revision.clone(),
         steps: generated.steps.into_iter().map(deployment_step).collect(),
         rollback_steps: generated
@@ -5541,25 +5579,15 @@ async fn generate_deployment_plan(
         health_check: generated.health,
         rollback_health_check: generated.rollback_health,
     };
-    (
-        StatusCode::OK,
-        Json(json!({"deployment": deployment, "plan": plan, "require_approval": generated.require_approval})),
-    )
-        .into_response()
+    Ok(private_json(DeploymentPreview {
+        deployment,
+        plan,
+        require_approval: generated.require_approval,
+    }))
 }
 
 fn default_deployment_lease() -> u64 {
     300
-}
-
-fn node_deployment_state(state: &str) -> Option<&'static str> {
-    match state {
-        "running" | "cancelling" | "rolling_back" | "verify_failed" => Some("deploying"),
-        "succeeded" => Some("succeeded"),
-        "rolled_back" => Some("rolled_back"),
-        "rollback_failed" | "failed" | "lease_expired" | "cancelled" => Some("failed"),
-        _ => None,
-    }
 }
 
 async fn require_deployment_capabilities(
@@ -5567,7 +5595,7 @@ async fn require_deployment_capabilities(
     plan: &DeploymentPlan,
     git_build: bool,
     proxy_verify: bool,
-) -> Result<bool> {
+) -> Result<serde_json::Value> {
     let info = session
         .request(RpcRequest {
             id: 999,
@@ -5592,7 +5620,7 @@ async fn require_deployment_capabilities(
         !git_build || capabilities["git_build"] == 1,
         "upgrade jewel-node: git-build unavailable"
     );
-    Ok(capabilities["archive_retention"] == 1)
+    Ok(capabilities)
 }
 
 fn check_deployment_capabilities(
@@ -5639,223 +5667,480 @@ fn legacy_target_cannot_silently_skip_rollback_stability_or_deadlines() {
         .unwrap();
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct DeploymentReceipt {
+    deployment: jewel_store::DeploymentRecord<String>,
+    node: jewel_node::DeploymentJournal,
+}
+
+fn journal_progress(node: &jewel_node::DeploymentJournal) -> Result<Option<&'static str>> {
+    use jewel_node::PendingAction::{Rollback, VerifyRollback};
+    anyhow::ensure!(
+        node.next_step == node.completed_steps.len()
+            && node.next_step <= 128
+            && node.completed_rollback_steps.len() <= 128,
+        "invalid step count"
+    );
+    let state = node.state.as_str();
+    let error = node
+        .last_error
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let phase = node.failure_phase.as_deref();
+    let rollback = !node.completed_rollback_steps.is_empty();
+    anyhow::ensure!(
+        node.proxy_verified.is_none()
+            || (state == "succeeded" && node.proxy_verified == Some(true)),
+        "invalid proxy receipt"
+    );
+    if node.needs_inspection() {
+        anyhow::ensure!(
+            matches!(
+                state,
+                "interrupted" | "failed" | "lease_expired" | "cancelled"
+            ) && node.lease_expires_at.is_none(),
+            "invalid interruption"
+        );
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        if state == "running" {
+            node.lease_expires_at.is_some_and(|t| t > 0)
+        } else {
+            node.lease_expires_at.is_none()
+        },
+        "inconsistent lease"
+    );
+    let rollback_action = matches!(node.pending_action, Some(Rollback(_) | VerifyRollback));
+    let failed = error && matches!(phase, Some("deploy" | "verify"));
+    match state {
+        "running" | "cancelling"
+            if !rollback_action && !rollback && phase.is_none() && node.last_error.is_none() =>
+        {
+            return Ok(Some("deploying"))
+        }
+        "rolling_back" if failed && (node.pending_action.is_none() || rollback_action) => {
+            return Ok(Some("deploying"))
+        }
+        "verify_failed" if error => return Ok(Some("deploying")),
+        _ => (),
+    }
+    anyhow::ensure!(node.pending_action.is_none(), "unfinished terminal journal");
+    match state {
+        "succeeded" if node.last_error.is_none() && phase.is_none() && !rollback => {
+            Ok(Some("succeeded"))
+        }
+        "rolled_back" if rollback && failed => Ok(Some("rolled_back")),
+        "rollback_failed" if failed => Ok(Some("failed")),
+        "failed"
+            if !rollback
+                && (failed || (error && phase == Some("preflight") && node.next_step == 0)) =>
+        {
+            Ok(Some("failed"))
+        }
+        _ => anyhow::bail!("inconsistent deployment receipt"),
+    }
+}
+
+#[test]
+fn contradictory_journals_cannot_release_a_target() {
+    let mut journal: jewel_node::DeploymentJournal = serde_json::from_value(json!({
+        "deployment_id":"d", "revision":"r", "plan_id":"p", "state":"running",
+        "lease_expires_at":90, "last_error":null, "next_step":0, "completed_steps":[]
+    }))
+    .unwrap();
+    assert_eq!(journal_progress(&journal).unwrap(), Some("deploying"));
+    journal.last_error = Some("deployment executor interrupted; verify target manually".into());
+    assert!(journal_progress(&journal).is_err());
+    journal.state = "failed".into();
+    journal.lease_expires_at = None;
+    assert_eq!(journal_progress(&journal).unwrap(), None);
+    journal.last_error = Some("cancelled".into());
+    assert!(journal_progress(&journal).is_err());
+    journal.failure_phase = Some("deploy".into());
+    assert_eq!(journal_progress(&journal).unwrap(), Some("failed"));
+    journal.state = "rolled_back".into();
+    assert!(journal_progress(&journal).is_err());
+    journal.completed_rollback_steps.push("restore".into());
+    assert_eq!(journal_progress(&journal).unwrap(), Some("rolled_back"));
+    journal.pending_action = Some(jewel_node::PendingAction::VerifyRollback);
+    assert!(journal_progress(&journal).is_err());
+    journal.pending_action = None;
+    journal.next_step = 1;
+    assert!(journal_progress(&journal).is_err());
+}
+
+fn journal_state(
+    pin: &DeploymentAccess,
+    node: &jewel_node::DeploymentJournal,
+) -> Result<Option<&'static str>> {
+    anyhow::ensure!(
+        node.deployment_id == pin.deployment.id
+            && node.revision == pin.deployment.revision
+            && pin.matches_plan(&node.plan_id),
+        "journal identity mismatch"
+    );
+    let state = journal_progress(node)?;
+    if pin.managed || state.is_none() {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        node.proxy_verified.is_none(),
+        "unexpected manual proxy verification"
+    );
+    if pin.block_ports().is_some() && node.failure_phase.as_deref() != Some("preflight") {
+        let has_rollback = !pin.matches_completed(&[], true);
+        anyhow::ensure!(
+            match node.state.as_str() {
+                "failed" => !has_rollback,
+                "rolling_back" | "rolled_back" | "rollback_failed" => has_rollback,
+                _ => true,
+            },
+            "unexpected rollback outcome"
+        );
+    }
+    if node.failure_phase.as_deref() == Some("verify") || node.state == "succeeded" {
+        anyhow::ensure!(
+            pin.matches_completed(&node.completed_steps, false),
+            "incomplete forward steps"
+        );
+    }
+    if node.state == "rolled_back" {
+        anyhow::ensure!(
+            pin.matches_completed(&node.completed_rollback_steps, true),
+            "invalid rollback receipt"
+        );
+    }
+    if node.state == "succeeded" {
+        if let Some(block) = pin.block_ports() {
+            anyhow::ensure!(
+                node.port_audit
+                    .as_ref()
+                    .is_some_and(|a| a.block == block && (!block || a.clear())),
+                "port audit missing or failed"
+            );
+        }
+    }
+    Ok(state)
+}
+
+async fn deployment_journal(
+    pin: &DeploymentAccess,
+    mut session: NodeSession,
+    request: RpcRequest<serde_json::Value>,
+    deadline: Duration,
+) -> Result<(jewel_node::DeploymentJournal, Option<&'static str>), Response> {
+    let reply = session.request_paced(request, deadline, None).await;
+    let _ = timeout(Duration::from_secs(3), session.close()).await;
+    let bad = || {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error":"deployment_unconfirmed"})),
+        )
+            .into_response()
+    };
+    let node = reply
+        .ok()
+        .filter(|r| r.error.is_none())
+        .and_then(|r| r.result)
+        .and_then(|v| serde_json::from_value(v).ok())
+        .ok_or_else(bad)?;
+    let state = journal_state(pin, &node).map_err(|_| bad())?;
+    Ok((node, state))
+}
+
+async fn deployment_rpc(
+    store: &Store,
+    token: &str,
+    pin: &DeploymentAccess,
+    session: NodeSession,
+    request: RpcRequest<serde_json::Value>,
+    deadline: Duration,
+) -> Result<Response, Response> {
+    let (node, state) = deployment_journal(pin, session, request, deadline).await?;
+    let deployment = store
+        .deployment_receipt(token, pin, state)
+        .await
+        .map_err(deployment_error)?;
+    Ok(private_json(DeploymentReceipt { deployment, node }))
+}
+
+/// Claim once and submit a manual plan. On an ambiguous reply, inspect status, never replay.
+#[utoipa::path(post,path="/api/v1/deployments/{id}/execute",tag="Deployments",request_body=ExecuteDeploymentRequest,
+    responses((status=200,body=DeploymentReceipt),(status=400),(status=404),(status=409),(status=413),(status=415),(status=422),(status=500),(status=502)))]
 async fn execute_deployment(
     State(store): State<Store>,
     Path(id): Path<String>,
-    Json(request): Json<ExecuteDeploymentRequest>,
-) -> impl IntoResponse {
-    if store.is_managed_deployment(&id).await.unwrap_or(true) {
-        return StatusCode::CONFLICT.into_response();
+    auth: server_access::Session,
+    headers: HeaderMap,
+    body: Result<Json<ExecuteDeploymentRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response, Response> {
+    let token = server_access::admin(&auth, &headers)?;
+    let Json(request) = deployment_json(body)?;
+    let pin = store
+        .deployment_access(token, &id)
+        .await
+        .map_err(deployment_error)?;
+    if pin.managed {
+        return Err(deployment_error(StoreError::Conflict));
     }
+    let block = config::get().deploy.block_exposed_ports;
     let request = DeployPlanRequest {
         deployment_id: id.clone(),
         port_policy: Some(jewel_node::PortPolicy {
-            block: config::get().deploy.block_exposed_ports,
+            block,
             declared: vec![],
         }),
         plan: request.plan,
         lease_seconds: request.lease_seconds,
     };
-    if let Err(error) = jewel_node::validate_deployment_plan(&request) {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response();
-    }
-    let (deployment, _server, mut session, _access) =
-        match deployment_node_session(&store, &id).await {
-            Ok(value) => value,
-            Err(response) => return response,
-        };
-    if request.plan.revision != deployment.revision {
-        let _ = session.close().await;
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "deployment plan revision does not match persisted deployment"})),
-        )
-            .into_response();
-    }
-    if let Err(error) =
-        require_deployment_capabilities(&mut session, &request.plan, false, false).await
+    if request.plan.revision != pin.deployment.revision
+        || !valid_manual_plan_id(&request.plan.plan_id, &id)
+        || jewel_node::validate_deployment_plan(&request).is_err()
     {
-        let _ = session.close().await;
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({"error":error.to_string()})),
-        )
-            .into_response();
+        return Err(deployment_error(StoreError::InvalidValue(
+            "deployment plan".into(),
+        )));
     }
-    if let Err(error) = store.claim_deployment(&id).await {
-        let _ = session.close().await;
-        let status = if matches!(error, StoreError::Conflict) {
-            StatusCode::CONFLICT
-        } else {
-            StatusCode::BAD_REQUEST
-        };
-        return (status, Json(json!({"error": error.to_string()}))).into_response();
+    if pin.deployment.state != "queued" {
+        return Err(deployment_error(StoreError::Conflict));
     }
-    let response = session
-        .request(RpcRequest {
-            id: 1,
-            method: "deploy.plan".into(),
-            params: json!(request),
-        })
-        .await;
-    let _ = session.close().await;
-    match response {
-        Ok(response) if response.error.is_none() => {
-            let state = response
-                .result
-                .as_ref()
-                .and_then(|value| value.get("state"))
-                .and_then(serde_json::Value::as_str);
-            if let Some(persisted_state) = state.and_then(node_deployment_state) {
-                let _ = store.update_deployment_state(&id, persisted_state).await;
-            }
-            let deployment = store.deployment(&id).await.unwrap_or(deployment);
-            (
-                StatusCode::OK,
-                Json(json!({"deployment": deployment, "node": response.result})),
-            )
-                .into_response()
+    let (deployment, _, mut session, _access) = deployment_node_session(&store, &id).await?;
+    let claim = async {
+        if deployment != pin.deployment
+            || store
+                .deployment_access(token, &id)
+                .await
+                .map_err(deployment_error)?
+                != pin
+        {
+            return Err(deployment_error(StoreError::Conflict));
         }
-        Ok(response) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error": response.error, "status": "degraded"})),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error": error.to_string(), "status": "degraded"})),
-        )
-            .into_response(),
+        require_deployment_capabilities(&mut session, &request.plan, false, false)
+            .await
+            .and_then(|caps| {
+                anyhow::ensure!(caps["manual_fence"] == 1, "manual inspection unsupported");
+                Ok(())
+            })
+            .map_err(|_| {
+                deployment_error(StoreError::InvalidTransition(
+                    "deployment capabilities unavailable".into(),
+                ))
+            })?;
+        let ids = |steps: &[DeployStep]| steps.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        store
+            .claim_manual_deployment(
+                token,
+                &pin,
+                &request.plan.plan_id,
+                block,
+                &ids(&request.plan.steps),
+                &ids(&request.plan.rollback_steps),
+            )
+            .await
+            .map_err(deployment_error)
     }
+    .await;
+    let claimed = match claim {
+        Ok(pin) => pin,
+        Err(error) => {
+            let _ = timeout(Duration::from_secs(3), session.close()).await;
+            return Err(error);
+        }
+    };
+    let rpc = RpcRequest {
+        id: 1,
+        method: "deploy.plan".into(),
+        params: json!(request),
+    };
+    let deadline = Duration::from_secs(request.plan.timeout_seconds.unwrap_or(1800) + 30);
+    deployment_rpc(&store, token, &claimed, session, rpc, deadline).await
 }
 
+/// Read the node journal. Only manual deployments reconcile controller state here.
+#[utoipa::path(post,path="/api/v1/deployments/{id}/status",tag="Deployments",
+    responses((status=200,body=DeploymentReceipt),(status=400),(status=404),(status=409),(status=500),(status=502)))]
 async fn deployment_node_status(
     State(store): State<Store>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
     deployment_node_control(
         &store,
-        &id,
-        "deploy.status",
-        DeployIdRequest {
-            deployment_id: id.clone(),
-        },
+        server_access::admin(&auth, &headers)?,
+        id,
+        DeploymentControl::Status,
+        None,
     )
     .await
 }
 
+/// Request cancellation of an active manual deployment. Check the returned journal.
+#[utoipa::path(post,path="/api/v1/deployments/{id}/cancel",tag="Deployments",
+    responses((status=200,body=DeploymentReceipt),(status=400),(status=404),(status=409),(status=500),(status=502)))]
 async fn cancel_deployment(
     State(store): State<Store>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
     deployment_node_control(
         &store,
-        &id,
-        "deploy.cancel",
-        DeployIdRequest {
-            deployment_id: id.clone(),
-        },
+        server_access::admin(&auth, &headers)?,
+        id,
+        DeploymentControl::Cancel,
+        None,
     )
     .await
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct RenewDeploymentRequest {
     #[serde(default = "default_deployment_lease")]
+    #[schema(minimum = 1, maximum = 86400, default = 300)]
     lease_seconds: u64,
 }
 
+/// Request renewal from a live executor. Renewal never extends the plan deadline.
+#[utoipa::path(post,path="/api/v1/deployments/{id}/renew",tag="Deployments",request_body=RenewDeploymentRequest,
+    responses((status=200,body=DeploymentReceipt),(status=400),(status=404),(status=409),(status=413),(status=415),(status=422),(status=500),(status=502)))]
 async fn renew_deployment(
     State(store): State<Store>,
     Path(id): Path<String>,
-    Json(request): Json<RenewDeploymentRequest>,
-) -> impl IntoResponse {
+    auth: server_access::Session,
+    headers: HeaderMap,
+    body: Result<Json<RenewDeploymentRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response, Response> {
+    let token = server_access::admin(&auth, &headers)?;
+    let Json(request) = deployment_json(body)?;
+    if !(1..=86400).contains(&request.lease_seconds) {
+        return Err(deployment_error(StoreError::InvalidValue(
+            "lease_seconds".into(),
+        )));
+    }
     deployment_node_control(
         &store,
-        &id,
-        "deploy.renew",
-        DeployRenewRequest {
-            deployment_id: id.clone(),
-            lease_seconds: request.lease_seconds,
-        },
+        token,
+        id,
+        DeploymentControl::Renew,
+        Some(request.lease_seconds),
     )
     .await
 }
 
-async fn deployment_node_control<T: Serialize>(
+async fn authorized_control_session(
     store: &Store,
-    id: &str,
-    method: &str,
-    params: T,
-) -> Response {
-    let managed = match store.is_managed_deployment(id).await {
-        Ok(value) => value,
-        Err(error) => return store_error(error),
-    };
-    if managed && method != "deploy.status" {
-        return StatusCode::CONFLICT.into_response();
+    token: &str,
+    pin: &DeploymentAccess,
+    action: DeploymentControl,
+) -> Result<(NodeSession, tokio::sync::OwnedRwLockReadGuard<()>), Response> {
+    let (_, _, session, guard) = deployment_node_session(store, &pin.deployment.id).await?;
+    if let Err(e) = store.authorize_deployment_control(token, pin, action).await {
+        let _ = timeout(Duration::from_secs(3), session.close()).await;
+        return Err(deployment_error(e));
     }
-    let (deployment, _server, mut session, _access) = match deployment_node_session(store, id).await
-    {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    let response = session
-        .request(RpcRequest {
-            id: 1,
-            method: method.into(),
-            params: serde_json::to_value(params).unwrap_or_else(|_| json!({})),
-        })
-        .await;
-    let _ = session.close().await;
-    match response {
-        Ok(response) if response.error.is_none() => {
-            if managed {
-                return Json(json!({"deployment":deployment,"node":response.result}))
-                    .into_response();
-            }
-            if let Some(state) = response
-                .result
-                .as_ref()
-                .and_then(|value| value.get("state"))
-                .and_then(serde_json::Value::as_str)
-            {
-                if let Some(persisted_state) = node_deployment_state(state) {
-                    let _ = store.update_deployment_state(id, persisted_state).await;
-                }
-            }
-            let deployment = store.deployment(id).await.unwrap_or(deployment);
-            (
-                StatusCode::OK,
-                Json(json!({"deployment": deployment, "node": response.result})),
-            )
-                .into_response()
-        }
-        Ok(response) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error": response.error, "status": "degraded"})),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error": error.to_string(), "status": "degraded"})),
-        )
-            .into_response(),
-    }
+    Ok((session, guard))
 }
 
+async fn deployment_node_control(
+    store: &Store,
+    token: &str,
+    id: String,
+    action: DeploymentControl,
+    lease: Option<u64>,
+) -> Result<Response, Response> {
+    let pin = store
+        .deployment_access(token, &id)
+        .await
+        .map_err(deployment_error)?;
+    if action != DeploymentControl::Status
+        && (pin.managed || !matches!(pin.deployment.state.as_str(), "deploying" | "verifying"))
+    {
+        return Err(deployment_error(StoreError::Conflict));
+    }
+    let method = match action {
+        DeploymentControl::Status => "deploy.status",
+        DeploymentControl::Cancel => "deploy.cancel",
+        DeploymentControl::Renew => "deploy.renew",
+        DeploymentControl::Inspect => return Err(deployment_error(StoreError::Conflict)),
+    };
+    let (session, _access) = authorized_control_session(store, token, &pin, action).await?;
+    let params = match lease {
+        Some(lease_seconds) => json!(DeployRenewRequest {
+            deployment_id: id,
+            lease_seconds
+        }),
+        None => json!(DeployIdRequest { deployment_id: id }),
+    };
+    deployment_rpc(
+        store,
+        token,
+        &pin,
+        session,
+        RpcRequest {
+            id: 1,
+            method: method.into(),
+            params,
+        },
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+/// Update a manual record. Claimed plans require a node receipt or an explicit failure inspection.
+#[utoipa::path(post,path="/api/v1/deployments/{id}/state",tag="Deployments",request_body=DeploymentStateRequest,
+    responses((status=200,body=jewel_store::DeploymentRecord<String>),(status=400),(status=404),(status=409),(status=413),(status=415),(status=422),(status=500),(status=502)))]
 async fn update_deployment_state(
     State(store): State<Store>,
     Path(id): Path<String>,
-    Json(request): Json<DeploymentStateRequest>,
-) -> impl IntoResponse {
-    if store.is_managed_deployment(&id).await.unwrap_or(true) {
-        return StatusCode::CONFLICT.into_response();
-    }
-    match store.update_deployment_state(&id, &request.state).await {
-        Ok(item) => (StatusCode::OK, Json(item)).into_response(),
-        Err(error) => store_error(error),
-    }
+    auth: server_access::Session,
+    headers: HeaderMap,
+    body: Result<Json<DeploymentStateRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response, Response> {
+    let token = server_access::admin(&auth, &headers)?;
+    let Json(request) = deployment_json(body)?;
+    let inspection = if request.inspected {
+        let pin = store
+            .deployment_access(token, &id)
+            .await
+            .map_err(deployment_error)?;
+        let plan_id = request
+            .plan_id
+            .unwrap_or_else(|| format!("deployment-{id}"));
+        if request.state != "failed"
+            || pin.managed
+            || pin.block_ports().is_none()
+            || pin.deployment.state != "deploying"
+            || !pin.matches_plan(&plan_id)
+        {
+            return Err(deployment_error(StoreError::Conflict));
+        }
+        let (session, _guard) =
+            authorized_control_session(&store, token, &pin, DeploymentControl::Inspect).await?;
+        // A detached or delayed plan must not take the target after we release it.
+        let rpc = RpcRequest {
+            id: 1,
+            method: "deploy.fence_manual".into(),
+            params: json!({"deployment_id":id,"revision":pin.deployment.revision,"plan_id":plan_id}),
+        };
+        let (journal, _) = deployment_journal(&pin, session, rpc, Duration::from_secs(30)).await?;
+        if !journal.needs_inspection() {
+            return Err(deployment_error(StoreError::Conflict));
+        }
+        Some(pin)
+    } else {
+        if request.plan_id.is_some() {
+            return Err(deployment_error(StoreError::Conflict));
+        }
+        None
+    };
+    store
+        .edit_manual_deployment(token, &id, &request.state, inspection.as_ref())
+        .await
+        .map(private_json)
+        .map_err(deployment_error)
 }
 
 /// Read Run events in sequence order.

@@ -1346,6 +1346,8 @@ assert manifest["base"]==sys.argv[1] and manifest["revision"]==sys.argv[2] and m
 print("Incremental Git deployment:",manifest)' "$broken_revision" "$docs_head"
 check_service
 echo 'Managed executor interruption, restart, notification, inspection and stale receipt rejection OK'
+printf '%s\n' "$session" | python3 scripts/test-deploy-recovery.py manual "$BASE_URL" "$deploy_id" "$docs_run" "$revision"
+check_service
 echo "[14/16] inspect and restart a managed container; preview and reclaim only old images"
 docker compose up -d --pull never --wait demo-engine >/dev/null
 docker save "$JEWEL_DEMO_PYTHON" | docker compose exec -T demo-engine docker load >/dev/null

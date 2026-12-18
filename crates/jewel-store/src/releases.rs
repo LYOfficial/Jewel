@@ -720,15 +720,6 @@ impl Store {
         Ok(())
     }
 
-    pub async fn is_managed_deployment(&self, id: &str) -> Result<bool, StoreError> {
-        Ok(
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run_releases WHERE deployment_id = ?)")
-                .bind(id)
-                .fetch_one(&self.pool)
-                .await?,
-        )
-    }
-
     pub(super) async fn record_merge(
         tx: &mut Transaction<'_, Sqlite>,
         run: &str,
@@ -1221,6 +1212,124 @@ mod tests {
                 .await?
                 .require_approval
         );
+        store.pool.close().await;
+        crate::remove_fixture_files(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_claim_rechecks_session_and_serializes_receipts() -> Result<(), StoreError> {
+        use crate::{CreateDeploymentInput, DeploymentControl};
+        let path = std::env::temp_dir().join(format!("jewel-manual-{}.db", uuid::Uuid::now_v7()));
+        let store = release_queue(&path).await?;
+        sqlx::query("UPDATE servers SET host_key_confirmed=1,status='ready'")
+            .execute(store.pool())
+            .await?;
+        let revoked = session_for(&store, "admin").await?;
+        let session = store.issue_password_session("admin", "test").await?;
+        let item = as_admin(store.create_manual_deployment(
+            &revoked,
+            &CreateDeploymentInput {
+                run_id: "one",
+                server_id: "s",
+                revision: "manual",
+                health: "pending",
+                rollback_revision: None,
+            },
+        ))
+        .await?;
+        let id = &item.id;
+        let pin = as_admin(store.deployment_access(&revoked, id)).await?;
+        let steps = ["publish".to_string()];
+        let undo = ["restore".to_string()];
+        let claim = async |token: &str| {
+            as_admin(store.claim_manual_deployment(token, &pin, "custom", true, &steps, &undo))
+                .await
+        };
+        assert!(matches!(claim(&session).await, Err(StoreError::Conflict)));
+        assert!(matches!(
+            as_admin(store.edit_manual_deployment(&session, id, "succeeded", None)).await,
+            Err(StoreError::Conflict)
+        ));
+        let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("UPDATE deployments SET state='failed' WHERE id='d1'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+            .bind(crate::hash_token(&revoked))
+            .execute(&mut *tx)
+            .await?;
+        let (lost, committed) = tokio::join!(claim(&revoked), async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tx.commit().await
+        });
+        committed?;
+        assert!(matches!(lost, Err(StoreError::Forbidden)));
+        assert!(matches!(
+            store.claim_deployment(id).await,
+            Err(StoreError::Conflict)
+        ));
+        sqlx::query("CREATE TRIGGER block_claim BEFORE INSERT ON audit_log WHEN NEW.event->>'$.event'='deployment.claimed' BEGIN SELECT RAISE(ABORT,'fixture'); END").execute(store.pool()).await?;
+        assert!(matches!(
+            claim(&session).await,
+            Err(StoreError::Database(_))
+        ));
+        assert_eq!(store.deployment(id).await?, item);
+        sqlx::query("DROP TRIGGER block_claim")
+            .execute(store.pool())
+            .await?;
+        let (a, b) = tokio::join!(claim(&session), claim(&session));
+        let claimed = match (a, b) {
+            (Ok(pin), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(pin)) => pin,
+            _ => panic!("expected one exclusive claim"),
+        };
+        assert!(claimed.matches_plan("custom") && !claimed.matches_plan("wrong"));
+        assert!(claimed.matches_completed(&steps, false) && claimed.matches_completed(&undo, true));
+        assert!(!claimed.matches_completed(&[], false) && !claimed.matches_completed(&steps, true));
+        assert!(matches!(
+            as_admin(store.edit_manual_deployment(&session, id, "failed", None)).await,
+            Err(StoreError::Conflict)
+        ));
+        assert!(matches!(
+            store.claim_deployment("d2").await,
+            Err(StoreError::Conflict)
+        ));
+        sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        for action in [
+            DeploymentControl::Cancel,
+            DeploymentControl::Renew,
+            DeploymentControl::Status,
+            DeploymentControl::Inspect,
+        ] {
+            assert!(matches!(
+                as_admin(store.authorize_deployment_control(&session, &claimed, action)).await,
+                Err(StoreError::Forbidden)
+            ));
+        }
+        let record = async |state: &str| {
+            as_admin(store.deployment_receipt(&session, &claimed, Some(state))).await
+        };
+        assert!(matches!(record("failed").await, Err(StoreError::Forbidden)));
+        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        assert_eq!(record("rolled_back").await?.state, "rolled_back");
+        assert_eq!(record("rolled_back").await?.state, "rolled_back");
+        for stale in ["deploying", "failed", "succeeded"] {
+            assert!(matches!(record(stale).await, Err(StoreError::Conflict)));
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_log WHERE event->>'$.deployment_id'=?"
+            )
+            .bind(id)
+            .fetch_one(store.pool())
+            .await?,
+            3
+        );
+        store.claim_deployment("d2").await?;
         store.pool.close().await;
         crate::remove_fixture_files(path);
         Ok(())

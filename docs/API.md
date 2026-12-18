@@ -24,7 +24,8 @@ document does not grant access to the operations it describes.
 
 The Forge subset covers instance status, dashboard bootstrap, inbox and read receipts, group Run children,
 child patches and edit snapshots,
-deployment lists, detail, decisions and inspections,
+deployment lists, detail, manual plans and execution, managed release previews,
+bindings, decisions, inspections and proxy administration,
 password sessions, GitHub and Gitee OAuth login, linking and client configuration, repository imports, identities, organization and
 repository membership, visibility, Git keys and tokens, the personal SSH vault,
 server listing, SSH identity discovery, registration, settings, permissions,
@@ -37,14 +38,13 @@ post-merge grant preview and revocation, UTC timers and push checks, direct work
 submission, full and paginated Run jobs, job details, manual execution,
 cancellation, single and group retries, Run events and Job logs (JSON and SSE), artifact lists and transfers,
 client audit submission and audit search, gateway spending limits, credential issuance and revocation, model chat (JSON and SSE), and instance and model usage reports.
-The handlers and document share route registrations. Other endpoints,
-including Git transport
-and delivery, are described separately below. Error bodies vary by endpoint;
+The handlers and document share route registrations. Git transport, health and
+metrics are described separately below. Error bodies vary by endpoint;
 check HTTP status and content type before decoding them.
 
 After `cargo build --workspace --locked`, run `uv run --no-project --with
 openapi-spec-validator==0.8.5 python scripts/test-openapi.py` to validate the
-document, exercise the local operations and check denial paths for fourteen remote
+document, exercise the local operations and check denial paths for 21 remote
 operations. For the latter's successful requests and responses, install
 `jsonschema==4.26.0` for Python 3 and run `JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`
 on a Linux Compose host. CI runs both suites. The Compose checks use the live
@@ -422,7 +422,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | PUT | `/api/v1/models/{id}/harness` | Human superadmin, 4 KiB: `{"harness":"minimal@1","expected_revision":"…"}` rechecks session and revision under the write lock, overrides future Runs and resets adaptation status to `unadapted`. Stale selection or live trial: 409. Legacy start and selection requests without a revision use the snapshot at request time. All four Harness control receipts use `private, no-store` |
 | GET/POST | `/api/v1/deployments` | List or create a deployment record. Use `?limit=25` for paged reads. On reads (list, bootstrap, single record), host operators outside the repository receive `run_id: null`. |
 | GET | `/api/v1/deployments/{id}` | Single record with the same access as the list, plus `release_phase`, `transfer` and `retry`. Returns 404 for missing or inaccessible records. |
-| POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |
+| POST | `/api/v1/deployments/{id}/state` | Report a manual state or [close a verified interruption](#manual-deployment-recovery). |
 | POST | `/api/v1/deployments/{id}/execute` | Send a revision-matched deployment plan, health check, and rollback steps to the target `jewel-node`. Generated Compose plans require `compose_preflight=1` (409 on an incompatible node). Inspect `node.state`, `node.failure_phase` and `node.last_error`; a rejected configuration returns a failed journal with phase `preflight`. |
 | POST | `/api/v1/deployments/{id}/plan` | Parse repository `.jewel/jewel.yml` deployment configuration into a typed node plan |
 | POST | `/api/v1/deployments/{id}/status` | Reconcile deployment state from the target node journal |
@@ -502,6 +502,47 @@ missing result is inconclusive. These flags do not grant scheduling eligibility.
 `GET /api/v1/deployments?limit=25` returns `{items,counts,older,newer,missing}` ordered by `(created_at,id)` descending. Pass the last ID as `before` for older results or the first ID as `after` for newer ones. Cursors are exclusive and mutually exclusive. `limit` defaults to 25 when a cursor is supplied and accepts 1–100. Empty or oversized cursors (over 128 bytes), invalid limits and unknown parameters return 400. Missing and inaccessible IDs both return the latest page with `missing:true`. Without any query parameters the legacy response is still `{items}` containing all visible deployments.
 
 `counts` and bootstrap `deploymentCounts` are `{total,finished,succeeded}` across all visible records, independent of the page. Only `succeeded`, `failed` and `rolled_back` count as finished. The dashboard displays `—` when none have finished. Each page, its cursor lookup and its counts use a single read snapshot. Responses are `private, no-store`.
+
+### Manual deployment recovery
+
+The seven manual POST operations require a human superadmin session. The server
+rechecks that session after waiting for Git or SSH, before dispatch and when
+recording results. Successful responses are `private, no-store`. A managed
+deployment allows `status` here for diagnosis only; its scheduler owns execution
+and reconciliation. Use `inspection` for a managed hold.
+
+1. POST `{run_id,server_id,revision,health?,rollback_revision?}` to `deployments`
+   (16 KiB). A 201 response is a queued record; `health` defaults to `pending`.
+2. POST `{config?,plan_id?}` to `.../plan` (512 KiB). Omit the YAML string to
+   read `.jewel/jewel.yml` at the recorded revision (256 KiB). The response is
+   `{deployment,plan,require_approval}`. Keep the original plan ID for recovery.
+   It defaults to `deployment-{id}`, must be nonblank and at most 512 UTF-8
+   bytes, and cannot be `release-{id}`.
+3. POST `{plan,lease_seconds?}` to `.../execute` (1 MiB). The target must be
+   ready and advertise `port_audit:1` and `manual_fence:1`. Only one deployment
+   can be active per target. The claim records hashes of the plan ID and ordered
+   step IDs, plus the port policy. It does not store commands or environment.
+4. Execution, `status`, `cancel` and `renew` return `{deployment,node}`. A 200
+   response reports the journal, not necessarily success. Send no body for
+   `status` and `cancel`. POST `{lease_seconds?}` to `renew` (4 KiB). Leases
+   are 1–86400 seconds, default 300. Cancellation may still be rolling back;
+   renewal does not revive an expired lease or extend the plan deadline.
+
+After a lost response, session expiry or 502 `deployment_unconfirmed`, read the
+record and use `status`. **Do not replay execution.** A missing, contradictory
+or interrupted journal cannot release a claimed target. If the executor stopped,
+inspect the host, check for surviving commands, and verify the live revision and
+health. Then POST `{"state":"failed","inspected":true,"plan_id":"…"}` to
+`.../state` (4 KiB). Omit `plan_id` only for the default. The node checks the
+execution lock and identity, fencing a missing journal against late delivery.
+Only interruption evidence permits this transition. A live plan or stale
+inspection returns 409; an unavailable node or unconfirmed result keeps the hold.
+Re-read the record before acting again. No rollback command is issued by inspection.
+
+For records without a claim, `state` accepts `{state}` with `queued`, `deploying`,
+`verifying`, `succeeded`, `failed` or `rolled_back`. Reporting success also checks
+target exclusion and domain policy. Terminal states cannot be reopened; a failed
+record may be updated to `rolled_back`.
 
 ### Managed deployment progress
 

@@ -5,6 +5,9 @@ description = "Deployment node RPC boundary"
 edition.workspace = true
 license.workspace = true
 
+[features]
+utoipa = ["dep:utoipa", "jewel-core/utoipa"]
+
 [dependencies]
 jewel-core = { path = "../jewel-core" }
 anyhow.workspace = true

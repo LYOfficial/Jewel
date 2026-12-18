@@ -1795,6 +1795,69 @@ def check_release(call, directory, spec, admin, member, model):
         call(path, token=member, status=403)
         assert db.execute("SELECT count(*) FROM audit_log WHERE event->>'$.event'='release.bound' AND event->>'$.run_id'=?", (run,)).fetchone() == (1,)
     print('Managed release: pinned Git, relay and automatic costs, atomic audit, bounds and automation read OK')
+    check_manual_deployment(call, directory, admin, member, run, oid)
+
+
+def check_manual_deployment(call, directory, admin, member, run, oid):
+    create = dict(run_id=run, server_id='target', revision=oid)
+    state = dict(state='failed')
+    execute = dict(plan=dict(plan_id='manual', revision=oid, steps=[dict(id='check', command=['true'])]))
+    for token, status in ((None, 401), (member, 403), (fixture['STATIC'], 403)):
+        call('deployments', create, status, token=token)
+        for op, body in [('state', state), ('plan', {}), ('execute', execute), ('status', None), ('cancel', None), ('renew', {})]:
+            call('deployments/a/' + op, body, status, method='POST', token=token)
+    call('deployments', dict(create, run_id='missing'), 404)
+    call('deployments', dict(create, revision=' '), 400)
+    api('deployments', dict(create, revision='x'*16384), admin, 413)
+    for op, body in [('state', state), ('execute', execute), ('cancel', None), ('renew', {})]:
+        call('deployments/a/' + op, body, 409, method='POST')
+    with closing(sqlite3.connect(directory/'jewel.db')) as db:
+        db.executescript("""CREATE TRIGGER fail_manual BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.event' LIKE 'deployment.%' BEGIN SELECT RAISE(ABORT,'fixture'); END;""")
+        api('deployments', create, admin, 500)
+        assert not db.execute('SELECT 1 FROM deployments WHERE run_id=?', (run,)).fetchone()
+        db.execute('DROP TRIGGER fail_manual')
+        item = call('deployments', create, 201)
+        prefix = 'deployments/' + item['id'] + '/'
+        assert item['state'] == 'queued' and item['health'] == 'pending'
+        preview = call(prefix+'plan', {})
+        assert preview['deployment'] == item and not preview['require_approval']
+        plan = preview['plan']
+        assert plan['revision'] == oid and plan['health_check']['kind'] == 'http'
+        assert plan['steps'][0]['id'] == 'publish' and plan['rollback_steps'][0]['id'] == 'restore'
+        inline = 'deploy:\n  strategy: systemd\n  unit: app\n  health: {kind: command, command: [probe]}\n'
+        other = call(prefix+'plan', dict(config=inline, plan_id='other'))['plan']
+        assert other['plan_id'] == 'other' and other['health_check']['kind'] == 'command'
+        call(prefix+'plan', dict(config='bad'), 400)
+        call(prefix+'execute', dict(plan=dict(plan, revision='stale')), 400)
+        call(prefix+'execute', dict(plan=dict(plan, plan_id='release-'+item['id'])), 400)
+        for invalid in (' ', 'x'*513):
+            call(prefix+'plan', dict(config=inline, plan_id=invalid), 400)
+            call(prefix+'execute', dict(plan=dict(plan, plan_id=invalid)), 400)
+        call(prefix+'execute', dict(plan=plan), 409)  # No fingerprint; no SSH attempt.
+        call(prefix+'status', status=409, method='POST')
+        call(prefix+'cancel', status=409, method='POST')
+        call(prefix+'renew', {}, 409)
+        api(prefix+'renew', dict(lease_seconds=0), admin, 400)
+        for op, body, size in [('plan', {}, 512*1024), ('execute', execute, 1024*1024), ('state', state, 4096), ('renew', {}, 4096)]:
+            api(prefix+op, dict(body, extra='x'*size), admin, 413)
+            assert api(prefix+op, dict(body, extra=True), admin, 422) == {'error': 'invalid_deployment_request'}
+            req = Request(api.__globals__['base']+'/api/v1/'+prefix+op, b'{}', {'Authorization': 'Bearer '+admin})
+            try:
+                urlopen(req, timeout=5).close()
+                raise AssertionError('accepted non-JSON deployment request')
+            except HTTPError as exc:
+                with exc:
+                    assert exc.code == 415 and json.load(exc) == {'error': 'invalid_deployment_request'}
+        assert call('deployments/'+item['id'])['state'] == 'queued'
+        call(prefix+'state', dict(state, inspected=True), 409)
+        call(prefix+'state', dict(state='unknown'), 400)
+        assert call(prefix+'state', state)['state'] == 'failed'
+        for stale in ('queued', 'deploying', 'verifying', 'succeeded'):
+            call(prefix+'state', dict(state=stale), 409)
+        events = db.execute("SELECT event->>'$.event' FROM audit_log WHERE event->>'$.deployment_id'=? ORDER BY id", (item['id'],))
+        assert [e for e, in events] == ['deployment.created', 'deployment.state']
+    print('Manual deployments: original admin, real Git and inline plans, audit rollback, managed fences and remote denials OK')
 
 
 def check_outer_limit(path, admin):

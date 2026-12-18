@@ -19,7 +19,8 @@ HARNESS = {'adapt': ('/api/v1/models/{id}/adapt', 'post'),
            'cancel-trial': ('/api/v1/models/{id}/adapt/{report}/cancel', 'post')}
 PROXY = {'approve-proxy': ('/api/v1/proxy', 'post'), 'change-proxy': ('/api/v1/proxy/{host}', 'post'),
          'expose': ('/api/v1/deployments/{id}/expose', 'get')}
-ROUTES = {name: ('/api/v1/servers/{id}/' + name, 'post') for name in REMOTE} | ARTIFACTS | EXECUTION | WORKSPACE | HARNESS | PROXY
+DEPLOYMENT = {'deploy-' + op: ('/api/v1/deployments/{id}/' + op, 'post') for op in ('execute', 'status', 'cancel', 'renew')}
+ROUTES = {name: ('/api/v1/servers/{id}/' + name, 'post') for name in REMOTE} | ARTIFACTS | EXECUTION | WORKSPACE | HARNESS | PROXY | DEPLOYMENT
 
 
 class RemoteContract:

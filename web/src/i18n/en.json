@@ -1428,6 +1428,7 @@
   "awaitingCertificate": "Awaiting certificate",
   "inactive": "Inactive",
   "theDomainIsTakenOrDeploymentStatus": "The domain is taken or deployment status changed. Refresh and try again.",
+  "proxyUnconfirmed": "Could not confirm the domain change. Refresh and check the current routes before trying again.",
   "addDomain": "Add domain",
   "loadingDomainSettings": "Loading domain settings…",
   "reverseProxyDisabled": "Reverse proxy disabled",

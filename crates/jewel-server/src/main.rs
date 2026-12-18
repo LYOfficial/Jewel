@@ -235,9 +235,6 @@ async fn serve() -> Result<()> {
         .layer(tower_http::compression::CompressionLayer::new())
         .merge(forge)
         .layer(axum::Extension(status))
-        .route("/api/v1/proxy", get(proxy::list).post(proxy::create))
-        .route("/api/v1/proxy/{host}", post(proxy::change))
-        .route("/api/v1/deployments/{id}/expose", get(proxy::proposals))
         .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
         .route("/readyz", get(metrics::ready))
         .route("/metrics", get(metrics::scrape))
@@ -2487,17 +2484,6 @@ fn default_harness() -> String {
 
 fn default_adaptation_status() -> String {
     "unadapted".into()
-}
-
-async fn superadmin_id(store: &Store, headers: &HeaderMap) -> Result<String, Response> {
-    match store
-        .session_auth_user(bearer_token(headers).unwrap_or_default())
-        .await
-    {
-        Ok(Some(auth)) if auth.is_superadmin && !auth.must_change_password => Ok(auth.user.id),
-        Ok(_) => Err(StatusCode::FORBIDDEN.into_response()),
-        Err(error) => Err(store_error(error)),
-    }
 }
 
 /// Replace the project's model bindings as a superadmin.

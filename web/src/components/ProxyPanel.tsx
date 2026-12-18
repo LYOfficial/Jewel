@@ -1,9 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { asError, useFeedback, useLanguage, useNotice, type Notice, type Translator, ApiError } from "../i18n";
-import { useEffect, useState } from "react";
+import {
+  asError,
+  useFeedback,
+  useLanguage,
+  useNotice,
+  type Notice,
+  type Translator,
+  ApiError,
+  MessageError,
+  parseDate,
+} from "../i18n";
+import { useEffect, useRef, useState } from "react";
+import type { Api, Deployment } from "./JewelApp";
+import { validDeployment } from "./dashboardRead";
+import { count, oid, slot, text, unique, uuid } from "./workflowTriggers";
+import { useResource } from "./useResource";
 
-type Api = <T>(path: string, options?: RequestInit) => Promise<T>;
-type Target = { id: string; revision: string; server_id: string };
 type Entry = { host: string; port: number; tls: boolean };
 type Route = {
   hostname: string;
@@ -18,6 +30,7 @@ type Route = {
   expires: number | null;
   last_error: string | null;
   retry_at: number;
+  failures: number;
   upstream_rtt_us: number | null;
   probed_at: string | null;
   traffic: { requests: number; errors_5xx: number; samples: number; p95_us: number | null } | null;
@@ -27,7 +40,7 @@ type Config =
   | {
       enabled: true;
       items: Route[];
-      targets: Target[];
+      targets: Deployment[];
       suffixes: string[];
       acme: boolean;
       directory: string;
@@ -36,6 +49,87 @@ type Config =
       hsts_seconds: number | null;
     };
 const endpoint = "/api/v1/proxy";
+const port = (value: number) => count(value) && value >= 1024 && value < 32768;
+function hostname(value: string) {
+  return (
+    text(value) &&
+    value.length <= 253 &&
+    /\.[a-z]+$/.test(value) &&
+    !value.endsWith(".localhost") &&
+    value.split(".").every((s) => !s.startsWith("xn--") && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(s))
+  );
+}
+function validEntries(value: { items: Entry[] }) {
+  return (
+    Array.isArray(value?.items) &&
+    value.items.length <= 32 &&
+    value.items.every((e) => hostname(e?.host) && port(e.port) && typeof e.tls === "boolean") &&
+    unique(value.items.map((e) => e.host))
+  );
+}
+function validConfig(value: Config) {
+  if (value?.enabled === false) return Object.keys(value).length === 1;
+  if (
+    value?.enabled !== true ||
+    typeof value.acme !== "boolean" ||
+    !text(value.directory) ||
+    !URL.canParse(value.directory) ||
+    !["https:", "http:"].includes(new URL(value.directory).protocol) ||
+    !Array.isArray(value.suffixes) ||
+    !value.suffixes.every(text) ||
+    !Array.isArray(value.items) ||
+    !count(value.global_rps) ||
+    !count(value.domain_rps) ||
+    !(value.hsts_seconds === null || (count(value.hsts_seconds) && value.hsts_seconds <= 63072000)) ||
+    !Array.isArray(value.targets) ||
+    !value.targets.every(
+      (d) =>
+        validDeployment(d) && text(d.run_id!) && d.state === "succeeded" && d.health === "healthy" && oid(d.revision),
+    )
+  )
+    return false;
+  const targets = new Map(value.targets.map((d) => [d.id, d.server_id]));
+  return (
+    targets.size === value.targets.length &&
+    unique([...targets.values()]) &&
+    value.items.every((r) => {
+      if (
+        !hostname(r?.hostname) ||
+        !port(r.port) ||
+        !uuid(r.generation) ||
+        !text(r.deployment_id) ||
+        !text(r.server_id) ||
+        typeof r.enabled !== "boolean" ||
+        typeof r.current !== "boolean" ||
+        typeof r.active !== "boolean" ||
+        r.current !== targets.has(r.deployment_id) ||
+        (r.current && targets.get(r.deployment_id) !== r.server_id) ||
+        r.active !== (r.enabled && r.current && r.traffic !== null) ||
+        !["none", "custom", "acme-http01"].includes(r.source) ||
+        !slot(r.expires) ||
+        !count(r.retry_at) ||
+        !slot(r.retry_at) ||
+        !count(r.failures) ||
+        !(r.last_error === null || text(r.last_error)) ||
+        !(r.upstream_rtt_us === null || count(r.upstream_rtt_us)) ||
+        !(r.probed_at === null || (text(r.probed_at) && Number.isFinite(+parseDate(r.probed_at))))
+      )
+        return false;
+      const t = r.traffic;
+      return (
+        t === null ||
+        (count(t?.requests) &&
+          count(t.errors_5xx) &&
+          t.errors_5xx <= t.requests &&
+          count(t.samples) &&
+          t.samples === Math.min(256, t.requests) &&
+          (t.samples ? count(t.p95_us!) : t.p95_us === null))
+      );
+    }) &&
+    unique(value.items.map((r) => r.hostname)) &&
+    unique(value.items.map((r) => r.generation))
+  );
+}
 function status(r: Route, tr: Translator["tr"]) {
   if (!r.enabled) return [tr("disabledCaption"), ""];
   if (!r.current) return [tr("deploymentChanged"), "warn"];
@@ -52,83 +146,100 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
   const [data, setData] = useState<Config>();
   const [refresh, setRefresh] = useState(0);
   const [target, setTarget] = useState("");
-  const [entries, setEntries] = useState<Entry[]>();
   const [domain, setDomain] = useState("");
   const [custom, setCustom] = useState(false);
   const [busy, setBusy] = useState(false);
+  const writing = useRef(false);
+  const [uncertain, setUncertain] = useState(false);
   const [error, setError] = useFeedback();
   const [loadError, setLoadError] = useFeedback();
   const [notice, setNotice] = useNotice();
   const [adding, setAdding] = useState(false);
   const server = (id: string) => servers.find((s) => s.id === id)?.name ?? id;
-  const selected = entries?.find((e) => e.host === domain);
   const config = data?.enabled ? data : undefined;
   const deployment = config?.targets.find((t) => t.id === target);
-  const pending = config?.items.some(
-    (r) => r.enabled && r.current && !r.expires && !r.last_error && r.source === "acme-http01",
+  const locked = busy || uncertain || !!loadError || !data;
+  const manifest = useResource<{ items: Entry[] }>(
+    api,
+    deployment ? `/api/v1/deployments/${encodeURIComponent(target)}/expose` : undefined,
+    refresh,
+    15000,
+    validEntries,
   );
+  const entries = manifest.value?.items;
+  const selected = entries?.find((e) => e.host === domain);
   useEffect(() => {
+    if (busy || uncertain) return;
     const controller = new AbortController();
-    const signal = controller.signal;
     let timer: number;
     async function load() {
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+      let pending = false;
       try {
-        const next = await api<Config>(endpoint, { signal });
-        if (!signal.aborted) {
-          setData(next);
-          setLoadError("");
-        }
+        const next = await api<Config>(endpoint, { signal }, 200);
+        signal.throwIfAborted();
+        if (!validConfig(next)) throw new MessageError("couldNotLoadDataTryAgain");
+        pending =
+          next.enabled &&
+          next.items.some((r) => r.enabled && r.current && !r.expires && !r.last_error && r.source === "acme-http01");
+        setData(next);
+        setLoadError("");
       } catch (e) {
-        if (!signal.aborted) setLoadError(asError(e));
+        if (controller.signal.aborted) return;
+        setData(undefined);
+        setLoadError(asError(e));
       }
-      if (!signal.aborted) timer = window.setTimeout(load, pending ? 2500 : 30000);
+      timer = window.setTimeout(load, pending ? 2500 : 30000);
     }
     void load();
     return () => {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [api, refresh, pending]);
-  useEffect(() => {
-    if (!target) return;
-    const controller = new AbortController();
-    const signal = controller.signal;
-    api<{ items: Entry[] }>(`/api/v1/deployments/${encodeURIComponent(target)}/expose`, { signal })
-      .then((v) => {
-        if (!signal.aborted) setEntries(v.items);
-      })
-      .catch((e) => {
-        if (!signal.aborted) {
-          setError(asError(e));
-          setEntries([]);
-        }
-      });
-    return () => controller.abort();
-  }, [api, target]);
+  }, [api, refresh, busy, uncertain]);
+  function reload() {
+    setData(undefined);
+    setLoadError("");
+    setError("");
+    setNotice("");
+    setUncertain(false);
+    setRefresh((n) => n + 1);
+  }
   function choose(id: string) {
     setTarget(id);
     setDomain("");
-    setEntries(undefined);
     setError("");
     setNotice("");
     setCustom(false);
   }
   async function post(path: string, body: object, message: Notice) {
+    if (locked || writing.current) return;
+    writing.current = true;
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      await api(path, { method: "POST", body: JSON.stringify(body) });
+      const signal = AbortSignal.timeout(15000);
+      const receipt = await api<{ ok: boolean }>(path, { method: "POST", body: JSON.stringify(body), signal }, 200);
+      signal.throwIfAborted();
+      if (receipt?.ok !== true || Object.keys(receipt).length !== 1) throw new MessageError("proxyUnconfirmed");
       if (path === endpoint) {
         setAdding(false);
         choose("");
       }
       setNotice(message);
+      setData(undefined);
     } catch (e) {
-      setError(e instanceof ApiError && e.status === 409 ? "theDomainIsTakenOrDeploymentStatus" : asError(e));
+      if (e instanceof ApiError && [400, 413, 415, 422].includes(e.status)) setError(e);
+      else {
+        setUncertain(true);
+        setAdding(false);
+        choose("");
+        setError(e instanceof ApiError && e.status === 409 ? "theDomainIsTakenOrDeploymentStatus" : "proxyUnconfirmed");
+      }
     } finally {
+      writing.current = false;
       setBusy(false);
-      setRefresh((n) => n + 1);
     }
   }
   const taken = config?.items.some((r) => r.hostname === domain);
@@ -143,13 +254,13 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
         <span>/</span>
         <h1 className="text-xl font-bold">{tr("domainsAndCertificates")}</h1>
         <div className="ml-auto flex gap-2">
-          <button className="j-btn" disabled={busy} onClick={() => setRefresh((n) => n + 1)}>
+          <button className="j-btn" disabled={busy} onClick={reload}>
             {tr("refresh")}
           </button>
           {config && !adding && (
             <button
               className="j-btn j-btn-primary"
-              disabled={!config.targets.length || busy}
+              disabled={!config.targets.length || locked}
               onClick={() => {
                 choose("");
                 setAdding(true);
@@ -210,8 +321,9 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
               className="j-card grid min-w-0 gap-4 p-5"
               onSubmit={(e) => {
                 e.preventDefault();
-                if (!canAdd || !selected || busy) return;
+                if (!canAdd || !selected || locked || writing.current) return;
                 const fields = new FormData(e.currentTarget);
+                for (const field of e.currentTarget.querySelectorAll("textarea")) field.value = "";
                 const source = selected.tls ? (custom ? "custom" : "acme-http01") : "none";
                 void post(
                   endpoint,
@@ -256,7 +368,9 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                       setError("");
                     }}
                   >
-                    <option value="">{deployment && !entries ? tr("readingManifest") : tr("selectDomain")}</option>
+                    <option value="">
+                      {deployment && !entries && !manifest.error ? tr("readingManifest") : tr("selectDomain")}
+                    </option>
                     {entries?.map((e) => (
                       <option key={e.host} value={e.host}>
                         {e.host} → 127.0.0.1:{e.port}
@@ -266,6 +380,11 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                 </label>
               </div>
               {target && !deployment && <p>{tr("theReleaseChangedSelectItAgain")}</p>}
+              {manifest.error && (
+                <p role="alert" className="text-[var(--bad)]">
+                  {manifest.error}
+                </p>
+              )}
               {deployment && entries?.length === 0 && <p>{tr("noDomainsMatchThePolicyCheckDeploy")}</p>}
               {taken && <p className="text-[var(--warn)]">{tr("thisDomainIsAlreadyListed")}</p>}
               {deployment && selected && !taken && (
@@ -299,6 +418,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                           <textarea
                             className="j-input mt-2 h-24 py-2 font-mono"
                             name="chain"
+                            disabled={busy}
                             required
                             spellCheck={false}
                           />
@@ -308,6 +428,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                           <textarea
                             className="j-input mt-2 h-24 py-2 font-mono"
                             name="key"
+                            disabled={busy}
                             required
                             autoComplete="off"
                             spellCheck={false}
@@ -331,7 +452,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                 >
                   {tr("cancel")}
                 </button>
-                <button type="submit" className="j-btn j-btn-primary" disabled={busy || !canAdd}>
+                <button type="submit" className="j-btn j-btn-primary" disabled={locked || !canAdd}>
                   {tr("approveAndEnable")}
                 </button>
               </div>
@@ -356,12 +477,16 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                   <div className="ml-auto flex gap-2">
                     <button
                       className="j-btn j-btn-sm"
-                      disabled={busy || (!r.enabled && !r.current)}
+                      disabled={locked || (!r.enabled && !r.current)}
                       onClick={() => act(r.enabled ? "disable" : "enable")}
                     >
                       {r.enabled ? tr("disable") : tr("enable")}
                     </button>
-                    <button className="j-btn j-btn-sm text-[var(--bad)]" disabled={busy} onClick={() => act("delete")}>
+                    <button
+                      className="j-btn j-btn-sm text-[var(--bad)]"
+                      disabled={locked}
+                      onClick={() => act("delete")}
+                    >
                       {tr("delete")}
                     </button>
                   </div>

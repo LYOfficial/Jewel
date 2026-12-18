@@ -1645,6 +1645,29 @@ def check_dashboard(call, admin, member, pull):
     print('Dashboard: live lists, human and automation scope, inbox receipts, limits and isolation OK')
 
 
+def check_proxy(call, spec, admin, member):
+    schemas = spec['components']['schemas']
+    assert 'certificate' not in schemas['ProxyRoute']['properties']
+    for name in ('private_key', 'chain'):
+        assert schemas['ProxyApproval']['properties'][name]['writeOnly']
+    settings = Draft202012Validator(spec).evolve(schema=schemas['ProxySettings'])
+    assert not settings.is_valid({'enabled': True})
+    assert call('proxy') == {'enabled': False}
+    approval = dict(hostname='app.test', deployment_id='missing', port=8080, source='none')
+    change = dict(generation='original', action='disable')
+    for token, code in ((None, 401), (fixture['STATIC'], 403), (member, 403), (admin, 503)):
+        if token != admin:
+            call('proxy', token=token, status=code)
+        call('proxy', approval, code, token=token)
+        call('proxy/app.test', change, code, token=token)
+        call('deployments/missing/expose', token=token, status=code)
+    api('proxy', dict(approval, chain='x' * 262144), admin, 413)
+    api('proxy/app.test', dict(change, generation='x' * 4096), admin, 413)
+    api('proxy/app.test', dict(change, extra=True), admin, 422)
+    api('proxy', dict(approval, private_key={'secret': fixture['SECRET']}), admin, 422)
+    print('Proxy: disabled receipt, protected declarations, redacted keys, body limits and admin-only writes OK')
+
+
 def check_deployment_history(call, directory, admin, member, actor, task):
     static = fixture['STATIC']
     assert call('deployments') == {'items': []}
@@ -2550,6 +2573,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     check_enrollment(call, spec, admin, fresh, extra_secrets)
     check_server_settings(call, directory, admin, fresh, spec)
     check_handoff(call, directory, admin, fresh, task)
+    check_proxy(call, spec, admin, fresh)
     check_deployment_history(call, directory, admin, fresh, invite['user']['id'], task['id'])
     call('audit', {}, 403, token=fresh)
     # Creation recovery deliberately revokes all of Alice's sessions.

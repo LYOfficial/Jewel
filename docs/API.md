@@ -548,7 +548,9 @@ The ordinary API request limit remains 2 MiB.
 
 ### Domains and certificates
 
-All three endpoints require a superadmin session after password rotation. The list returns `{"enabled":false}` when disabled (other operations return 503). When enabled, it includes `suffixes`, `directory`, `acme`, `targets` and `items`. `current` refers to the deployment; `active` requires the current enabled generation to be loaded by the proxy, not a successful upstream request. `expires` and `retry_at` are Unix seconds. Private keys and encrypted blobs are omitted.
+All four operations require a human superadmin session after password rotation. Successful replies use `Cache-Control: private, no-store`. `GET /api/v1/proxy` returns `{"enabled":false}` when disabled (other operations return 503). When enabled, it includes `suffixes`, `directory`, `acme`, `targets` and `items`. Routes and eligible targets share one authorized database snapshot. `current` refers to the deployment; `active` requires the current enabled generation to be loaded by the proxy, not a successful upstream request. `expires` and `retry_at` are Unix seconds. Private keys and encrypted blobs are omitted.
+
+`GET /api/v1/deployments/{id}/expose` checks the approved configuration digest at the release revision and returns `{"items":[{"host":"api.apps.example.org","port":8080,"tls":true}]}` filtered by ingress policy. It rechecks the original session after reading Git. A stale target or unavailable manifest returns 409.
 
 `global_rps` and `domain_rps` are the configured request rates for all application routes together and each hostname separately (0 disables that limit). `hsts_seconds` is null to inherit the upstream policy over TLS, 0 to clear it, or a positive max-age. These values are read-only and set at [startup](OPERATIONS.md#application-domains).
 
@@ -556,7 +558,7 @@ All three endpoints require a superadmin session after password rotation. The li
 
 POST `{"hostname":"api.apps.example.org","port":8080,"deployment_id":"…","source":"acme-http01"}` to `/api/v1/proxy`. For `custom`, also send the PEM `chain` and `private_key` over a secure connection (combined limit 128 KiB). For HTTP use `none`. The source must match the declared TLS mode. A successful approval returns `{"ok":true}`; poll the list for asynchronous issuance. A declaration mismatch returns 403; conflicting approvals, deployments or DNS records return 409.
 
-For subsequent changes POST `{"generation":"…","action":"disable"}` using the current `generation`. Actions: `enable`, `disable`, `delete`. On 409, refresh before deciding whether to retry. Deletion removes the stored certificate for this host. See [operations](OPERATIONS.md#application-domains).
+For subsequent changes POST `{"generation":"…","action":"disable"}` to `/api/v1/proxy/{host}` using the current `generation`. Actions: `enable`, `disable`, `delete`. Approval bodies are limited to 256 KiB, changes to 4 KiB. Both operations verify the original session under the write lock and commit the change and audit together. Expect HTTP 200 and `{"ok":true}`. On 409, timeout, 503 or malformed success, reread the list before deciding whether to retry: a reload can fail after commit. Deletion removes the stored certificate for this host. See [operations](OPERATIONS.md#application-domains).
 
 While a deployment owns the target, approval and re-enabling return 409. Disabling and deletion remain available. Managed releases with enabled routes require `node.info.proxy_verify: 1`. After local health succeeds, `POST /api/v1/deployments/{id}/status` can show `node.pending_action: {"phase":"verify_proxy"}`. A successful check is recorded as `node.proxy_verified: true` with the terminal journal. The verdict is internal to the original SSH channel; the HTTP API cannot submit it. A negative verdict produces `failure_phase: "verify"` and starts the original rollback plan. A missing success receipt on a gated deployment requires inspection.
 

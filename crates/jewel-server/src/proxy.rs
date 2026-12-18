@@ -343,86 +343,189 @@ pub(super) fn notify_promotion(control: &Control) {
     }
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct ProxyTraffic {
+    requests: u64,
+    errors_5xx: u64,
+    samples: usize,
+    #[schema(required = true)]
+    p95_us: Option<u64>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct ProxySite {
+    #[serde(flatten)]
+    route: ProxyRoute,
+    active: bool,
+    #[schema(required = true)]
+    traffic: Option<ProxyTraffic>,
+}
+
+fn flag(value: bool) -> utoipa::openapi::schema::Object {
+    use utoipa::openapi::schema::{ObjectBuilder, Type};
+    ObjectBuilder::new()
+        .schema_type(Type::Boolean)
+        .enum_values(Some([value]))
+        .build()
+}
+
+fn on() -> utoipa::openapi::schema::Object {
+    flag(true)
+}
+fn off() -> utoipa::openapi::schema::Object {
+    flag(false)
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+enum ProxySettings {
+    Disabled {
+        #[schema(schema_with = off)]
+        enabled: bool,
+    },
+    Enabled {
+        #[schema(schema_with = on)]
+        enabled: bool,
+        suffixes: Vec<String>,
+        acme: bool,
+        directory: String,
+        targets: Vec<jewel_store::DeploymentRecord<String>>,
+        items: Vec<ProxySite>,
+        global_rps: u32,
+        domain_rps: u32,
+        #[schema(required = true)]
+        hsts_seconds: Option<u32>,
+    },
+}
+
+/// Human superadmin. Routes and current release targets share one authorized snapshot.
+#[utoipa::path(get, path = "/api/v1/proxy", operation_id = "proxy_settings", tag = "Proxy",
+    responses((status = 200, body = ProxySettings)))]
 pub(super) async fn list(
     State(store): State<Store>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Extension(control): Extension<Control>,
-) -> Response {
-    if let Err(e) = superadmin_id(&store, &headers).await {
-        return e;
-    }
+) -> Result<Response, Response> {
+    let session = server_access::admin(&auth, &headers)?;
     let Some(manager) = control else {
-        return Json(json!({"enabled":false})).into_response();
+        store
+            .check_admin_session(session)
+            .await
+            .map_err(store_error)?;
+        return Ok(private_json(ProxySettings::Disabled { enabled: false }));
     };
-    let routes = match store.proxy_routes().await {
-        Ok(r) => r,
-        Err(e) => return store_error(e),
-    };
-    let targets = match store.proxy_targets().await {
-        Ok(r) => r,
-        Err(e) => return store_error(e),
-    };
+    let (routes, targets) = store.proxy_snapshot(session).await.map_err(store_error)?;
     let items = routes
-        .iter()
+        .into_iter()
         .map(|r| {
-            let mut v = json!(r);
             let traffic = manager.engine.traffic(&r.hostname, &r.generation);
-            v["active"] = json!(r.enabled && r.current && traffic.is_some());
-            v["traffic"] = json!(traffic.map(|t| json!({
-                "requests": t.totals.requests,
-                "errors_5xx": t.totals.errors_5xx,
-                "samples": t.samples,
-                "p95_us": t.p95_us,
-            })));
-            v
+            ProxySite {
+                active: r.enabled && r.current && traffic.is_some(),
+                route: r,
+                traffic: traffic.map(|t| ProxyTraffic {
+                    requests: t.totals.requests,
+                    errors_5xx: t.totals.errors_5xx,
+                    samples: t.samples,
+                    p95_us: t.p95_us,
+                }),
+            }
         })
         .collect::<Vec<_>>();
     let policy = &config::get().proxy;
-    Json(json!({
-        "enabled":true,"suffixes":manager.suffixes,"acme":manager.acme,
-        "directory":manager.directory,"targets":targets,"items":items,
-        "global_rps":policy.global_rps,"domain_rps":policy.domain_rps,"hsts_seconds":policy.hsts_seconds
-    })).into_response()
+    Ok(private_json(ProxySettings::Enabled {
+        enabled: true,
+        suffixes: manager.suffixes.clone(),
+        acme: manager.acme,
+        directory: manager.directory.clone(),
+        targets,
+        items,
+        global_rps: policy.global_rps,
+        domain_rps: policy.domain_rps,
+        hsts_seconds: policy.hsts_seconds,
+    }))
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct ProxyDeclaration {
+    host: String,
+    #[schema(minimum = 1024, maximum = 32767)]
+    port: u16,
+    tls: bool,
+}
+
+/// Read allowed domains from the verified release revision as a human superadmin.
+#[utoipa::path(get, path = "/api/v1/deployments/{id}/expose", operation_id = "proxy_declarations", tag = "Proxy",
+    responses((status = 200, body = openapi::Items<ProxyDeclaration>), (status = 409, description = "Release no longer current or manifest unavailable"), (status = 503, description = "Proxy disabled")))]
 pub(super) async fn proposals(
     State(store): State<Store>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Extension(control): Extension<Control>,
     Path(id): Path<String>,
-) -> Response {
-    if let Err(e) = superadmin_id(&store, &headers).await {
-        return e;
-    }
-    let Some(manager) = control else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match manager.declarations(&id).await {
-        Ok(items) => Json(json!({"items":items})).into_response(),
-        Err(_) => StatusCode::CONFLICT.into_response(),
-    }
+) -> Result<Response, Response> {
+    let session = server_access::admin(&auth, &headers)?;
+    let manager = control.ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+    let entries = manager
+        .declarations(&id)
+        .await
+        .map_err(|_| StatusCode::CONFLICT.into_response())?;
+    store
+        .check_admin_session(session)
+        .await
+        .map_err(store_error)?;
+    let items = entries
+        .into_iter()
+        .map(|e| ProxyDeclaration {
+            host: e.host,
+            port: e.port,
+            tls: e.tls,
+        })
+        .collect();
+    Ok(private_json(openapi::Items { items }))
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+struct ProxyReceipt {
+    #[schema(schema_with = on)]
+    ok: bool,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = ProxyApproval)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Approval {
     hostname: String,
     deployment_id: String,
+    #[schema(minimum = 1024, maximum = 32767)]
     port: u16,
+    #[schema(pattern = "^(none|acme-http01|custom)$")]
     source: String,
+    #[schema(write_only)]
     chain: Option<String>,
+    #[schema(write_only)]
     private_key: Option<String>,
 }
 
+/// Approve one exact release declaration. Custom TLS requires a matching PEM chain and private key.
+#[utoipa::path(post, path = "/api/v1/proxy", operation_id = "approve_proxy", tag = "Proxy", request_body = Approval,
+    responses((status = 200, body = ProxyReceipt), (status = 400, description = "Invalid hostname, certificate or source"),
+        (status = 409, description = "DNS, hostname or deployment conflict"), (status = 413, description = "Body exceeds 256 KiB"),
+        (status = 415), (status = 422), (status = 503, description = "Disabled or reload failed; reread before retrying")))]
 pub(super) async fn create(
     State(store): State<Store>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Extension(control): Extension<Control>,
-    Json(input): Json<Approval>,
+    body: Result<Json<Approval>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let actor = match superadmin_id(&store, &headers).await {
-        Ok(id) => id,
+    let session = match server_access::admin(&auth, &headers) {
+        Ok(session) => session,
         Err(e) => return e,
+    };
+    let Json(input) = match body {
+        Ok(input) => input,
+        Err(e) => return e.status().into_response(),
     };
     let Some(manager) = control else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -465,7 +568,7 @@ pub(super) async fn create(
     }
     let result = store
         .approve_proxy(
-            &actor,
+            session,
             &host,
             &input.deployment_id,
             input.port,
@@ -476,27 +579,36 @@ pub(super) async fn create(
     refresh(manager, result).await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = ProxyChange)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Change {
     generation: String,
+    #[schema(pattern = "^(enable|disable|delete)$")]
     action: String,
 }
+/// Compare the route generation before enabling, disabling or deleting a hostname.
+#[utoipa::path(post, path = "/api/v1/proxy/{host}", operation_id = "change_proxy", tag = "Proxy", request_body = Change,
+    responses((status = 200, body = ProxyReceipt), (status = 400, description = "Invalid action"),
+        (status = 409, description = "Stale generation or unavailable target"), (status = 413, description = "Body exceeds 4096 bytes"),
+        (status = 415), (status = 422), (status = 503, description = "Disabled or reload failed; reread before retrying")))]
 pub(super) async fn change(
     State(store): State<Store>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Extension(control): Extension<Control>,
     Path(host): Path<String>,
     Json(input): Json<Change>,
 ) -> Response {
-    let actor = match superadmin_id(&store, &headers).await {
-        Ok(id) => id,
+    let session = match server_access::admin(&auth, &headers) {
+        Ok(session) => session,
         Err(e) => return e,
     };
     let Some(manager) = control else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let result = store
-        .change_proxy(&actor, &host, &input.generation, &input.action)
+        .change_proxy(session, &host, &input.generation, &input.action)
         .await;
     refresh(manager, result).await
 }
@@ -509,7 +621,7 @@ async fn refresh(manager: Arc<Manager>, result: Result<(), StoreError>) -> Respo
     }
     manager.wake.notify_one();
     match manager.reload().await {
-        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Ok(()) => private_json(ProxyReceipt { ok: true }),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }

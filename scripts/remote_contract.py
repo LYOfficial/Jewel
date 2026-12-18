@@ -17,7 +17,9 @@ EXECUTION = {'execute': ('/api/v1/jobs/{id}/execute', 'post')}
 WORKSPACE = {name: ('/api/v1/runs/{id}/takeover/' + name, 'post') for name in ('list', 'file', 'commit')}
 HARNESS = {'adapt': ('/api/v1/models/{id}/adapt', 'post'),
            'cancel-trial': ('/api/v1/models/{id}/adapt/{report}/cancel', 'post')}
-ROUTES = {name: ('/api/v1/servers/{id}/' + name, 'post') for name in REMOTE} | ARTIFACTS | EXECUTION | WORKSPACE | HARNESS
+PROXY = {'approve-proxy': ('/api/v1/proxy', 'post'), 'change-proxy': ('/api/v1/proxy/{host}', 'post'),
+         'expose': ('/api/v1/deployments/{id}/expose', 'get')}
+ROUTES = {name: ('/api/v1/servers/{id}/' + name, 'post') for name in REMOTE} | ARTIFACTS | EXECUTION | WORKSPACE | HARNESS | PROXY
 
 
 class RemoteContract:
@@ -31,10 +33,11 @@ class RemoteContract:
             spec = json.load(response)
         self.validator = Draft202012Validator(spec)
         self.operations = {name: spec['paths'][path][verb] for name, (path, verb) in ROUTES.items()}
+        self.operations['proxy-settings'] = spec['paths']['/api/v1/proxy']['get']
         self.successes = set()
 
     def check(self, name, body, status, result):
-        if not self.enabled or name not in ROUTES:
+        if not self.enabled or name not in self.operations:
             return
         op = self.operations[name]
 
@@ -44,7 +47,7 @@ class RemoteContract:
             if issue:
                 raise AssertionError((name, status, list(issue.path), list(issue.schema_path)))
 
-        if name not in ('probe', 'download', 'cancel-trial'):
+        if 'requestBody' in op:
             validate(op['requestBody'], body)
         response = op['responses'][str(status)]
         if status in (200, 202):

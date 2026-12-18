@@ -1860,6 +1860,10 @@ mod tests {
         Ok(())
     }
 
+    async fn as_admin<T>(request: impl std::future::Future<Output = T>) -> T {
+        crate::with_request_actor("admin".into(), request).await
+    }
+
     #[tokio::test]
     async fn release_requires_publication_and_reconciles_failure_only_once(
     ) -> Result<(), StoreError> {
@@ -1915,6 +1919,10 @@ mod tests {
             .await
             .is_err());
         store.update_server_status("target", "ready").await?;
+        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        let session = session_for(&store, "admin").await?;
         for (run, outcome) in [
             ("first", ReleaseOutcome::Healthy),
             ("second", ReleaseOutcome::RolledBack),
@@ -2137,15 +2145,17 @@ mod tests {
                     !pins.is_empty()
                 );
                 if run == "next" {
-                    store
-                        .change_proxy("admin", "app.test", &pins[0], "disable")
-                        .await?;
+                    as_admin(store.change_proxy(&session, "app.test", &pins[0], "disable")).await?;
                     assert!(!store.proxy_verdict_allowed(&id, &pins).await?);
                     let disabled = store.proxy_routes().await?.remove(0);
                     assert!(matches!(
-                        store
-                            .change_proxy("admin", "app.test", &disabled.generation, "enable")
-                            .await,
+                        as_admin(store.change_proxy(
+                            &session,
+                            "app.test",
+                            &disabled.generation,
+                            "enable"
+                        ))
+                        .await,
                         Err(StoreError::Conflict)
                     ));
                 }
@@ -2204,15 +2214,18 @@ mod tests {
                 assert!(!events.iter().any(|event| event.state == "Verifying"));
                 let original = store.proxy_targets().await?.remove(0);
                 assert_eq!(original.revision, "first");
-                store
-                    .approve_proxy("admin", "app.test", &original.id, 8080, "acme-http01", None)
-                    .await?;
+                as_admin(store.approve_proxy(
+                    &session,
+                    "app.test",
+                    &original.id,
+                    8080,
+                    "acme-http01",
+                    None,
+                ))
+                .await?;
             }
         }
         assert_eq!(store.tasks().await?.len(), 5);
-        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='admin'")
-            .execute(store.pool())
-            .await?;
         let inbox = store.notifications("admin", 1, 10, false).await?;
         assert_eq!(inbox.total, 4);
         assert!(inbox.items.iter().all(|item| item.kind == "deployment"));
@@ -2228,15 +2241,37 @@ mod tests {
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].revision, "next");
         let rejected = store.release("second").await?.deployment_id.unwrap();
-        assert!(store
-            .approve_proxy("admin", "failed.app.test", &rejected, 8080, "none", None)
-            .await
-            .is_err());
+        assert!(matches!(
+            as_admin(store.approve_proxy(
+                &session,
+                "failed.app.test",
+                &rejected,
+                8080,
+                "none",
+                None
+            ))
+            .await,
+            Err(StoreError::Conflict)
+        ));
         let disabled = store.proxy_routes().await?.remove(0);
         assert!(!disabled.enabled);
-        store
-            .change_proxy("admin", "app.test", &disabled.generation, "enable")
+        store.update_server_status("target", "degraded").await?;
+        assert!(matches!(
+            as_admin(store.change_proxy(&session, "app.test", &disabled.generation, "enable"))
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        store.update_server_status("target", "ready").await?;
+        sqlx::query("CREATE TRIGGER reject_proxy BEFORE INSERT ON audit_log WHEN NEW.event->>'$.kind'='proxy' BEGIN SELECT RAISE(ABORT,'audit'); END").execute(store.pool()).await?;
+        assert!(
+            as_admin(store.change_proxy(&session, "app.test", &disabled.generation, "enable"))
+                .await
+                .is_err()
+        );
+        sqlx::query("DROP TRIGGER reject_proxy")
+            .execute(store.pool())
             .await?;
+        as_admin(store.change_proxy(&session, "app.test", &disabled.generation, "enable")).await?;
         let pending = store.proxy_routes().await?.remove(0);
         assert!(pending.current);
         assert_eq!(pending.deployment_id, targets[0].id);
@@ -2286,14 +2321,45 @@ mod tests {
         assert_eq!(retry.expires, issued.expires);
         assert_eq!(retry.failures, 1);
         assert!(!retry.due(retry.retry_at - 1));
-        store
-            .change_proxy("admin", "app.test", &retry.generation, "disable")
-            .await?;
+        as_admin(store.change_proxy(&session, "app.test", &retry.generation, "disable")).await?;
         assert!(store
             .finish_certificate(&retry, Ok((b"late", expiry)))
             .await
             .is_err());
         assert!(!store.proxy_routes().await?[0].due(expiry));
+        let other = store.issue_password_session("admin", "test").await?;
+        let generation = store.proxy_routes().await?.remove(0).generation;
+        let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+            .bind(crate::hash_token(&session))
+            .execute(&mut *tx)
+            .await?;
+        let (approve, change, commit) = tokio::join!(
+            as_admin(store.approve_proxy(
+                &session,
+                "other.app.test",
+                &targets[0].id,
+                8080,
+                "none",
+                None
+            )),
+            as_admin(store.change_proxy(&session, "app.test", &generation, "delete")),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                tx.commit().await
+            }
+        );
+        commit?;
+        assert!(matches!(approve, Err(StoreError::Forbidden)));
+        assert!(matches!(change, Err(StoreError::Forbidden)));
+        assert!(matches!(
+            as_admin(store.proxy_snapshot(&session)).await,
+            Err(StoreError::Forbidden)
+        ));
+        let (items, live) = as_admin(store.proxy_snapshot(&other)).await?;
+        assert_eq!(live, targets);
+        assert_eq!(items.len(), 1);
+        assert!(!items[0].enabled);
         let events: Vec<String> = sqlx::query_scalar(
             "SELECT event FROM audit_log WHERE event LIKE '%\"kind\":\"proxy\"%'",
         )

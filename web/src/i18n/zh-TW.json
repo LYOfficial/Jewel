@@ -1428,6 +1428,7 @@
   "awaitingCertificate": "等待簽發",
   "inactive": "未生效",
   "theDomainIsTakenOrDeploymentStatus": "域名已被使用或部署狀態已更改，請重新整理後重試。",
+  "proxyUnconfirmed": "無法確認域名變更結果。請先重新整理，核對目前路由後再操作。",
   "addDomain": "新增域名",
   "loadingDomainSettings": "正在讀取域名配置…",
   "reverseProxyDisabled": "反向代理未啟用",

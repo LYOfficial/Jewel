@@ -1102,7 +1102,9 @@ def check_legacy_job(page, directory, admin):
     base = api.__globals__['base']
     chunks = ROOT / 'web/dist/_next/static/chunks'
     panel, = [file.name for file in chunks.glob('*.js') if b'j-manual-workflow' in file.read_bytes()]
-    assert panel not in (ROOT / 'web/dist/index.html').read_text(encoding='utf8')
+    activity, = [file.name for file in chunks.glob('*.js') if b'j-run-event' in file.read_bytes()]
+    initial = (ROOT / 'web/dist/index.html').read_text(encoding='utf8')
+    assert panel != activity and panel not in initial and activity not in initial
     url = base + '/_next/static/chunks/' + panel
     page.route(url, lambda route: route.fulfill(status=404, body=''))
     page.goto(base + '/#/run/' + run)
@@ -1112,10 +1114,23 @@ def check_legacy_job(page, directory, admin):
     expect(page.locator('.j-run-panels')).to_be_visible()
     expect(page.get_by_role('heading', name='Recovery', exact=True)).to_be_visible()
     page.unroute(url)
-    alert.get_by_role('button', name=m['refresh']).click()
+    # Retire just the activity script on the next document. The heading and
+    # jobs should survive even when the panel was requested during bootstrap.
+    activity_url = base + '/_next/static/chunks/' + activity + '*'
+    page.route(activity_url, lambda route: route.fulfill(status=404, body=''))
+    with page.expect_response(activity_url) as unavailable:
+        alert.get_by_role('button', name=m['refresh']).click()
+    assert unavailable.value.status == 404
+    expect(alert).to_be_visible(timeout=10000)
+    expect(page.get_by_role('heading', name='Recovery', exact=True)).to_be_visible()
+    expect(page.locator('.j-run-panels')).to_have_count(0)
     timer = page.get_by_role('button').filter(has_text='timer')
+    expect(timer).to_be_visible()
+    page.unroute(activity_url)
+    alert.get_by_role('button', name=m['refresh']).click()
+    expect(page.locator('.j-run-panels')).to_be_visible()
     timer.click()
-    print('Deferred jobs: missing script isolated to the job card; run panels and refresh recovery OK')
+    print('Deferred jobs and activity: independent failures, usable sibling and same-Run reload recovery OK')
     for lang, m in messages.items():
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
         expect(page.get_by_text(m['errors']['job has no commands'], exact=True)).to_be_visible(timeout=12000)

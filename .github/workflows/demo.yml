@@ -38,8 +38,6 @@ jobs:
       - run: python3 -m pip install playwright==1.65.2 jsonschema==4.26.0
       - name: Run all 16 scenarios, browser handoff and fixture key checks
         env:
-          JEWEL_HTTP_BIND: 127.0.0.1:33134
-          JEWEL_E2E_URL: http://127.0.0.1:33134
           JEWEL_E2E_NETEM: '1'
           JEWEL_E2E_OPENAPI: '1'
           JEWEL_E2E_BROWSER: '1'

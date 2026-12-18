@@ -9,6 +9,7 @@ import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from demo_endpoint import verify
 from remote_contract import PROXY, RemoteContract
 
 
@@ -207,6 +208,7 @@ assert all(row.split()[3].startswith(('127.', '[::1]:')) or row.split()[3].endsw
     # database and issued certificate to test policy changes on an active host.
     os.environ['JEWEL_DEMO_DOMAIN_RPS'] = '1'
     compose('up', '-d', '--no-deps', '--no-build', '--pull', 'never', 'jewel')
+    verify()
     for _ in range(30):
         try:
             with urlopen(base + '/readyz', timeout=2):

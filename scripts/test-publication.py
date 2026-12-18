@@ -7,6 +7,7 @@ import time
 import traceback
 from uuid import UUID
 
+from demo_endpoint import verify
 from demo_lease import helper
 
 
@@ -115,6 +116,7 @@ while True:
         ''', 'verify', attempt, source, run, checkpoint,
     ], check=True, timeout=45)
     compose('start', 'jewel')
+    verify()
     # Startup completes the first handoff; the trigger now applies only to
     # the reviewer's rework. Recover the second via the running scheduler.
     retry, same_pr, new_source, new_checkpoint = interrupt(1)

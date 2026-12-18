@@ -43,8 +43,28 @@ timestamps cannot mask changes to embedded Web assets or Python sources.
 The runtime image contains the installed binaries, not the build caches.
 
 For the isolated 16-scenario acceptance suite use a disposable Linux Docker
-host with Compose, Buildx, `sch_netem`, `flock`, Git, curl and Python 3. Run
-`JEWEL_HTTP_BIND=127.0.0.1:33134 JEWEL_E2E_URL=http://127.0.0.1:33134 sh scripts/e2e-demo.sh`.
+host with a local Unix socket, Compose v2, Buildx, `sch_netem`, `flock`, Git,
+curl and Python 3.10+. Run `sh scripts/e2e-demo.sh` from the checkout.
+The demo ignores the checkout's `.env`, selects a free IPv4 loopback port and
+prints its local URL. An existing installation can keep using port 3000.
+For a fixed port, set `JEWEL_HTTP_BIND=127.0.0.1:33134`. If `JEWEL_E2E_URL`
+is also set it must be exactly `http://127.0.0.1:33134`. The selection is
+not a reservation. If a concurrent process takes the port during the build,
+Compose startup fails; rerun with the overrides unset. The script checks
+the published address again after restarting or recreating the controller.
+
+On Ubuntu 24.04 with restricted unprivileged user namespaces, load the
+provided AppArmor profile on a disposable host before running the demo:
+
+```sh
+sudo modprobe sch_netem
+sudo apparmor_parser -a scripts/demo-worker.apparmor
+JEWEL_DEMO_WORKER_PROFILE=jewel-demo-worker sh scripts/e2e-demo.sh
+sudo apparmor_parser -R scripts/demo-worker.apparmor
+```
+
+The profile applies only to the two fixture workers. Remove it after the
+test containers have exited, including on failure.
 The suite uses a random project name and a private `docker-container` builder.
 The build uses BuildKit's bundled frontend. Docker Official Images for the
 build and the demo overlay come from ECR Public by digest. GitHub-hosted

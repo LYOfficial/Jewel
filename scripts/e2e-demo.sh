@@ -18,7 +18,13 @@ fail() {
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
-BASE_URL=${JEWEL_E2E_URL:-http://127.0.0.1:3000}
+# Do not inherit the installed service's .env, public bind or API origin.
+unset COMPOSE_ENV_FILES COMPOSE_PROFILES
+export COMPOSE_DISABLE_ENV_FILE=1 COMPOSE_PATH_SEPARATOR=:
+JEWEL_HTTP_BIND=$(python3 scripts/demo_endpoint.py select)
+export JEWEL_HTTP_BIND
+BASE_URL=http://$JEWEL_HTTP_BIND
+export NO_PROXY="127.0.0.1,localhost,${NO_PROXY:-}" no_proxy="127.0.0.1,localhost,${no_proxy:-}"
 lease=$(python3 scripts/demo_lease.py begin)
 exec 9<"$lease"
 flock -n 9
@@ -29,8 +35,9 @@ export JEWEL_IMAGE="jewel:e2e-$run_key"
 export JEWEL_DEMO_NODE="jewel:node-$run_key"
 export JEWEL_RELAY_BYTES_PER_SECOND=131072
 export JEWEL_DEMO_DOMAIN_RPS=2000
-export JEWEL_MASTER_KEY="$(python3 -c 'import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())')"
-export JEWEL_API_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+JEWEL_MASTER_KEY=$(python3 -c 'import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())')
+JEWEL_API_TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+export JEWEL_MASTER_KEY JEWEL_API_TOKEN
 
 api_curl() {
   if [ -n "${JEWEL_API_TOKEN:-}" ]; then
@@ -122,6 +129,8 @@ docker buildx rm "$builder"
 builder=
 rm -f -- "$demo_dir/buildkitd.toml" "$demo_dir/Dockerfile.runtime" "$demo_dir/Dockerfile.worker"
 docker compose up -d --no-build --pull never jewel mock-llm >/dev/null
+python3 scripts/demo_endpoint.py verify
+echo "Disposable Jewel: $BASE_URL"
 # Reuse the exact running fixture for volume helpers. Don't overwrite any
 # host tag, including a user's existing python:3.11-slim.
 JEWEL_DEMO_PYTHON=$(docker inspect --type container --format '{{.Image}}' "$(docker compose ps -q mock-llm)")
@@ -1316,6 +1325,7 @@ curl -fsS -H "Authorization: Bearer $session" -X POST "$detail/status" | python3
 n=json.load(sys.stdin)["node"]; assert n["state"]=="interrupted" and not n["completed_steps"] and n["pending_action"]==dict(phase="deploy",step="publish"),n'
 docker compose restart jewel >/dev/null
 docker compose up -d --no-deps --no-build --pull never --wait jewel >/dev/null
+python3 scripts/demo_endpoint.py verify
 api_curl -fsS "$detail" | python3 -c 'import sys,json
 d=json.load(sys.stdin); assert d["release_phase"]=="inspection" and d["state"]=="deploying" and d["retry"] is None,d'
 curl -fsS -H "Authorization: Bearer $session" "$BASE_URL/api/v1/notifications" | python3 -c 'import json,sys

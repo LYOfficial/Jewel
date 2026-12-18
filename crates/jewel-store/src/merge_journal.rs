@@ -13,6 +13,16 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         source_oid TEXT NOT NULL,target_oid TEXT NOT NULL,tree_oid TEXT NOT NULL,merge_oid TEXT NOT NULL,
         approvals TEXT NOT NULL,job_id TEXT REFERENCES jobs(id),created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         UNIQUE(repository_id,target_branch))").execute(pool).await?;
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('merge_intents') WHERE name='run_version')",
+    )
+    .fetch_one(pool)
+    .await?
+    {
+        sqlx::query("ALTER TABLE merge_intents ADD COLUMN run_version INTEGER")
+            .execute(pool)
+            .await?;
+    }
     Ok(())
 }
 
@@ -38,6 +48,7 @@ pub struct MergeIntent {
     pub tree_oid: String,
     pub merge_oid: String,
     run_id: Option<String>,
+    run_version: Option<i64>,
     actor: String,
     approvals: sqlx::types::Json<serde_json::Value>,
     job_id: Option<String>,
@@ -71,7 +82,9 @@ impl Store {
     }
 
     pub async fn pending_merges(&self, startup: bool) -> Result<Vec<String>, StoreError> {
-        Ok(sqlx::query_scalar("SELECT attempt FROM merge_intents WHERE ? OR created_at<=datetime('now','-30 seconds') ORDER BY rowid")
+        Ok(sqlx::query_scalar("SELECT attempt FROM merge_intents m WHERE ? OR
+            (created_at<=datetime('now','-30 seconds') AND NOT EXISTS(
+              SELECT 1 FROM runs r WHERE r.id=m.run_id AND r.state NOT IN (SELECT name FROM run_state_names))) ORDER BY rowid")
             .bind(startup).fetch_all(&self.pool).await?)
     }
 
@@ -103,6 +116,23 @@ impl Store {
             }
             return Err(StoreError::Conflict);
         };
+        // The callback can advance the target branch irreversibly. Recheck
+        // before calling it, including a change away from Reviewing and back.
+        // Recovery only inspects Git, including receipts from older versions.
+        if let Some(run) = &m.run_id {
+            let current = match Self::run_in(&mut tx, run).await {
+                Err(StoreError::CorruptRunState) if recovery => {
+                    resolve(&m)?;
+                    return Err(StoreError::CorruptRunState);
+                }
+                result => result?,
+            };
+            if current.state != "Reviewing"
+                || (!recovery && m.run_version != Some(current.state_version))
+            {
+                return Err(StoreError::Conflict);
+            }
+        }
         let published = resolve(&m)?;
         sqlx::query("DELETE FROM merge_intents WHERE attempt=?")
             .bind(attempt)

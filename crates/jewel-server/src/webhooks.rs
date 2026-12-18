@@ -169,6 +169,15 @@ fn request(
         .build()
         .map_err(|_| "transport")?;
     let data: serde_json::Value = serde_json::from_str(&claim.payload).map_err(|_| "payload")?;
+    // Older outboxes may already have queued an unknown state.
+    if claim.event == "run"
+        && data["state"]
+            .as_str()
+            .and_then(jewel_core::RunState::from_name)
+            .is_none()
+    {
+        return Err("payload");
+    }
     let body = json!({
         "id":claim.id, "repository_id":claim.repository_id, "event":claim.event,
         "created_at":claim.created_at, "data":data
@@ -324,7 +333,7 @@ mod tests {
             Ok::<_, StoreError>(receipt)
         })
         .await?;
-        let claim = store.due_webhook().await?.unwrap();
+        let mut claim = store.due_webhook().await?.unwrap();
         assert_eq!(
             claim.destination(&master)?,
             (url.to_string(), receipt.secret.clone())
@@ -396,6 +405,18 @@ mod tests {
         .await?;
         result?;
         assert_eq!(response?.status(), 307);
+        claim.event = "run".into();
+        claim.payload = json!({"id":"r","state":r"\u0043reated"}).to_string();
+        assert!(matches!(
+            request(
+                reqwest::Client::builder(),
+                listener.local_addr()?,
+                destination("https://receiver.invalid/notify").unwrap(),
+                &receipt.secret,
+                &claim,
+            ),
+            Err("payload")
+        ));
         store.pool().close().await;
         Ok(())
     }

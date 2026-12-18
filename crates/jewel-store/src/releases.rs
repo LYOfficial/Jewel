@@ -261,6 +261,11 @@ impl Store {
         else {
             return Ok(());
         };
+        // The journal can arrive after the scheduler's snapshot. Keep the
+        // execution claim for reconciliation rather than inventing an event.
+        if Self::run_in(&mut tx, &run).await?.state != "Deploying" {
+            return Err(StoreError::Conflict);
+        }
         Self::clear_retry(&mut tx, id).await?;
         sqlx::query("UPDATE deployments SET updated_at=CURRENT_TIMESTAMP WHERE id=?")
             .bind(id)
@@ -832,7 +837,7 @@ impl Store {
         sqlx::query("INSERT INTO run_events(run_id,sequence,state,message)
             SELECT d.run_id,(SELECT coalesce(max(sequence),-1)+1 FROM run_events WHERE run_id=d.run_id),'Merged',
             json_object('kind',?,'actor',?,'deployment_id',d.id,'server_id',d.server_id,'revision',d.revision)
-            FROM deployments d WHERE d.id=?")
+            FROM deployments d JOIN runs r ON r.id=d.run_id WHERE d.id=? AND r.state='Merged'")
             .bind(event).bind(actor).bind(id).execute(&mut **tx).await?;
         sqlx::query("INSERT INTO audit_log(event) SELECT json_object('event',?,'actor',?,'run_id',d.run_id,
             'deployment_id',d.id,'server_id',d.server_id,'revision',d.revision,'config_digest',b.config_digest)
@@ -849,11 +854,19 @@ impl Store {
     ) -> Result<(), StoreError> {
         // Regranting access cannot revive an old prompt or a queued decision.
         // Once execution starts the target's journal owns recovery instead.
-        let pending: Vec<(String, String)> = sqlx::query_as("SELECT deployment_id,phase FROM run_releases
-            WHERE server_id=? AND delegated_by=? AND phase IN ('awaiting_approval','queued','transferring')")
+        let pending: Vec<(String, String, bool)> = sqlx::query_as("SELECT b.deployment_id,b.phase,r.state='Deploying'
+            FROM run_releases b JOIN runs r ON r.id=b.run_id
+            WHERE b.server_id=? AND b.delegated_by=? AND b.phase IN ('awaiting_approval','queued','transferring')")
             .bind(server).bind(user).fetch_all(&mut **tx).await?;
-        for (id, phase) in pending {
-            if phase == "transferring" {
+        for (id, phase, deploying) in pending {
+            if phase == "transferring" && !deploying {
+                // A broken Run cannot transition to DeployFailed. Keep the
+                // target reserved and deny the switch even after a regrant.
+                sqlx::query("INSERT INTO interrupted_transfers VALUES(?) ON CONFLICT DO NOTHING")
+                    .bind(&id)
+                    .execute(&mut **tx)
+                    .await?;
+            } else if phase == "transferring" {
                 Self::finish_release_in(
                     tx,
                     &id,
@@ -872,6 +885,7 @@ impl Store {
     pub async fn pending_releases(&self) -> Result<Vec<ManagedRelease>, StoreError> {
         Ok(sqlx::query_as(
             "SELECT b.* FROM run_releases b JOIN deployments d ON d.id=b.deployment_id
+            JOIN runs run ON run.id=b.run_id AND run.state=CASE b.phase WHEN 'queued' THEN 'Merged' ELSE 'Deploying' END
             LEFT JOIN release_retries r ON r.deployment_id=d.id
             WHERE b.phase IN ('queued','executing','transferring') AND (r.retry_at IS NULL OR r.retry_at<=CURRENT_TIMESTAMP)
             AND (b.phase!='queued' OR NOT EXISTS (SELECT 1 FROM deployments active WHERE active.server_id=d.server_id AND active.state IN ('deploying','verifying')))
@@ -928,11 +942,14 @@ impl Store {
         tx: &mut Transaction<'_, Sqlite>,
         id: &str,
     ) -> Result<bool, StoreError> {
-        Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM run_releases b WHERE b.deployment_id=? AND (
-            (b.transport='git-build' AND NOT EXISTS(SELECT 1 FROM release_git_grants g JOIN users u ON u.id=g.actor
-                WHERE g.run_id=b.run_id AND u.is_superadmin=1 AND u.kind='human')) OR
-            (b.delegated_by IS NOT NULL AND NOT EXISTS(SELECT 1 FROM authorized_run_servers a
-                WHERE a.user_id=b.delegated_by AND a.run_id=b.run_id AND a.server_id=b.server_id AND a.deploy))))")
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run_releases b JOIN runs r ON r.id=b.run_id
+            WHERE b.deployment_id=? AND ((b.phase IN ('awaiting_approval','queued') AND r.state='Merged')
+                OR (b.phase IN ('transferring','executing') AND r.state='Deploying'))
+            AND NOT EXISTS(SELECT 1 FROM interrupted_transfers i WHERE i.deployment_id=b.deployment_id)
+            AND (b.transport!='git-build' OR EXISTS(SELECT 1 FROM release_git_grants g JOIN users u ON u.id=g.actor
+                WHERE g.run_id=b.run_id AND u.is_superadmin=1 AND u.kind='human'))
+            AND (b.delegated_by IS NULL OR EXISTS(SELECT 1 FROM authorized_run_servers a
+                WHERE a.user_id=b.delegated_by AND a.run_id=b.run_id AND a.server_id=b.server_id AND a.deploy)))")
             .bind(id).fetch_one(&mut **tx).await?)
     }
 
@@ -1035,6 +1052,17 @@ impl Store {
             return Err(StoreError::Conflict);
         }
         let run = &binding.run_id;
+        let interrupted = sqlx::query("DELETE FROM interrupted_transfers WHERE deployment_id=?")
+            .bind(id)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected()
+            == 1;
+        let reason = if interrupted {
+            "transfer stopped: unreadable Run state"
+        } else {
+            reason
+        };
         Self::clear_retry(tx, id).await?;
         let (state, health) = match outcome {
             ReleaseOutcome::Healthy => ("succeeded", "healthy"),
@@ -1341,6 +1369,33 @@ mod tests {
             std::env::temp_dir().join(format!("jewel-inspection-{}.db", uuid::Uuid::now_v7()));
         let store = release_queue(&path).await?;
         store.start_release_plan("d1", &[], false).await?;
+        sqlx::query("UPDATE runs SET state='broken' WHERE id='one'")
+            .execute(store.pool())
+            .await?;
+        assert!(!store.release_authorized("d1").await?);
+        assert!(store.pending_releases().await?.is_empty());
+        assert!(matches!(
+            store.hold_interrupted_release("d1", 2, 1).await,
+            Err(StoreError::CorruptRunState)
+        ));
+        assert!(matches!(
+            store
+                .finish_release("d1", ReleaseOutcome::Healthy, "late")
+                .await,
+            Err(StoreError::CorruptRunState)
+        ));
+        assert!(matches!(
+            store.claim_deployment("d2").await,
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(store.release("one").await?.phase, "executing");
+        sqlx::query("UPDATE runs SET state='Deploying' WHERE id='one'")
+            .execute(store.pool())
+            .await?;
+        let pending = store.pending_releases().await?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].phase, "executing");
+        assert!(store.start_release_plan("d1", &[], false).await.is_err());
         store.defer_release("d1").await?;
         sqlx::query("UPDATE release_retries SET since=datetime('now','-6 minutes')")
             .execute(store.pool())
@@ -1975,6 +2030,68 @@ mod tests {
         assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_log WHERE event->>'$.event'='release.revoked' AND event->>'$.actor'='admin'").fetch_one(store.pool()).await?,2);
         assert!(store.start_release_plan("d1", &[], false).await.is_err());
         assert!(store.pending_releases().await?.is_empty());
+        store.pool.close().await;
+        crate::remove_fixture_files(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn damaged_transfer_survives_restart_without_restarting_the_plan(
+    ) -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("jewel-transfer-{}.db", uuid::Uuid::now_v7()));
+        let store = release_queue(&path).await?;
+        assert!(store.release_authorized("d1").await?);
+        sqlx::raw_sql("UPDATE runs SET state=CAST('Deploying' AS BLOB) WHERE id='one';
+            UPDATE run_releases SET delegated_by='op';
+            UPDATE repositories SET owner='op';
+            INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('op','test',0);
+            UPDATE servers SET host_key_confirmed=1,status='ready';").execute(store.pool()).await?;
+        let session = session_for(&store, "admin").await?;
+        for deploy in [true, false, true] {
+            let grant = crate::ServerGrant {
+                user_id: "op".into(),
+                deploy,
+                ..Default::default()
+            };
+            as_admin(store.set_server_grant("s", &session, &grant, None)).await?;
+        }
+        assert_eq!(store.deployment("d2").await?.state, "rejected");
+        assert_eq!(store.deployment("d1").await?.state, "deploying");
+        assert!(!store.release_authorized("d1").await?);
+        assert!(store.pending_releases().await?.is_empty());
+        assert!(store.start_release_plan("d1", &[], false).await.is_err());
+        assert!(matches!(
+            store
+                .finish_release("d1", ReleaseOutcome::Failed, "test")
+                .await,
+            Err(StoreError::CorruptRunState)
+        ));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM run_events WHERE run_id='one'")
+                .fetch_one(store.pool())
+                .await?,
+            0
+        );
+        sqlx::query("UPDATE runs SET state='Deploying' WHERE id='one'")
+            .execute(store.pool())
+            .await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        assert_eq!(store.pending_releases().await?[0].run_id, "one");
+        assert!(!store.release_authorized("d1").await?);
+        assert!(store.start_release_plan("d1", &[], false).await.is_err());
+        store
+            .finish_release("d1", ReleaseOutcome::Failed, "server_access_denied")
+            .await?;
+        assert_eq!(store.run("one").await?.state, "NeedsHuman");
+        assert_eq!(store.deployment("d1").await?.state, "failed");
+        assert!(store.pending_releases().await?.is_empty());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM interrupted_transfers")
+                .fetch_one(store.pool())
+                .await?,
+            0
+        );
         store.pool.close().await;
         crate::remove_fixture_files(path);
         Ok(())

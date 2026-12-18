@@ -91,7 +91,8 @@ impl Store {
     pub async fn claim_review(&self) -> Result<Option<ReviewClaim>, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let expired: Vec<String> = sqlx::query_scalar(
-            "SELECT run_id FROM agent_reviews WHERE phase='running' AND expires<=CURRENT_TIMESTAMP",
+            "SELECT a.run_id FROM agent_reviews a JOIN runs r ON r.id=a.run_id
+             WHERE a.phase='running' AND a.expires<=CURRENT_TIMESTAMP AND r.state='Reviewing'",
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -102,7 +103,7 @@ impl Store {
         let claim:Option<ReviewClaim>=sqlx::query_as("UPDATE agent_reviews SET phase='running',attempt=?,expires=datetime('now','+180 seconds')
             WHERE id=(SELECT a.id FROM agent_reviews a JOIN runs r ON r.id=a.run_id JOIN pull_requests p ON p.id=a.pr_id
             WHERE a.phase='pending' AND r.state='Reviewing' AND p.state='open'
-            AND (SELECT count(*) FROM agent_reviews WHERE phase='running')<8 ORDER BY a.rowid LIMIT 1)
+            AND (SELECT count(*) FROM agent_reviews WHERE phase='running' AND expires>CURRENT_TIMESTAMP)<8 ORDER BY a.rowid LIMIT 1)
             RETURNING id,run_id,pr_id,model_id,source_oid,checkpoint,attempt")
             .bind(uuid::Uuid::now_v7().to_string()).fetch_optional(&mut *tx).await?;
         if let Some(c) = &claim {

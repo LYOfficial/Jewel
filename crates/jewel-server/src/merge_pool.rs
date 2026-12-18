@@ -321,10 +321,11 @@ pub(super) async fn reconcile(store: &Store, startup: bool) -> Result<()> {
                     .map_err(|_| StoreError::NotFound)?;
                 inspect(&dir, m)
             })
-            .await
-            .with_context(|| format!("merge attempt {attempt}"));
-        if startup {
-            result?;
+            .await;
+        if matches!(result, Err(StoreError::CorruptRunState)) {
+            tracing::warn!(%attempt, "verified merge awaiting Run repair");
+        } else if startup {
+            result.with_context(|| format!("merge attempt {attempt}"))?;
         } else if let Err(error) = result {
             tracing::warn!(%attempt, %error,"cannot reconcile merge");
         }

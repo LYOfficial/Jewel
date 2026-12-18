@@ -33,7 +33,7 @@ pub use audit::{AuditPage, AuditSearch};
 pub use checkpoints::CheckpointIntent;
 mod dashboard;
 pub mod default_branch;
-pub use dashboard::DashboardRead;
+pub use dashboard::{DashboardRead, RunList};
 mod deployment_history;
 pub use deployment_history::{DeploymentCounts, DeploymentPage, DeploymentQuery};
 mod manual_deployments;
@@ -133,6 +133,8 @@ pub enum StoreError {
     Forbidden,
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
+    #[error("invalid stored run state")]
+    CorruptRunState,
     #[error("invalid master key: expected 32 raw bytes encoded as base64")]
     InvalidMasterKey,
     #[error("encryption failed")]
@@ -464,6 +466,7 @@ pub struct GatewayUsageSummary {
 pub struct ActivityCounts {
     pub runs: i64,
     pub queued_runs: i64,
+    pub unreadable_runs: i64,
     pub jobs: i64,
     pub queued_jobs: i64,
     pub running_jobs: i64,
@@ -959,8 +962,6 @@ impl Store {
         )
         .execute(&pool)
         .await?;
-        sqlx::query("CREATE TRIGGER IF NOT EXISTS revoke_run_tokens AFTER UPDATE OF state ON runs WHEN NEW.state IN ('Succeeded','RolledBack','Cancelled','NeedsHuman','Paused') BEGIN UPDATE gateway_tokens SET revoked = 1 WHERE run_id = NEW.id AND revoked = 0; END").execute(&pool).await?;
-        sqlx::query("UPDATE gateway_tokens SET revoked = 1 WHERE revoked = 0 AND run_id IN (SELECT id FROM runs WHERE state IN ('Succeeded','RolledBack','Cancelled','NeedsHuman','Paused'))").execute(&pool).await?;
         let job_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('jobs')")
                 .fetch_all(&pool)
@@ -1173,9 +1174,48 @@ impl Store {
             .execute(&pool).await?;
         sqlx::query("DELETE FROM job_tokens WHERE expires_at <= CURRENT_TIMESTAMP OR job_id IN (SELECT id FROM jobs WHERE state <> 'running')").execute(&pool).await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        // The view is shared by list queries and outbox triggers. Its only
+        // input is the compile-time enum, never database or request text.
+        let names = serde_json::json!(jewel_core::RunState::ALL);
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP VIEW IF EXISTS run_state_names;
+             CREATE VIEW run_state_names(name) AS SELECT value FROM json_each('{names}');"
+        )))
+        .execute(&mut *tx)
+        .await?;
         sqlx::raw_sql(include_str!("webhooks.sql"))
             .execute(&mut *tx)
             .await?;
+        // Revoke permanently, including credentials issued before an upgrade.
+        // Repairing a damaged state must never reactivate an old credential.
+        sqlx::raw_sql(
+            "DROP VIEW IF EXISTS gateway_run_states;
+             CREATE VIEW gateway_run_states AS SELECT name FROM run_state_names
+             WHERE name NOT IN ('Succeeded','RolledBack','Cancelled','NeedsHuman','Paused');
+             DROP TRIGGER IF EXISTS revoke_run_tokens;
+             CREATE TRIGGER revoke_run_tokens AFTER UPDATE OF state ON runs
+             WHEN NEW.state NOT IN (SELECT name FROM gateway_run_states) BEGIN
+             UPDATE gateway_tokens SET revoked=1 WHERE run_id=NEW.id AND revoked=0; END;
+             UPDATE gateway_tokens SET revoked=1 WHERE revoked=0 AND NOT EXISTS(
+                SELECT 1 FROM runs r WHERE r.id=gateway_tokens.run_id
+                AND r.state IN (SELECT name FROM gateway_run_states));
+             CREATE TABLE IF NOT EXISTS interrupted_transfers (
+                deployment_id TEXT PRIMARY KEY REFERENCES deployments(id) ON DELETE CASCADE);
+             CREATE TRIGGER IF NOT EXISTS quarantine_agent AFTER UPDATE OF state ON runs
+             WHEN NEW.state NOT IN (SELECT name FROM run_state_names) BEGIN
+             UPDATE agent_dispatch SET phase='quarantined' WHERE run_id=NEW.id AND phase='running';
+             UPDATE publication_intents SET revoked=1 WHERE run_id=NEW.id;
+             INSERT INTO interrupted_transfers SELECT deployment_id FROM run_releases
+                WHERE run_id=NEW.id AND phase='transferring' ON CONFLICT DO NOTHING; END;
+             INSERT INTO interrupted_transfers SELECT b.deployment_id FROM run_releases b JOIN runs r ON r.id=b.run_id
+                WHERE b.phase='transferring' AND r.state NOT IN (SELECT name FROM run_state_names) ON CONFLICT DO NOTHING;
+             UPDATE agent_dispatch SET phase='quarantined' WHERE phase='running' AND EXISTS
+                (SELECT 1 FROM runs r WHERE r.id=agent_dispatch.run_id AND r.state NOT IN (SELECT name FROM run_state_names));
+             UPDATE publication_intents SET revoked=1 WHERE EXISTS
+                (SELECT 1 FROM runs r WHERE r.id=publication_intents.run_id AND r.state NOT IN (SELECT name FROM run_state_names));",
+        )
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(Self {
             pool,
@@ -1251,7 +1291,8 @@ impl Store {
         // reservations and are reconciled in the same transaction as usage.
         Ok(sqlx::query_as(
             "SELECT * FROM
-             (SELECT count(*) runs, count(*) FILTER (WHERE state='Queued') queued_runs FROM runs)
+             (SELECT count(*) runs, count(*) FILTER (WHERE state='Queued') queued_runs,
+                     count(*) FILTER (WHERE state NOT IN (SELECT name FROM run_state_names)) unreadable_runs FROM runs)
              CROSS JOIN (SELECT count(*) jobs, count(*) FILTER (WHERE state='queued') queued_jobs,
                          count(*) FILTER (WHERE state='running') running_jobs FROM jobs)
              CROSS JOIN (SELECT count(*) artifact_copies,
@@ -2277,13 +2318,17 @@ impl Store {
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         id: &str,
     ) -> Result<Option<RunRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT r.* FROM pull_requests p
+        let run: Option<RunRecord> = sqlx::query_as("SELECT r.* FROM pull_requests p
             JOIN repositories repo ON repo.id=p.repository_id AND p.target_branch=repo.default_branch
             JOIN runs r ON r.id=substr(p.source_branch,7)
             JOIN tasks t ON t.id=r.task_id AND t.repository_id=p.repository_id
             WHERE p.id=? AND p.source_branch='agent/'||r.id
             AND NOT EXISTS (SELECT 1 FROM agent_dispatch a WHERE a.run_id=r.id AND a.pr_id IS NOT p.id)")
-            .bind(id).fetch_optional(&mut **tx).await?)
+            .bind(id).fetch_optional(&mut **tx).await?;
+        if let Some(record) = &run {
+            parse_run_state(&record.state)?;
+        }
+        Ok(run)
     }
 
     pub async fn merged_revisions(
@@ -2467,10 +2512,10 @@ impl Store {
             return Err(StoreError::Forbidden);
         }
         let attempt = uuid::Uuid::now_v7().to_string();
-        sqlx::query("INSERT INTO merge_intents(attempt,pr_id,repository_id,target_branch,run_id,actor,source_oid,target_oid,tree_oid,merge_oid,approvals,job_id,edit_revision,method)
-            SELECT ?,p.id,p.repository_id,p.target_branch,?,?,?,?,?,?,?,(SELECT job_id FROM merge_candidates WHERE pr_id=p.id),p.edit_revision,?
+        sqlx::query("INSERT INTO merge_intents(attempt,pr_id,repository_id,target_branch,run_id,run_version,actor,source_oid,target_oid,tree_oid,merge_oid,approvals,job_id,edit_revision,method)
+            SELECT ?,p.id,p.repository_id,p.target_branch,?,?,?,?,?,?,?,?,(SELECT job_id FROM merge_candidates WHERE pr_id=p.id),p.edit_revision,?
             FROM pull_requests p WHERE p.id=?")
-            .bind(&attempt).bind(run.as_ref().map(|r| &r.id)).bind(audit_actor())
+            .bind(&attempt).bind(run.as_ref().map(|r| &r.id)).bind(run.as_ref().map(|r| r.state_version)).bind(audit_actor())
             .bind(source_oid).bind(target_oid).bind(prepared.tree_oid).bind(prepared.merge_oid)
             .bind(serde_json::json!(approvals).to_string()).bind(prepared.method.as_str()).bind(id).execute(&mut *transaction).await?;
         transaction.commit().await?;
@@ -3154,10 +3199,9 @@ impl Store {
     ) -> Result<(), StoreError> {
         let id = &current.id;
         if current.state != "queued" {
-            return Err(StoreError::InvalidTransition(format!(
-                "deployment cannot be claimed from {}",
-                current.state
-            )));
+            return Err(StoreError::InvalidTransition(
+                "only queued deployments can be claimed".into(),
+            ));
         }
         let active: Option<String> = sqlx::query_scalar(
             "SELECT id FROM deployments WHERE server_id = ? AND state IN ('deploying', 'verifying') AND id <> ? LIMIT 1",
@@ -3655,7 +3699,7 @@ impl Store {
         let issued = sqlx::query_as("INSERT INTO gateway_tokens (id, token_hash, model_id, run_id, expires_at, input_budget, output_budget, requests_per_minute)
             SELECT ?, ?, m.model_id, r.id, datetime('now', ?), ?, ?, ? FROM runs r
             JOIN run_gateway_models m ON m.run_id=r.id AND m.model_id=?
-            WHERE r.id=? AND r.state NOT IN ('Succeeded','RolledBack','Cancelled','NeedsHuman','Paused')
+            WHERE r.id=? AND r.state IN (SELECT name FROM gateway_run_states)
             RETURNING id, model_id, run_id, expires_at, input_budget, output_budget, used_input, used_output, requests_per_minute, request_count, revoked, created_at")
             .bind(token_id)
             .bind(hash_token(token))
@@ -3710,7 +3754,8 @@ impl Store {
             return Err(StoreError::InvalidValue("gateway token scope".into()));
         }
         if !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM run_gateway_models WHERE run_id=? AND model_id=?)",
+            "SELECT EXISTS(SELECT 1 FROM run_gateway_models m JOIN runs r ON r.id=m.run_id
+             WHERE m.run_id=? AND m.model_id=? AND r.state IN (SELECT name FROM gateway_run_states))",
         )
         .bind(run_id)
         .bind(model_id)
@@ -4119,10 +4164,9 @@ impl Store {
             _ => false,
         };
         if !allowed {
-            return Err(StoreError::InvalidTransition(format!(
-                "job cannot move from {} to {}",
-                current.state, state
-            )));
+            return Err(StoreError::InvalidTransition(
+                "job state change not allowed".into(),
+            ));
         }
         if !matches!(current.state.as_str(), "queued" | "running") {
             return Ok(current);
@@ -4150,11 +4194,19 @@ impl Store {
     }
 
     async fn run_in(db: &mut sqlx::SqliteConnection, id: &str) -> Result<RunRecord, StoreError> {
-        sqlx::query_as("SELECT * FROM runs WHERE id=?")
-            .bind(id)
-            .fetch_optional(db)
-            .await?
-            .ok_or(StoreError::NotFound)
+        // Reject non-text states before decoding (including byte-identical
+        // BLOBs and invalid UTF-8). Only this field is eligible for isolation.
+        let run: RunRecord = sqlx::query_as(
+            "SELECT id,task_id,state_version,rework_count,created_at,updated_at,
+            CASE WHEN state IN (SELECT name FROM run_state_names) THEN state ELSE '' END AS state
+            FROM runs WHERE id=?",
+        )
+        .bind(id)
+        .fetch_optional(db)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        parse_run_state(&run.state)?;
+        Ok(run)
     }
 
     pub async fn task_for_run(&self, id: &str) -> Result<TaskRecord, StoreError> {
@@ -4176,7 +4228,7 @@ impl Store {
 
     #[cfg(test)]
     async fn runs(&self) -> Result<Vec<RunRecord>, StoreError> {
-        self.dashboard(None).await?.runs().await
+        Ok(self.dashboard(None).await?.runs().await?.items)
     }
 
     #[cfg(test)]
@@ -4217,7 +4269,8 @@ impl Store {
         {
             return Ok(false);
         }
-        Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM run_releases WHERE run_id=?1 AND deployment_id IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM merge_intents WHERE run_id=?1) AND NOT EXISTS(SELECT 1 FROM publication_intents WHERE run_id=?1)")
+        Ok(sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM run_releases WHERE run_id=?1 AND deployment_id IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM merge_intents WHERE run_id=?1) AND NOT EXISTS(SELECT 1 FROM publication_intents WHERE run_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM agent_dispatch WHERE run_id=?1 AND phase='quarantined')")
             .bind(&run.id).fetch_one(db).await?)
     }
 
@@ -4269,6 +4322,7 @@ impl Store {
         message: &serde_json::Value,
         actor: &str,
     ) -> Result<(), StoreError> {
+        Self::run_in(tx, run).await?;
         let sequence: i64 = sqlx::query_scalar("INSERT INTO run_events(run_id,sequence,state,message)
             SELECT id,(SELECT coalesce(max(sequence),-1)+1 FROM run_events WHERE run_id=r.id),state,?
             FROM runs r WHERE id=? RETURNING sequence")
@@ -4288,9 +4342,15 @@ impl Store {
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         run: &str,
     ) -> Result<(), StoreError> {
-        let expired: Option<(String,String)> = sqlx::query_as("UPDATE run_takeovers SET status='expired'
-            WHERE run_id=? AND status='active' AND expires_at<=CURRENT_TIMESTAMP RETURNING id,holder")
-            .bind(run).fetch_optional(&mut **tx).await?;
+        let expired: Option<(String, String)> = sqlx::query_as(
+            "UPDATE run_takeovers SET status='expired'
+            WHERE run_id=? AND status='active' AND expires_at<=CURRENT_TIMESTAMP
+            AND EXISTS(SELECT 1 FROM runs r WHERE r.id=run_takeovers.run_id
+                       AND r.state IN (SELECT name FROM run_state_names)) RETURNING id,holder",
+        )
+        .bind(run)
+        .fetch_optional(&mut **tx)
+        .await?;
         if let Some((id, holder)) = expired {
             let message =
                 serde_json::json!({"kind":"takeover.expired","takeover_id":id,"holder":holder});
@@ -4609,9 +4669,12 @@ impl Store {
     ) -> Result<(), StoreError> {
         if Self::merge_pending(tx, id).await?
             || sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM publication_intents WHERE run_id=?)",
+                "SELECT EXISTS(SELECT 1 FROM publication_intents WHERE run_id=?1)
+                 OR EXISTS(SELECT 1 FROM agent_dispatch WHERE run_id=?1 AND phase='quarantined'
+                           AND (worker IS NOT NULL OR NOT ?2))",
             )
             .bind(id)
+            .bind(next == jewel_core::RunState::NeedsHuman)
             .fetch_one(&mut **tx)
             .await?
         {
@@ -4651,10 +4714,7 @@ impl Store {
         } else {
             message.to_owned()
         };
-        let state = serde_json::to_string(&next)
-            .map_err(|error| StoreError::InvalidValue(error.to_string()))?
-            .trim_matches('"')
-            .to_owned();
+        let state = next.as_str();
         let sequence: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(sequence), -1) + 1 FROM run_events WHERE run_id = ?",
         )
@@ -4662,8 +4722,8 @@ impl Store {
         .fetch_one(&mut *transaction)
         .await?;
         sqlx::query("UPDATE runs SET state = ?, rework_count = rework_count + CASE WHEN ? = 'Rework' THEN 1 ELSE 0 END, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-            .bind(&state)
-            .bind(&state)
+            .bind(state)
+            .bind(state)
             .bind(id)
             .execute(&mut *transaction)
             .await?;
@@ -4686,7 +4746,7 @@ impl Store {
         )
         .bind(id)
         .bind(sequence)
-        .bind(&state)
+        .bind(state)
         .bind(message)
         .execute(&mut *transaction)
         .await?;
@@ -4695,10 +4755,10 @@ impl Store {
             .bind(serde_json::json!({"event":"run.transition", "actor":audit_actor(), "run_id":id, "sequence":sequence, "from":current.state, "to":state}).to_string())
             .execute(&mut *transaction).await?;
         if matches!(
-            state.as_str(),
+            state,
             "Queued" | "Planning" | "Working" | "Rework" | "Paused" | "NeedsHuman" | "Cancelled"
         ) {
-            let child_state = match state.as_str() {
+            let child_state = match state {
                 "Working" => "Planning",
                 other => other,
             };
@@ -4714,8 +4774,7 @@ impl Store {
 }
 
 fn parse_run_state(value: &str) -> Result<jewel_core::RunState, StoreError> {
-    serde_json::from_str(&format!("\"{value}\""))
-        .map_err(|error| StoreError::InvalidValue(error.to_string()))
+    jewel_core::RunState::from_name(value).ok_or(StoreError::CorruptRunState)
 }
 
 #[cfg(test)]
@@ -5131,6 +5190,88 @@ mod tests {
         assert_eq!(store.run("first").await?.state, "Paused");
         store.pool().close().await;
         crate::remove_fixture_files(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn corrupt_runs_do_not_starve_expiry_or_reactivate_tokens() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        store
+            .set_repository_models("acme", "api", "model", None, "admin")
+            .await?;
+        ready_worker(&store, "worker", 1).await;
+        store.create_run("agent", "task").await?;
+        store.enqueue_agent("agent", "admin").await?;
+        let claim = store.claim_agent().await?.unwrap();
+        let input = IssueGatewayTokenInput {
+            model_id: "model",
+            run_id: "agent",
+            ttl_seconds: 600,
+            input_budget: 100,
+            output_budget: 20,
+            requests_per_minute: 5,
+            max_cents: None,
+        };
+        store.issue_gateway_token("old", "old", &input).await?;
+        for run in ["broken", "healthy"] {
+            store.create_run(run, "task").await?;
+            store.acquire_run_takeover(run, run, "alice", 60).await?;
+        }
+        sqlx::raw_sql(
+            "UPDATE run_takeovers SET expires_at=CURRENT_TIMESTAMP;
+             UPDATE runs SET state='unknown' WHERE id='agent';
+             UPDATE runs SET state=CAST('Paused' AS BLOB) WHERE id='broken';",
+        )
+        .execute(store.pool())
+        .await?;
+        assert!(!store.gateway_token_is_valid("old").await?);
+        assert!(store.agent_heartbeat(&claim).await.is_err());
+        assert!(store.agent_event(&claim, "invalid").await.is_err());
+        assert!(matches!(
+            store.takeover_preview("agent").await,
+            Err(StoreError::CorruptRunState)
+        ));
+        store.create_run("waiting", "task").await?;
+        store.enqueue_agent("waiting", "admin").await?;
+        store.recover_agents().await?;
+        assert!(store.claim_agent().await?.is_none());
+        assert!(matches!(
+            store
+                .transition_run("agent", jewel_core::RunState::Queued, "")
+                .await,
+            Err(StoreError::CorruptRunState)
+        ));
+        sqlx::query("UPDATE agent_dispatch SET expires=CURRENT_TIMESTAMP")
+            .execute(store.pool())
+            .await?;
+        store.recover_agents().await?;
+        let waiting = store.claim_agent().await?.unwrap();
+        assert_eq!(waiting.run_id, "waiting");
+        assert_eq!(waiting.worker, claim.worker);
+        let leases = || {
+            sqlx::query_as::<_, (String, String)>("SELECT id,status FROM run_takeovers ORDER BY id")
+                .fetch_all(store.pool())
+        };
+        assert_eq!(
+            leases().await?,
+            [
+                ("broken".into(), "active".into()),
+                ("healthy".into(), "expired".into())
+            ]
+        );
+        sqlx::raw_sql(
+            "UPDATE runs SET state='Working' WHERE id='agent';
+             UPDATE runs SET state='Paused' WHERE id='broken';",
+        )
+        .execute(store.pool())
+        .await?;
+        assert!(!store.gateway_token_is_valid("old").await?);
+        assert!(store.agent_heartbeat(&claim).await.is_err());
+        store.recover_agents().await?;
+        store.agent_heartbeat(&waiting).await?;
+        assert!(leases().await?.iter().all(|(_, state)| state == "expired"));
+        assert_eq!(store.run("agent").await?.state, "NeedsHuman");
+        remove_fixture(store, path).await;
         Ok(())
     }
 
@@ -6974,7 +7115,7 @@ mod tests {
             ));
             assert!(view.repositories().await?.is_empty());
             assert!(view.tasks().await?.is_empty());
-            assert!(view.runs().await?.is_empty());
+            assert!(view.runs().await?.items.is_empty());
             assert!(view.servers().await?.is_empty());
             assert!(view.deployments().await?.is_empty());
             assert_eq!(view.inbox(1, 5, false).await?.total, 0);
@@ -7006,7 +7147,7 @@ mod tests {
                 .execute(store.pool())
                 .await?;
             let mut view = store.dashboard(session).await?;
-            assert!(view.runs().await?.is_empty());
+            assert!(view.runs().await?.items.is_empty());
             assert!(matches!(
                 view.task("task").await,
                 Err(StoreError::Forbidden)
@@ -7764,6 +7905,17 @@ mod tests {
             store.checkpoint_task(&valid, "run", true).await,
             Err(StoreError::Forbidden)
         ));
+        sqlx::query("UPDATE runs SET state='unknown' WHERE id='run'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            store.resolve_checkpoint(&attempt, |_, _| Ok(true)).await,
+            Err(StoreError::CorruptRunState)
+        ));
+        assert_eq!(store.pending_checkpoints(true).await?, [attempt.as_str()]);
+        sqlx::query("UPDATE runs SET state='Created' WHERE id='run'")
+            .execute(store.pool())
+            .await?;
         store.resolve_checkpoint(&attempt, |_, _| Ok(true)).await?;
         store
             .resolve_checkpoint(&attempt, |_, _| panic!("duplicate reconciliation"))
@@ -8435,6 +8587,31 @@ mod tests {
             .execute(store.pool())
             .await?;
         store.fail_agent(&claim, "drained").await?;
+        store.create_run("damaged", "task").await?;
+        store.enqueue_agent_for("damaged", "acme", true).await?;
+        let damaged = store.claim_agent().await?.unwrap();
+        sqlx::query("UPDATE runs SET state=CAST('Working' AS BLOB) WHERE id='damaged'")
+            .execute(store.pool())
+            .await?;
+        assign(&store, "b", &none).await?;
+        assert!(!store.job_attempt_active("job", 2).await?);
+        assign(&store, "b", &use_b).await?;
+        sqlx::query("UPDATE runs SET state='Working' WHERE id='damaged'")
+            .execute(store.pool())
+            .await?;
+        assert!(store.agent_heartbeat(&damaged).await.is_err());
+        assert!(
+            !store
+                .run_allows_control(&store.run("damaged").await?)
+                .await?
+        );
+        assert!(store
+            .acquire_run_takeover("race", "damaged", "acme", 60)
+            .await
+            .is_err());
+        store.fail_agent(&damaged, "drained").await?;
+        store.recover_agents().await?;
+        assert_eq!(store.run("damaged").await?.state, "NeedsHuman");
         store.create_run("pending", "task").await?;
         store.enqueue_agent_for("pending", "acme", true).await?;
         let next = store.claim_agent().await?.unwrap();
@@ -8634,6 +8811,21 @@ mod tests {
                 .await?;
             prs.push(claim.pr_id);
         }
+        sqlx::query("UPDATE runs SET state='bad' WHERE id='one'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            with_request_actor(
+                admin.clone(),
+                store.merge_pool_status(&prs[0], Some(&session))
+            )
+            .await,
+            Err(StoreError::CorruptRunState)
+        ));
+        assert_eq!(store.merge_candidate(&prs[1]).await?.position, Some(1));
+        sqlx::query("UPDATE runs SET state='Reviewing' WHERE id='one'")
+            .execute(store.pool())
+            .await?;
         let first = with_request_actor(admin.clone(), async {
             assert!(matches!(
                 store.merge_pool_status(&prs[0], Some(&expired)).await,
@@ -8940,6 +9132,24 @@ mod tests {
             })
         };
         let aborted = reserve().await?;
+        sqlx::query("UPDATE runs SET state='bad' WHERE id='run'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            store
+                .resolve_merge(&aborted, false, |_| panic!("invalid state"))
+                .await,
+            Err(StoreError::CorruptRunState)
+        ));
+        sqlx::query("UPDATE runs SET state='Reviewing' WHERE id='run'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            store
+                .resolve_merge(&aborted, false, |_| panic!("stale approval"))
+                .await,
+            Err(StoreError::Conflict)
+        ));
         assert!(!store.resolve_merge(&aborted, true, |_| Ok(false)).await?);
         let attempt = reserve().await?;
         sqlx::query("CREATE TRIGGER interrupt_merge BEFORE UPDATE OF due ON merge_check_subscriptions BEGIN SELECT RAISE(ABORT,'interrupted'); END").execute(store.pool()).await?;
@@ -9310,6 +9520,40 @@ mod tests {
             assert!(store.agent_event(&claim, "late").await.is_err());
             let attempt = &claim.attempt;
             if id == "aborted" {
+                sqlx::query("UPDATE runs SET state='bad' WHERE id=?")
+                    .bind(id)
+                    .execute(store.pool())
+                    .await?;
+                assert!(matches!(
+                    store
+                        .resolve_publication(attempt, false, |_| panic!("invalid state"))
+                        .await,
+                    Err(StoreError::CorruptRunState)
+                ));
+                assert!(matches!(
+                    store
+                        .resolve_publication(attempt, true, |_| Err(StoreError::Conflict))
+                        .await,
+                    Err(StoreError::Conflict)
+                ));
+                assert!(matches!(
+                    store
+                        .resolve_publication(attempt, true, |_| Ok(false))
+                        .await,
+                    Err(StoreError::CorruptRunState)
+                ));
+                assert!(store.pending_publications(false).await?.is_empty());
+                assert_eq!(store.pending_publications(true).await?, [attempt.as_str()]);
+                sqlx::query("UPDATE runs SET state='Working' WHERE id=?")
+                    .bind(id)
+                    .execute(store.pool())
+                    .await?;
+                assert!(matches!(
+                    store
+                        .resolve_publication(attempt, false, |_| panic!("revoked"))
+                        .await,
+                    Err(StoreError::Conflict)
+                ));
                 sqlx::query("UPDATE agent_dispatch SET expires=CURRENT_TIMESTAMP WHERE run_id=?")
                     .bind(id)
                     .execute(store.pool())
@@ -9557,6 +9801,45 @@ mod tests {
         assert_eq!(phase, "obsolete");
         store.pool().close().await;
         crate::remove_fixture_files(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_legacy_reviews_do_not_block_a_healthy_claim() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        ready_worker(&store, "worker", 1).await;
+        store
+            .set_repository_models("acme", "api", "model", Some("critic"), "admin")
+            .await?;
+        for id in 0..9 {
+            let run = id.to_string();
+            store.create_run(&run, "task").await?;
+            store.enqueue_agent(&run, "admin").await?;
+            let agent = store.claim_agent().await?.unwrap();
+            publish_fixture(&store, &agent, &run, "snap").await?;
+            if id < 8 {
+                store.claim_review().await?.unwrap();
+            }
+        }
+        // Emulate an older database with expired claims and no invalidation trigger.
+        sqlx::raw_sql(
+            "DROP TRIGGER invalidate_reviewer;
+            UPDATE runs SET state=CAST('Reviewing' AS BLOB) WHERE id!='8';
+            UPDATE agent_reviews SET expires=CURRENT_TIMESTAMP WHERE phase='running';",
+        )
+        .execute(store.pool())
+        .await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let claim = store.claim_review().await?.unwrap();
+        assert_eq!(claim.run_id, "8");
+        sqlx::query("UPDATE runs SET state='Reviewing' WHERE id='0'")
+            .execute(store.pool())
+            .await?;
+        assert!(store.claim_review().await?.is_none());
+        assert_eq!(store.run("0").await?.state, "NeedsHuman");
+        assert_eq!(store.run("8").await?.state, "Reviewing");
+        remove_fixture(store, path).await;
         Ok(())
     }
 

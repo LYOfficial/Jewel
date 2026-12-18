@@ -1515,6 +1515,32 @@ with its intent, receipt and both Git histories. Restore a consistent backup
 if necessary. Never delete intents, move refs or fabricate receipts to bypass
 reconciliation. This protocol cannot reconstruct pre-upgrade interruptions.
 
+### Unreadable Run states
+
+Alert on `jewel_runs_unreadable > 0`. The workspace and Run list report only
+the number of unreadable records the viewer could otherwise see. A damaged
+state invalidates existing model tokens and blocks a live coding attempt from
+renewing or publishing. The worker slot stays reserved until exit or lease
+expiry. Once the original `Working` state is restored, the interrupted edit
+goes to `NeedsHuman` for inspection.
+
+Pending publications and merges have stronger locks. Startup still verifies
+the Git evidence. A log entry containing `awaiting Run repair` means verification
+succeeded but the intent and its locks are retained. Other work can proceed.
+Preserve the database, WAL and all Git refs together; stop the service and
+compare the affected attempt with the last consistent backup and audit trail.
+Do not guess a replacement state. After repair, restart and check the original
+attempt's audit entry. Recovery verifies Git again without repeating a publish.
+Conflicting Git evidence still prevents startup.
+
+For managed deployments, an unreadable Run stops transfer acknowledgements,
+plan admission and lease renewals. A transfer interrupted before execution
+keeps the target reserved. After repair it fails and creates a follow-up task,
+even if deployment access was restored. An execution already submitted to the
+node keeps its journal and target lock. After repair the scheduler requests
+the original journal, never a second execution. Follow the normal inspection
+procedure if the node cannot confirm a safe outcome.
+
 ### Interrupted direct checkpoint appends
 
 Direct API appends reserve `checkpoint_intents` while Git holds the business
@@ -1696,7 +1722,8 @@ Except for the gateway histogram, proxy counters and data volume, samples come f
 - `jewel_runs_total`, `jewel_jobs_total`, `jewel_deployments_total` count
   records, not attempts. `jewel_runs_queued`, `jewel_jobs_queued` and
   `jewel_jobs_running` count records currently in each state, including
-  queued jobs waiting for dependencies or workers.
+  queued jobs waiting for dependencies or workers. `jewel_runs_unreadable`
+  counts records with an invalid stored state, included in `jewel_runs_total`.
 - `jewel_artifact_copies` counts acknowledged worker/digest pairs including
   partial uploads. `jewel_artifact_copies_expired` counts those past retention.
   `jewel_artifact_uploads_pending` includes in-flight chunks and uncertain

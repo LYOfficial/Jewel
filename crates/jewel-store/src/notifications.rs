@@ -52,6 +52,7 @@ visible AS (
     FROM notification_items n JOIN runs r ON n.kind='run' AND r.id=n.resource
     JOIN tasks t ON t.id=r.task_id JOIN repositories repo ON repo.id=t.repository_id JOIN viewer u
     WHERE (u.is_superadmin OR EXISTS (SELECT 1 FROM personal_runs a WHERE a.run_id=r.id AND a.user_id=u.id))
+    AND r.state IN ('NeedsHuman','MergeConflict','DeployFailed','VerifyFailed','RolledBack','Reviewing')
     AND (r.state!='Reviewing' OR NOT EXISTS (SELECT 1 FROM agent_dispatch a WHERE a.run_id=r.id AND a.pr_id IS NOT NULL))
     AND (r.state NOT IN ('RolledBack','NeedsHuman') OR NOT EXISTS (SELECT 1 FROM run_releases b JOIN deployments d ON d.id=b.deployment_id
         WHERE b.run_id=r.id AND b.phase='finished' AND d.state IN ('rolled_back','failed')

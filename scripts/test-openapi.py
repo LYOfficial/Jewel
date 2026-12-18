@@ -742,7 +742,7 @@ def check_budget(call, directory, admin, alice, model, run, extra_secrets):
     print('Gateway pricing: session checks, stale writes, audit rollback, token limit and revocation OK')
 
 
-def check_chat(call, spec, check, admin, extra_secrets):
+def check_chat(call, spec, check, admin, extra_secrets, directory):
     key = secrets.token_hex(24)
     usage = dict(prompt_tokens=12, completion_tokens=7)
     reply = dict(choices=[dict(message=dict(content='ready'))], usage=usage)
@@ -862,7 +862,23 @@ def check_chat(call, spec, check, admin, extra_secrets):
         call(path+'/tokens/'+receipt['token_id']+'/revoke', status=204, method='POST')
         send(body, 401)
         call(chat, legacy, 401)
+        gateway = call(path+'/tokens', dict(run_id=run), 201)['token']
+        extra_secrets.append(gateway)
+        with closing(sqlite3.connect(directory/'jewel.db')) as db:
+            with db:
+                db.execute('UPDATE runs SET state=? WHERE id=?', (b'Created', run))
+            send(body, 401)
+            call(path+'/tokens', dict(run_id=run), 500)
+            with db:
+                db.execute("UPDATE runs SET state='Created' WHERE id=?", (run,))
+            send(body, 401)
         assert len(calls) == 7
+        fresh = call(path+'/tokens', dict(run_id=run), 201)
+        gateway = fresh['token']
+        extra_secrets.append(gateway)
+        send(body)
+        assert len(calls) == 8
+        call(path+'/tokens/'+fresh['token_id']+'/revoke', status=204, method='POST')
     print('Gateway chat: header scope, duplicate denial, JSON/SSE, settlement, response limits and revocation OK')
 
 
@@ -1260,7 +1276,7 @@ def check_auto_merge(call, admin, member, directory, task, bindings, repo):
     print('Auto merge: live admin, immutable command, request limits and atomic confirmation OK')
 
 
-def check_run_control(call, admin, member, task):
+def check_run_control(call, admin, member, task, directory):
     run = call('tasks/'+task['id']+'/runs', {}, 201)
     path = 'runs/'+run['id']
     change, step = path+'/transition', path+'/workflow'
@@ -1300,7 +1316,43 @@ def check_run_control(call, admin, member, task):
     assert follow_up == call('tasks/'+follow_up['id'])
     assert all(task[k] == follow_up[k] for k in ('merge_policy', 'max_rework', 'repository_id'))
     call(step, {}, 409)
-    print('Run controls: versions, policy gates, caller authorization and atomic rollback receipt OK')
+    # This is a literal SQLite column. Decoding the second value as JSON
+    # would turn it into Created and permit a transition to Queued.
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        def snapshot():
+            return (db.execute('SELECT state,state_version FROM runs WHERE id=?', (run['id'],)).fetchone(),
+                    db.execute('SELECT count(*) FROM run_events WHERE run_id=?', (run['id'],)).fetchone(),
+                    db.execute("SELECT count(*) FROM audit_log WHERE event->>'$.run_id'=?", (run['id'],)).fetchone())
+
+        def deliveries():
+            return db.execute("SELECT seq FROM webhook_deliveries WHERE event='run' AND payload->>'$.id'=? ORDER BY seq",
+                              (run['id'],)).fetchall()
+
+        queued = deliveries()
+        assert queued
+        for invalid in ('corrupt-'+secrets.token_hex(16), r'\u0043reated', b'Created'):
+            with db:
+                db.execute('UPDATE runs SET state=? WHERE id=?', (invalid, run['id']))
+                db.execute("INSERT INTO notification_items(kind,resource) VALUES('run',?)", (run['id'],))
+            before = snapshot()
+            for url, body in ((path, None), (change, dict(state='Queued')), (step, {})):
+                problem = call(url, body, 500, token=admin)
+                assert problem['code'] == 'internal_server_error' and str(invalid) not in str(problem)
+            assert snapshot() == before and deliveries() == queued
+            for token in (admin, member, fixture['STATIC']):
+                listing, view = call('runs', token=token), call('bootstrap', token=token)
+                assert listing['items'] == view['runs']
+                assert all(row['id'] != run['id'] for row in listing['items'])
+                assert listing.get('omitted', 0) == view.get('omittedRuns', 0) == int(token != member)
+                assert str(invalid) not in str(view)
+            assert not any(n['resource'] == run['id'] for n in call('notifications')['items'])
+            call(path, status=403, token=member)
+            call(change, dict(state='Queued'), 403, token=member)
+        with db:
+            db.execute("UPDATE runs SET state='RolledBack' WHERE id=?", (run['id'],))
+        assert call(path)['state'] == 'RolledBack' and 'omittedRuns' not in call('bootstrap')
+        assert len(deliveries()) == len(queued) + 1 and 'omitted' not in call('runs')
+    print('Run controls: versions, authorization, rollback, corrupt state isolation and outbox filtering OK')
 
 
 def check_handoff(call, directory, admin, member, task):
@@ -1378,7 +1430,7 @@ def check_handoff(call, directory, admin, member, task):
     print('Handoff: versioned previews, exact receipts, forced release, stale lease and guidance replay OK')
 
 
-def check_pull_checks(call, admin, member, run, path, target):
+def check_pull_checks(call, admin, member, run, path, target, directory):
     code = 'repositories/admin/triggers/'
     call(code+'branches', dict(name='proposal'), 201)
     source = call(code+'commit', dict(branch='proposal', expected_head=target, message='Proposal',
@@ -1393,6 +1445,15 @@ def check_pull_checks(call, admin, member, run, path, target):
     watch = url+'/watch'
     view = call(url)
     assert view['dispatch'] == 'select_run' and view['runs'][0]['id'] == run and view['watch'] is None
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        state, = db.execute('SELECT state FROM runs WHERE id=?', (run,)).fetchone()
+        with db:
+            db.execute('UPDATE runs SET state=? WHERE id=?', (r'\u0043reated', run))
+        missing = call(url)
+        assert missing['dispatch'] == 'unlinked' and 'runs' not in missing
+        with db:
+            db.execute('UPDATE runs SET state=? WHERE id=?', (state, run))
+        assert call(url)['runs'] == view['runs']
     definition, = [w for w in view['workflows'] if w['path'] == path and w['matches']]
     assert view['pr_id'] == pull['id'] and definition['jobs'] == 1
     assert call(url, token=fixture['STATIC'])['dispatch'] == 'unlinked'
@@ -1519,7 +1580,7 @@ def check_workflow_triggers(call, directory, admin, member, replay):
     print('Manual workflows: preview events, immutable job identity, authorization and replay without Git OK')
     replay(run, job['id'], member)
     check_job_controls(call, run, job, admin, member)
-    check_pull_checks(call, admin, member, run, path, oid)
+    check_pull_checks(call, admin, member, run, path, oid, directory)
 
 
 def check_checkpoints(call, directory, run, admin, member, revoked):
@@ -2156,7 +2217,8 @@ def exercise(spec, directory, admin, extra_secrets, password):
         else:
             assert not op.get('requestBody', {}).get('required'), label
         value = api(path, body, token, status, method=verb)
-        response = op['responses'][str(status)]
+        responses = op['responses']
+        response = responses.get(str(status), responses['default']) if status >= 400 else responses[str(status)]
         if 'content' in response:
             check(response['content']['application/json']['schema'], value, label + ' response')
         elif status < 300:
@@ -2692,14 +2754,14 @@ def exercise(spec, directory, admin, extra_secrets, password):
             assert not any(v.encode() in data for v in extra_secrets), name
     finally:
         db.close()
+    check_run_control(call, admin, fresh, task, directory)
     call(action, dict(action='remove'), 204)
     call(action, dict(action='test'), 404)
     assert not call(hooks)['items']
-    check_run_control(call, admin, fresh, task)
     check_workflow_values(call, spec, admin, fresh, org['id'], model, extra_secrets)
     check_workflow_triggers(call, directory, admin, fresh, replay)
     check_model_choices(call, admin, fresh, invite['user']['id'], model, directory, extra_secrets)
-    check_chat(call, spec, check, admin, extra_secrets)
+    check_chat(call, spec, check, admin, extra_secrets, directory)
     for key, field in [('RepositoryBranchRequest', 'from_branch'), ('CreatePullRequestRequest', 'target_branch')]:
         definition = spec['components']['schemas'][key]
         assert field not in definition['required'] and definition['properties'][field]['type'] == 'string'

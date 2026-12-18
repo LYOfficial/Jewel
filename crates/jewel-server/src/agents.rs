@@ -180,10 +180,11 @@ pub(super) async fn reconcile(store: &Store, startup: bool) -> Result<()> {
             .resolve_publication(&attempt, true, |intent| {
                 inspect_publication(&attempt, intent)
             })
-            .await
-            .with_context(|| format!("agent publication {attempt}"));
-        if startup {
-            result?;
+            .await;
+        if matches!(result, Err(StoreError::CorruptRunState)) {
+            tracing::warn!(publication_attempt=%attempt, "verified publication awaiting Run repair");
+        } else if startup {
+            result.with_context(|| format!("agent publication {attempt}"))?;
         } else if let Err(error) = result {
             tracing::warn!(publication_attempt=%attempt,%error,"cannot reconcile agent publication");
         }

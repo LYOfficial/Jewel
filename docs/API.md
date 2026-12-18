@@ -394,7 +394,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/api/v1/pull-requests/{id}/merge-pool` | PR ID, auto-merge Run ID and latest approved candidate (nullable), queue position, hold flag, revisions, tree and check status |
 | GET/POST | `/api/v1/runs/{id}/auto-merge` | Read `{run_id,configuration: null \| {command, held}}` or confirm automatic merge and pin the required command before dispatch (human superadmin session) |
 | POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run. Optional `coder_choice` selects a coding profile for this Run. A group may also set `tester_harness`. A signed-in superadmin may pin `role_harnesses` for this Run. |
-| GET | `/api/v1/runs` | List persisted Runs |
+| GET | `/api/v1/runs` | `{items,omitted?}`: readable Runs and, only when nonzero, the number of visible Runs excluded for an unreadable state. See [Run state controls](#run-state-controls). |
 | GET | `/api/v1/runs/{id}` | Read a Run |
 | POST | `/api/v1/runs/{id}/dispatch` | Enqueue a new single or group Run with a pinned coder. Superadmin or personal repository owner with worker use rights. Optional `run_checks: {branch,revision}` adds dispatch-time checks. `auto_checks` subscribes to advisory PR checks. A signed-in human superadmin may independently set `post_merge_checks` for `jewel.merged`. Both booleans default to false. Empty body or `{}` is accepted. Returns 202. |
 | GET | `/api/v1/runs/{id}/workflow-grant` | Signed-in human superadmin only. Preview the exact target and [post-merge bindings](#post-merge-access). No plaintext values. |
@@ -845,6 +845,10 @@ Pause invalidates the old attempt. Returning a takeover requeues interrupted wor
 Returning a takeover of a stopped dispatch restores `NeedsHuman`, without starting work or resetting the rework count. A direct `Queued` request cannot restart a stopped dispatch. Closing a paused review retires the pending review. `Succeeded`, `RolledBack` and `Cancelled` are final. After `Merged` only deployment may advance the Run; a bound deployment is advanced by its executor. See the [generated transition table](run-state-machine.md) for the underlying domain rules.
 
 ### Run state controls
+
+`RunRecord.state` must match a `RunState` name exactly. A database value containing JSON escape sequences is not decoded. Event history uses separate string labels and can contain older stage names. After filtering for the caller's permissions, `GET /api/v1/runs` and `GET /api/v1/bootstrap` skip records with unreadable states and report the count as `omitted` and `omittedRuns` respectively. Both fields are absent when zero. The dashboard calculates Run metrics from the remaining rows.
+
+Authorized detail, transition and workflow requests for such a Run return 500 `internal_server_error` without the stored value. Unknown states are excluded from Run webhook deliveries. Existing gateway credentials are revoked permanently. A running coding attempt cannot renew or publish; its slot is held until exit or lease expiry. Restoring the original `Working` state then routes the interrupted edit to `NeedsHuman`. A pending publication or merge retains its locks until Git evidence and the Run agree. Live merges also check the reserved Run version before changing Git, even if the state has returned to `Reviewing`. See [recovery](OPERATIONS.md#unreadable-run-states).
 
 Read `GET /api/v1/runs/{id}` before acting. The state, controls, takeover preview and guidance targets share one authenticated snapshot (`private, no-store`). `state_version` starts at zero for new and migrated Runs and increases on every change of state, including background transitions. It is independent of log entries, event sequence numbers and lease-only changes.
 

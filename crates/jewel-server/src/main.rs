@@ -661,6 +661,10 @@ struct Dashboard {
     repositories: Vec<jewel_store::VisibleRepository>,
     tasks: Vec<jewel_store::TaskRecord>,
     runs: Vec<jewel_store::RunRecord>,
+    /// Visible runs with unreadable state, excluded from the list and its metrics.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = usize, required = false, minimum = 1)]
+    omitted_runs: Option<usize>,
     servers: Vec<probes::ServerView>,
     models: Vec<jewel_store::ModelProfileRecord>,
     deployments: Vec<jewel_store::DeploymentRecord<Option<String>>>,
@@ -694,6 +698,7 @@ async fn bootstrap(
         })
         .await
         .map_err(store_error)?;
+    let runs = view.runs().await.map_err(store_error)?;
     let result = Dashboard {
         status,
         identity,
@@ -702,7 +707,8 @@ async fn bootstrap(
         deployment_counts: recent.counts,
         repositories: view.repositories().await.map_err(store_error)?,
         tasks: view.tasks().await.map_err(store_error)?,
-        runs: view.runs().await.map_err(store_error)?,
+        runs: runs.items,
+        omitted_runs: runs.omitted,
         servers: probes::server_rows(view.servers().await.map_err(store_error)?, view.admin()),
         models: view.models().await.map_err(store_error)?,
         pull_requests: view.pulls().await.map_err(store_error)?,
@@ -3542,16 +3548,16 @@ async fn run_children(
 }
 
 /// List visible runs.
-#[utoipa::path(get, path = "/api/v1/runs", tag = "Tasks", responses((status = 200, body = openapi::Items<jewel_store::RunRecord>)))]
+#[utoipa::path(get, path = "/api/v1/runs", tag = "Tasks", responses((status = 200, body = jewel_store::RunList)))]
 async fn list_runs(
     State(store): State<Store>,
     auth: server_access::Session,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     let mut view = dashboard(&store, &auth, &headers).await?;
-    let items = view.runs().await.map_err(store_error)?;
+    let runs = view.runs().await.map_err(store_error)?;
     drop(view);
-    Ok(private_json(openapi::Items { items }))
+    Ok(private_json(runs))
 }
 
 /// Read a run with state-dependent controls for the caller.
@@ -6406,7 +6412,10 @@ fn store_error(error: StoreError) -> Response {
                 openapi::MergeConflict { paths: Some(paths) },
             );
         }
-        StoreError::Database(_) | StoreError::InvalidMasterKey | StoreError::Encryption => {
+        StoreError::Database(_)
+        | StoreError::CorruptRunState
+        | StoreError::InvalidMasterKey
+        | StoreError::Encryption => {
             return api_error::response(StatusCode::INTERNAL_SERVER_ERROR, "internal_server_error");
         }
     };

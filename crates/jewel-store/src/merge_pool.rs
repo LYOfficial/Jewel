@@ -202,12 +202,15 @@ impl Store {
         let binding: Option<(String, bool, String)> = sqlx::query_as("SELECT q.run_id,q.held,r.state FROM merge_pool q JOIN runs r ON r.id=q.run_id JOIN agent_dispatch a ON a.run_id=q.run_id WHERE a.pr_id=?")
             .bind(pr).fetch_optional(&mut *tx).await?;
         let (run_id, held, state, candidate) = match binding {
-            Some((run, held, state)) => (
-                Some(run),
-                Some(held),
-                Some(state),
-                Self::candidate_in(&mut tx, pr).await?,
-            ),
+            Some((run, held, state)) => {
+                super::parse_run_state(&state)?;
+                (
+                    Some(run),
+                    Some(held),
+                    Some(state),
+                    Self::candidate_in(&mut tx, pr).await?,
+                )
+            }
             None => (None, None, None, None),
         };
         tx.commit().await?;

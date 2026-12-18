@@ -6,6 +6,15 @@ use super::{
 };
 use sqlx::{Sqlite, Transaction};
 
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct RunList {
+    pub items: Vec<RunRecord>,
+    /// Visible rows excluded because their stored state could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = usize, required = false, minimum = 1)]
+    pub omitted: Option<usize>,
+}
+
 pub struct DashboardRead {
     pub(super) tx: Transaction<'static, Sqlite>,
     pub(super) operator: Operator,
@@ -91,12 +100,31 @@ impl DashboardRead {
         Ok(task)
     }
 
-    pub async fn runs(&mut self) -> Result<Vec<RunRecord>, StoreError> {
-        let query = match self.operator.member() {
-            Some(user) => sqlx::query_as("SELECT r.* FROM runs r JOIN personal_runs p ON p.run_id=r.id WHERE p.user_id=? ORDER BY r.created_at DESC").bind(user),
-            None => sqlx::query_as("SELECT * FROM runs ORDER BY created_at DESC"),
-        };
-        Ok(query.fetch_all(&mut *self.tx).await?)
+    pub async fn runs(&mut self) -> Result<RunList, StoreError> {
+        // Count only after visibility filtering. SQLite may also contain a
+        // BLOB in a TEXT column; a bad state must not take down bootstrap.
+        let mut query = sqlx::QueryBuilder::new(
+            "SELECT id,task_id,state_version,rework_count,created_at,updated_at,
+             CASE WHEN state IN (SELECT name FROM run_state_names) THEN state ELSE '' END AS state
+             FROM runs",
+        );
+        if let Some(user) = self.operator.member() {
+            query
+                .push(" WHERE id IN (SELECT run_id FROM personal_runs WHERE user_id=")
+                .push_bind(user)
+                .push(")");
+        }
+        let mut items: Vec<RunRecord> = query
+            .push(" ORDER BY created_at DESC")
+            .build_query_as()
+            .fetch_all(&mut *self.tx)
+            .await?;
+        let total = items.len();
+        items.retain(|run| !run.state.is_empty());
+        Ok(RunList {
+            omitted: (total > items.len()).then_some(total - items.len()),
+            items,
+        })
     }
 
     pub async fn pulls(&mut self) -> Result<Vec<PullRequestRecord>, StoreError> {

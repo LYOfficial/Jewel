@@ -66,6 +66,7 @@ const SettingsPage = lazy(() => import("./SettingsPage"));
 const AdminPage = lazy(() => import("./AdminPage"));
 const RepositoryMembers = lazy(() => import("./RepositoryMembers"));
 const RepoSettings = lazy(() => import("./RepoSettings"));
+const NewPullRequest = lazy(() => import("./NewPullRequest"));
 const RepoRefs = lazy(() => import("./RepoRefs"));
 const IssuesPage = lazy(() => import("./IssuesPage"));
 
@@ -78,9 +79,7 @@ const ServersPage = lazy(() => import("./ServersPage"));
 const ServerStorage = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ServerStorage })));
 const ReleaseTarget = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ReleaseTarget })));
 const WorkspaceEditor = lazy(() => import("./WorkspaceEditor"));
-const RepoFile = lazy(() => import("./RepoFile"));
-const NewFile = lazy(() => import("./NewFile"));
-const CodeSearch = lazy(() => import("./CodeSearch"));
+const RepoCode = lazy(() => import("./RepoCode"));
 const GroupHistory = lazy(() => import("./GroupHistory").then((m) => ({ default: m.GroupHistory })));
 const ReviewDiff = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewDiff })));
 const loadPullRequest = () => import("./PullRequestPage");
@@ -103,7 +102,6 @@ export type Repository = {
   visibility: string;
   created_at: string;
 };
-type TreeEntry = { name: string; kind: string; mode: string; object_id: string };
 export type Api = <T>(path: string, init?: RequestInit, expectedStatus?: number) => Promise<T>;
 declare global {
   interface Window {
@@ -150,7 +148,6 @@ export type CommitSummary = {
   authored_at: string;
   subject: string;
 };
-type BranchSummary = { name: string; object_id: string; subject: string };
 type Task = {
   id: string;
   repository_id: string;
@@ -2362,6 +2359,7 @@ function RepositoriesPage({ data, onNewRepo }: { data: DataState; onNewRepo: () 
 function RepositoryPage({
   slug,
   data,
+  refresh,
   onVisibility,
   onCreated,
   onNewTask,
@@ -2370,6 +2368,7 @@ function RepositoryPage({
 }: {
   slug: string;
   data: DataState;
+  refresh: () => Promise<void>;
   onVisibility: (id: string, visibility: string) => void;
   onCreated: (pr: PullRequest) => void;
   onNewTask: () => void;
@@ -2459,7 +2458,7 @@ function RepositoryPage({
         <div className="grid min-w-0 gap-4 min-[960px]:grid-cols-[200px_minmax(0,1fr)]">
           {repo.project_access && (
             <PageBoundary inline>
-              <RepoSettings key={repo.id} repo={repo} data={data} api={api} />
+              <RepoSettings key={repo.id} repo={repo} data={data} api={api} refresh={refresh} />
             </PageBoundary>
           )}
           {repo.can_manage_members && (
@@ -2485,485 +2484,33 @@ function RepositoryPage({
           <RepoRefs api={api} repo={repo} pulls={data.pullRequests} history={tab === "commits"} />
         </PageBoundary>
       ) : (
-        <RepoCode
-          repo={repo}
-          data={{ ...data, tasks, runs }}
-          api={api}
-          owner={owner}
-          name={name}
-          propose={repo.project_access ? setProposed : undefined}
-        />
+        <PageBoundary key={repo.id} inline>
+          <RepoCode
+            repo={repo}
+            data={{ ...data, tasks, runs }}
+            api={api}
+            owner={owner}
+            name={name}
+            propose={repo.project_access ? setProposed : undefined}
+          />
+        </PageBoundary>
       )}
       {repo.project_access && proposed !== undefined && (
-        <NewPullRequest
-          api={api}
-          repo={repo}
-          initial={proposed}
-          onCreated={onCreated}
-          onClose={() => setProposed(undefined)}
-        />
+        <PageBoundary inline>
+          <NewPullRequest
+            api={api}
+            repo={repo}
+            initial={proposed}
+            onCreated={onCreated}
+            onClose={() => setProposed(undefined)}
+          />
+        </PageBoundary>
       )}
     </>
   );
 }
 
-type PullDraft = { source: string; target?: string; title?: string; body?: string };
-
-function NewPullRequest({
-  api,
-  repo,
-  initial,
-  onCreated,
-  onClose,
-}: {
-  api: Api;
-  repo: Repository;
-  initial: PullDraft;
-  onCreated: (pr: PullRequest) => void;
-  onClose: () => void;
-}) {
-  const { tr } = useLanguage();
-  const branches = useResource<{ items: BranchSummary[] }>(
-    api,
-    `/api/v1/repositories/${repo.owner}/${repo.name}/branches`,
-  );
-  const choices = branches.value?.items.filter((b) => !b.name.startsWith("agent/")) ?? [];
-  const [source, setSource] = useState(initial.source);
-  const [target, setTarget] = useState(initial.target ?? repo.default_branch);
-  const [error, setError] = useFeedback();
-  const [busy, setBusy] = useState(false);
-  const valid = source !== target && [source, target].every((ref) => choices.some((b) => b.name === ref));
-  async function create(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!valid || busy) return;
-    const fields = new FormData(event.currentTarget);
-    setBusy(true);
-    setError("");
-    try {
-      const pr = await api<PullRequest>("/api/v1/pull-requests", {
-        method: "POST",
-        body: JSON.stringify({
-          owner: repo.owner,
-          repository: repo.name,
-          source_branch: source,
-          target_branch: target,
-          title: String(fields.get("title")).trim(),
-          body: fields.get("body"),
-        }),
-      });
-      onCreated(pr);
-    } catch (e) {
-      setError(asError(e));
-      setBusy(false);
-    }
-  }
-  const options = choices.map((b) => (
-    <option key={b.name} value={b.name}>
-      {b.name} · {shortId(b.object_id)}
-    </option>
-  ));
-  return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-sm">
-      <form
-        role="dialog"
-        aria-label={tr("newPullRequest")}
-        className="j-card max-h-[92dvh] w-full max-w-[600px] space-y-4 overflow-auto p-5"
-        onSubmit={create}
-        onKeyDown={(e) => {
-          if (e.key === "Escape" && !busy) onClose();
-        }}
-      >
-        <h2 className="text-[17px] font-bold">
-          {tr("newPullRequestFor")} {repo.owner}/{repo.name}
-        </h2>
-        {branches.error || error ? (
-          <p className="text-sm text-[var(--bad)]" role="alert">
-            {branches.error || error}
-          </p>
-        ) : null}
-        {!branches.value ? (
-          !branches.error && <p>{tr("loadingBranches")}</p>
-        ) : choices.length < 2 ? (
-          <p>{tr("chooseTwoDifferentNonAgentBranchesYou")}</p>
-        ) : (
-          <>
-            <div className="grid grid-cols-2 gap-3 max-[620px]:grid-cols-1">
-              <Field label={tr("sourceBranch")}>
-                <select className="j-input" required value={source} onChange={(e) => setSource(e.target.value)}>
-                  <option value="">{tr("selectBranch")}</option>
-                  {options}
-                </select>
-              </Field>
-              <Field label={tr("targetBranch")}>
-                <select className="j-input" required value={target} onChange={(e) => setTarget(e.target.value)}>
-                  <option value="">{tr("selectBranch")}</option>
-                  {options}
-                </select>
-              </Field>
-            </div>
-            {source === target && (
-              <p className="text-sm text-[var(--warn)]">{tr("chooseDifferentSourceAndTargetBranches")}</p>
-            )}
-            <Field label={tr("title")}>
-              <input className="j-input" required autoFocus name="title" maxLength={200} defaultValue={initial.title} />
-            </Field>
-            <Field label={tr("description")}>
-              <textarea className="j-input min-h-24 py-2" name="body" defaultValue={initial.body} />
-            </Field>
-          </>
-        )}
-        <div className="flex justify-end gap-2">
-          <button className="j-btn" disabled={busy} type="button" onClick={onClose}>
-            {tr("cancel")}
-          </button>
-          <button className="j-btn j-btn-primary" type="submit" disabled={!valid || busy}>
-            {tr("create")}
-          </button>
-        </div>
-      </form>
-    </div>
-  );
-}
-
-function RepoCode({
-  propose,
-  repo,
-  data,
-  api,
-  owner,
-  name,
-}: {
-  repo: Repository;
-  propose?: (draft: PullDraft) => void;
-  data: DataState;
-  api: <T>(path: string, init?: RequestInit) => Promise<T>;
-  owner: string;
-  name: string;
-}) {
-  const { tr, term, time } = useLanguage();
-  const defaultRef = repo?.default_branch ?? "main";
-  const [refName, setRefName] = useState(defaultRef);
-  const [currentPath, setCurrentPath] = useState("");
-  const [entries, setEntries] = useState<TreeEntry[]>([]);
-  const [branchItems, setBranchItems] = useState<BranchSummary[]>([]);
-  const [initialBranch, setInitialBranch] = useState<string | null>(null);
-  const [file, setFile] = useState<import("./RepoFile").SourceFile | null>(null);
-  const [adding, setAdding] = useState(false);
-  const [searching, setSearching] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [head, setHead] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useFeedback();
-  const [committed, setCommitted] = useState("");
-  const [reload, refresh] = useState(0);
-  const pendingFile = useRef<AbortController | null>(null);
-  const repositoryUrl = "/api/v1/repositories/" + encodeURIComponent(owner) + "/" + encodeURIComponent(name);
-  const protectedRef = refName === defaultRef || refName === "main" || refName.startsWith("agent/");
-  const initial = !loading && !error && !head && initialBranch === refName && refName === defaultRef;
-  const canAdd = repo.can_push && (!!head || initial);
-  const author = data.identity?.user.username ?? "api";
-  useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    setLoading(true);
-    setError("");
-    setEntries([]);
-    setHead("");
-    void (async () => {
-      const { items, initial_branch } = await api<{ items: BranchSummary[]; initial_branch: string | null }>(
-        repositoryUrl + "/branches",
-        { signal },
-      );
-      if (signal.aborted) return;
-      setBranchItems(items);
-      setInitialBranch(initial_branch);
-      const branch = items.find((b) => b.name === refName);
-      if (!branch) {
-        setRefName(items[0]?.name ?? defaultRef);
-        setCurrentPath("");
-        return;
-      }
-      const tree = await api<{ items: TreeEntry[] }>(
-        repositoryUrl + "/tree?" + new URLSearchParams({ ref_name: branch.object_id, path: currentPath }),
-        { signal },
-      );
-      if (!signal.aborted) {
-        setEntries(tree.items);
-        setHead(branch.object_id);
-      }
-    })()
-      .catch((e) => {
-        if (!signal.aborted) setError(asError(e));
-      })
-      .finally(() => {
-        if (!signal.aborted) setLoading(false);
-      });
-    return () => {
-      controller.abort();
-      pendingFile.current?.abort();
-    };
-  }, [api, repositoryUrl, refName, defaultRef, currentPath, reload]);
-  function goToPath(path: string) {
-    if (editing) return false;
-    pendingFile.current?.abort();
-    setCurrentPath(path);
-    setFile(null);
-    setEditing(false);
-    setCommitted("");
-    setError("");
-    return true;
-  }
-  async function open(entry: TreeEntry) {
-    const path = currentPath ? currentPath + "/" + entry.name : entry.name;
-    if (entry.kind === "tree") {
-      goToPath(path);
-      return;
-    }
-    if (!goToPath(currentPath)) return;
-    const controller = new AbortController();
-    pendingFile.current = controller;
-    try {
-      const { content } = await api<{ content: string }>(
-        repositoryUrl + "/blob?" + new URLSearchParams({ ref_name: head, path }),
-        { signal: controller.signal },
-      );
-      if (!controller.signal.aborted) {
-        setFile({ path, content, oid: head, mode: entry.mode });
-      }
-    } catch (e) {
-      if (!controller.signal.aborted) setError(asError(e));
-    }
-  }
-  const parts = currentPath ? currentPath.split("/") : [];
-  return (
-    <div className={editing ? "" : "grid grid-cols-[minmax(0,1fr)_320px] gap-4 max-[820px]:block"}>
-      <div>
-        {!editing && (
-          <>
-            <div className="mb-3 flex flex-wrap items-center gap-3">
-              <select
-                className="j-input max-w-[220px]"
-                value={refName}
-                aria-label={tr("currentBranch")}
-                onChange={(event) => {
-                  if (goToPath("")) setRefName(event.target.value);
-                }}
-              >
-                <option value={defaultRef}>{defaultRef}</option>
-                {branchItems
-                  .filter((branch) => branch.name !== defaultRef)
-                  .map((branch) => (
-                    <option value={branch.name} key={branch.name}>
-                      {branch.name}
-                    </option>
-                  ))}
-              </select>
-              {head && <span className="font-mono text-xs text-[var(--muted)]">{shortId(head)}</span>}
-              {head && (
-                <button
-                  className="j-btn j-btn-sm max-[820px]:min-h-11"
-                  aria-haspopup="dialog"
-                  onClick={() => {
-                    pendingFile.current?.abort();
-                    setSearching(true);
-                  }}
-                >
-                  <Icon name="search" size={15} />
-                  {tr("codeSearch")}
-                </button>
-              )}
-              {canAdd && (
-                <button
-                  className={`j-btn j-btn-sm max-[820px]:min-h-11 ${initial ? "j-btn-primary" : ""}`}
-                  aria-haspopup="dialog"
-                  onClick={() => {
-                    pendingFile.current?.abort();
-                    setAdding(true);
-                  }}
-                >
-                  <Icon name="plus" size={15} />
-                  {tr("newFile")}
-                </button>
-              )}
-              {adding && canAdd && (
-                <Suspense fallback={<span role="status">{tr("loadingDetails")}</span>}>
-                  <NewFile
-                    key={head}
-                    api={api}
-                    url={repositoryUrl}
-                    branch={refName}
-                    head={head}
-                    directory={currentPath}
-                    close={() => setAdding(false)}
-                    open={(path) => {
-                      setAdding(false);
-                      setCommitted("");
-                      setError("");
-                      setFile({ path, oid: head, content: "", mode: "100644", added: true });
-                      setEditing(true);
-                    }}
-                  />
-                </Suspense>
-              )}
-              {searching && head && (
-                <Suspense fallback={<span role="status">{tr("loadingDetails")}</span>}>
-                  <CodeSearch
-                    key={head}
-                    api={api}
-                    url={repositoryUrl}
-                    branch={refName}
-                    head={head}
-                    directory={currentPath}
-                    close={() => setSearching(false)}
-                    open={(hit) => {
-                      setSearching(false);
-                      setCommitted("");
-                      setError("");
-                      setFile(hit);
-                    }}
-                    refresh={() => {
-                      setSearching(false);
-                      goToPath("");
-                      refresh((n) => n + 1);
-                    }}
-                  />
-                </Suspense>
-              )}
-              {head && !protectedRef && propose && (
-                <button className="j-btn j-btn-primary j-btn-sm" onClick={() => propose({ source: refName })}>
-                  {tr("newPullRequest")}
-                </button>
-              )}
-              <button
-                className="j-btn j-btn-sm"
-                disabled={loading}
-                onClick={() => {
-                  if (goToPath(currentPath)) refresh((n) => n + 1);
-                }}
-              >
-                {tr("refresh")}
-              </button>
-            </div>
-            <div className="mb-3 flex flex-wrap items-center gap-1 text-xs text-[var(--muted)]">
-              <button className="font-semibold text-[var(--brand)]" onClick={() => goToPath("")}>
-                {owner}/{name}
-              </button>
-              {parts.map((part, index) => {
-                const path = parts.slice(0, index + 1).join("/");
-                return (
-                  <span key={path} className="min-w-0 break-all">
-                    {" "}
-                    /{" "}
-                    <button className="font-semibold text-[var(--brand)]" onClick={() => goToPath(path)}>
-                      {part}
-                    </button>
-                  </span>
-                );
-              })}
-            </div>
-            {!file && committed && (
-              <p role="status" className="mb-3 text-sm break-all text-[var(--ok)]">
-                {tr("committed")} {committed.slice(0, 8)} {tr("to")} {refName}
-              </p>
-            )}
-            <div className="j-card mb-4 overflow-hidden">
-              {error && <p className="px-[18px] py-3 text-sm text-[var(--bad)]">{error}</p>}
-              {loading ? (
-                <Empty title={tr("loadingFileTree")} />
-              ) : entries.length ? (
-                entries.map((entry) => (
-                  <button
-                    className="flex w-full items-center gap-3 border-b px-[18px] py-3 text-left last:border-0 hover:bg-[var(--bg2)]"
-                    style={{ borderColor: "var(--line2)" }}
-                    key={entry.name}
-                    onClick={() => open(entry)}
-                  >
-                    <Icon name={entry.kind === "tree" ? "folder" : "file"} size={16} />
-                    <span className="min-w-0 font-semibold break-all text-[var(--brand)]">{entry.name}</span>
-                    <span className="ml-auto text-xs text-[var(--muted)]">
-                      {entry.kind === "tree" ? tr("directory") : tr("view")}
-                    </span>
-                  </button>
-                ))
-              ) : (
-                <Empty
-                  title={
-                    error
-                      ? tr("cannotReadFileTree")
-                      : head
-                        ? tr("emptyDirectory")
-                        : tr(initial ? "noCommitsYet" : "noBranches")
-                  }
-                  detail={initial && canAdd ? tr("useTheCloneUrlAboveToPush", refName) : undefined}
-                />
-              )}
-            </div>
-          </>
-        )}
-        {file && (
-          <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
-            <RepoFile
-              key={file.path}
-              file={file}
-              api={api}
-              url={repositoryUrl}
-              branch={refName}
-              author={author}
-              writable={repo.can_push}
-              protectedRef={protectedRef}
-              editing={editing}
-              loading={loading}
-              committed={committed}
-              propose={propose}
-              toggle={() => {
-                if (file.added) setFile(null);
-                setEditing(!editing);
-              }}
-              saved={(branch, updated, commit) => {
-                setRefName(branch);
-                setFile(updated);
-                setCurrentPath(updated?.path.split("/").slice(0, -1).join("/") ?? "");
-                setEditing(false);
-                setCommitted(commit);
-                refresh((n) => n + 1);
-              }}
-            />
-          </Suspense>
-        )}
-      </div>
-      {!editing && (
-        <div className="flex flex-col gap-4">
-          <div className="j-card">
-            <CardHead title={tr("about")} />
-            <div className="space-y-3 p-[18px] text-sm">
-              <p>
-                {term(repo?.visibility ?? "private")} {tr("defaultBranch")} <b>{repo?.default_branch ?? "main"}</b>
-              </p>
-              <p className="text-xs text-[var(--muted)]">
-                {branchItems.length} {tr("branchesCreated")} {time(repo?.created_at)}
-              </p>
-            </div>
-          </div>
-          {repo.project_access && (
-            <div className="j-card">
-              <CardHead title={tr("agent")} />
-              <dl className="grid grid-cols-[1fr_auto] gap-2 px-[18px] py-4 text-[13px]">
-                <dt className="text-[var(--muted)]">{tr("totalRuns")}</dt>
-                <dd className="m-0 font-semibold">
-                  {
-                    data.runs.filter((run) =>
-                      data.tasks.some((task) => task.id === run.task_id && task.repository_name === repo?.name),
-                    ).length
-                  }
-                </dd>
-              </dl>
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
+export type PullDraft = { source: string; target?: string; title?: string; body?: string };
 
 function PullRequestList({ data, owner, name }: { data: DataState; owner: string; name: string }) {
   const { tr, time } = useLanguage();
@@ -3932,11 +3479,12 @@ function Application() {
     );
   else if (path === "/repos") content = <RepositoriesPage data={data} onNewRepo={() => setModal("repo")} />;
   else if (path === "/imports" || path.startsWith("/imports/"))
-    content = <ImportPage key={path} api={api} id={path.split("/")[2]} refresh={load} />;
+    content = <ImportPage key={path} api={api} id={path.split("/")[2]} user={data.identity?.user.id} refresh={load} />;
   else if (path.startsWith("/r/"))
     content = (
       <RepositoryPage
         key={path.split("/")[2]}
+        refresh={load}
         onVisibility={updateVisibility}
         onCreated={(pr) => {
           setData((current) => ({ ...current, pullRequests: [pr, ...current.pullRequests] }));

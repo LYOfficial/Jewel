@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A historical import has no Run, review decision, deployment or event hooks.
-use super::{ImportItemRecord, ImportJobRecord, MasterKey, Store, StoreError};
+use super::{
+    job_control::Operator, ImportItemRecord, ImportJobRecord, MasterKey, ReplayReader, Store,
+    StoreError,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 use uuid::Uuid;
+
+mod grants;
+pub(super) use grants::diagnose;
+pub use grants::{Credential, Grant, GrantOwner, GrantToken, ImportAuthorization};
 
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     sqlx::raw_sql("CREATE TABLE IF NOT EXISTS import_queue (
@@ -39,7 +46,7 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         FROM issues i JOIN repositories r ON i.repository_id=r.id LEFT JOIN import_attribution a ON a.local_id=i.id;
         CREATE VIEW IF NOT EXISTS forge_comments AS SELECT c.*,a.* FROM issue_comments c LEFT JOIN import_attribution a ON a.local_id=c.id;")
         .execute(pool).await?;
-    Ok(())
+    grants::migrate(pool).await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
@@ -53,7 +60,8 @@ pub struct Origin {
     pub imported_at: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, utoipa::ToSchema)]
+#[schema(as = ImportPlan)]
 pub struct Plan {
     pub source: String,
     pub owner: String,
@@ -63,6 +71,7 @@ pub struct Plan {
     pub size_kib: u64,
     // A pre-upgrade queued plan has no proof of read-only consent.
     #[serde(default)]
+    #[schema(required = true)]
     pub allow_readonly: bool,
     pub history: bool,
     pub skip: bool,
@@ -74,7 +83,7 @@ pub struct Job {
     pub provider: String,
     pub account: String,
     pub plans: Vec<Plan>,
-    pub secret: String,
+    pub secret: Credential,
     pub seconds: i64,
 }
 
@@ -153,17 +162,130 @@ async fn owners(conn: &mut SqliteConnection, actor: &str) -> Result<Vec<String>,
     ).bind(actor).fetch_all(conn).await?)
 }
 
+async fn human(tx: &mut Transaction<'_, Sqlite>, reader: &ReplayReader) -> Result<(), StoreError> {
+    match reader.operator(tx).await? {
+        Operator::Automation => Err(StoreError::Forbidden),
+        Operator::Admin | Operator::Member(_) => Ok(()),
+    }
+}
+
+async fn own(
+    tx: &mut Transaction<'_, Sqlite>,
+    reader: &ReplayReader,
+    id: &str,
+) -> Result<ImportJobRecord, StoreError> {
+    human(tx, reader).await?;
+    sqlx::query_as("SELECT * FROM import_jobs WHERE id=? AND user_id=?")
+        .bind(id)
+        .bind(reader.actor())
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(StoreError::NotFound)
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ImportResult {
+    item: ImportItemRecord,
+    #[schema(required = true)]
+    summary: Option<ImportSummary>,
+}
+
+#[derive(Serialize, Deserialize, sqlx::FromRow, utoipa::ToSchema)]
+struct ImportContributor {
+    email: String,
+    commits: i64,
+    #[schema(required = true)]
+    user: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+struct ImportSummary {
+    refs: u64,
+    commits: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<u64>,
+    lfs: bool,
+    branch: String,
+    history: bool,
+    pulls: u64,
+    issues: u64,
+    comments: u64,
+    missing: Vec<String>,
+    // These two fields are always rebuilt from current identity mappings.
+    #[serde(default)]
+    #[schema(required = true)]
+    contributors: Vec<ImportContributor>,
+    #[serde(default)]
+    #[schema(required = true)]
+    unclaimed: Vec<String>,
+}
+
 impl Store {
-    pub async fn user_imports(&self, actor: &str) -> Result<Vec<ImportJobRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT j.* FROM import_jobs j WHERE user_id=? AND EXISTS(SELECT 1 FROM import_items i JOIN import_results r ON i.id=r.item_id WHERE i.job_id=j.id) ORDER BY j.rowid DESC").bind(actor).fetch_all(&self.pool).await?)
+    pub async fn user_imports(
+        &self,
+        reader: &ReplayReader,
+    ) -> Result<Vec<ImportJobRecord>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        human(&mut tx, reader).await?;
+        Ok(sqlx::query_as("SELECT j.* FROM import_jobs j WHERE user_id=? AND EXISTS(SELECT 1 FROM import_items i JOIN import_results r ON i.id=r.item_id WHERE i.job_id=j.id) ORDER BY j.rowid DESC").bind(reader.actor()).fetch_all(&mut *tx).await?)
+    }
+
+    pub async fn own_import(
+        &self,
+        reader: &ReplayReader,
+        id: &str,
+    ) -> Result<ImportJobRecord, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        own(&mut tx, reader, id).await
+    }
+
+    pub async fn import_report(
+        &self,
+        reader: &ReplayReader,
+        id: &str,
+    ) -> Result<(ImportJobRecord, Vec<ImportResult>), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let job = own(&mut tx, reader, id).await?;
+        let rows: Vec<ImportItemRecord> =
+            sqlx::query_as("SELECT * FROM import_items WHERE job_id=? ORDER BY rowid")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?;
+        let mut items = Vec::with_capacity(rows.len());
+        for item in rows {
+            let summary = Self::import_summary(&mut tx, &item.id).await?;
+            items.push(ImportResult { item, summary });
+        }
+        Ok((job, items))
+    }
+
+    pub async fn import_destinations(
+        &self,
+        reader: &ReplayReader,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        human(&mut tx, reader).await?;
+        owners(&mut tx, reader.actor()).await
     }
 
     pub async fn import_owners(&self, actor: &str) -> Result<Vec<String>, StoreError> {
         owners(&mut *self.pool.acquire().await?, actor).await
     }
 
-    pub async fn imported_sources(&self, actor: &str) -> Result<Vec<String>, StoreError> {
-        Ok(sqlx::query_scalar("SELECT DISTINCT source_url FROM import_items i JOIN import_jobs j ON i.job_id=j.id WHERE j.user_id=? AND i.state='succeeded'").bind(actor).fetch_all(&self.pool).await?)
+    pub async fn import_catalog(
+        &self,
+        reader: &ReplayReader,
+    ) -> Result<(String, Vec<String>, std::collections::HashSet<String>), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        human(&mut tx, reader).await?;
+        let actor = reader.actor();
+        let username = sqlx::query_scalar("SELECT username FROM users WHERE id=?")
+            .bind(actor)
+            .fetch_one(&mut *tx)
+            .await?;
+        let owners = owners(&mut tx, actor).await?;
+        let sources=sqlx::query_scalar("SELECT DISTINCT source_url FROM import_items i JOIN import_jobs j ON i.job_id=j.id WHERE j.user_id=? AND i.state='succeeded'").bind(actor).fetch_all(&mut *tx).await?;
+        Ok((username, owners, sources.into_iter().collect()))
     }
 
     pub async fn import_page(&self, item: &str, path: &str) -> Result<Option<String>, StoreError> {
@@ -189,13 +311,25 @@ impl Store {
         }
         Ok(())
     }
-    pub async fn enqueue_import(&self, job: Job, key: &MasterKey) -> Result<(), StoreError> {
+    pub async fn enqueue_import(
+        &self,
+        reader: &ReplayReader,
+        job: Job,
+        key: &MasterKey,
+    ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        human(&mut tx, reader).await?;
+        if reader.actor() != job.user {
+            return Err(StoreError::Forbidden);
+        }
         let allowed = owners(&mut tx, &job.user).await?;
         if job.plans.iter().any(|plan| !allowed.contains(&plan.owner)) {
             return Err(StoreError::Forbidden);
         }
-        let secret = key.seal(job.secret.as_bytes(), job.id.as_bytes())?;
+        let secret = match &job.secret {
+            Credential::Pat(pat) => key.seal(pat.as_bytes(), job.id.as_bytes())?,
+            Credential::Grant(_) => vec![],
+        };
         sqlx::query("INSERT INTO import_jobs(id,user_id,provider,state) VALUES(?,?,?,'queued')")
             .bind(&job.id)
             .bind(&job.user)
@@ -209,6 +343,9 @@ impl Store {
             .bind(&job.account)
             .execute(&mut *tx)
             .await?;
+        if let Credential::Grant(id) = &job.secret {
+            grants::claim(&mut tx, reader, &job, id).await?;
+        }
         for plan in &job.plans {
             let item = Uuid::now_v7().to_string();
             sqlx::query("INSERT INTO import_items(id,job_id,source_url,target_owner,target_name,state) VALUES(?,?,?,?,?,?)")
@@ -233,11 +370,21 @@ impl Store {
         )
     }
 
+    pub async fn import_active(&self, job: &str) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM import_queue q JOIN import_jobs j ON j.id=q.job_id
+            WHERE j.id=? AND j.state='running' AND q.deadline>unixepoch())",
+        )
+        .bind(job)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn import_access(
         &self,
         job: &str,
         key: &MasterKey,
-    ) -> Result<(String, String, i64), StoreError> {
+    ) -> Result<(Option<String>, String, i64), StoreError> {
         let (secret, account, seconds): (Vec<u8>, String, i64) = sqlx::query_as(
             "SELECT secret,account,deadline-unixepoch() FROM import_queue WHERE job_id=?",
         )
@@ -245,9 +392,12 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?
         .ok_or(StoreError::NotFound)?;
+        if secret.is_empty() {
+            return Ok((None, account, seconds));
+        }
         let token = String::from_utf8(key.open(&secret, job.as_bytes())?)
             .map_err(|_| StoreError::Encryption)?;
-        Ok((token, account, seconds))
+        Ok((Some(token), account, seconds))
     }
 
     pub async fn import_plan(&self, item: &str) -> Result<Plan, StoreError> {
@@ -286,8 +436,18 @@ impl Store {
         Ok(())
     }
 
-    pub async fn finish_import(&self, job: &str, cancel: bool) -> Result<(), StoreError> {
+    pub async fn finish_import(
+        &self,
+        job: &str,
+        caller: Option<&ReplayReader>,
+    ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Only the scheduler can finish without a caller. Cancellation is
+        // scoped to the original submitting account, including for admins.
+        let cancel = caller.is_some();
+        if let Some(reader) = caller {
+            own(&mut tx, reader, job).await?;
+        }
         let deleted = sqlx::query("DELETE FROM import_queue WHERE job_id=?")
             .bind(job)
             .execute(&mut *tx)
@@ -419,6 +579,8 @@ impl Store {
              JOIN import_items i ON j.id=i.job_id JOIN import_installs p ON p.item_id=i.id
              WHERE i.id=? AND p.nonce=? AND p.prepared=1 AND i.target_owner=? AND i.target_name=?
              AND i.source_url=? AND j.id=? AND j.state='running' AND i.state='running' AND q.deadline>unixepoch()
+             AND (length(q.secret)>0 OR EXISTS(SELECT 1 FROM import_grants g WHERE g.job_id=j.id
+                 AND g.user_id=j.user_id AND g.provider=j.provider AND g.external_id=q.account))
              AND NOT EXISTS(SELECT 1 FROM repository_creations c WHERE c.owner=i.target_owner COLLATE NOCASE
                  AND c.name=i.target_name COLLATE NOCASE)",
         ).bind(&item.id).bind(nonce).bind(&item.target_owner).bind(&item.target_name)
@@ -495,29 +657,26 @@ impl Store {
             .map_err(|_| StoreError::InvalidValue("import size".into()))
     }
 
-    pub async fn import_summary(&self, item: &str) -> Result<Value, StoreError> {
+    async fn import_summary(
+        tx: &mut SqliteConnection,
+        item: &str,
+    ) -> Result<Option<ImportSummary>, StoreError> {
         let raw: Option<String> =
             sqlx::query_scalar("SELECT summary FROM import_results WHERE item_id=?")
                 .bind(item)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await?
                 .flatten();
         let Some(raw) = raw else {
-            return Ok(Value::Null);
+            return Ok(None);
         };
-        let mut summary: Value = serde_json::from_str(&raw)
+        let mut summary: ImportSummary = serde_json::from_str(&raw)
             .map_err(|_| StoreError::InvalidValue("import summary".into()))?;
-        let rows:Vec<(String,i64,Option<String>)>=sqlx::query_as("SELECT a.email,a.commits,CASE WHEN count(DISTINCT u.id)=1 THEN min(u.username) END FROM import_authors a
+        summary.contributors=sqlx::query_as("SELECT a.email,a.commits,CASE WHEN count(DISTINCT u.id)=1 THEN min(u.username) END AS user FROM import_authors a
             LEFT JOIN contributor_aliases c ON c.email=a.email LEFT JOIN oauth_links l ON l.provider=c.provider AND l.external_id=c.external_id LEFT JOIN users u ON u.id=l.user_id WHERE a.item_id=? GROUP BY a.email ORDER BY a.commits DESC,a.email")
-            .bind(item).fetch_all(&self.pool).await?;
-        summary["contributors"] = Value::Array(
-            rows.into_iter()
-                .map(|(email, commits, user)| json!({"email":email,"commits":commits,"user":user}))
-                .collect(),
-        );
-        let unclaimed:Vec<String>=sqlx::query_scalar("SELECT DISTINCT original_login FROM import_attribution WHERE repository_id=? AND local_author IS NULL ORDER BY original_login").bind(item).fetch_all(&self.pool).await?;
-        summary["unclaimed"] = json!(unclaimed);
-        Ok(summary)
+            .bind(item).fetch_all(&mut *tx).await?;
+        summary.unclaimed=sqlx::query_scalar("SELECT DISTINCT original_login FROM import_attribution WHERE repository_id=? AND local_author IS NULL ORDER BY original_login").bind(item).fetch_all(tx).await?;
+        Ok(Some(summary))
     }
 
     pub async fn import_notes(

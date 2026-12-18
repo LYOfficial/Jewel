@@ -25,7 +25,7 @@ document does not grant access to the operations it describes.
 The Forge subset covers instance status, dashboard bootstrap, inbox and read receipts, group Run children,
 child patches and edit snapshots,
 deployment lists, detail, decisions and inspections,
-password sessions, identities, organization and
+password sessions, GitHub and Gitee OAuth login, linking and client configuration, repository imports, identities, organization and
 repository membership, visibility, Git keys and tokens, the personal SSH vault,
 server listing, SSH identity discovery, registration, settings, permissions,
 probes and history, node installation and updates, managed key rotation,
@@ -38,13 +38,13 @@ submission, full and paginated Run jobs, job details, manual execution,
 cancellation, single and group retries, Run events and Job logs (JSON and SSE), artifact lists and transfers,
 client audit submission and audit search, gateway spending limits, credential issuance and revocation, and instance and model usage reports.
 The handlers and document share route registrations. Other endpoints,
-including OAuth, Git transport
+including Git transport
 and delivery, are described separately below. Error bodies vary by endpoint;
 check HTTP status and content type before decoding them.
 
 After `cargo build --workspace --locked`, run `uv run --no-project --with
 openapi-spec-validator==0.8.5 python scripts/test-openapi.py` to validate the
-document, exercise the local operations and check denial paths for twelve remote
+document, exercise the local operations and check denial paths for fourteen remote
 operations. For the latter's successful requests and responses, install
 `jsonschema==4.26.0` for Python 3 and run `JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`
 on a Linux Compose host. CI runs both suites. The Compose checks use the live
@@ -56,6 +56,66 @@ both direct and streamed receipts, including a rejected second installation.
 apply, `X-Jewel-Node-Receipt: 1` requests HTTP 202 after admission. Read through
 the leading whitespace to the final `{status,body}`. Only an inner status of 200
 with a probe receipt indicates success. Check the installed digest if disconnected.
+
+### OAuth sessions and revisions
+
+For GitHub and Gitee, start (4 KiB) and finish (16 KiB) use the same intent:
+omit Authorization throughout login, or use the same human session throughout
+linking or import authorization. Store `browser` only in the initiating tab. A flow expires after ten
+minutes; the matching callback consumes it before the code exchange. Changing
+application credentials invalidates pending flows. Unlinking or replacing a link
+also invalidates its pending link flows. Login uses the stable provider ID and
+requires an existing linked human account with the initial password changed.
+Login and linking request no repository scope. Successful OAuth responses are `private, no-store`.
+
+Read the provider's `revision` from the appropriate settings or identity list
+and send it as `expected_revision` for configuration or unlinking. This is
+required even for the first enable. A stale revision returns 409, including
+after disable/re-enable or unlink/relink. If the response is lost, read the
+current settings or links before deciding whether to submit another change.
+Never replay an authorization code.
+
+### Repository import jobs
+
+For one-time OAuth access, link the provider first. Start a separate flow with
+`{provider,intent:"import",history:false}` for code only or `history:true` for
+discussions too. GitHub requires `repo read:org` in either case: **`repo` permits
+private repository writes** even though Jewel only reads the source. Gitee
+requires `user_info projects groups` plus `pull_requests issues notes` for
+discussions. Missing or mismatched import scopes fail closed. Prefer a
+fine-grained read-only PAT when available.
+
+`finish` returns `{token:null,authorization:{id,provider,external_id,history,expires}}`.
+`expires` is Unix time in seconds. A grant is valid for 15 minutes in the original
+session. A new grant for the same session and provider replaces the unused one.
+Use `{provider,grant:id}` instead of `{provider,pat}` at each step; never send both.
+The confirmation binds the grant ID. Concurrent operations on one grant return
+409. A code-only grant cannot request discussions. Submission atomically moves
+the encrypted credential to a single job; the session can no longer use it.
+Gitee credentials with refresh tokens rotate near expiry or on the first API
+401, subject to the same provider account, scopes, client and live ownership.
+Unlinking, disabling or replacing the client invalidates access. Job completion
+or cancellation deletes the job credential. Local removal does not revoke the
+provider's app authorization.
+
+Use a human session. Discovery accepts up to 16 KiB of JSON, preview and
+submission up to 64 KiB each. If using a PAT instead of OAuth, send it
+only in the body (8–4096 visible ASCII characters). Select 1–20 distinct sources. Preview is not a
+reservation. Verify the ordered mappings, skips, default branches, history
+selection and private visibility before submitting the same request with the
+returned `confirmation`. Verify that the 202 receipt echoes this digest. On
+409, preview again. On an uncertain result, inspect the job list and reports
+before starting another import; the digest is not an idempotency key.
+
+The server rechecks the initiating session and destination permissions after
+provider access and inside the queue transaction. Accepted jobs run independently
+of the browser session. Only the submitting account can read or cancel them;
+another account receives 404, including a superadmin. Successful responses use
+`private, no-store`. Each SSE event contains the current job record plus
+`sequence`, matching the event ID. Numbering starts at one or just above a
+nonempty `Last-Event-ID` (0 through 9007199254740990). Reconnection returns
+the latest snapshot, not missed intermediate states. A revoked session loses
+the stream. Read the final report after cancellation or a terminal snapshot.
 
 ### Repository webhooks
 
@@ -131,6 +191,26 @@ Omitting `ref_name` on `tree`, `blob` and `commits` selects the repository
 default branch. The same default applies to omitted `from_branch` on branch
 creation and `target_branch` on PR creation. Explicit `main` still means that
 branch. Empty strings and explicit JSON nulls are invalid.
+
+To change the default, use a human superadmin session or the personal
+repository owner's session. A Git token, the static API token or delegated
+membership management does not grant this permission. Both names must meet
+the creation rules and identify different, existing direct branches.
+
+1. `GET /api/v1/repositories/{id}/default-branch?target=<encoded-name>`
+   returns `{repository_id,previous,previous_oid,target,target_oid,revision}`.
+2. Review **both** commit IDs. `PUT` this exact object to the same path
+   without the query (4096 bytes maximum). Success is `200 {change,revision}`:
+   `change` echoes the preview and the outer revision is new, even when
+   switching back to a previous default. Both responses are `private, no-store`.
+
+`409 default_branch_changed` requires a fresh preview. `409 default_branch_busy`
+and `409 default_branch_workflows` identify conflicting work and workflow
+authorizations respectively. See [operational constraints](OPERATIONS.md#switch-the-default-branch).
+After a timeout, missing receipt or `500 default_branch_unconfirmed`, read the
+repository and branch list again before taking any further action. Never retry
+the PUT automatically. Success records `repository.default_branch` in the audit
+log; neither branch tip nor existing PR targets are rewritten.
 
 `POST /api/v1/repositories` reserves the owner and name together, ignoring
 ASCII case for collisions with existing repositories and pending creations
@@ -230,23 +310,26 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/api/v1/admin/usage` | Human superadmin session: `{days,repositories,models}`. Current UTC day and 29 previous days of model gateway usage. |
 | GET/POST | `/api/v1/users` | List or create local user records |
 | GET | `/api/v1/oauth/providers` | Enabled login providers, `items` of `github` or `gitee` |
-| GET | `/api/v1/admin/oauth` | Superadmin: callback addresses and client IDs |
-| POST | `/api/v1/admin/oauth/{provider}` | Superadmin: `{enabled:true,client_id,client_secret}` or `{enabled:false}` to discard credentials |
-| POST | `/api/v1/oauth/start` | `{provider,intent}` with `login` (no Authorization) or `link` (local session). Navigate to `url`, keep `browser` in the initiating tab only. |
-| POST | `/api/v1/oauth/finish` | `{provider,state,code,browser}` with original session for links. Returns a Jewel session token for login or `token:null` for a link. |
-| GET | `/api/v1/external-identities` | Current user's verified links and alias counts. No user-supplied identity assertions. |
-| POST | `/api/v1/external-identities/{provider}/unlink` | Remove own link and aliases while preserving a login method |
+| GET | `/api/v1/admin/oauth` | Human superadmin: `{items:[{provider,callback,client_id,revision}]}`. Disabled providers have `client_id:null`. |
+| POST | `/api/v1/admin/oauth/{provider}` | Human superadmin: `{expected_revision,enabled:true,client_id,client_secret}` or `{expected_revision,enabled:false}` to discard credentials. Returns `{ok:true,provider,enabled,revision}` with a new revision. 32 KiB limit. |
+| POST | `/api/v1/oauth/start` | `{provider,intent}` with `login` (no Authorization), `link` (local session) or `import` (linked session, add required `history` boolean). Navigate to `url`, keep `browser` in the initiating tab only. |
+| POST | `/api/v1/oauth/finish` | `{provider,state,code,browser}` with original session for links and imports. Returns a Jewel session token only for login; imports return authorization metadata. |
+| GET | `/api/v1/external-identities` | Human session: verified links, including disabled providers. `{items:[{provider,external_id,login,linked_at,aliases,revision}]}`. |
+| POST | `/api/v1/external-identities/{provider}/unlink` | `{expected_revision}` removes the caller's exact link and aliases while preserving a login method. Returns `{ok:true,provider,removed_revision}`. 4 KiB limit. |
 | GET/POST | `/api/v1/organizations` | List or create organization records |
 | GET/POST | `/api/v1/admin/organizations/{id}/members` | Human superadmin session: read candidates or change one organization-wide role using the current roster revision. |
-| POST | `/api/v1/import-jobs/discover` | `{provider,pat}` → accessible sources, destination owners and organization diagnostics |
-| POST | `/api/v1/import-jobs/preview` | `{access:{provider,pat},repositories:[{source,owner,name,allow_readonly}],history,collision}` → private plan, estimated KiB and confirmation digest; `collision` is `skip`, `rename` or `fail`. The digest binds read-only consent only for sources actually reported as read-only. |
-| GET/POST | `/api/v1/import-jobs` | List own jobs or enqueue the preview request plus `confirmation`; 202 with `{id}`, 409 for changed plans, 507 `import_storage_full` before enqueue if free space cannot cover the estimate and reserve. During execution the item can fail with `import_storage_full` or `import_size_limit` (per-repository or remaining batch limit). |
+| GET | `/api/v1/import-authorizations` | `{items}`: unclaimed, unexpired authorizations for this session, without provider tokens. |
+| POST | `/api/v1/import-authorizations/{id}/revoke` | No body. 204 discards an unused local authorization. Unknown, already claimed or another session: 404. |
+| POST | `/api/v1/import-jobs/discover` | Send `access` directly: `{provider,pat}` or `{provider,grant}` → accessible sources, destination owners and organization diagnostics |
+| POST | `/api/v1/import-jobs/preview` | `{access,repositories:[{source,owner,name,allow_readonly}],history,collision}` → private plan, estimated KiB and confirmation digest; `collision` is `skip`, `rename` or `fail`. The digest binds read-only consent only for sources actually reported as read-only. |
+| GET/POST | `/api/v1/import-jobs` | List own jobs or enqueue the preview request plus `confirmation`; 202 with `{id,confirmation}`, 409 for changed plans, 507 `import_storage_full` before enqueue if free space cannot cover the estimate and reserve. During execution the item can fail with `import_storage_full` or `import_size_limit` (per-repository or remaining batch limit). |
 | GET | `/api/v1/import-jobs/{id}` | Own job, items, contributor mappings and exclusions. A changed provider account, repository identity, default branch or unconfirmed read-only access blocks publication. `server_access_denied` on an item indicates loss of destination permission. |
 | GET | `/api/v1/import-jobs/{id}/events` | Authenticated SSE snapshots until terminal state; reconnect reads the latest snapshot |
-| POST | `/api/v1/import-jobs/{id}/cancel` | Stop unpublished work and discard the job credential |
+| POST | `/api/v1/import-jobs/{id}/cancel` | No body. 204 stops unpublished work and discards the job credential; already published repositories remain. 409 if already finished. |
 | GET | `/api/v1/pull-requests/{id}/history` | `{pr_id,items}` in chronological order. Each archived comment, inline note or provider review includes its own `id` and `pull_request_id`. The same read transaction checks the original session and project access. Local requests return an empty array. Responses are `private, no-store`; these entries never count as Jewel approvals. |
 | GET | `/api/v1/repositories` | `{items}` contains the same readable repositories and capability flags as `bootstrap.repositories`. Responses are `private, no-store`. |
 | POST | `/api/v1/repositories` | `{owner,name,default_branch?,visibility?}` creates an empty bare repository. Defaults: `main`, `private`. |
+| GET, PUT | `/api/v1/repositories/{id}/default-branch` | Preview with `?target=...`, then confirm both branch tips and the default revision. |
 | GET | `/api/v1/repositories/{owner}/{repo}/tree?ref_name=main&path=` | List a committed tree directory |
 | GET | `/api/v1/repositories/{owner}/{repo}/blob?ref_name=main&path=README.md` | Read a UTF-8 blob without NUL, up to 1 MiB. Use the full commit ID for a stable view. |
 | POST | `/api/v1/repositories/{owner}/{repo}/search` | Read permission. JSON `{branch,expected_head,query,directory?}` (8 KiB body). Exact branch head required, otherwise 409 `search_stale`. Case-sensitive literal, 1–128 characters, nonblank, single line. Directory is repository-relative, recursive and literal. Returns `{head,items:[{path,mode,line,before,after}],scanned,skipped,truncated}` with one snippet per matching line (1-based; insert the query between `before` and `after`). Use `head` for subsequent blob reads. |
@@ -864,6 +947,8 @@ Repository YAML may use `jobs.<job>.secrets` with up to 16 environment names per
 `items` omits commands, environment, step environments and worker labels. `counts` by trust level, `queued` (any waiting job) and `workers` (distinct assigned servers with a started job) cover **all** visible jobs in that Run, independent of the filter or cursor. The page, totals and any `post_merge_discovery` come from the same read transaction. Delegated access is checked on every request.
 
 Both list formats use `private, no-store`. Session validity, personal Run ownership, delegated job visibility and the returned records share one database snapshot. The compact format omits commands, environment and required labels. A static automation token does not receive `workflow_grant`.
+
+For a direct `actions/checkout` with no `ref`, the default-branch generation is captured at enqueue. Switching the default invalidates subsequent retries, including force and group retries (`409`), even if the default is later switched back. Submit a fresh plan. An explicit checkout ref does not depend on the default generation.
 
 `POST /api/v1/runs/{id}/jobs` accepts a YAML `workflow` string, optional `workflow_name`, `labels`, `runner_server_id` and `trust_level` (default `presubmit`). The request limit is 2 MiB. Members can submit only `presubmit`; direct submissions cannot bind vault secrets. Direct submissions and user-requested PR checks recheck the original session and current authorization after acquiring the write lock. The direct graph and its `workflow.requested` audit (`trigger: direct`, ordered job IDs, no commands or environment) commit together. `201` returns `{workflow,items}` in dependency order. A duplicate Job key in the same Run, even under another workflow name, returns `409 workflow_job_conflict`; no partial batch is visible. The expanded workflow is limited to 256 instances and 8 MiB of serialized plan fields. An include-only matrix creates just its listed combinations.
 

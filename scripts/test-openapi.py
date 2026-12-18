@@ -25,7 +25,9 @@ from openapi_spec_validator import validate
 from remote_contract import REMOTE, ROUTES
 
 
-fixture = runpy.run_path(str(Path(__file__).with_name('test-oauth.py')))
+imports = runpy.run_path(str(Path(__file__).with_name('test-import.py')))
+fixture = imports['oauth']
+Forge = imports['Forge']
 api = fixture['api']
 
 
@@ -46,6 +48,263 @@ def export():
     for ref in re.findall(r'"\$ref": "([^"]+)"', json.dumps(document)):
         assert ref.startswith('#/components/schemas/') and ref.split('/')[-1] in document['components']['schemas'], ref
     return document
+
+
+def check_oauth(call, directory, admin, member, extra_secrets):
+    settings, links = 'admin/oauth', 'external-identities'
+    configure, remove = settings+'/github', links+'/github/unlink'
+    start, finish = 'oauth/start', 'oauth/finish'
+    def current():
+        return next(row for row in call(settings)['items'] if row['provider'] == 'github')
+
+    original = current()
+    assert original['client_id'] is None and call('oauth/providers', token=None) == {'items': []}
+    body = dict(enabled=True, client_id='demo-github', client_secret=fixture['SECRET'], expected_revision=original['revision'])
+    for token in (member, fixture['STATIC']):
+        call(settings, status=403, token=token)
+        call(configure, body, 403, token=token)
+    call(links, status=403, token=fixture['STATIC'])
+    call(configure, dict(body, enabled=False), 400)
+    for path, limit in [(configure, 32768), (remove, 4096), (start, 4096), (finish, 16384)]:
+        api(path, dict(payload='x'*limit), admin, 413)
+        api(path, dict(unexpected=True), admin, 422)
+    with closing(sqlite3.connect(directory/'jewel.db')) as db:
+        def deny():
+            db.executescript("""CREATE TRIGGER decline_oauth BEFORE INSERT ON audit_log
+                WHEN NEW.event->>'$.kind' GLOB 'oauth.*' BEGIN SELECT RAISE(ABORT,'fixture'); END;""")
+
+        def allow():
+            db.executescript('DROP TRIGGER decline_oauth;')
+
+        def flow(token):
+            auth = call(start, dict(provider='github', intent='link' if token else 'login'), token=token)
+            pending = dict(browser=auth['browser'], **fixture['authorize'](auth['url']))
+            extra_secrets.extend([pending['browser'], pending['code'], pending['state']])
+            return pending
+
+        deny()
+        call(configure, body, 500)
+        assert current() == original
+        allow()
+        receipt = call(configure, body)
+        assert receipt == dict(ok=True, enabled=True, provider='github', revision=current()['revision'])
+        call(configure, body, 409)
+        assert call('oauth/providers', token=None)['items'] == ['github']
+        call(start, dict(provider='github', intent='login'), 409)
+        call(start, dict(provider='github', intent='link'), 403, token=None)
+        deny()
+        call(finish, flow(member), 500, token=member)
+        assert call(links, token=member)['items'] == []
+        allow()
+        late = flow(member)
+        assert call(finish, flow(member), token=member) == {'token': None}
+        assert call(links)['items'] == []
+        old, = call(links, token=member)['items']
+        assert old['aliases'] == 3 and old['external_id'] == '31'
+        pin = dict(expected_revision=old['revision'])
+        call(remove, pin, 409)
+        deny()
+        call(remove, pin, 500, token=member)
+        assert call(links, token=member)['items'] == [old]
+        sessions = db.execute('SELECT count(*) FROM auth_sessions').fetchone()
+        call(finish, flow(None), 500, token=None)
+        assert db.execute('SELECT count(*) FROM auth_sessions').fetchone() == sessions
+        allow()
+        assert call(remove, pin, token=member) == dict(ok=True, provider='github', removed_revision=old['revision'])
+        call(finish, late, 409, token=member)
+        assert not db.execute('SELECT 1 FROM contributor_aliases').fetchall()
+        call(finish, flow(member), token=member)
+        call(remove, pin, 409, token=member)
+        login = call(finish, flow(None), token=None)['token']
+        extra_secrets.append(login)
+        new, = call(links, token=login)['items']
+        assert old['revision'] != new['revision']
+        grants = 'import-authorizations'
+        upgrade = dict(provider='github', intent='import', history=False)
+        call(start, upgrade, 403)
+        call(start, dict(upgrade, intent='link'), 400, token=login)
+        call(start, dict(provider='github', intent='import'), 400, token=login)
+        call(grants, token=fixture['STATIC'], status=403)
+
+        def grant(token, status=200):
+            auth = call(start, upgrade, token=token)
+            pending = dict(browser=auth['browser'], **fixture['authorize'](auth['url'], history=False))
+            extra_secrets.extend([pending['browser'], pending['code'], pending['state']])
+            result = call(finish, pending, status, token=token)
+            if status == 200:
+                assert result['token'] is None
+                item = result['authorization']
+                assert item['external_id'] == '31' and item['history'] is False
+                assert call(grants, token=token)['items'] == [item]
+                return item['id']
+
+        deny()
+        grant(login, 500)
+        assert not call(grants, token=login)['items']
+        allow()
+        gid = grant(login)
+        revoke = f'{grants}/{gid}/revoke'
+        for caller in (admin, member):
+            assert not call(grants, token=caller)['items']
+            call(revoke, method='POST', status=404, token=caller)
+            call('import-jobs/discover', dict(provider='github', grant=gid), 403, token=caller)
+        deny()
+        call(revoke, method='POST', status=500, token=login)
+        assert call(grants, token=login)['items'][0]['id'] == gid
+        allow()
+        call(revoke, method='POST', status=204, token=login)
+        call(revoke, method='POST', status=404, token=login)
+        grant(login)
+        revoked = flow(login)
+        call('auth/logout', status=204, method='POST', token=login)
+        assert not db.execute('SELECT id FROM import_grants').fetchall()
+        call(finish, revoked, 403, token=login)
+        assert revoked['code'] in fixture['Provider'].codes
+        grant(member)
+        call(remove, dict(expected_revision=new['revision']), token=member)
+        assert not call(grants, token=member)['items']
+        call(configure, dict(enabled=False, expected_revision=receipt['revision']))
+        assert current()['client_id'] is None and current()['revision'] != original['revision']
+        call(configure, body, 409)
+    print('OAuth: real TLS callbacks, original session, stale settings and links, atomic audit and ABA OK')
+
+
+def check_default_branch(call, directory, admin, alice, repo, original, oid):
+    rid = repo['id']
+    bare = directory / 'repos/admin' / (repo['name']+'.git')
+    endpoint = f'repositories/{rid}/default-branch'
+    url = endpoint+'?target=topic'
+    head = bare/'HEAD'
+    marker = bare/'jewel-default-pending'
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', bare, *args], timeout=10).strip().decode()
+
+    def change(pin, status=200):
+        return call(endpoint, pin, status, method='PUT')
+
+    initial = call(url)
+    assert initial == dict(repository_id=rid, previous=original, previous_oid=oid, target='topic',
+                           target_oid=oid, revision=initial['revision'])
+    assert re.fullmatch('[0-9a-f]{64}', initial['revision'])
+    for token in [fixture['STATIC'], alice]:
+        call(url, status=403, token=token)
+        call(endpoint, initial, 403, method='PUT', token=token)
+    for target in ('HEAD', 'agent', 'agent/run', '-unsafe', 'bad..name', original):
+        call(endpoint+'?target='+target, status=400)
+        change(dict(initial, target=target), 400)
+    api(endpoint, dict(initial, extra='unexpected'), admin, 422, method='PUT')
+    api(endpoint, dict(initial, extra='x'*4096), admin, 413, method='PUT')
+    for key in ['repository_id', 'previous_oid', 'target_oid', 'revision']:
+        change(dict(initial, **{key: 'f'*40}), 409)
+    git('symbolic-ref', 'refs/heads/alias', 'refs/heads/topic')
+    call(endpoint+'?target=alias', status=409)
+    change(dict(initial, target='alias'), 409)
+    git('symbolic-ref', '--delete', 'refs/heads/alias')
+    git('pack-refs', '--all')
+    with closing(sqlite3.connect(directory/'jewel.db')) as db:
+        def clean(expected):
+            assert git('symbolic-ref', 'HEAD') == 'refs/heads/'+expected
+            assert db.execute('SELECT default_branch FROM repositories WHERE id=?', (rid,)).fetchone() == (expected,)
+            assert not marker.exists() and not db.execute('SELECT 1 FROM default_branch_intents').fetchall()
+
+        db.executescript('''CREATE TRIGGER deny_default AFTER INSERT ON default_branch_intents BEGIN
+            UPDATE auth_accounts SET must_change_password=1 WHERE user_id=NEW.actor; END;''')
+        change(initial, 403)
+        clean(original)
+        db.executescript('''DROP TRIGGER deny_default;
+            UPDATE auth_accounts SET must_change_password=0 WHERE user_id=(SELECT id FROM users WHERE username='admin');
+            CREATE TABLE fail_default(id TEXT REFERENCES repositories(id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER fail_branch AFTER UPDATE OF default_branch ON repositories BEGIN
+            INSERT INTO fail_default VALUES('missing'); END;''')
+        change(initial, 500)
+        clean(original)
+        db.executescript('DROP TRIGGER fail_branch; DROP TABLE fail_default;')
+        assert not db.execute("SELECT 1 FROM audit_log WHERE event->>'$.event'='repository.default_branch'").fetchall()
+        receipt = change(initial)
+        assert receipt['change'] == initial and receipt['revision'] != initial['revision']
+        clean('topic')
+        back = call(endpoint+'?target='+original)
+        assert back['revision'] == receipt['revision']
+        assert db.execute('SELECT target_branch FROM pull_requests WHERE repository_id=?', (rid,)).fetchall() == [(original,)]
+        assert call('repositories/admin/'+repo['name']+'/tree')['ref'] == 'topic'
+        assert change(back)['revision'] != initial['revision']
+        change(initial, 409)  # returning to the same branch and tips must not revive the preview
+        clean(original)
+        # Interrupt on both sides of COMMIT, using the actual hard-link witnesses.
+        for committed in [False, True]:
+            pin = call(url)
+            nonce = secrets.token_hex(32)
+            db.execute('INSERT INTO default_branch_intents VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                       (rid, nonce, 'admin', repo['name'], original, 'topic', oid, oid, pin['revision'], 'fixture', committed))
+            marker.mkdir()
+            os.link(head, marker/(nonce+'.old'))
+            new = marker/(nonce+'.new')
+            new.write_bytes(b'ref: refs/heads/topic\n')
+            sibling = marker/(nonce+'.next')
+            os.link(new, sibling)
+            sibling.replace(head)
+            if committed:
+                db.execute("UPDATE repositories SET default_branch='topic' WHERE id=?", (rid,))
+            db.commit()
+            call(url, status=409)
+            if not committed:
+                # Unknown evidence must isolate just this repository, without
+                # abandoning the journal or removing the witness on restart.
+                stray = marker/'unexpected'
+                stray.write_bytes(b'preserve')
+                Forge.restart()
+                api('repositories/admin/'+repo['name']+'/tree', token=admin, status=404)
+                assert stray.read_bytes() == b'preserve' and head.samefile(new)
+                assert db.execute('SELECT nonce FROM default_branch_intents').fetchall() == [(nonce,)]
+                stray.unlink()
+            Forge.restart()
+            clean('topic' if committed else original)
+        task = call('tasks', dict(owner='admin', repository=repo['name'], title='branch fence'), 201)
+        run = call(f"tasks/{task['id']}/runs", {}, 201)
+        pin = call(endpoint+'?target='+original)
+        assert change(pin, 409)['error'] == 'default_branch_busy'
+        db.execute("UPDATE runs SET state='Cancelled' WHERE id=?", (run['id'],))
+        db.execute("""INSERT INTO workflow_schedules(id,run_id,actor,repository_id,branch,path,cron,digest,revision,due)
+            SELECT 'branch-fence',?,id,?,'topic','check','* * * * *','pin',?,unixepoch()+3600 FROM users WHERE username='admin'""",
+                   (run['id'], rid, oid))
+        db.commit()
+        assert change(pin, 409)['error'] == 'default_branch_workflows'
+        db.execute("DELETE FROM workflow_schedules WHERE id='branch-fence'")
+        db.commit()
+        jobs = 'runs/'+run['id']+'/jobs'
+        direct = dict(workflow='''jobs:
+  implicit:
+    steps: [{uses: actions/checkout@v4}, {run: echo default}]
+  explicit:
+    steps: [{uses: actions/checkout@v4, with: {ref: topic}}, {run: echo topic}]
+''', labels=['offline-fixture'])
+        rows = call(jobs, direct, 201)['items']
+        assert change(pin, 409)['error'] == 'default_branch_busy'
+        paths = {row['job_key']: 'jobs/'+row['id'] for row in rows}
+        stopped = {row['job_key']: call(paths[row['job_key']]+'/cancel', dict(expected_version=row['state_version']))
+                   for row in rows}
+        group = paths['implicit']+'/retry-group'
+        expected = call(group)['expected']
+        assert len(expected) == 2
+        db.execute('INSERT INTO default_branch_intents VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                   (rid, secrets.token_hex(32), 'admin', repo['name'], 'topic', original, oid, oid, pin['revision'], 'fixture', 0))
+        db.commit()
+        call(jobs, dict(workflow='jobs:\n  fenced:\n    steps: [{run: echo fenced}]'), 409)
+        call(group, dict(expected=expected), 409)
+        retry = dict(expected_version=stopped['explicit']['state_version'])
+        call(paths['explicit']+'/retry', retry, 409)
+        db.execute('DELETE FROM default_branch_intents WHERE repository_id=?', (rid,))
+        db.commit()
+        change(pin)
+        clean(original)
+        call(group, status=409)
+        change(call(url))
+        call(group, dict(expected=expected), 409)
+        call(paths['implicit']+'/retry', dict(expected_version=stopped['implicit']['state_version'], force=True), 409)
+        assert call(paths['explicit']+'/retry', retry)['state'] == 'queued'
+        assert call(paths['implicit']) == stopped['implicit']
+    print('Default branch: packed refs, permissions, CAS, ABA, audit, deferred COMMIT, recovery, isolation and retry fences OK')
 
 
 def check_creation(directory, admin, alice, actor):
@@ -164,7 +423,7 @@ def check_creation(directory, admin, alice, actor):
         data = changed / 'refs/heads/unexpected'
         data.write_bytes(b'preserve')
         db.commit()
-    fixture['Provider'].restart()
+    Forge.restart()
     assert not committed.parent.exists() and not partial.parent.exists()
     assert (target / 'HEAD').read_bytes() == original and not (target / marker).exists()
     assert api('repositories/alice/publication/tree', token=admin)['empty_repository']
@@ -185,7 +444,7 @@ def check_creation(directory, admin, alice, actor):
         path.unlink()
     (failed / marker).unlink()
     os.link(witness, failed / marker)
-    fixture['Provider'].restart()
+    Forge.restart()
     assert not failed.exists() and not changed.exists() and not list(parent.glob('.jewel-create-*'))
     with closing(sqlite3.connect(database)) as db:
         assert not db.execute('SELECT id FROM repository_creations').fetchall()
@@ -1177,14 +1436,14 @@ def check_checkpoints(call, directory, run, admin, member, revoked):
         assert db.execute('SELECT run_id,previous_commit,checkpoint FROM checkpoint_intents').fetchall() == [(run, old, new)]
         call(path, dict(body, expected_commit=new), 409)
         db.executescript('DROP TRIGGER fail_checkpoint;')
-        fixture['Provider'].restart()
+        Forge.restart()
         assert records() == ([old, new], [owner, 'api-token'])
         assert not db.execute('SELECT 1 FROM checkpoint_intents').fetchall()
         # A crash before Git commit must never publish or invent an event.
         db.execute("""INSERT INTO checkpoint_intents(attempt,run_id,repository_id,actor,business_commit,previous_commit,checkpoint,redactions)
             SELECT 'aborted',?,id,'api-token',?,?,?,0 FROM repositories WHERE owner='admin' AND name='demo'""", (run, business, new, old))
         db.commit()
-        fixture['Provider'].restart()
+        Forge.restart()
         assert not db.execute('SELECT 1 FROM checkpoint_intents').fetchall()
         assert records() == ([old, new], [owner, 'api-token'])
         # A different ref tip is ambiguous. Preserve evidence, block appends,
@@ -1192,7 +1451,7 @@ def check_checkpoints(call, directory, run, admin, member, revoked):
         db.execute("""INSERT INTO checkpoint_intents(attempt,run_id,repository_id,actor,business_commit,previous_commit,checkpoint,redactions)
             SELECT 'ambiguous',?,id,'api-token',?,?,?,0 FROM repositories WHERE owner='admin' AND name='demo'""", (run, business, old, business))
         db.commit()
-        fixture['Provider'].restart()
+        Forge.restart()
         assert db.execute('SELECT attempt FROM checkpoint_intents').fetchall() == [('ambiguous',)]
         call(path, dict(body, expected_commit=new), 409)
         assert records() == ([old, new], [owner, 'api-token'])
@@ -1555,8 +1814,10 @@ def exercise(spec, directory, admin, extra_secrets, password):
         for method, op in entry.items():
             if method == 'parameters':
                 continue
-            public = path in ('/api/v1/auth/status', '/api/v1/auth/login')
-            assert op.get('security', spec['security']) == ([] if public else spec['security'])
+            handshake = path in ('/api/v1/oauth/start', '/api/v1/oauth/finish')
+            public = handshake or path in ('/api/v1/auth/status', '/api/v1/auth/login', '/api/v1/oauth/providers')
+            security = [{}, {'session': []}] if handshake else [] if public else spec['security']
+            assert op.get('security', spec['security']) == security
             assert public or {'401', '403'} <= op['responses'].keys()
             pattern = re.sub(r'\{\w+\}', '[^/]+', path.removeprefix('/api/v1/'))
             routes[method, pattern] = op
@@ -1678,6 +1939,105 @@ def exercise(spec, directory, admin, extra_secrets, password):
                 assert stream.readline() == b''
             assert call('jobs/'+job+'/logs?after=1')['items'][0]['content'] == 'after logout'
         print('JSON/SSE: exclusive cursors, header precedence, live frames, logout and other session isolation OK')
+
+    def check_imports(member):
+        base = 'import-jobs'
+        discover, preview = base+'/discover', base+'/preview'
+        access = dict(provider='github', pat=imports['PAT'])
+        extra_secrets.append(imports['PAT'])
+        Forge.src = imports['fixture'](directory)
+        for path, limit in [(discover, 16384), (preview, 65536), (base, 65536)]:
+            api(path, dict(padding='x'*limit), admin, 413)
+            api(path, dict(unexpected=True), admin, 422)
+        catalog = call(discover, access)
+        assert catalog['default_owner'] == 'admin' and 'admin' in catalog['owners']
+        selection = dict(source=catalog['items'][0]['source'], owner='admin', name='from-github')
+        plan = dict(access=access, repositories=[selection], history=True, collision='skip')
+        snapshot = call(preview, plan)
+        assert snapshot['visibility'] == 'private' and not snapshot['items'][0]['skip']
+        submit = dict(plan, confirmation=snapshot['confirmation'])
+        call(base, dict(submit, history=False), 409)
+
+        def session():
+            token = call('auth/login', dict(username='admin', password=password), token=None)['token']
+            extra_secrets.append(token)
+            return token
+
+        # Lose the initiating session while the provider is serving /user.
+        for path, body in [(discover, access), (preview, plan), (base, submit)]:
+            call(path, body, 403, token=fixture['STATIC'])
+            revoked = session()
+            Forge.on_account = lambda token=revoked: api('auth/logout', token=token, method='POST', status=204)
+            call(path, body, 403, token=revoked)
+            assert Forge.on_account is None
+        assert not call(base)['items']
+        with closing(sqlite3.connect(directory/'jewel.db')) as db:
+            db.executescript("""CREATE TRIGGER reject_import BEFORE INSERT ON audit_log
+                WHEN NEW.event->>'$.event' GLOB 'import.*' BEGIN SELECT RAISE(ABORT,'fixture'); END;""")
+            call(base, submit, 500)
+            for table in ['import_jobs', 'import_items', 'import_queue', 'import_results']:
+                assert not db.execute('SELECT 1 FROM '+table).fetchall()
+            db.execute('DROP TRIGGER reject_import')
+            Forge.pause = True
+            ticket = call(base, submit, 202)
+            assert ticket['confirmation'] == submit['confirmation']
+            job = ticket['id']
+            path = base+'/'+job
+            cancel, events = path+'/cancel', path+'/events'
+            assert call(base)['items'][0]['id'] == job and not call(base, token=member)['items']
+            for token, status in [(member, 404), (fixture['STATIC'], 403), (None, 401)]:
+                call(path, token=token, status=status)
+                call(cancel, method='POST', token=token, status=status)
+                call(events, token=token, status=status)
+            reader = session()
+            imports['wait'](path, admin, lambda j: '限流' in (j['cursor'] or ''))
+            url = api.__globals__['base']+'/api/v1/'+events
+            op = spec['paths']['/api/v1/import-jobs/{id}/events']['get']
+            schema = op['responses']['200']['content']['text/event-stream']['schema']
+            def stream(cursor):
+                headers = {'Authorization': 'Bearer '+reader, 'Last-Event-ID': str(cursor)}
+                return urlopen(Request(url, headers=headers), timeout=5)
+            for bad in ('invalid', -1, 2**53-1):
+                try:
+                    with stream(bad):
+                        raise AssertionError('accepted invalid cursor')
+                except HTTPError as e:
+                    e.close()
+                    assert e.code == 400
+            with stream(41) as response:
+                assert response.status == 200 and response.headers.get_content_type() == 'text/event-stream'
+                assert response.headers['X-Accel-Buffering'] == 'no'
+                assert 'private, no-store' in response.headers['Cache-Control']
+                frame = ''
+                while (line := response.readline()) != b'\n':
+                    assert line and len(frame) < 8192
+                    frame += line.decode()
+                check(schema, frame, op['operationId'])
+                fields = dict(line.split(':', 1) for line in frame.splitlines())
+                row = json.loads(fields['data'])
+                assert row.pop('sequence') == int(fields['id']) == 42 and row['id'] == job
+                check(spec['components']['schemas']['ImportJobRecord'], row, 'import event')
+                seen.add(op['operationId'])
+                call('auth/logout', status=204, token=reader, method='POST')
+                assert response.readline() == b''
+            db.executescript("""CREATE TRIGGER reject_cancel BEFORE INSERT ON audit_log
+                WHEN NEW.event->>'$.event'='import.finished' BEGIN SELECT RAISE(ABORT,'fixture'); END;""")
+            call(cancel, method='POST', status=500)
+            assert db.execute('SELECT job_id FROM import_queue').fetchall() == [(job,)]
+            db.execute('DROP TRIGGER reject_cancel')
+            call(cancel, method='POST', status=204)
+            call(cancel, method='POST', status=409)
+            assert call(path)['job']['state'] == 'cancelled'
+            assert not db.execute('SELECT 1 FROM import_queue').fetchall()
+        Forge.pause = False
+        selection['name'] = 'from-github-complete'
+        ticket = call(base, dict(plan, confirmation=call(preview, plan)['confirmation']), 202)
+        path = base+'/'+ticket['id']
+        imports['wait'](path, admin, lambda j: j['state'] not in ('queued', 'running'))
+        report = call(path)
+        assert report['job']['imported'] == 1 and len(report['items'][0]['summary']['contributors']) == 3
+        assert {'contributors', 'unclaimed'} <= set(spec['components']['schemas']['ImportSummary']['required'])
+        print('Imports: TLS, Git publication, account logout during provider I/O, SSE, owner scope and audit rollback OK')
 
     call('auth/status', token=None)
     call('auth/me')
@@ -2039,7 +2399,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
         api('pull-requests', {**project, 'source_branch': 'topic', field: 'bad..branch'}, admin, 400)
     for i, default in enumerate(['next/start', 'refs/tags/v1', 'a'*40]):
         name = f'custom-{i}'
-        call('repositories', dict(owner='admin', name=name, default_branch=default), 201)
+        created = call('repositories', dict(owner='admin', name=name, default_branch=default), 201)['repository']
         custom = f'repositories/admin/{name}/'
         reference = default if not i else 'refs/heads/'+default
         empty = call(custom+'tree')
@@ -2050,6 +2410,8 @@ def exercise(spec, directory, admin, extra_secrets, password):
         assert call(custom+'commits')['head'] == call(custom+'commits?ref_name='+reference)['head'] == oid
         assert call(custom+'branches', dict(name='topic'), 201)['object_id'] == oid
         assert call('pull-requests', dict(project, repository=name, source_branch='topic'), 201)['target_branch'] == default
+        if not i:
+            check_default_branch(call, directory, admin, fresh, created, default, oid)
     for route, size, method in [('ssh-keys', 128 * 1024, 'POST'), (code + 'search', 8192, 'POST'), (code + 'tags', 32768, 'POST'),
                                 (code + 'new-file', 8192, 'POST'), (members, 4096, 'POST'),
                                  (prefix + '/visibility', 4096, 'POST'), (hooks, 4096, 'POST'),
@@ -2064,6 +2426,8 @@ def exercise(spec, directory, admin, extra_secrets, password):
             assert not body.get('required')
             schema = root.evolve(schema=body['content']['application/json']['schema'])
             assert schema.is_valid({}) and not schema.is_valid(None)
+    check_oauth(call, directory, admin, fresh, extra_secrets)
+    check_imports(fresh)
     check_enrollment(call, spec, admin, fresh, extra_secrets)
     check_server_settings(call, directory, admin, fresh, spec)
     check_handoff(call, directory, admin, fresh, task)
@@ -2087,5 +2451,5 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         host = Path(tmp) / 'host'
         subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', host], check=True, timeout=10)
-        with fixture['instance'](git_host_key=host, extra_secrets=extra_secrets) as (directory, admin, password):
+        with fixture['instance'](Forge, git_host_key=host, extra_secrets=extra_secrets) as (directory, admin, password):
             exercise(contract, directory, admin, extra_secrets, password)

@@ -4,6 +4,7 @@ use super::*;
 use anyhow::ensure;
 use axum::Extension;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use jewel_store::imports::{Grant, GrantToken, ImportAuthorization};
 use jewel_store::{OAuthClient, ProviderProfile};
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,6 +14,15 @@ use std::{
 
 const PROVIDERS: [&str; 2] = ["github", "gitee"];
 
+pub(super) async fn expire_grants(store: Store) {
+    loop {
+        if store.expire_import_grants().await.is_err() {
+            tracing::warn!("import authorization cleanup unavailable");
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Flows(Arc<Mutex<HashMap<String, Pending>>>);
 struct Pending {
@@ -21,7 +31,8 @@ struct Pending {
     generation: String,
     verifier: String,
     browser: [u8; 32],
-    session: Option<[u8; 32]>,
+    session: Option<([u8; 32], jewel_store::OAuthLinkPin)>,
+    import_history: Option<bool>,
 }
 
 fn random() -> String {
@@ -66,59 +77,88 @@ fn callback(provider: &str) -> Result<String> {
     ))
 }
 
-async fn actor(store: &Store, headers: &HeaderMap) -> Result<String, Response> {
-    match store
-        .session_auth_user(bearer_token(headers).unwrap_or_default())
+fn failure(e: StoreError) -> Response {
+    match e {
+        StoreError::Conflict => error(StatusCode::CONFLICT, "账号已关联或提供方配置已变更"),
+        StoreError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        other => store_error(other),
+    }
+}
+
+/// Enabled providers with a usable callback. Does not expose the application IDs.
+#[utoipa::path(get, path="/api/v1/oauth/providers", operation_id="oauth_providers", tag="OAuth",
+    responses((status=200, body=openapi::Items<ExternalProvider>)))]
+pub(super) async fn providers(State(store): State<Store>) -> Result<Response, Response> {
+    let mut items = store.enabled_oauth().await.map_err(failure)?;
+    items.retain(|provider| callback(provider).is_ok());
+    Ok(private_json(openapi::Items { items }))
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct OAuthSetting {
+    #[schema(value_type = ExternalProvider)]
+    provider: String,
+    #[schema(required = true)]
+    callback: Option<String>,
+    #[schema(required = true)]
+    client_id: Option<String>,
+    revision: String,
+}
+
+/// Superadmin only. Read both providers in one snapshot, without secrets.
+#[utoipa::path(get, path="/api/v1/admin/oauth", operation_id="oauth_settings", tag="OAuth",
+    responses((status=200, body=openapi::Items<OAuthSetting>)))]
+pub(super) async fn settings(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let session = server_access::admin(&auth, &headers)?;
+    let items = store
+        .oauth_settings(session)
         .await
-    {
-        Ok(Some(user)) if !user.must_change_password => Ok(user.user.id),
-        Ok(_) => Err(StatusCode::FORBIDDEN.into_response()),
-        Err(e) => Err(store_error(e)),
-    }
+        .map_err(failure)?
+        .into_iter()
+        .map(|(provider, client_id, revision)| OAuthSetting {
+            callback: callback(&provider).ok(),
+            provider,
+            client_id,
+            revision,
+        })
+        .collect();
+    Ok(private_json(openapi::Items { items }))
 }
 
-pub(super) async fn providers(State(store): State<Store>) -> Response {
-    listing(&store, false).await
-}
-pub(super) async fn settings(State(store): State<Store>, headers: HeaderMap) -> Response {
-    if let Err(e) = superadmin_id(&store, &headers).await {
-        return e;
-    }
-    listing(&store, true).await
-}
-async fn listing(store: &Store, admin: bool) -> Response {
-    let mut items = vec![];
-    for provider in PROVIDERS {
-        let client = match store.oauth_client(provider).await {
-            Ok(c) => c,
-            Err(e) => return store_error(e),
-        };
-        let url = callback(provider).ok();
-        if admin {
-            items.push(
-                json!({"provider":provider,"callback":url,"client_id":client.map(|c|c.client_id)}),
-            );
-        } else if url.is_some() && client.is_some() {
-            items.push(json!(provider));
-        }
-    }
-    Json(json!({"items":items})).into_response()
-}
-
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = OAuthConfiguration)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Configuration {
+    expected_revision: String,
     enabled: bool,
     client_id: Option<String>,
+    #[schema(write_only)]
     client_secret: Option<String>,
 }
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct OAuthConfigured {
+    ok: bool,
+    provider: String,
+    enabled: bool,
+    revision: String,
+}
+
+/// Replace application credentials or disable login using the displayed revision.
+#[utoipa::path(post, path="/api/v1/admin/oauth/{provider}", operation_id="configure_oauth", tag="OAuth", request_body=Configuration,
+    responses((status=200,body=OAuthConfigured),(status=400),(status=404),(status=409),(status=413),(status=422),(status=500),(status=503)))]
 pub(super) async fn configure(
     State(store): State<Store>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Path(provider): Path<String>,
     Json(input): Json<Configuration>,
 ) -> Response {
-    let actor = match superadmin_id(&store, &headers).await {
+    let session = match server_access::admin(&auth, &headers) {
         Ok(a) => a,
         Err(e) => return e,
     };
@@ -148,52 +188,103 @@ pub(super) async fn configure(
             Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "请先配置实例主密钥"),
         };
         Some((client, secret, &key))
+    } else if input.client_id.is_some() || input.client_secret.is_some() {
+        return StatusCode::BAD_REQUEST.into_response();
     } else {
         None
     };
-    match store.configure_oauth(&actor, &provider, credentials).await {
-        Ok(()) => Json(json!({"ok":true})).into_response(),
-        Err(e) => store_error(e),
+    match store
+        .configure_oauth(session, &provider, &input.expected_revision, credentials)
+        .await
+    {
+        Ok(revision) => private_json(OAuthConfigured {
+            ok: true,
+            provider,
+            enabled: input.enabled,
+            revision,
+        }),
+        Err(e) => failure(e),
     }
 }
 
-pub(super) async fn links(State(store): State<Store>, headers: HeaderMap) -> Response {
-    let actor = match actor(&store, &headers).await {
-        Ok(a) => a,
-        Err(e) => return e,
-    };
-    match store.oauth_links(&actor).await {
-        Ok(items) => Json(json!({"items":items})).into_response(),
-        Err(e) => store_error(e),
-    }
+/// List the caller's verified external identities, including disabled providers.
+#[utoipa::path(get, path="/api/v1/external-identities", operation_id="oauth_links", tag="OAuth",
+    responses((status=200,body=openapi::Items<jewel_store::OAuthLink>)))]
+pub(super) async fn links(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let session = server_access::member_session(&auth, &headers)?;
+    let items = store.oauth_links(session).await.map_err(failure)?;
+    Ok(private_json(openapi::Items { items }))
 }
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OAuthUnlink {
+    expected_revision: String,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct OAuthUnlinked {
+    ok: bool,
+    provider: String,
+    removed_revision: String,
+}
+
+/// Remove this link and its aliases, retaining a sign-in method.
+#[utoipa::path(post, path="/api/v1/external-identities/{provider}/unlink", operation_id="unlink_oauth", tag="OAuth", request_body=OAuthUnlink,
+    responses((status=200,body=OAuthUnlinked),(status=404),(status=409),(status=413),(status=422),(status=500)))]
 pub(super) async fn unlink(
     State(store): State<Store>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Path(provider): Path<String>,
-) -> Response {
-    let actor = match actor(&store, &headers).await {
-        Ok(a) => a,
-        Err(e) => return e,
-    };
-    match store.unlink_oauth(&actor, &provider).await {
-        Ok(()) => Json(json!({"ok":true})).into_response(),
-        Err(e) => store_error(e),
+    Json(input): Json<OAuthUnlink>,
+) -> Result<Response, Response> {
+    let session = server_access::member_session(&auth, &headers)?;
+    if !PROVIDERS.contains(&provider.as_str()) {
+        return Err(StatusCode::NOT_FOUND.into_response());
     }
+    store
+        .unlink_oauth(session, &provider, &input.expected_revision)
+        .await
+        .map_err(failure)?;
+    Ok(private_json(OAuthUnlinked {
+        ok: true,
+        provider,
+        removed_revision: input.expected_revision,
+    }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = OAuthIntent)]
 #[serde(rename_all = "lowercase")]
 enum Intent {
     Login,
     Link,
+    Import,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = OAuthStart)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Start {
     provider: ExternalProvider,
     intent: Intent,
+    /// Required only for repository authorization. Controls discussion access.
+    history: Option<bool>,
 }
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct OAuthRedirect {
+    url: String,
+    browser: String,
+}
+
+/// Login omits Authorization. Link and import require the original session; import requires an existing link.
+#[utoipa::path(post, path="/api/v1/oauth/start", operation_id="start_oauth", tag="OAuth", request_body=Start,
+    responses((status=200,body=OAuthRedirect),(status=400),(status=403),(status=404),(status=409),(status=413),(status=422),(status=429),(status=503)))]
 pub(super) async fn start(
     State(store): State<Store>,
     Extension(flows): Extension<Flows>,
@@ -201,12 +292,21 @@ pub(super) async fn start(
     Json(input): Json<Start>,
 ) -> Response {
     let provider = input.provider;
+    if matches!(input.intent, Intent::Import) != input.history.is_some() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let session = match input.intent {
-        Intent::Link => {
-            if let Err(e) = actor(&store, &headers).await {
-                return e;
+        Intent::Link | Intent::Import => {
+            let Some(token) = bearer_token(&headers) else {
+                return StatusCode::FORBIDDEN.into_response();
+            };
+            match store.oauth_link_pin(token, name(provider)).await {
+                Ok(pin) if input.history.is_some() && pin.external_id().is_none() => {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                Ok(pin) => Some((digest(token), pin)),
+                Err(e) => return failure(e),
             }
-            bearer_token(&headers).map(digest)
         }
         Intent::Login if headers.contains_key(header::AUTHORIZATION) => {
             return StatusCode::CONFLICT.into_response()
@@ -229,14 +329,14 @@ pub(super) async fn start(
         &redirect,
         &state,
         &challenge,
-        false,
+        input.history,
     ) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let mut flows = flows.0.lock().unwrap();
     flows.retain(|_, v| v.started.elapsed() < Duration::from_secs(600));
     if flows.len() >= 1024 {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
+        return login::limited(Duration::from_secs(60), "oauth_busy");
     }
     flows.insert(
         state,
@@ -247,21 +347,21 @@ pub(super) async fn start(
             verifier,
             browser: digest(&browser),
             session,
+            import_history: input.history,
         },
     );
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({"url":url,"browser":browser})),
-    )
-        .into_response()
+    private_json(OAuthRedirect { url, browser })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = OAuthFinish)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Finish {
     provider: ExternalProvider,
     state: String,
+    #[schema(write_only)]
     code: String,
+    #[schema(write_only)]
     browser: String,
 }
 impl Flows {
@@ -269,7 +369,7 @@ impl Flows {
         let mut flows = self.0.lock().unwrap();
         let pending = flows.get(&input.state)?;
         if pending.provider != input.provider
-            || pending.session != session.map(digest)
+            || pending.session.as_ref().map(|(hash, _)| *hash) != session.map(digest)
             || pending.started.elapsed() >= Duration::from_secs(600)
             || !constant_time_equal(&pending.browser, &digest(&input.browser))
             || input.code.is_empty()
@@ -280,6 +380,18 @@ impl Flows {
         flows.remove(&input.state)
     }
 }
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct OAuthSession {
+    #[schema(required = true)]
+    token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authorization: Option<ImportAuthorization>,
+}
+
+/// Only login returns a session token. Import returns session-bound metadata, never provider credentials.
+#[utoipa::path(post, path="/api/v1/oauth/finish", operation_id="finish_oauth", tag="OAuth", request_body=Finish,
+    responses((status=200,body=OAuthSession),(status=400),(status=403),(status=404),(status=409),(status=413),(status=422),(status=500),(status=502)))]
 pub(super) async fn finish(
     State(store): State<Store>,
     Extension(flows): Extension<Flows>,
@@ -287,6 +399,9 @@ pub(super) async fn finish(
     Json(input): Json<Finish>,
 ) -> Response {
     let session = bearer_token(&headers);
+    if session.is_none() && headers.contains_key(header::AUTHORIZATION) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let Some(flow) = flows.take(&input, session) else {
         return error(
             StatusCode::BAD_REQUEST,
@@ -294,13 +409,21 @@ pub(super) async fn finish(
         );
     };
     let provider = name(flow.provider);
+    let link = session.zip(flow.session.as_ref().map(|(_, pin)| pin));
+    if let Some((token, pin)) = link {
+        match store.oauth_link_pin(token, provider).await {
+            Ok(current) if &current == pin => (),
+            Ok(_) => return failure(StoreError::Conflict),
+            Err(e) => return failure(e),
+        }
+    }
     let Ok(Some(client)) = store.oauth_client(provider).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if client.generation != flow.generation {
         return StatusCode::CONFLICT.into_response();
     }
-    let Ok(Ok(profile)) = timeout(
+    let Ok(Ok((profile, token))) = timeout(
         Duration::from_secs(25),
         exchange(&client, &flow, &input.code),
     )
@@ -311,21 +434,45 @@ pub(super) async fn finish(
             "无法向提供方确认身份，请检查授权或应用配置",
         );
     };
+    if let Some(history) = flow.import_history {
+        let Some((session, pin)) = link else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        let grant = Grant {
+            info: ImportAuthorization {
+                id: uuid::Uuid::now_v7().to_string(),
+                provider: provider.into(),
+                external_id: profile.external_id,
+                history,
+                expires: 0,
+            },
+            generation: flow.generation,
+            token,
+        };
+        let Ok(key) = configured_master_key() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        return match store.issue_import_grant(session, pin, grant, &key).await {
+            Ok(authorization) => private_json(OAuthSession {
+                token: None,
+                authorization: Some(authorization),
+            }),
+            Err(e) => failure(e),
+        };
+    }
     match store
-        .finish_oauth(provider, &flow.generation, profile, session)
+        .finish_oauth(provider, &flow.generation, profile, link)
         .await
     {
-        Ok(token) => (
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({"token":token})),
-        )
-            .into_response(),
+        Ok(token) => private_json(OAuthSession {
+            token,
+            authorization: None,
+        }),
         Err(StoreError::NotFound) => error(
             StatusCode::FORBIDDEN,
             "请先登录本地账号，在个人设置中关联此账号",
         ),
-        Err(StoreError::Conflict) => error(StatusCode::CONFLICT, "账号已关联或提供方配置已变更"),
-        Err(e) => store_error(e),
+        Err(e) => failure(e),
     }
 }
 
@@ -348,6 +495,36 @@ async fn json_response<T: serde::de::DeserializeOwned>(
 #[derive(Deserialize)]
 struct Token {
     access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<i64>,
+    scope: Option<String>,
+}
+
+impl Token {
+    fn validate(self, provider: ExternalProvider, history: Option<bool>) -> Result<GrantToken> {
+        let valid =
+            |s: &str| (8..=4096).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_graphic());
+        ensure!(valid(&self.access_token));
+        if let Some(history) = history {
+            let scope = self.scope.as_deref().context("missing import scope")?;
+            let scopes: Vec<_> = scope.split([',', ' ']).filter(|s| !s.is_empty()).collect();
+            let expected = provider.import_scopes(history);
+            ensure!(scopes.len() == expected.len() && expected.iter().all(|v| scopes.contains(v)));
+            ensure!(self.expires_in.is_none_or(|n| n > 0));
+        }
+        let refresh = self
+            .refresh_token
+            .filter(|_| history.is_some() && provider == ExternalProvider::Gitee);
+        ensure!(refresh.as_deref().is_none_or(valid));
+        let expires = self
+            .expires_in
+            .map(|n| jiff::Timestamp::now().as_second().saturating_add(n));
+        Ok(GrantToken {
+            access: self.access_token,
+            refresh,
+            expires,
+        })
+    }
 }
 #[derive(Deserialize)]
 struct User {
@@ -394,7 +571,48 @@ pub(super) fn http_client() -> Result<reqwest::Client> {
     Ok(builder.build()?)
 }
 
-async fn exchange(client: &OAuthClient, flow: &Pending, code: &str) -> Result<ProviderProfile> {
+pub(super) async fn refresh_gitee(
+    http: &reqwest::Client,
+    client: &OAuthClient,
+    grant: &mut Grant,
+) -> Result<()> {
+    ensure!(grant.info.provider == "gitee" && client.generation == grant.generation);
+    let refresh = grant
+        .token
+        .refresh
+        .as_deref()
+        .context("missing refresh token")?;
+    let secret = client.secret("gitee", &configured_master_key()?)?;
+    let token: Token = json_response(
+        http.post(ExternalProvider::Gitee.token_endpoint())
+            .header(header::ACCEPT, "application/json")
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh),
+                ("client_id", &client.client_id),
+                ("client_secret", &secret),
+            ]),
+    )
+    .await?;
+    let mut next = token.validate(ExternalProvider::Gitee, Some(grant.info.history))?;
+    let user: User = json_response(
+        http.get("https://gitee.com/api/v5/user")
+            .bearer_auth(&next.access),
+    )
+    .await?;
+    ensure!(user.id.to_string() == grant.info.external_id);
+    if next.refresh.is_none() {
+        next.refresh = grant.token.refresh.take();
+    }
+    grant.token = next;
+    Ok(())
+}
+
+async fn exchange(
+    client: &OAuthClient,
+    flow: &Pending,
+    code: &str,
+) -> Result<(ProviderProfile, GrantToken)> {
     let provider = flow.provider;
     let name = name(provider);
     let redirect = callback(name)?;
@@ -413,14 +631,14 @@ async fn exchange(client: &OAuthClient, flow: &Pending, code: &str) -> Result<Pr
             ]),
     )
     .await?;
-    ensure!(!token.access_token.is_empty(), "missing token");
+    let token = token.validate(provider, flow.import_history)?;
     let root = match provider {
         ExternalProvider::Github => "https://api.github.com",
         ExternalProvider::Gitee => "https://gitee.com/api/v5",
     };
     let get = |path: &str| {
         http.get(format!("{root}{path}"))
-            .bearer_auth(&token.access_token)
+            .bearer_auth(&token.access)
             .header(header::ACCEPT, "application/json")
     };
     let user: User = json_response(get("/user")).await?;
@@ -435,7 +653,7 @@ async fn exchange(client: &OAuthClient, flow: &Pending, code: &str) -> Result<Pr
         "invalid identity"
     );
     let mut emails = Vec::new();
-    if provider == ExternalProvider::Github {
+    if flow.import_history.is_none() && provider == ExternalProvider::Github {
         let rows: Vec<Email> = json_response(get("/user/emails?per_page=100")).await?;
         emails.extend(rows.into_iter().filter(|r| r.verified).map(|r| r.email));
         emails.push(format!(
@@ -447,9 +665,12 @@ async fn exchange(client: &OAuthClient, flow: &Pending, code: &str) -> Result<Pr
         emails.extend(user.email);
     }
     emails.retain(|e| e.len() <= 254 && e.contains('@') && !e.chars().any(char::is_whitespace));
-    Ok(ProviderProfile {
-        external_id: user.id.to_string(),
-        login: user.login,
-        verified_emails: emails,
-    })
+    Ok((
+        ProviderProfile {
+            external_id: user.id.to_string(),
+            login: user.login,
+            verified_emails: emails,
+        },
+        token,
+    ))
 }

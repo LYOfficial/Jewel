@@ -1846,6 +1846,31 @@ pub fn branch_head(repo: &Path, branch: &str) -> Result<String, GitError> {
     direct_ref(repo, &format!("refs/heads/{branch}"))
 }
 
+/// Freeze the exact direct branch pair until the caller has finished publishing
+/// the default. Verification alone never moves a branch or writes a reflog.
+pub fn with_branch_pair(
+    repo: &Path,
+    current: (&str, &str),
+    target: (&str, &str),
+    publish: impl FnOnce(&Path) -> Result<(), GitError>,
+) -> Result<(), GitError> {
+    if current.0 == target.0 {
+        return Err(GitError::InvalidRef);
+    }
+    let mut commands = String::new();
+    for (branch, oid) in [current, target] {
+        validate_branch(branch)?;
+        check_oid(oid)?;
+        if branch_head(repo, branch)? != oid
+            || run_git(repo, &["cat-file", "-t", oid], None)?.trim() != "commit"
+        {
+            return Err(GitError::CasRejected);
+        }
+        commands.push_str(&format!("verify refs/heads/{branch} {oid}\n"));
+    }
+    publish_refs(repo, &commands, publish)
+}
+
 // Resolve the name, object and symbolic target in one observation. A literal
 // for-each-ref pattern can also match descendants, so compare the full name.
 fn direct_ref(repo: &Path, name: &str) -> Result<String, GitError> {

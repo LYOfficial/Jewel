@@ -139,6 +139,7 @@ pub async fn remove(
 }
 
 pub fn default_ref(repo: &FsPath) -> Result<String> {
+    ensure!(default_branch::visible(repo));
     let head = std::fs::read_to_string(repo.join("HEAD"))?;
     // Only remove the line ending: Unicode whitespace can be part of a Git ref.
     let branch = head
@@ -195,6 +196,8 @@ pub async fn pack(
             pushes::Hook::attach(&mut git, repo, grant).await?;
         }
         let head = default_ref(repo)?;
+        // A long-lived receive-pack may outlive a default branch switch.
+        git.env("JEWEL_RECEIVE_HEAD", &head);
         if head != "refs/heads/main" {
             git.args(["-c", "receive.hideRefs=refs/heads/main"]);
         }

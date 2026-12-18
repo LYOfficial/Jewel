@@ -2358,6 +2358,16 @@ def check_editor(page, directory, admin):
         if os.getenv('JEWEL_UI_SCREENSHOTS'):
             page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / (name + '.png'))
 
+    source = base + '/api/v1/repositories/admin/editor/'
+    def wrong_commit(route):
+        row = route.fetch().json()
+        route.fulfill(json=dict(row, ref='f'*40))
+    page.get_by_text('data.bin', exact=True).wait_for()
+    page.route(source+'tree?*', wrong_commit, times=1)
+    page.reload()
+    expect(page.locator('main').get_by_role('alert')).to_contain_text(m['couldNotLoadDataTryAgain'])
+    expect(page.get_by_text('version.py', exact=True)).to_have_count(0)
+    page.locator('main').get_by_role('button', name=m['refresh'], exact=True).click()
     page.get_by_text('data.bin', exact=True).click()
     expect(page.get_by_text(m['errors']['object is not a text blob'])).to_be_visible()
     page.get_by_text('mixed.txt', exact=True).click()
@@ -2461,7 +2471,14 @@ def check_editor(page, directory, admin):
     (work / notes).write_bytes(b'# Published\n')
     changed = push(5, branch)
     folder = tree.get_by_text('docs', exact=True)
+    page.route(source+'tree?*', wrong_commit, times=1)
     folder.click()
+    expect(tree.get_by_role('alert')).to_contain_text(m['couldNotLoadDataTryAgain'])
+    tree.get_by_role('button', name=m['retry'], exact=True).click()
+    page.route(source+'blob?*', lambda r: r.fulfill(json=dict(r.fetch().json(), path='other.txt')), times=1)
+    tree.get_by_text('说明 文件.md', exact=True).click()
+    expect(card.get_by_role('alert')).to_contain_text(m['couldNotLoadDataTryAgain'])
+    expect(field).to_contain_text('# draft')
     tree.get_by_text('说明 文件.md', exact=True).click()
     panel = card.get_by_role('tabpanel')
     expect(panel).to_contain_text('# Release')  # All tabs read from the original base, even after a push.
@@ -2841,6 +2858,11 @@ def check_code_search(page, directory, admin):
         expect(modal.get_by_role('status')).to_contain_text(m['noMatches'])
         query.fill(needle)
         modal.get_by_role('checkbox').check()
+        if locale == 'en':
+            page.route(base + '/api/v1/' + route, lambda r: r.fulfill(json=found), times=1)
+            query.press('Enter')
+            expect(modal.get_by_role('alert')).to_contain_text(m['errors']['search_failed'])
+            expect(modal.locator('mark')).to_have_count(0)
         with page.expect_response(base + '/api/v1/' + route) as result:
             query.press('Enter')
         assert result.value.headers['cache-control'] == 'private, no-store'
@@ -3253,6 +3275,216 @@ def check_review(page, directory, admin):
     print('Deferred PR: missing chunk leaves navigation available, reload recovers the same PR OK')
 
 
+def check_imports(playwright):
+    imports = runpy.run_path(str(ROOT / 'scripts/test-import.py'))
+    forge, pat, api = imports['Forge'], imports['PAT'], imports['api']
+    with imports['oauth']['instance'](forge, extra_secrets=[pat]) as (directory, admin, _):
+        forge.src = imports['fixture'](directory)
+        base = api.__globals__['base']
+        root = base + '/api/v1/import-jobs'
+        browser = playwright.chromium.launch(channel='chrome')
+        try:
+            page = browser.new_page(viewport=dict(width=820, height=900))
+            page.set_default_timeout(9000)
+            page.goto(base)
+            page.evaluate('v=>localStorage.setItem("jewel_token",v)', admin)
+            page.reload()
+            page.locator('aside nav').wait_for(state='attached')
+            m = messages['zh-CN']
+            errors, writes = [], []
+            page.on('pageerror', lambda e: errors.append(str(e)))
+            page.on('request', lambda r: writes.append(r.url) if r.method == 'POST' and
+                    (r.url == root or r.url.endswith('/cancel')) else None)
+            def button(key):
+                return page.get_by_role('button', name=m[key], exact=True)
+            def widths(key):
+                for lang, width in [('en', 360), ('zh-TW', 375), ('zh-CN', 820)]:
+                    page.set_viewport_size(dict(width=width, height=844))
+                    page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+                    expect(page.get_by_role('heading', name=messages[lang][key], exact=True)).to_be_visible()
+                    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            def setup(name):
+                token.fill(pat)
+                button('findRepositories').click()
+                page.locator('fieldset label').filter(has_text='one').get_by_role('checkbox').check()
+                button('next').click()
+                page.get_by_label(m['destinationRepository'], exact=True).fill(name)
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            token = page.locator('main input[type=password]')
+            page.route(root, lambda r: r.fulfill(json=dict(items=[{}])), times=1)
+            page.goto(base + '/#/imports')
+            expect(page.get_by_text(m['couldNotLoadDataTryAgain'], exact=True)).to_be_visible()
+            button('refresh').click()
+            page.route(root+'/discover', lambda r: r.fulfill(json=dict(items=[{}])), times=1)
+            token.fill(pat)
+            button('findRepositories').click()
+            expect(page.get_by_text(m['couldNotLoadDataTryAgain'], exact=True)).to_be_visible()
+            setup('web-import')
+            def changed(route):
+                preview = route.fetch().json()
+                preview['items'][0]['name'] = 'wrong-name'
+                route.fulfill(json=preview)
+            page.route(root+'/preview', changed, times=1)
+            button('generatePreview').click()
+            expect(page.get_by_text(m['importPlanChanged'], exact=True)).to_be_visible()
+            button('generatePreview').click()
+            page.route(root, lambda r: r.fulfill(status=409, json=dict(error='changed')), times=1)
+            button('confirmImport').click()
+            expect(page.get_by_text(m['importPlanChanged'], exact=True)).to_be_visible()
+            button('generatePreview').click()
+            def damaged(route):
+                response = route.fetch()
+                assert response.status == 202
+                route.fulfill(status=202, json=dict(response.json(), confirmation='0'*64))
+            page.route(root, damaged, times=1)
+            button('confirmImport').click()
+            expect(page.get_by_text(m['importUnconfirmed'], exact=True)).to_be_visible()
+            expect(token).to_have_value('')
+            expect(token).to_be_disabled()
+            assert writes == [root, root] and len(api('import-jobs', token=admin)['items']) == 1
+            button('refresh').click()
+            link = page.locator('main a[href^="#/imports/"]')
+            link.click()
+            view = page.get_by_role('link', name=m['viewRepository'])
+            expect(view).to_have_attribute('href', '#/r/admin~web-import', timeout=18000)
+            widths('importReport')
+            path = root+'/'+page.url.split('/')[-1]
+            def bad_report(route):
+                report = route.fetch().json()
+                report['items'][0]['item']['job_id'] = str(uuid4())
+                route.fulfill(json=report)
+            page.route(path, bad_report, times=1)
+            page.reload()
+            expect(page.get_by_text(m['couldNotLoadDataTryAgain'], exact=True)).to_be_visible()
+            expect(view).to_have_count(0)
+            button('refresh').click()
+            page.get_by_role('link', name=m['backToImports'], exact=True).click()
+            forge.retry_after, forge.pause = 15, True
+            page.get_by_role('button', name='Gitee', exact=True).click()
+            setup('cancel-test')
+            button('generatePreview').click()
+            def wrong_task(route):
+                row = api('import-jobs', token=admin)['items'][0]
+                frame = json.dumps(dict(row, id=str(uuid4()), sequence=1, cursor='foreign'))
+                route.fulfill(content_type='text/event-stream', body=f'id: 1\ndata: {frame}\n\n')
+            page.route(root+'/*/events', wrong_task, times=1)
+            button('confirmImport').click()
+            expect(page.get_by_text(m['streamRetrying'], exact=True)).to_be_visible()
+            with page.expect_request(root+'/*/events') as reconnect:
+                expect(page.get_by_text('foreign', exact=False)).to_have_count(0)
+            assert reconnect.value.headers['last-event-id'] == '0'
+            widths('importProgress')
+            page.once('dialog', lambda dialog: dialog.accept())
+            button('cancelImport').click()
+            expect(page.get_by_role('heading', name=m['importReport'], exact=True)).to_be_visible()
+            assert api('import-jobs', token=admin)['items'][0]['state'] == 'cancelled'
+            assert len(writes) == 4 and writes[-1].endswith('/cancel') and not errors
+            assert not page.evaluate('p=>[localStorage,sessionStorage].some(s=>JSON.stringify(s).includes(p))', pat)
+            forge.pause = False
+            oauth = imports['oauth']
+            for source in ('github', 'gitee'):
+                oauth['configure'](source, admin)
+                api('oauth/finish', oauth['begin'](source, admin), admin)
+            page.get_by_role('link', name=m['backToImports'], exact=True).click()
+            for lang in ('en', 'zh-TW', 'zh-CN'):
+                page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+                expect(page.get_by_text(messages[lang]['importGitHubWrite'], exact=True)).to_be_visible()
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            def upgrade(provider, label, history, damaged=False):
+                def redirect(route):
+                    params = oauth['authorize'](route.request.url, history=history)
+                    route.fulfill(status=302, headers={'location': base+f'/oauth/{provider}/callback?'+urlencode(params)})
+                page.route('https://'+provider+'.com/**', redirect, times=1)
+                if history:
+                    button_history.check()
+                with page.expect_response(base+'/api/v1/oauth/finish') as finish:
+                    page.get_by_role('button', name=m['requestImportGrant'].format(label), exact=True).click()
+                assert finish.value.status == 200
+                if damaged:
+                    expect(page.get_by_text(m['authorizationFailed'], exact=True)).to_be_visible()
+                    assert page.evaluate('localStorage.getItem("jewel_token")') == admin
+                else:
+                    expect(button('useImportGrant')).to_be_visible()
+                assert page.url == base+'/#/imports?provider='+provider
+                assert page.evaluate('sessionStorage.getItem("jewel_oauth_browser")') is None
+                assert not page.evaluate('p=>[localStorage,sessionStorage].some(s=>JSON.stringify(s).includes(p))', oauth['ACCESS'])
+            button_history = page.get_by_role('checkbox', name=m['includePullRequestsIssuesAndComments'], exact=True)
+            def damaged_receipt(route):
+                receipt = route.fetch().json()
+                receipt['authorization'].update(damage)
+                route.fulfill(json=receipt)
+            for damage in (dict(external_id='99'), dict(expires=1)):
+                page.route(base+'/api/v1/oauth/finish', damaged_receipt, times=1)
+                upgrade('github', 'GitHub', False, damaged=True)
+                if 'external_id' in damage:
+                    page.reload()
+                    button('discardImportGrant').click()
+                    expect(button_history).to_be_visible()
+            def duplicate_grant(route):
+                grant, = route.fetch().json()['items']
+                route.fulfill(json=dict(items=[grant, dict(grant, provider='gitee')]))
+            page.route(base+'/api/v1/import-authorizations', duplicate_grant, times=1)
+            page.reload()
+            expect(page.locator('main').get_by_role('alert')).to_contain_text(m['couldNotLoadDataTryAgain'])
+            expect(button('useImportGrant')).to_have_count(0)
+            button('retry').click()
+            expect(button('useImportGrant')).to_be_visible()
+            # Recover the real authorization via the authenticated list, never
+            # by reusing the code. Expire both an idle and a selected grant.
+            for selected in (False, True):
+                with closing(sqlite3.connect(directory/'jewel.db')) as db, db:
+                    db.execute('UPDATE import_grants SET expires=unixepoch()+4')
+                page.reload()
+                expect(button('useImportGrant')).to_be_visible()
+                token.fill(pat)
+                if selected:
+                    button('useImportGrant').click()
+                    expect(token).to_have_count(0)
+                expect(page.locator('main').get_by_role('alert')).to_contain_text(
+                    m['authorizationWasCancelledOrExpiredTryAgain'], timeout=7500)
+                if not selected:
+                    button('retry').click()
+                    expect(token).to_have_value(pat)
+                else:
+                    expect(token).to_have_value('')
+                    expect(button('findRepositories')).to_be_disabled()
+                expect(button_history).to_be_visible()
+                if not selected:
+                    upgrade('github', 'GitHub', False)
+            upgrade('github', 'GitHub', True)
+            def lose_revoke(route):
+                assert route.fetch().status == 204
+                route.fulfill(status=200, json={})
+            page.route(base+'/api/v1/import-authorizations/*/revoke', lose_revoke, times=1)
+            button('discardImportGrant').click()
+            expect(page.locator('main').get_by_role('alert')).to_contain_text(m['oauthUnconfirmed'])
+            expect(button('useImportGrant')).to_have_count(0)
+            button('retry').click()
+            expect(button_history).to_be_visible()
+            page.get_by_role('button', name='Gitee', exact=True).click()
+            upgrade('gitee', 'Gitee', False)
+            grant, = api('import-authorizations', token=admin)['items']
+            token.fill(pat)
+            button('useImportGrant').click()
+            expect(token).to_have_count(0)
+            with page.expect_request(root+'/discover') as discover:
+                button('findRepositories').click()
+            assert discover.value.post_data_json == dict(provider='gitee', grant=grant['id'])
+            page.locator('fieldset label').filter(has_text='one').get_by_role('checkbox').check()
+            button('next').click()
+            expect(button_history).to_be_disabled()
+            expect(button_history).not_to_be_checked()
+            page.get_by_label(m['destinationRepository'], exact=True).fill('oauth-web')
+            button('generatePreview').click()
+            button('confirmImport').click()
+            expect(view).to_have_attribute('href', '#/r/admin~oauth-web', timeout=18000)
+            assert not api('import-authorizations', token=admin)['items'] and not errors
+            print('Import OAuth: translated permissions, TLS round trips, lost revoke, code-only grant, private Git publication OK')
+            print('Imports: TLS, rejected stale preview, lost receipt, report recovery, SSE identity, cancellation and mobile OK')
+        finally:
+            browser.close()
+
+
 def check_imported_history(page, directory, admin):
     api = fixture['api']
     base = api.__globals__['base']
@@ -3380,15 +3612,19 @@ def check_deferred_login(page, admin, password):
     m = messages['zh-CN']
     # A deployment can retire a deferred chunk while the shell is still open.
     chunks = ROOT / 'web/dist/_next/static/chunks'
-    panel, = [file.name for file in chunks.glob('*.js') if b'/api/v1/admin/oauth' in file.read_bytes()]
-    url = base + '/_next/static/chunks/' + panel
-    page.route(url, lambda route: route.fulfill(status=404, body=''))
+    # Turbopack may emit the same module in separate import and login chunks.
+    panels = [base + '/_next/static/chunks/' + file.name for file in chunks.glob('*.js')
+              if b'/api/v1/admin/oauth' in file.read_bytes()]
+    assert panels
+    for url in panels:
+        page.route(url, lambda route: route.fulfill(status=404, body=''))
     page.reload()
     expect(page.get_by_role('alert').filter(has_text=m['pageLoadFailed'])).to_be_visible(timeout=10000)
     page.locator('[autocomplete=current-password]').fill(password)
     page.get_by_role('button', name=m['signIn'], exact=True).click()
     expect(page.locator('aside nav')).to_be_attached()
-    page.unroute(url)
+    for url in panels:
+        page.unroute(url)
     check_logout(page, admin)
 
     fixture['configure']('github', admin)
@@ -3400,12 +3636,100 @@ def check_deferred_login(page, admin, password):
 
     page.route('https://github.com/login/oauth/authorize**', redirect)
     page.reload()
+    login = page.get_by_role('button', name=m['providerLogin'].format('GitHub'))
+
+    def excessive_scope(route):
+        result = route.fetch().json()
+        result['url'] += '&scope=repo'
+        route.fulfill(json=result)
+
+    page.route(base + '/api/v1/oauth/start', excessive_scope, times=1)
+    login.click()
+    expect(page.get_by_text(m['authorizationFailed'], exact=True)).to_be_visible()
+    assert page.evaluate('sessionStorage.getItem("jewel_oauth_browser")') is None
+    page.route(base + '/api/v1/oauth/finish', lambda r: r.fulfill(json=dict(token='malformed')), times=1)
+    with page.expect_response(base + '/api/v1/oauth/finish'):
+        login.click()
+    expect(page.get_by_text(m['authorizationFailed'], exact=True)).to_be_visible()
+    assert page.url == base + '/#/login' and page.evaluate('localStorage.getItem("jewel_token")') is None
+    assert page.evaluate('sessionStorage.getItem("jewel_oauth_browser")') is None
     with page.expect_response(base + '/api/v1/oauth/finish') as finish:
-        page.get_by_role('button', name=m['providerLogin'].format('GitHub')).click()
+        login.click()
     assert finish.value.status == 200
     expect(page.locator('aside nav')).to_be_attached()
     assert page.url == base + '/#/' and page.evaluate('sessionStorage.getItem("jewel_oauth_browser")') is None
     print('Deferred OAuth: password login despite missing chunk, local TLS callback and tab secret removal OK')
+
+
+def check_oauth_changes(page, admin):
+    api = fixture['api']
+    base = api.__globals__['base']
+    m = messages['zh-CN']
+    endpoint = base + '/api/v1/admin/oauth'
+    page.route(endpoint, lambda r: r.fulfill(json=dict(items=[{}])), times=1)
+    page.goto(base + '/#/admin/users')
+    panel = page.get_by_role('region', name=m['thirdPartySignIn'])
+    expect(panel.get_by_role('alert')).to_have_text(m['couldNotLoadDataTryAgain'])
+    panel.get_by_role('button', name=m['refresh'], exact=True).click()
+    github = panel.locator('form').filter(has_text='GitHub')
+    secret = github.locator('[name=client_secret]')
+    expect(github.locator('[name=client_id]')).to_have_value('demo-github')
+    fixture['configure']('github', admin)
+    secret.fill(fixture['SECRET'])
+    github.locator('button.j-btn-primary').click()
+    expect(panel.get_by_role('alert')).to_have_text(m['oauthChanged'])
+    expect(secret).to_have_value('')
+    expect(secret).to_be_disabled()
+    for lang, width in [('en', 360), ('zh-TW', 820), ('zh-CN', 375)]:
+        page.set_viewport_size(dict(width=width, height=844))
+        page.locator('select:has(option[value="zh-TW"])').select_option(lang)
+        card = page.get_by_role('region', name=messages[lang]['thirdPartySignIn'])
+        expect(card.get_by_role('alert')).to_have_text(messages[lang]['oauthChanged'])
+        assert card.evaluate('e=>e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().right <= innerWidth')
+    panel.get_by_role('button', name=m['refresh'], exact=True).click()
+    lost = []
+
+    def corrupt(route):
+        receipt = route.fetch().json()
+        assert receipt['ok'] and receipt['provider'] == 'github'
+        lost.append(route.request.url)
+        route.fulfill(json=dict(receipt, provider='gitee'))
+
+    page.route(endpoint + '/github', corrupt, times=1)
+    page.once('dialog', lambda d: d.accept())
+    github.get_by_role('button', name=m['disable'], exact=True).click()
+    expect(panel.get_by_role('alert')).to_have_text(m['oauthUnconfirmed'])
+    expect(secret).to_be_disabled()
+    panel.get_by_role('button', name=m['refresh'], exact=True).click()
+    expect(github.locator('[name=client_id]')).to_have_value('')
+    assert api('oauth/providers')['items'] == []
+    github.locator('[name=client_id]').fill('demo-github')
+    secret.fill(fixture['SECRET'])
+    github.locator('button.j-btn-primary').click()
+    expect(github.get_by_role('button', name=m['disable'], exact=True)).to_be_enabled()
+    expect(secret).to_have_value('')
+    page.goto(base + '/#/settings')
+    accounts = page.locator('.j-card').filter(has=page.get_by_role('heading', name=m['linkedAccounts'], exact=True))
+    remove = base + '/api/v1/external-identities/github/unlink'
+    page.route(remove, corrupt, times=1)
+    page.once('dialog', lambda d: d.accept())
+    unlink = accounts.get_by_role('button', name=m['unlink']+' GitHub', exact=True)
+    unlink.click()
+    expect(accounts.get_by_role('alert')).to_have_text(m['oauthUnconfirmed'])
+    expect(unlink).to_be_disabled()
+    accounts.get_by_role('button', name=m['refresh'], exact=True).click()
+    link = accounts.get_by_role('button', name=m['link']+' GitHub', exact=True)
+    expect(link).to_be_enabled()
+    assert lost == [endpoint + '/github', remove] and not api('external-identities', token=admin)['items']
+    token = page.evaluate('localStorage.jewel_token')
+    page.route(base + '/api/v1/oauth/finish', lambda r: r.fulfill(json=dict(token='x'*43)), times=1)
+    link.click()
+    expect(page.get_by_text(m['authorizationFailed'], exact=True)).to_be_visible()
+    assert page.evaluate('localStorage.jewel_token') == token
+    link.click()
+    expect(unlink).to_be_enabled(timeout=10000)
+    assert page.evaluate('localStorage.jewel_token') == token and page.url == base + '/#/settings'
+    print('OAuth UI: stale credentials, three locales, invalid receipts, re-read, session isolation and real link OK')
 
 
 def check_logout(page, admin):
@@ -3450,5 +3774,7 @@ if __name__ == '__main__':
             check_offline_app(page)
             check_logout(page, admin)
             check_deferred_login(page, admin, password)
+            check_oauth_changes(page, admin)
         finally:
             browser.close()
+        check_imports(playwright)

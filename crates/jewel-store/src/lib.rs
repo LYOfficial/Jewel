@@ -32,6 +32,7 @@ pub use artifact_copies::{ArtifactCleanup, ArtifactSource, ArtifactUpload};
 pub use audit::{AuditPage, AuditSearch};
 pub use checkpoints::CheckpointIntent;
 mod dashboard;
+pub mod default_branch;
 pub use dashboard::DashboardRead;
 mod deployment_history;
 pub use deployment_history::{DeploymentCounts, DeploymentPage, DeploymentQuery};
@@ -74,7 +75,7 @@ pub use pr_changes::PullRequestChange;
 pub mod pr_watches;
 pub use path_approvals::{MergePaths, PathApproval, PathPolicy};
 mod probes;
-pub use oauth::{OAuthClient, ProviderProfile};
+pub use oauth::{OAuthClient, OAuthLink, OAuthLinkPin, ProviderProfile};
 pub use probes::{ProbeFailure, ProbeSample};
 mod proxy;
 pub mod pushes;
@@ -471,6 +472,7 @@ pub struct ActivityCounts {
     pub release_archive_receipts: i64,
     pub unresolved_import_installs: i64,
     pub pending_repository_creations: i64,
+    pub pending_default_branches: i64,
     pub pending_pushes: i64,
     pub unconfirmed_pushes: i64,
     pub retrying_pushes: i64,
@@ -612,12 +614,13 @@ pub struct ExternalIdentityRecord {
     pub linked_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct ImportJobRecord {
     pub id: String,
     pub user_id: String,
     pub provider: String,
     pub state: String,
+    #[schema(required = true)]
     pub cursor: Option<String>,
     pub imported: i64,
     pub skipped: i64,
@@ -626,7 +629,7 @@ pub struct ImportJobRecord {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct ImportItemRecord {
     pub id: String,
     pub job_id: String,
@@ -634,6 +637,7 @@ pub struct ImportItemRecord {
     pub target_owner: String,
     pub target_name: String,
     pub state: String,
+    #[schema(required = true)]
     pub error: Option<String>,
 }
 
@@ -1102,6 +1106,7 @@ impl Store {
         git_access::migrate(&pool).await?;
         repository_creation::migrate(&pool).await?;
         repository_members::migrate(&pool).await?;
+        default_branch::migrate(&pool).await?;
         git_tokens::migrate(&pool).await?;
         ssh_keys::migrate(&pool).await?;
         server_access::migrate(&pool).await?;
@@ -1201,7 +1206,9 @@ impl Store {
             .fetch_optional(&mut *tx)
             .await?;
         let Some(key) = key else { return Ok(false) };
-        if !workflow_values::diagnose(&mut tx, key).await? {
+        if !workflow_values::diagnose(&mut tx, key).await?
+            || !imports::diagnose(&mut tx, key).await?
+        {
             return Ok(false);
         }
         for (table, column, query) in [
@@ -1210,7 +1217,7 @@ impl Store {
             ("server_rotations", "other_key", "SELECT 'server-key:'||server_id, other_key FROM server_rotations LIMIT 1"),
             ("personal_ssh_keys", "ciphertext", "SELECT 'personal-ssh:'||user_id||':'||id, ciphertext FROM personal_ssh_keys LIMIT 1"),
             ("oauth_clients", "secret", "SELECT 'oauth:'||provider||':'||client_id, secret FROM oauth_clients LIMIT 1"),
-            ("import_queue", "secret", "SELECT job_id, secret FROM import_queue LIMIT 1"),
+            ("import_queue", "secret", "SELECT job_id, secret FROM import_queue WHERE length(secret)>0 LIMIT 1"),
             ("proxy_hosts", "certificate", "SELECT 'proxy:'||hostname, certificate FROM proxy_hosts WHERE certificate IS NOT NULL LIMIT 1"),
             ("acme_accounts", "credentials", "SELECT 'acme:'||directory, credentials FROM acme_accounts LIMIT 1"),
             ("model_profiles", "api_key_ciphertext", "SELECT 'model-profile-api-key', CAST(api_key_ciphertext AS BLOB) FROM model_profiles WHERE api_key_ciphertext<>'' LIMIT 1"),
@@ -1251,6 +1258,7 @@ impl Store {
                          count(*) FILTER (WHERE due<=unixepoch()) overdue_artifact_uploads FROM artifact_uploads)
              CROSS JOIN (SELECT count(receipt) release_archive_receipts FROM release_archives)
              CROSS JOIN (SELECT count(*) pending_repository_creations FROM repository_creations)
+             CROSS JOIN (SELECT count(*) pending_default_branches FROM default_branch_intents)
              CROSS JOIN (SELECT count(*) unresolved_import_installs FROM import_installs p
                          JOIN import_items i ON p.item_id=i.id LEFT JOIN import_queue q ON i.job_id=q.job_id
                          WHERE q.job_id IS NULL OR q.deadline<=unixepoch())
@@ -1314,6 +1322,21 @@ impl Store {
         {
             return Err(StoreError::InvalidValue(
                 "database integrity check failed".into(),
+            ));
+        }
+        if sqlx::query(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='default_branch_intents'",
+        )
+        .fetch_optional(&mut db)
+        .await?
+        .is_some()
+            && sqlx::query("SELECT 1 FROM default_branch_intents LIMIT 1")
+                .fetch_optional(&mut db)
+                .await?
+                .is_some()
+        {
+            return Err(StoreError::InvalidValue(
+                "pending default branch change; recover before backup or restore".into(),
             ));
         }
         let repos = sqlx::query_as("SELECT owner,name FROM repositories ORDER BY owner,name")
@@ -1944,6 +1967,7 @@ impl Store {
             return Err(StoreError::Forbidden);
         }
         let target = input.target_branch.unwrap_or(&default);
+        default_branch::available(&mut tx, &repository_id).await?;
         if target.is_empty() || target.contains(' ') || target == input.source_branch {
             return Err(StoreError::InvalidValue("pull request fields".into()));
         }
@@ -2336,7 +2360,8 @@ impl Store {
         if current != edit_revision {
             return Err(StoreError::PullRequestChanged);
         }
-        if state != "open" || sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM merge_intents m JOIN pull_requests p ON p.repository_id=m.repository_id AND p.target_branch=m.target_branch WHERE p.id=?)")
+        if state != "open" || sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM merge_intents m JOIN pull_requests p ON p.repository_id=m.repository_id AND p.target_branch=m.target_branch WHERE p.id=?1)
+            OR EXISTS(SELECT 1 FROM default_branch_intents d JOIN pull_requests p USING(repository_id) WHERE p.id=?1)")
             .bind(id).fetch_one(&mut *transaction).await? {
             return Err(StoreError::Conflict);
         }
@@ -2508,6 +2533,7 @@ impl Store {
         preview: Option<&[ModelSelection]>,
     ) -> Result<RunRecord, StoreError> {
         let task_id = &task.id;
+        default_branch::available(transaction, &task.repository_id).await?;
         let run = sqlx::query_as(
             "INSERT INTO runs (id, task_id, state) VALUES (?, ?, 'Created') RETURNING *",
         )
@@ -2966,7 +2992,8 @@ impl Store {
             return Err(StoreError::InvalidValue("deployment fields".into()));
         }
         let created = sqlx::query("INSERT INTO deployments (id, run_id, server_id, revision, state, health, rollback_revision)
-            SELECT ?1, ?2, id, ?4, 'queued', ?5, ?6 FROM servers WHERE id=?3 AND role='deploy' AND status NOT IN ('revoking','revoked')")
+            SELECT ?1, ?2, id, ?4, 'queued', ?5, ?6 FROM servers WHERE id=?3 AND role='deploy' AND status NOT IN ('revoking','revoked')
+            AND NOT EXISTS(SELECT 1 FROM switching_runs WHERE id=?2)")
             .bind(id)
             .bind(input.run_id)
             .bind(input.server_id)
@@ -3046,6 +3073,7 @@ impl Store {
         let changed = sqlx::query(
             "UPDATE deployments SET state = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
              AND EXISTS (SELECT 1 FROM servers WHERE id=deployments.server_id AND status NOT IN ('revoking','revoked'))
+             AND NOT EXISTS (SELECT 1 FROM switching_runs WHERE id=deployments.run_id)
              AND NOT EXISTS (SELECT 1 FROM run_releases WHERE deployment_id=deployments.id)",
         )
         .bind(state)
@@ -3304,6 +3332,14 @@ impl Store {
             source
         {
             check.validate(tx, first, delegated_by).await?;
+        }
+        if sqlx::query("SELECT 1 FROM switching_runs WHERE id=?")
+            .bind(first.run_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .is_some()
+        {
+            return Err(StoreError::Conflict);
         }
         if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM runs WHERE id=?) AND (? IS NULL OR EXISTS(SELECT 1 FROM servers WHERE id=? AND role='worker' AND status NOT IN ('revoking','revoked')))")
             .bind(first.run_id).bind(first.runner_server_id).bind(first.runner_server_id).fetch_one(&mut **tx).await? {
@@ -10606,6 +10642,124 @@ mod tests {
             INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('admin','unused',0);")
             .execute(store.pool()).await?;
         store.issue_password_session("admin", "unused").await
+    }
+
+    #[tokio::test]
+    async fn import_writes_recheck_the_exact_session_after_lock_wait() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let session = trigger_admin(&store).await?;
+        let other = store.issue_password_session("admin", "unused").await?;
+        let key = MasterKey::generate();
+        let job = |id: &str| imports::Job {
+            id: id.to_string(),
+            user: "admin".into(),
+            provider: "github".into(),
+            account: "31".into(),
+            secret: imports::Credential::Pat("temporary".into()),
+            seconds: 60,
+            plans: vec![imports::Plan {
+                source: "https://github.com/writer/one".into(),
+                owner: "admin".into(),
+                name: "one".into(),
+                remote_id: "11".into(),
+                branch: "main".into(),
+                size_kib: 1,
+                allow_readonly: false,
+                history: false,
+                skip: false,
+            }],
+        };
+        with_request_actor("admin".into(), async {
+            let reader = ReplayReader::capture(Some(&session))?;
+            let live = ReplayReader::capture(Some(&other))?;
+            store.enqueue_import(&reader, job("first"), &key).await?;
+            let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+                .bind(hash_token(&session))
+                .execute(&mut *lock)
+                .await?;
+            let pending = async {
+                tokio::join!(
+                    store.enqueue_import(&reader, job("second"), &key),
+                    store.finish_import("first", Some(&reader))
+                )
+            };
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending)
+                    .await
+                    .is_err()
+            );
+            lock.commit().await?;
+            assert!(matches!(
+                pending.await,
+                (Err(StoreError::Forbidden), Err(StoreError::Forbidden))
+            ));
+            assert!(matches!(
+                store.import_report(&reader, "first").await,
+                Err(StoreError::Forbidden)
+            ));
+            let jobs = store.user_imports(&live).await?;
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].state, "queued");
+            store.finish_import("first", Some(&live)).await?;
+            assert!(store.next_import().await?.is_none());
+            Ok::<_, StoreError>(())
+        })
+        .await?;
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oauth_rechecks_revocation_after_waiting_for_the_writer() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let revoked = trigger_admin(&store).await?;
+        let other = store.issue_password_session("admin", "unused").await?;
+        let provider = "github";
+        let profile = || ProviderProfile {
+            external_id: "31".into(),
+            login: "writer".into(),
+            verified_emails: vec![],
+        };
+        with_request_actor("admin".into(), async {
+            let initial = store.oauth_settings(&revoked).await?.remove(0);
+            assert_eq!(initial.0, provider);
+            let revision = store.configure_oauth(&revoked, provider, &initial.2,
+                Some(("client", "secret", &MasterKey::generate()))).await?;
+            let generation = store.oauth_client(provider).await?.unwrap().generation;
+            let pin = store.oauth_link_pin(&revoked, provider).await?;
+            let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+                .bind(hash_token(&revoked)).execute(&mut *lock).await?;
+            {
+                let pending = async {
+                    tokio::join!(
+                        store.configure_oauth(&revoked, provider, &revision, None),
+                        store.finish_oauth(provider, &generation, profile(), Some((&revoked, &pin)))
+                    )
+                };
+                tokio::pin!(pending);
+                assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending).await.is_err());
+                lock.commit().await?;
+                assert!(matches!(pending.await, (Err(StoreError::Forbidden), Err(StoreError::Forbidden))));
+            }
+            assert!(matches!(store.oauth_settings(&revoked).await, Err(StoreError::Forbidden)));
+            assert!(store.oauth_links(&other).await?.is_empty());
+            assert!(matches!(store.finish_oauth(provider, &generation, profile(), Some((&other, &pin))).await, Err(StoreError::Conflict)));
+            let live = store.oauth_link_pin(&other, provider).await?;
+            store.finish_oauth(provider, &generation, profile(), Some((&other, &live))).await?;
+            for change in ["UPDATE users SET kind='agent' WHERE id='admin'",
+                "UPDATE users SET kind='human' WHERE id='admin'; UPDATE auth_accounts SET must_change_password=1 WHERE user_id='admin'"] {
+                sqlx::raw_sql(change).execute(store.pool()).await?;
+                assert!(matches!(store.oauth_links(&other).await, Err(StoreError::Forbidden)));
+                assert!(matches!(store.unlink_oauth(&other, provider, "old").await, Err(StoreError::Forbidden)));
+                assert!(matches!(store.finish_oauth(provider, &generation, profile(), None).await, Err(StoreError::Forbidden)));
+            }
+            Ok::<_, StoreError>(())
+        }).await?;
+        remove_fixture(store, path).await;
+        Ok(())
     }
 
     #[tokio::test]

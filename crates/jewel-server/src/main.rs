@@ -56,6 +56,7 @@ mod checkpoints;
 mod code_search;
 mod config;
 mod data_disk;
+mod default_branch;
 mod doctor;
 mod enrollment;
 mod git_http;
@@ -176,6 +177,9 @@ async fn serve() -> Result<()> {
     imports::recover(&store)
         .await
         .context("reconcile repository imports")?;
+    default_branch::recover(&store)
+        .await
+        .context("reconcile default branch changes")?;
     checkpoints::reconcile(&store, true)
         .await
         .context("reconcile interrupted checkpoint appends")?;
@@ -239,25 +243,6 @@ async fn serve() -> Result<()> {
         .route("/metrics", get(metrics::scrape))
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
-        .route("/api/v1/external-identities", get(oauth::links))
-        .route(
-            "/api/v1/external-identities/{provider}/unlink",
-            post(oauth::unlink),
-        )
-        .route("/api/v1/admin/oauth", get(oauth::settings))
-        .route("/api/v1/admin/oauth/{provider}", post(oauth::configure))
-        .route("/api/v1/oauth/providers", get(oauth::providers))
-        .route("/api/v1/oauth/start", post(oauth::start))
-        .route("/api/v1/oauth/finish", post(oauth::finish))
-        .route("/api/v1/import-jobs/discover", post(imports::discover))
-        .route("/api/v1/import-jobs/preview", post(imports::preview))
-        .route(
-            "/api/v1/import-jobs",
-            get(imports::list).post(imports::submit),
-        )
-        .route("/api/v1/import-jobs/{id}", get(imports::report))
-        .route("/api/v1/import-jobs/{id}/cancel", post(imports::cancel))
-        .route("/api/v1/import-jobs/{id}/events", get(imports::events))
         .route(
             "/api/v1/runs/{id}/release",
             get(releases::get).post(releases::bind),
@@ -314,6 +299,7 @@ async fn serve() -> Result<()> {
     tokio::spawn(reviewer::scheduler(store.clone()));
     tokio::spawn(merge_pool::scheduler(store.clone()));
     tokio::spawn(imports::scheduler(store.clone()));
+    tokio::spawn(oauth::expire_grants(store.clone()));
     let listener = TokioListener::bind((host, port))
         .await
         .context("bind HTTP listener")?;
@@ -1215,6 +1201,7 @@ fn browse_repository_path(owner: &str, repo: &str) -> Result<PathBuf, StatusCode
         .unwrap_or_else(|| FsPath::new("data"));
     let path = bare_repo_path(data_dir, owner, repo).map_err(|_| StatusCode::BAD_REQUEST)?;
     if path.is_dir()
+        && default_branch::visible(&path)
         && matches!(std::fs::symlink_metadata(path.join(imports::MARKER)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
     {
         Ok(path)
@@ -1880,17 +1867,7 @@ async fn create_repository(
     if !server_access::owns_namespace(&store, &auth, &request.owner).await {
         return store_error(StoreError::Forbidden);
     }
-    let branch = &request.default_branch;
-    if branch.chars().count() > 128
-        // Leave room for the loose ref's .lock suffix on a 255-byte filesystem.
-        || branch.split('/').any(|segment| segment.len() > 250)
-        || branch.chars().any(char::is_whitespace)
-        || branch.starts_with('-')
-        || branch == "HEAD"
-        || branch == "agent"
-        || branch.starts_with("agent/")
-        || jewel_git::validate_branch(branch).is_err()
-    {
+    if !default_branch::valid(&request.default_branch) {
         return store_error(StoreError::InvalidValue("default branch".into()));
     }
     let session = match server_access::optional_session(&auth, &headers) {

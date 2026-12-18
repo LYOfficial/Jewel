@@ -103,6 +103,12 @@ fn copy_tree(
         ensure!(
             !key.rsplit('/')
                 .next()
+                .is_some_and(super::default_branch::reserved),
+            "pending default branch change: recover before backup or restore"
+        );
+        ensure!(
+            !key.rsplit('/')
+                .next()
                 .is_some_and(|s| s.eq_ignore_ascii_case(super::imports::MARKER)),
             "pending import marker: recover or inspect the import before backup or restore"
         );

@@ -66,11 +66,12 @@ impl Store {
         }
         let attempt = uuid::Uuid::now_v7().to_string();
         let inserted = sqlx::query("INSERT INTO checkpoint_intents(attempt,run_id,repository_id,actor,business_commit,previous_commit,checkpoint,redactions)
-            SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM publication_intents WHERE run_id=?)
+            SELECT ?1,?2,?3,?4,?5,?6,?7,?8 WHERE NOT EXISTS(SELECT 1 FROM publication_intents WHERE run_id=?2)
+            AND NOT EXISTS(SELECT 1 FROM default_branch_intents WHERE repository_id=?3)
             ON CONFLICT(run_id) DO NOTHING")
             .bind(&attempt).bind(&intent.run_id).bind(&intent.repository_id).bind(reader.actor())
             .bind(&intent.business_commit).bind(&intent.previous_commit).bind(&intent.checkpoint)
-            .bind(intent.redactions).bind(&intent.run_id).execute(&mut *tx).await?;
+            .bind(intent.redactions).execute(&mut *tx).await?;
         if inserted.rows_affected() != 1 {
             return Err(StoreError::RunChanged);
         }

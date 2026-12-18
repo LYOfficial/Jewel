@@ -21,7 +21,7 @@ OTHER = dict(id=99, login='visitor')
 
 
 def git(directory, *args, data=None):
-    return subprocess.run(['git', '-C', directory, *args], check=True, input=data,
+    return subprocess.run(['git', '-C', directory, *args], check=True, input=data, timeout=30,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
 
 
@@ -33,7 +33,8 @@ def fixture(directory):
     git(src, 'config', 'user.email', 'writer@example.org')
     git(src, 'config', 'gpg.format', 'ssh')
     git(src, 'config', 'user.signingkey', str(directory / 'signing'))
-    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', directory / 'signing'], check=True)
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', directory / 'signing'],
+                   check=True, timeout=15, stdin=subprocess.DEVNULL)
     (src / '.gitattributes').write_text('*.bin filter=lfs diff=lfs merge=lfs -text\n')
     (src / 'README.md').write_text('seed\n')
     git(src, 'add', '.')
@@ -51,10 +52,14 @@ def fixture(directory):
 class Forge(oauth['Provider']):
     attempts = {}
     pause = False
+    retry_after = 1
     pause_team = False
     account = WRITER
     writable = True
     on_fetch = None
+    on_account = None
+    expire_pulls = False
+    expire_catalog = False
 
     def smart(self, post):
         auth = self.headers.get('Authorization')
@@ -63,8 +68,9 @@ class Forge(oauth['Provider']):
             self.send_header('WWW-Authenticate', 'Basic realm="Fixture"')
             self.end_headers()
             return
-        assert base64.b64decode(auth.split()[1]).decode() == 'oauth2:' + PAT
-        assert PAT not in self.path
+        user, token = base64.b64decode(auth.split()[1]).decode().split(':', 1)
+        assert user == 'oauth2' and (token == PAT or 'Bearer '+token in self.grants)
+        assert token not in self.path
         if post:
             assert self.path.endswith('/git-upload-pack')
             args = ['upload-pack', '--stateless-rpc', '.']
@@ -92,7 +98,17 @@ class Forge(oauth['Provider']):
     def do_GET(self):
         if '.git/' in self.path:
             return self.smart(False)
-        if self.headers['Authorization'] != 'Bearer ' + PAT:
+        bearer = self.headers['Authorization']
+        if bearer in self.grants:
+            if self.path.endswith('/user'):
+                return super().do_GET()
+            if Forge.expire_catalog and '/user/repos?' in self.path:
+                Forge.expire_catalog = False
+                return self.reply({}, 401)
+            if Forge.expire_pulls and '/pulls?' in self.path:
+                Forge.expire_pulls = False
+                return self.reply({}, 401)
+        elif bearer != 'Bearer ' + PAT:
             return super().do_GET()
         assert self.headers['User-Agent'].startswith('Jewel/')
         path = urlsplit(self.path).path.removeprefix('/api/v5')
@@ -101,6 +117,9 @@ class Forge(oauth['Provider']):
         personal = dict(id=11, full_name='writer/one', owner=WRITER, size=5, default_branch='trunk', private=True)
         team = dict(id=12, full_name='team/two', owner=dict(id=71), size=5, default_branch='trunk', permissions=dict(push=self.writable))
         if path == '/user':
+            if Forge.on_account:
+                callback, Forge.on_account = Forge.on_account, None
+                callback()
             return self.reply(self.account)
         if path == '/user/repos':
             return self.reply([personal])
@@ -130,7 +149,7 @@ class Forge(oauth['Provider']):
         if suffix == '/pulls':
             if self.pause or (self.pause_team and repo is team) or self.attempts[key] == 1:
                 self.send_response(429 if github else 403)
-                self.send_header('Retry-After', '1')
+                self.send_header('Retry-After', str(self.retry_after))
                 self.end_headers()
                 return
             pull = dict(row, id=303, number=8, title='old PR', merged_at=WHEN,
@@ -387,6 +406,98 @@ def check_grants(directory, admin, plan):
     print('Import grants: account switch, downgrade, cancel, expiry, old plan, policy, confirmed restart and last-moment revocation OK')
 
 
+def check_upgrade(directory, admin):
+    grants = 'import-authorizations'
+    def authorize(provider, history, account=31, status=200):
+        start = api('oauth/start', dict(provider=provider, intent='import', history=history), admin)
+        pending = dict(browser=start['browser'], **oauth['authorize'](start['url'], account=account, history=history))
+        result = api('oauth/finish', pending, admin, status)
+        if status == 200:
+            assert result['token'] is None and result['authorization']['history'] is history
+            return dict(provider=provider, grant=result['authorization']['id'])
+
+    def plan(access, name, history):
+        source = api('import-jobs/discover', access, admin)['items'][0]['source']
+        selection = dict(source=source, owner='admin', name=name)
+        return dict(access=access, repositories=[selection], history=history, collision='fail')
+
+    def queue(body):
+        body['confirmation'] = api('import-jobs/preview', body, admin)['confirmation']
+        job = api('import-jobs', body, admin, 202)
+        api('import-jobs', body, admin, 403)
+        assert not api(grants, token=admin)['items']
+        return 'import-jobs/'+job['id']
+
+    authorize('github', True, account=99, status=403)
+    for scope in (None, '', 'repo', 'repo,read:org,admin:org', 'repo,repo'):
+        Forge.override_scope = scope
+        authorize('github', False, status=502)
+    Forge.override_scope = False
+    for seconds in (0, -1):
+        Forge.expires_in = seconds
+        authorize('gitee', False, status=502)
+    Forge.expires_in = 3600
+    assert not api(grants, token=admin)['items']
+    stale = authorize('github', True)
+    assert Forge.doctor().returncode == 0
+    with sqlite3.connect(directory/'jewel.db') as db:
+        db.execute('UPDATE import_grants SET history=0')
+    db.close()
+    diagnosis = Forge.doctor()
+    assert diagnosis.returncode and b'master key (JEWEL_MASTER_KEY): failed' in diagnosis.stdout
+    assert oauth['ACCESS'].encode() not in diagnosis.stdout + diagnosis.stderr
+    access = authorize('github', False)
+    api('import-jobs/discover', stale, admin, 403)
+    api('import-jobs/discover', dict(access, pat=PAT), admin, 422)
+    api('import-jobs/discover', dict(access, provider='gitee'), admin, 403)
+    body = plan(access, 'upgrade-github', False)
+    api('import-jobs/preview', dict(body, history=True), admin, 403)
+    path = queue(body)
+    result = wait(path, admin, lambda j: j['state'] == 'succeeded')
+    assert result['items'][0]['summary']['history'] is False
+    short = authorize('gitee', False)
+    provider = oauth['Provider']
+    before = provider.refreshed
+    Forge.expire_catalog = True
+    provider.on_refresh = lambda: api('import-jobs/discover', short, admin, 409)
+    api('import-jobs/preview', plan(short, 'upgrade-gitee', True), admin, 403)
+    assert provider.refreshed == before + 1 and provider.on_refresh is None
+    Forge.expire_catalog = True
+    provider.on_refresh = lambda: api(grants+'/'+short['grant']+'/revoke', token=admin, status=204, method='POST')
+    api('import-jobs/discover', short, admin, 403)
+    assert not api(grants, token=admin)['items'] and provider.refreshed == before + 2
+    short = authorize('gitee', False)
+    with sqlite3.connect(directory/'jewel.db') as db:
+        db.execute('UPDATE import_grants SET expires=0')
+    db.close()
+    api('import-jobs/discover', short, admin, 403)
+    for mode in ('rotate', 'wrong', 'revoke'):
+        body = plan(authorize('gitee', True), 'upgrade-'+mode, True)
+        before = oauth['Provider'].refreshed
+        Forge.pause, Forge.expire_pulls = mode != 'wrong', mode != 'revoke'
+        Forge.retry_after = 90 if mode == 'revoke' else 1
+        Forge.refresh_account = 99 if mode == 'wrong' else None
+        path = queue(body)
+        if Forge.pause:
+            wait(path, admin, lambda j: '限流' in (j['cursor'] or ''))
+            assert Forge.doctor().returncode == 0
+            if mode == 'revoke':
+                oauth['configure']('gitee', admin)
+            else:
+                assert oauth['Provider'].refreshed == before + 1
+                Forge.expire_pulls = True
+                Forge.pause = False
+                Forge.restart()
+        report = wait(path, admin, lambda j: j['state'] not in ('queued', 'running'))
+        assert (report['job']['state'], oauth['Provider'].refreshed-before) == {
+            'rotate': ('succeeded', 2), 'wrong': ('failed', 1), 'revoke': ('failed', 0)}[mode]
+        assert (directory/'repos/admin'/('upgrade-'+mode+'.git')).exists() == (mode == 'rotate')
+        with sqlite3.connect(directory/'jewel.db') as db:
+            assert not db.execute('SELECT 1 FROM import_grants').fetchall()
+        db.close()
+    print('OAuth imports: exact account, limited history, one-shot claim, Gitee refresh across restart, rotation and cleanup OK')
+
+
 def exercise(directory, admin):
     storage(directory, admin, 32)
     Forge.src = fixture(directory)
@@ -492,12 +603,14 @@ def exercise(directory, admin):
             assert db.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0] == 0, table
         assert db.execute("SELECT COUNT(*) FROM repositories WHERE visibility='private'").fetchone()[0] == 6
     db.close()
+    check_upgrade(directory, admin)
     for file in directory.rglob('*'):
         # Windows locks the contents of the empty service coordination file.
         if file == directory / '.jewel.lock':
             assert file.stat().st_size == 0
         elif file.is_file():
-            assert PAT.encode() not in file.read_bytes(), file.name
+            data = file.read_bytes()
+            assert PAT.encode() not in data and oauth['ACCESS'].encode() not in data, file.name
     print('Crash recovery, page resume, private publication, no side effects or plaintext import credentials OK')
 
 

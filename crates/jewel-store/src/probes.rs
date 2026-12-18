@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{ServerRecord, SqlitePool, Store, StoreError};
+use super::{server_access::authority, ServerAccess, ServerRecord, SqlitePool, Store, StoreError};
 use serde_json::{json, Value};
 
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
@@ -47,6 +47,23 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
             .execute(&mut *tx)
             .await?;
     }
+    // The previous ready sample permits just one early recheck per outage.
+    // Use persisted order (not timestamps) so this also holds across restarts.
+    sqlx::query(
+        "CREATE VIEW IF NOT EXISTS probe_schedule_v1 AS
+        SELECT s.id, unixepoch(coalesce(h.checked_at,p.probed_at)) AS checked,
+            CASE WHEN s.status='offline' AND h.status='offline' AND h.automatic=1
+                AND h.error='probe_handshake_interrupted_twice'
+                AND (SELECT status FROM probe_history WHERE server_id=s.id AND id<h.id
+                     ORDER BY id DESC LIMIT 1)='ready' THEN 1 ELSE 0 END AS recheck
+        FROM servers s JOIN server_keys k ON k.server_id=s.id
+        JOIN server_probes p ON p.server_id=s.id LEFT JOIN probe_history h ON h.id=(
+            SELECT id FROM probe_history WHERE server_id=s.id ORDER BY id DESC LIMIT 1)
+        WHERE s.host_key_confirmed=1 AND s.host_key_fingerprint<>''
+        AND s.status IN ('ready','degraded','offline')",
+    )
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -76,6 +93,7 @@ pub enum ProbeFailure {
     Credentials,
     Connection,
     Handshake,
+    HandshakeInterruptedTwice,
     LoginIncomplete,
     NodeChannel,
     Timeout,
@@ -91,6 +109,7 @@ impl ProbeFailure {
             Self::Credentials => "probe_credentials",
             Self::Connection => "probe_connection",
             Self::Handshake => "probe_handshake",
+            Self::HandshakeInterruptedTwice => "probe_handshake_interrupted_twice",
             Self::LoginIncomplete => "probe_login_incomplete",
             Self::NodeChannel => "probe_node_channel",
             Self::Timeout => "probe_timeout",
@@ -108,27 +127,94 @@ impl ProbeFailure {
     }
 }
 
+const RECHECK_SECONDS: u32 = 30;
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ProbeHistory {
+    #[schema(max_items = 96)]
+    pub items: Vec<ProbeSample>,
+    /// Zero when automatic probing is disabled or unavailable for this server.
+    pub interval_seconds: u32,
+    /// One earlier check, measured from the latest sample, not a countdown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = u32, required = false, minimum = 30, maximum = 30)]
+    pub recheck_after_seconds: Option<u32>,
+}
+
 impl Store {
     // Never initiate unattended logins to legacy, unverified or never-tested hosts.
     pub async fn due_probes(&self, seconds: u32) -> Result<Vec<String>, StoreError> {
         if seconds == 0 {
             return Ok(Vec::new());
         }
-        Ok(sqlx::query_scalar("SELECT s.id FROM servers s JOIN server_keys k ON k.server_id=s.id
-            JOIN server_probes p ON p.server_id=s.id LEFT JOIN probe_history h ON h.id=(
-                SELECT id FROM probe_history WHERE server_id=s.id ORDER BY id DESC LIMIT 1)
-            WHERE s.host_key_confirmed=1 AND s.host_key_fingerprint<>'' AND s.status IN ('ready','degraded','offline')
-            AND unixepoch(coalesce(h.checked_at,p.probed_at))<=unixepoch()-?
-            ORDER BY coalesce(h.checked_at,p.probed_at),s.id LIMIT 32")
-            .bind(seconds).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM probe_schedule_v1
+            WHERE checked + CASE WHEN recheck THEN ?2 ELSE ?1 END <= unixepoch()
+            ORDER BY checked,id LIMIT 32",
+        )
+        .bind(seconds)
+        .bind(seconds.min(RECHECK_SECONDS))
+        .fetch_all(&self.pool)
+        .await?)
     }
 
-    pub async fn probe_history(&self, id: &str) -> Result<Vec<ProbeSample>, StoreError> {
+    pub async fn probe_still_due(&self, id: &str, seconds: u32) -> Result<bool, StoreError> {
+        if seconds == 0 {
+            return Ok(false);
+        }
+        Ok(sqlx::query(
+            "SELECT id FROM probe_schedule_v1 WHERE id=?3
+            AND checked + CASE WHEN recheck THEN ?2 ELSE ?1 END <= unixepoch()",
+        )
+        .bind(seconds)
+        .bind(seconds.min(RECHECK_SECONDS))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .is_some())
+    }
+
+    pub async fn visible_probe_history(
+        &self,
+        session: &str,
+        id: &str,
+        seconds: u32,
+    ) -> Result<ProbeHistory, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        authority(&mut tx, session, id, ServerAccess::Probe).await?;
+        // Check eligibility without fetching the server's encrypted credential.
+        let recheck: Option<bool> = sqlx::query_scalar(
+            "SELECT p.recheck FROM servers s
+            LEFT JOIN probe_schedule_v1 p ON s.id=p.id WHERE s.id=?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        let items = Self::probe_history_in(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(ProbeHistory {
+            items,
+            interval_seconds: if recheck.is_some() { seconds } else { 0 },
+            recheck_after_seconds: (recheck == Some(true) && seconds > RECHECK_SECONDS)
+                .then_some(RECHECK_SECONDS),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) async fn probe_history(&self, id: &str) -> Result<Vec<ProbeSample>, StoreError> {
+        Self::probe_history_in(&mut *self.pool.acquire().await?, id).await
+    }
+
+    async fn probe_history_in(
+        db: &mut sqlx::SqliteConnection,
+        id: &str,
+    ) -> Result<Vec<ProbeSample>, StoreError> {
         Ok(sqlx::query_as(
             "SELECT * FROM probe_history WHERE server_id=? ORDER BY id DESC LIMIT 96",
         )
         .bind(id)
-        .fetch_all(&self.pool)
+        .fetch_all(db)
         .await?)
     }
 

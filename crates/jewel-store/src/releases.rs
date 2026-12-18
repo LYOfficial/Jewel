@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A reviewed merge creates a release, optionally held for a human decision.
-use super::{Store, StoreError};
+use super::{
+    default_branch, job_control::Operator, server_access::check_run_server, ReplayReader, Store,
+    StoreError,
+};
 use jewel_core::RunState;
 use serde::Serialize;
 use sqlx::{Sqlite, Transaction};
@@ -156,7 +159,7 @@ pub enum RelayUpdate {
     },
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct ManagedRelease {
     #[serde(skip)]
     pub proxy_required: bool,
@@ -172,11 +175,62 @@ pub struct ManagedRelease {
     pub transport: String,
 }
 
+/// Pins the request identity and repository across external Git work. No bearer is retained.
+pub struct ReleaseContext {
+    reader: ReplayReader,
+    run: String,
+    server: String,
+    delegated: bool,
+    pub repository: default_branch::Snapshot,
+}
+
+async fn release_scope(
+    tx: &mut Transaction<'_, Sqlite>,
+    reader: &ReplayReader,
+    run: &str,
+    server: &str,
+    admin_only: bool,
+) -> Result<(bool, default_branch::Snapshot), StoreError> {
+    let delegated = match reader.operator(tx).await? {
+        Operator::Admin => false,
+        Operator::Member(user) if !admin_only => {
+            check_run_server(tx, run, &user, Some(server), true).await?;
+            true
+        }
+        _ => return Err(StoreError::Forbidden),
+    };
+    let id: String = sqlx::query_scalar(
+        "SELECT t.repository_id FROM runs r JOIN tasks t ON t.id=r.task_id WHERE r.id=?",
+    )
+    .bind(run)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(StoreError::NotFound)?;
+    default_branch::available(tx, &id).await?;
+    Ok((delegated, default_branch::snapshot(tx, &id).await?))
+}
+
+impl ReleaseContext {
+    async fn verify(&self, tx: &mut Transaction<'_, Sqlite>) -> Result<(), StoreError> {
+        let (delegated, repo) =
+            release_scope(tx, &self.reader, &self.run, &self.server, !self.delegated).await?;
+        if delegated != self.delegated {
+            return Err(StoreError::Forbidden);
+        }
+        if repo != self.repository {
+            return Err(StoreError::InvalidTransition(
+                "release_preview_changed".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
-pub struct ReleasePolicy {
-    pub delegated: bool,
-    pub require_approval: bool,
-    pub git_build: bool,
+struct ReleasePolicy {
+    delegated: bool,
+    require_approval: bool,
+    git_build: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,7 +460,100 @@ impl Store {
         Ok(())
     }
 
-    pub async fn bind_release(
+    pub async fn release_context(
+        &self,
+        reader: ReplayReader,
+        run: &str,
+        server: &str,
+        admin_only: bool,
+    ) -> Result<(ReleaseContext, super::ServerRecord), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let (delegated, repository) =
+            release_scope(&mut tx, &reader, run, server, admin_only).await?;
+        let target = Self::server_in(&mut tx, server).await?;
+        tx.commit().await?;
+        Ok((
+            ReleaseContext {
+                reader,
+                run: run.into(),
+                server: server.into(),
+                delegated,
+                repository,
+            },
+            target,
+        ))
+    }
+
+    pub async fn verify_release_preview(
+        &self,
+        context: &ReleaseContext,
+        git_build: bool,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        context.verify(&mut tx).await?;
+        let target = Self::server_in(&mut tx, &context.server).await?;
+        if target.status != "ready"
+            || target.role != "deploy"
+            || target.host_key_confirmed != 1
+            || (git_build
+                && !target
+                    .last_probe
+                    .as_ref()
+                    .is_some_and(|p| p["node"]["git_build"] == 1))
+        {
+            return Err(StoreError::InvalidTransition(
+                "release target changed".into(),
+            ));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn bind_release_policy(
+        &self,
+        context: &ReleaseContext,
+        digest: &str,
+        require_approval: bool,
+        git_build: bool,
+    ) -> Result<ManagedRelease, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        context.verify(&mut tx).await?;
+        let policy = ReleasePolicy {
+            delegated: context.delegated,
+            require_approval,
+            git_build,
+        };
+        Self::insert_release(
+            &mut tx,
+            &context.run,
+            &context.server,
+            digest,
+            context.reader.actor(),
+            policy,
+        )
+        .await?;
+        let binding = Self::release_in(&mut tx, &context.run).await?;
+        tx.commit().await?;
+        Ok(binding)
+    }
+
+    pub async fn visible_release(
+        &self,
+        reader: &ReplayReader,
+        run: &str,
+    ) -> Result<ManagedRelease, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let operator = reader.operator(&mut tx).await?;
+        let binding = Self::release_in(&mut tx, run).await?;
+        if let Some(user) = operator.member() {
+            check_run_server(&mut tx, run, user, Some(&binding.server_id), true).await?;
+        }
+        tx.commit().await?;
+        Ok(binding)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn bind_release(
         &self,
         run: &str,
         server: &str,
@@ -417,7 +564,8 @@ impl Store {
             .await
     }
 
-    pub async fn bind_release_for(
+    #[cfg(test)]
+    pub(super) async fn bind_release_for(
         &self,
         run: &str,
         server: &str,
@@ -426,7 +574,7 @@ impl Store {
         delegated: bool,
         require_approval: bool,
     ) -> Result<(), StoreError> {
-        self.bind_release_policy(
+        self.seed_release(
             run,
             server,
             digest,
@@ -440,8 +588,23 @@ impl Store {
         .await
     }
 
-    pub async fn bind_release_policy(
+    #[cfg(test)]
+    async fn seed_release(
         &self,
+        run: &str,
+        server: &str,
+        digest: &str,
+        actor: &str,
+        policy: ReleasePolicy,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::insert_release(&mut tx, run, server, digest, actor, policy).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn insert_release(
+        tx: &mut sqlx::SqliteConnection,
         run: &str,
         server: &str,
         digest: &str,
@@ -453,7 +616,6 @@ impl Store {
             require_approval,
             git_build,
         } = policy;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let transport = if git_build {
             if delegated || !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND kind='human' AND is_superadmin=1)")
                 .bind(actor).fetch_one(&mut *tx).await? { return Err(StoreError::Forbidden); }
@@ -463,9 +625,10 @@ impl Store {
         } else {
             "relay"
         };
-        if delegated && !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM authorized_run_servers WHERE run_id=? AND user_id=? AND server_id=? AND deploy)")
-            .bind(run).bind(actor).bind(server).fetch_one(&mut *tx).await? {return Err(StoreError::Forbidden);}
-        super::proxy::check_release(&mut tx, server, run, Some(digest)).await?;
+        if delegated {
+            check_run_server(tx, run, actor, Some(server), true).await?;
+        }
+        super::proxy::check_release(tx, server, run, Some(digest)).await?;
         let result = sqlx::query("INSERT OR IGNORE INTO run_releases(run_id, server_id, config_digest, delegated_by, require_approval,transport)
             SELECT r.id, s.id, ?, ?, ?, ? FROM runs r, servers s WHERE r.id = ? AND r.state IN ('Created','Queued','Planning','Working','Reviewing')
             AND NOT EXISTS(SELECT 1 FROM merge_intents WHERE run_id=r.id)
@@ -487,14 +650,20 @@ impl Store {
         sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
             .bind(serde_json::json!({"event":"release.bound","actor":actor,"run_id":run,"server_id":server,"config_digest":digest,"require_approval":require_approval,"transport":transport}).to_string())
             .execute(&mut *tx).await?;
-        tx.commit().await?;
         Ok(())
     }
 
     pub async fn release(&self, run: &str) -> Result<ManagedRelease, StoreError> {
+        Self::release_in(&mut *self.pool.acquire().await?, run).await
+    }
+
+    async fn release_in(
+        db: &mut sqlx::SqliteConnection,
+        run: &str,
+    ) -> Result<ManagedRelease, StoreError> {
         sqlx::query_as("SELECT * FROM run_releases WHERE run_id = ?")
             .bind(run)
-            .fetch_optional(&self.pool)
+            .fetch_optional(db)
             .await?
             .ok_or(StoreError::NotFound)
     }
@@ -549,15 +718,6 @@ impl Store {
         }
         tx.commit().await?;
         Ok(())
-    }
-
-    pub async fn is_managed_deployment(&self, id: &str) -> Result<bool, StoreError> {
-        Ok(
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run_releases WHERE deployment_id = ?)")
-                .bind(id)
-                .fetch_one(&self.pool)
-                .await?,
-        )
     }
 
     pub(super) async fn record_merge(
@@ -983,6 +1143,199 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn binding_rechecks_session_role_and_repository_after_waiting() -> Result<(), StoreError>
+    {
+        let path = std::env::temp_dir().join(format!("jewel-binding-{}.db", uuid::Uuid::now_v7()));
+        let store = release_queue(&path).await?;
+        sqlx::raw_sql(
+            "UPDATE servers SET host_key_confirmed=1,status='ready';
+            INSERT INTO runs(id,task_id,state) VALUES('new','task','Created');",
+        )
+        .execute(store.pool())
+        .await?;
+        let session = session_for(&store, "admin").await?;
+        let other = store.issue_password_session("admin", "test").await?;
+        let reader =
+            async |token: &str| as_admin(async { ReplayReader::capture(Some(token)) }).await;
+        let first = reader(&session).await?;
+        let second = reader(&other).await?;
+        let (context, _) = store
+            .release_context(first.clone(), "new", "s", false)
+            .await?;
+        let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+            .bind(crate::hash_token(&session))
+            .execute(&mut *tx)
+            .await?;
+        let (bound, commit) = tokio::join!(
+            store.bind_release_policy(&context, "digest", true, false),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                tx.commit().await
+            }
+        );
+        commit?;
+        assert!(matches!(bound, Err(StoreError::Forbidden)));
+        assert!(matches!(
+            store.verify_release_preview(&context, false).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store.visible_release(&first, "one").await,
+            Err(StoreError::Forbidden)
+        ));
+        store.visible_release(&second, "one").await?;
+        let (context, _) = store
+            .release_context(second.clone(), "new", "s", false)
+            .await?;
+        sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            store
+                .bind_release_policy(&context, "digest", true, false)
+                .await,
+            Err(StoreError::Forbidden)
+        ));
+        sqlx::raw_sql("UPDATE users SET is_superadmin=1 WHERE id='admin'; UPDATE repositories SET default_branch='topic'; UPDATE repositories SET default_branch='main';").execute(store.pool()).await?;
+        assert!(
+            matches!(store.bind_release_policy(&context,"digest",true,false).await,Err(StoreError::InvalidTransition(code)) if code=="release_preview_changed")
+        );
+        assert!(matches!(
+            store.release("new").await,
+            Err(StoreError::NotFound)
+        ));
+        let (fresh, _) = store.release_context(second, "new", "s", false).await?;
+        assert!(
+            store
+                .bind_release_policy(&fresh, "digest", true, false)
+                .await?
+                .require_approval
+        );
+        store.pool.close().await;
+        crate::remove_fixture_files(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_claim_rechecks_session_and_serializes_receipts() -> Result<(), StoreError> {
+        use crate::{CreateDeploymentInput, DeploymentControl};
+        let path = std::env::temp_dir().join(format!("jewel-manual-{}.db", uuid::Uuid::now_v7()));
+        let store = release_queue(&path).await?;
+        sqlx::query("UPDATE servers SET host_key_confirmed=1,status='ready'")
+            .execute(store.pool())
+            .await?;
+        let revoked = session_for(&store, "admin").await?;
+        let session = store.issue_password_session("admin", "test").await?;
+        let item = as_admin(store.create_manual_deployment(
+            &revoked,
+            &CreateDeploymentInput {
+                run_id: "one",
+                server_id: "s",
+                revision: "manual",
+                health: "pending",
+                rollback_revision: None,
+            },
+        ))
+        .await?;
+        let id = &item.id;
+        let pin = as_admin(store.deployment_access(&revoked, id)).await?;
+        let steps = ["publish".to_string()];
+        let undo = ["restore".to_string()];
+        let claim = async |token: &str| {
+            as_admin(store.claim_manual_deployment(token, &pin, "custom", true, &steps, &undo))
+                .await
+        };
+        assert!(matches!(claim(&session).await, Err(StoreError::Conflict)));
+        assert!(matches!(
+            as_admin(store.edit_manual_deployment(&session, id, "succeeded", None)).await,
+            Err(StoreError::Conflict)
+        ));
+        let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("UPDATE deployments SET state='failed' WHERE id='d1'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+            .bind(crate::hash_token(&revoked))
+            .execute(&mut *tx)
+            .await?;
+        let (lost, committed) = tokio::join!(claim(&revoked), async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tx.commit().await
+        });
+        committed?;
+        assert!(matches!(lost, Err(StoreError::Forbidden)));
+        assert!(matches!(
+            store.claim_deployment(id).await,
+            Err(StoreError::Conflict)
+        ));
+        sqlx::query("CREATE TRIGGER block_claim BEFORE INSERT ON audit_log WHEN NEW.event->>'$.event'='deployment.claimed' BEGIN SELECT RAISE(ABORT,'fixture'); END").execute(store.pool()).await?;
+        assert!(matches!(
+            claim(&session).await,
+            Err(StoreError::Database(_))
+        ));
+        assert_eq!(store.deployment(id).await?, item);
+        sqlx::query("DROP TRIGGER block_claim")
+            .execute(store.pool())
+            .await?;
+        let (a, b) = tokio::join!(claim(&session), claim(&session));
+        let claimed = match (a, b) {
+            (Ok(pin), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(pin)) => pin,
+            _ => panic!("expected one exclusive claim"),
+        };
+        assert!(claimed.matches_plan("custom") && !claimed.matches_plan("wrong"));
+        assert!(claimed.matches_completed(&steps, false) && claimed.matches_completed(&undo, true));
+        assert!(!claimed.matches_completed(&[], false) && !claimed.matches_completed(&steps, true));
+        assert!(matches!(
+            as_admin(store.edit_manual_deployment(&session, id, "failed", None)).await,
+            Err(StoreError::Conflict)
+        ));
+        assert!(matches!(
+            store.claim_deployment("d2").await,
+            Err(StoreError::Conflict)
+        ));
+        sqlx::query("UPDATE users SET is_superadmin=0 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        for action in [
+            DeploymentControl::Cancel,
+            DeploymentControl::Renew,
+            DeploymentControl::Status,
+            DeploymentControl::Inspect,
+        ] {
+            assert!(matches!(
+                as_admin(store.authorize_deployment_control(&session, &claimed, action)).await,
+                Err(StoreError::Forbidden)
+            ));
+        }
+        let record = async |state: &str| {
+            as_admin(store.deployment_receipt(&session, &claimed, Some(state))).await
+        };
+        assert!(matches!(record("failed").await, Err(StoreError::Forbidden)));
+        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        assert_eq!(record("rolled_back").await?.state, "rolled_back");
+        assert_eq!(record("rolled_back").await?.state, "rolled_back");
+        for stale in ["deploying", "failed", "succeeded"] {
+            assert!(matches!(record(stale).await, Err(StoreError::Conflict)));
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_log WHERE event->>'$.deployment_id'=?"
+            )
+            .bind(id)
+            .fetch_one(store.pool())
+            .await?,
+            3
+        );
+        store.claim_deployment("d2").await?;
+        store.pool.close().await;
+        crate::remove_fixture_files(path);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn interrupted_release_holds_queue_until_audited_inspection() -> Result<(), StoreError> {
         let path =
             std::env::temp_dir().join(format!("jewel-inspection-{}.db", uuid::Uuid::now_v7()));
@@ -1378,7 +1731,7 @@ mod tests {
             INSERT INTO server_probes(server_id,last_probe) VALUES('s','{\"node\":{\"git_build\":true}}');")
             .execute(store.pool()).await?;
         let bind = |actor| {
-            store.bind_release_policy(
+            store.seed_release(
                 "next",
                 "s",
                 "digest",
@@ -1860,6 +2213,10 @@ mod tests {
         Ok(())
     }
 
+    async fn as_admin<T>(request: impl std::future::Future<Output = T>) -> T {
+        crate::with_request_actor("admin".into(), request).await
+    }
+
     #[tokio::test]
     async fn release_requires_publication_and_reconciles_failure_only_once(
     ) -> Result<(), StoreError> {
@@ -1915,6 +2272,10 @@ mod tests {
             .await
             .is_err());
         store.update_server_status("target", "ready").await?;
+        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='admin'")
+            .execute(store.pool())
+            .await?;
+        let session = session_for(&store, "admin").await?;
         for (run, outcome) in [
             ("first", ReleaseOutcome::Healthy),
             ("second", ReleaseOutcome::RolledBack),
@@ -2137,15 +2498,17 @@ mod tests {
                     !pins.is_empty()
                 );
                 if run == "next" {
-                    store
-                        .change_proxy("admin", "app.test", &pins[0], "disable")
-                        .await?;
+                    as_admin(store.change_proxy(&session, "app.test", &pins[0], "disable")).await?;
                     assert!(!store.proxy_verdict_allowed(&id, &pins).await?);
                     let disabled = store.proxy_routes().await?.remove(0);
                     assert!(matches!(
-                        store
-                            .change_proxy("admin", "app.test", &disabled.generation, "enable")
-                            .await,
+                        as_admin(store.change_proxy(
+                            &session,
+                            "app.test",
+                            &disabled.generation,
+                            "enable"
+                        ))
+                        .await,
                         Err(StoreError::Conflict)
                     ));
                 }
@@ -2204,15 +2567,18 @@ mod tests {
                 assert!(!events.iter().any(|event| event.state == "Verifying"));
                 let original = store.proxy_targets().await?.remove(0);
                 assert_eq!(original.revision, "first");
-                store
-                    .approve_proxy("admin", "app.test", &original.id, 8080, "acme-http01", None)
-                    .await?;
+                as_admin(store.approve_proxy(
+                    &session,
+                    "app.test",
+                    &original.id,
+                    8080,
+                    "acme-http01",
+                    None,
+                ))
+                .await?;
             }
         }
         assert_eq!(store.tasks().await?.len(), 5);
-        sqlx::query("UPDATE users SET is_superadmin=1 WHERE id='admin'")
-            .execute(store.pool())
-            .await?;
         let inbox = store.notifications("admin", 1, 10, false).await?;
         assert_eq!(inbox.total, 4);
         assert!(inbox.items.iter().all(|item| item.kind == "deployment"));
@@ -2228,15 +2594,37 @@ mod tests {
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].revision, "next");
         let rejected = store.release("second").await?.deployment_id.unwrap();
-        assert!(store
-            .approve_proxy("admin", "failed.app.test", &rejected, 8080, "none", None)
-            .await
-            .is_err());
+        assert!(matches!(
+            as_admin(store.approve_proxy(
+                &session,
+                "failed.app.test",
+                &rejected,
+                8080,
+                "none",
+                None
+            ))
+            .await,
+            Err(StoreError::Conflict)
+        ));
         let disabled = store.proxy_routes().await?.remove(0);
         assert!(!disabled.enabled);
-        store
-            .change_proxy("admin", "app.test", &disabled.generation, "enable")
+        store.update_server_status("target", "degraded").await?;
+        assert!(matches!(
+            as_admin(store.change_proxy(&session, "app.test", &disabled.generation, "enable"))
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        store.update_server_status("target", "ready").await?;
+        sqlx::query("CREATE TRIGGER reject_proxy BEFORE INSERT ON audit_log WHEN NEW.event->>'$.kind'='proxy' BEGIN SELECT RAISE(ABORT,'audit'); END").execute(store.pool()).await?;
+        assert!(
+            as_admin(store.change_proxy(&session, "app.test", &disabled.generation, "enable"))
+                .await
+                .is_err()
+        );
+        sqlx::query("DROP TRIGGER reject_proxy")
+            .execute(store.pool())
             .await?;
+        as_admin(store.change_proxy(&session, "app.test", &disabled.generation, "enable")).await?;
         let pending = store.proxy_routes().await?.remove(0);
         assert!(pending.current);
         assert_eq!(pending.deployment_id, targets[0].id);
@@ -2286,14 +2674,45 @@ mod tests {
         assert_eq!(retry.expires, issued.expires);
         assert_eq!(retry.failures, 1);
         assert!(!retry.due(retry.retry_at - 1));
-        store
-            .change_proxy("admin", "app.test", &retry.generation, "disable")
-            .await?;
+        as_admin(store.change_proxy(&session, "app.test", &retry.generation, "disable")).await?;
         assert!(store
             .finish_certificate(&retry, Ok((b"late", expiry)))
             .await
             .is_err());
         assert!(!store.proxy_routes().await?[0].due(expiry));
+        let other = store.issue_password_session("admin", "test").await?;
+        let generation = store.proxy_routes().await?.remove(0).generation;
+        let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+            .bind(crate::hash_token(&session))
+            .execute(&mut *tx)
+            .await?;
+        let (approve, change, commit) = tokio::join!(
+            as_admin(store.approve_proxy(
+                &session,
+                "other.app.test",
+                &targets[0].id,
+                8080,
+                "none",
+                None
+            )),
+            as_admin(store.change_proxy(&session, "app.test", &generation, "delete")),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                tx.commit().await
+            }
+        );
+        commit?;
+        assert!(matches!(approve, Err(StoreError::Forbidden)));
+        assert!(matches!(change, Err(StoreError::Forbidden)));
+        assert!(matches!(
+            as_admin(store.proxy_snapshot(&session)).await,
+            Err(StoreError::Forbidden)
+        ));
+        let (items, live) = as_admin(store.proxy_snapshot(&other)).await?;
+        assert_eq!(live, targets);
+        assert_eq!(items.len(), 1);
+        assert!(!items[0].enabled);
         let events: Vec<String> = sqlx::query_scalar(
             "SELECT event FROM audit_log WHERE event LIKE '%\"kind\":\"proxy\"%'",
         )

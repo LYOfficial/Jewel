@@ -137,63 +137,21 @@ fn upload_visibility_follows_management_and_guard_lifetime() {
     assert!(view(false, true).get("node_upload").is_none());
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
-struct ProbeHistory {
-    #[schema(max_items = 96)]
-    items: Vec<jewel_store::ProbeSample>,
-    /// Zero when automatic probing is disabled or unavailable for this server.
-    interval_seconds: u32,
-}
-
 /// Latest checks first. Requires management or operator access.
 #[utoipa::path(get, path = "/api/v1/servers/{id}/probe-history", operation_id = "server_probe_history", tag = "Servers",
-    responses((status = 200, body = ProbeHistory), (status = 404, description = "Unknown server")))]
+    responses((status = 200, body = jewel_store::ProbeHistory), (status = 404, description = "Unknown server"), (status = 500)))]
 pub(super) async fn history(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
     headers: HeaderMap,
-) -> Response {
-    let Some(token) = bearer_token(&headers) else {
-        return store_error(StoreError::Forbidden);
-    };
-    let server = match store.server(&id).await {
-        Ok(row) => row,
-        Err(e) => return store_error(e),
-    };
-    let managed = match store.server_key(&id).await {
-        Ok(key) => key.is_some(),
-        Err(StoreError::Conflict) if matches!(server.status.as_str(), "revoking" | "revoked") => {
-            false
-        }
-        Err(e) => return store_error(e),
-    };
-    let interval = if managed
-        && server.host_key_confirmed != 0
-        && !server.host_key_fingerprint.is_empty()
-        && server.last_probe.is_some()
-    {
-        config::get().probes.interval_seconds
-    } else {
-        0
-    };
-    let result = store.probe_history(&id).await;
-    if let Err(e) = store
-        .check_server_access(token, &id, ServerAccess::Probe)
+) -> Result<Response, Response> {
+    let token = server_access::member_session(&auth, &headers)?;
+    store
+        .visible_probe_history(token, &id, config::get().probes.interval_seconds)
         .await
-    {
-        return store_error(e);
-    }
-    match result {
-        Ok(items) => (
-            [(header::CACHE_CONTROL, "private, no-store")],
-            Json(ProbeHistory {
-                items,
-                interval_seconds: interval,
-            }),
-        )
-            .into_response(),
-        Err(e) => store_error(e),
-    }
+        .map(private_json)
+        .map_err(store_error)
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -416,12 +374,14 @@ async fn scheduled_probe_retries_a_dropped_banner_but_not_credentials_or_identit
             vec![],
             Arc::new(|| Err(SshClientError::Decryption)),
         );
-        for scheduled in [false, true] {
-            assert!(matches!(
-                measure(options.clone(), "worker", scheduled).await,
-                Err(ProbeFailure::Handshake)
-            ));
-        }
+        assert!(matches!(
+            measure(options.clone(), "worker", false).await,
+            Err(ProbeFailure::Handshake)
+        ));
+        assert!(matches!(
+            measure(options.clone(), "worker", true).await,
+            Err(ProbeFailure::HandshakeInterruptedTwice)
+        ));
         // Reaching the credential loader requires a successful, pinned handshake.
         assert!(matches!(
             measure(options.clone(), "worker", true).await,
@@ -479,8 +439,9 @@ async fn measure(
             | SshClientError::Authentication
             | SshClientError::PublicKeyRejected
             | SshClientError::Decryption => ProbeFailure::Credentials,
-            SshClientError::Timeout => ProbeFailure::Timeout,
             _ => match stage {
+                ConnectStage::HandshakeInterruptedTwice => ProbeFailure::HandshakeInterruptedTwice,
+                _ if matches!(e, SshClientError::Timeout) => ProbeFailure::Timeout,
                 ConnectStage::Connect => ProbeFailure::Connection,
                 ConnectStage::Handshake => ProbeFailure::Handshake,
                 ConnectStage::Login => ProbeFailure::LoginIncomplete,
@@ -706,6 +667,10 @@ pub(super) async fn scheduler(store: Store, seconds: u32) {
             };
             let db = store.clone();
             active.spawn(async move {
+                // A manual check may have completed between selection and admission.
+                if !db.probe_still_due(&id, seconds).await.unwrap_or(false) {
+                    return;
+                }
                 if run(&db, guard, None)
                     .await
                     .is_err_and(|r| r.status() == StatusCode::INTERNAL_SERVER_ERROR)

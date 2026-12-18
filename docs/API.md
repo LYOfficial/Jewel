@@ -24,7 +24,8 @@ document does not grant access to the operations it describes.
 
 The Forge subset covers instance status, dashboard bootstrap, inbox and read receipts, group Run children,
 child patches and edit snapshots,
-deployment lists, detail, decisions and inspections,
+deployment lists, detail, manual plans and execution, managed release previews,
+bindings, decisions, inspections and proxy administration,
 password sessions, GitHub and Gitee OAuth login, linking and client configuration, repository imports, identities, organization and
 repository membership, visibility, Git keys and tokens, the personal SSH vault,
 server listing, SSH identity discovery, registration, settings, permissions,
@@ -36,15 +37,14 @@ agent dispatch, manual and `jewel.run` workflow previews, manual launches, workf
 post-merge grant preview and revocation, UTC timers and push checks, direct workflow
 submission, full and paginated Run jobs, job details, manual execution,
 cancellation, single and group retries, Run events and Job logs (JSON and SSE), artifact lists and transfers,
-client audit submission and audit search, gateway spending limits, credential issuance and revocation, and instance and model usage reports.
-The handlers and document share route registrations. Other endpoints,
-including Git transport
-and delivery, are described separately below. Error bodies vary by endpoint;
+client audit submission and audit search, gateway spending limits, credential issuance and revocation, model chat (JSON and SSE), and instance and model usage reports.
+The handlers and document share route registrations. Git transport, health and
+metrics are described separately below. Error bodies vary by endpoint;
 check HTTP status and content type before decoding them.
 
 After `cargo build --workspace --locked`, run `uv run --no-project --with
 openapi-spec-validator==0.8.5 python scripts/test-openapi.py` to validate the
-document, exercise the local operations and check denial paths for fourteen remote
+document, exercise the local operations and check denial paths for 21 remote
 operations. For the latter's successful requests and responses, install
 `jsonschema==4.26.0` for Python 3 and run `JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`
 on a Linux Compose host. CI runs both suites. The Compose checks use the live
@@ -404,7 +404,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/servers/{id}/revoke` | Human superadmin only. [Check and confirm removal](OPERATIONS.md#enroll-an-ssh-server). Only `phase:"revoked"` releases the name. Registering again creates a fresh ID and managed key, without copying permissions, probes or deployment bindings. Historical IDs and trust boundaries survive removal. |
 | POST | `/api/v1/servers/{id}/key-rotation` | Human superadmin or manager. `{"action":"check"}` returns `{phase,previous,next}`. Confirm with `{action:"apply",confirm:true,previous,next}` from the current preview. Recheck fingerprints before resuming an interrupted rotation. |
 | POST | `/api/v1/servers/{id}/probe` | Superadmin, manager or operator. Verify the pinned SSH host key and request node capabilities before marking ready. Returns `server`, `node` and `link` (`rtt_us`, estimated `bytes_per_second`, or null if measurement failed). Server lists and bootstrap include `last_probe: {node,link}` and UTC `probed_at`, both null until first success. A missing node (exit 127) returns 502 with `status: pending` before the first success, `degraded` thereafter. Resource fields `parallelism`, `memory_total_bytes`, `disk_available_bytes`, `user_namespace` and `systemd_user` may be null. 409 for missing confirmation or changed identity; 429 when a check or installation is in progress or all slots are busy. |
-| GET | `/api/v1/servers/{id}/probe-history` | Same permissions as probing. Returns `{interval_seconds,items}` with up to 96 checks newest first; interval 0 means manual only. Each item includes `id`, `checked_at` (UTC), `automatic`, `status`, and nullable `error`, `rtt_us`, `bytes_per_second`, `disk_available_bytes`. No raw SSH output. For the latest workspace sweep see `last_probe.node.workspace_cleanup`: `{removed,errors,pressure}` or `{failed:true}`. Only `worker` and `trusted` probes with `workspace_gc:1` request a sweep; the `workspace.gc` node RPC accepts only `{}`. |
+| GET | `/api/v1/servers/{id}/probe-history` | Same permissions as probing. Returns `{interval_seconds,items,recheck_after_seconds?}` with up to 96 checks newest first; interval 0 means manual only. Optional `recheck_after_seconds:30` measures one earlier check from the latest `checked_at` after `ready` → automatic `offline` with `probe_handshake_interrupted_twice`. It is omitted when the interval is 30 seconds or less. Each item includes `id`, `checked_at` (UTC), `automatic`, `status`, and nullable `error`, `rtt_us`, `bytes_per_second`, `disk_available_bytes`. No raw SSH output. For the latest workspace sweep see `last_probe.node.workspace_cleanup`: `{removed,errors,pressure}` or `{failed:true}`. Only `worker` and `trusted` probes with `workspace_gc:1` request a sweep; the `workspace.gc` node RPC accepts only `{}`. |
 | POST | `/api/v1/servers/{id}/install-node` | Superadmin or host manager; `{"confirm":true}` installs the [matching Linux node](OPERATIONS.md#enroll-an-ssh-server) as the SSH account and checks capabilities. The pinned session determines x86_64 or aarch64. No client-supplied architecture, file, URL or command. Returns the probe response, 409 for an existing path, busy directory, changed host identity or ambiguous staging evidence (`node_update_inspection`), 422 for an unsupported platform or incompatible program, 429 when both upload slots are busy, 502 for failed SSH authentication (`probe_credentials`), interrupted transfer (`node_transfer_interrupted`) or a rejected upload length or digest (`node_upload_incomplete`), 503 for a missing or invalid local executable, or 507 `node_storage_full` if the 1 GiB reserve cannot be verified before or after upload. |
 | POST | `/api/v1/servers/{id}/node-update` | Same permissions and limits as installation. `{"action":"check"}` returns `{arch,installed_sha256,bundled_sha256}` without changing the node, or 409 `node_not_installed` for a missing program. If different, send `{"action":"apply","confirm":true,"installed_sha256":"…","bundled_sha256":"…"}` using both full digests. Backs up the old executable before replacement, then returns the probe response. 409 `node_update_changed` for a stale or identical pair, an unsafe path, lock contention or a conflicting backup. Both install and update may return 502 `node_upload_incomplete` or `node_transfer_interrupted`; check again before retrying. A failed startup at the final path returns 502 `node_update_rolled_back` after verified restoration, or 409 `node_update_inspection` if the installed version cannot be confirmed. |
 | POST | `/api/v1/servers/{id}/docker` | Superadmin or member with `operate`. On a ready deployment node, submit a typed operation and receive `{ "docker": ... }`. See [container operations](#container-operations). |
@@ -422,7 +422,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | PUT | `/api/v1/models/{id}/harness` | Human superadmin, 4 KiB: `{"harness":"minimal@1","expected_revision":"…"}` rechecks session and revision under the write lock, overrides future Runs and resets adaptation status to `unadapted`. Stale selection or live trial: 409. Legacy start and selection requests without a revision use the snapshot at request time. All four Harness control receipts use `private, no-store` |
 | GET/POST | `/api/v1/deployments` | List or create a deployment record. Use `?limit=25` for paged reads. On reads (list, bootstrap, single record), host operators outside the repository receive `run_id: null`. |
 | GET | `/api/v1/deployments/{id}` | Single record with the same access as the list, plus `release_phase`, `transfer` and `retry`. Returns 404 for missing or inaccessible records. |
-| POST | `/api/v1/deployments/{id}/state` | Update a typed deployment state |
+| POST | `/api/v1/deployments/{id}/state` | Report a manual state or [close a verified interruption](#manual-deployment-recovery). |
 | POST | `/api/v1/deployments/{id}/execute` | Send a revision-matched deployment plan, health check, and rollback steps to the target `jewel-node`. Generated Compose plans require `compose_preflight=1` (409 on an incompatible node). Inspect `node.state`, `node.failure_phase` and `node.last_error`; a rejected configuration returns a failed journal with phase `preflight`. |
 | POST | `/api/v1/deployments/{id}/plan` | Parse repository `.jewel/jewel.yml` deployment configuration into a typed node plan |
 | POST | `/api/v1/deployments/{id}/status` | Reconcile deployment state from the target node journal |
@@ -503,6 +503,47 @@ missing result is inconclusive. These flags do not grant scheduling eligibility.
 
 `counts` and bootstrap `deploymentCounts` are `{total,finished,succeeded}` across all visible records, independent of the page. Only `succeeded`, `failed` and `rolled_back` count as finished. The dashboard displays `—` when none have finished. Each page, its cursor lookup and its counts use a single read snapshot. Responses are `private, no-store`.
 
+### Manual deployment recovery
+
+The seven manual POST operations require a human superadmin session. The server
+rechecks that session after waiting for Git or SSH, before dispatch and when
+recording results. Successful responses are `private, no-store`. A managed
+deployment allows `status` here for diagnosis only; its scheduler owns execution
+and reconciliation. Use `inspection` for a managed hold.
+
+1. POST `{run_id,server_id,revision,health?,rollback_revision?}` to `deployments`
+   (16 KiB). A 201 response is a queued record; `health` defaults to `pending`.
+2. POST `{config?,plan_id?}` to `.../plan` (512 KiB). Omit the YAML string to
+   read `.jewel/jewel.yml` at the recorded revision (256 KiB). The response is
+   `{deployment,plan,require_approval}`. Keep the original plan ID for recovery.
+   It defaults to `deployment-{id}`, must be nonblank and at most 512 UTF-8
+   bytes, and cannot be `release-{id}`.
+3. POST `{plan,lease_seconds?}` to `.../execute` (1 MiB). The target must be
+   ready and advertise `port_audit:1` and `manual_fence:1`. Only one deployment
+   can be active per target. The claim records hashes of the plan ID and ordered
+   step IDs, plus the port policy. It does not store commands or environment.
+4. Execution, `status`, `cancel` and `renew` return `{deployment,node}`. A 200
+   response reports the journal, not necessarily success. Send no body for
+   `status` and `cancel`. POST `{lease_seconds?}` to `renew` (4 KiB). Leases
+   are 1–86400 seconds, default 300. Cancellation may still be rolling back;
+   renewal does not revive an expired lease or extend the plan deadline.
+
+After a lost response, session expiry or 502 `deployment_unconfirmed`, read the
+record and use `status`. **Do not replay execution.** A missing, contradictory
+or interrupted journal cannot release a claimed target. If the executor stopped,
+inspect the host, check for surviving commands, and verify the live revision and
+health. Then POST `{"state":"failed","inspected":true,"plan_id":"…"}` to
+`.../state` (4 KiB). Omit `plan_id` only for the default. The node checks the
+execution lock and identity, fencing a missing journal against late delivery.
+Only interruption evidence permits this transition. A live plan or stale
+inspection returns 409; an unavailable node or unconfirmed result keeps the hold.
+Re-read the record before acting again. No rollback command is issued by inspection.
+
+For records without a claim, `state` accepts `{state}` with `queued`, `deploying`,
+`verifying`, `succeeded`, `failed` or `rolled_back`. Reporting success also checks
+target exclusion and domain policy. Terminal states cannot be reopened; a failed
+record may be updated to `rolled_back`.
+
 ### Managed deployment progress
 
 `release_phase` is `awaiting_approval`, `queued`, `transferring`, `executing`, `inspection`, `finished`, or `null` for an unmanaged record. The detail response is `private, no-store`. `transfer` is null until the first verified SSH archive manifest, including for historical releases lacking samples. List and bootstrap responses omit these fields.
@@ -548,7 +589,9 @@ The ordinary API request limit remains 2 MiB.
 
 ### Domains and certificates
 
-All three endpoints require a superadmin session after password rotation. The list returns `{"enabled":false}` when disabled (other operations return 503). When enabled, it includes `suffixes`, `directory`, `acme`, `targets` and `items`. `current` refers to the deployment; `active` requires the current enabled generation to be loaded by the proxy, not a successful upstream request. `expires` and `retry_at` are Unix seconds. Private keys and encrypted blobs are omitted.
+All four operations require a human superadmin session after password rotation. Successful replies use `Cache-Control: private, no-store`. `GET /api/v1/proxy` returns `{"enabled":false}` when disabled (other operations return 503). When enabled, it includes `suffixes`, `directory`, `acme`, `targets` and `items`. Routes and eligible targets share one authorized database snapshot. `current` refers to the deployment; `active` requires the current enabled generation to be loaded by the proxy, not a successful upstream request. `expires` and `retry_at` are Unix seconds. Private keys and encrypted blobs are omitted.
+
+`GET /api/v1/deployments/{id}/expose` checks the approved configuration digest at the release revision and returns `{"items":[{"host":"api.apps.example.org","port":8080,"tls":true}]}` filtered by ingress policy. It rechecks the original session after reading Git. A stale target or unavailable manifest returns 409.
 
 `global_rps` and `domain_rps` are the configured request rates for all application routes together and each hostname separately (0 disables that limit). `hsts_seconds` is null to inherit the upstream policy over TLS, 0 to clear it, or a positive max-age. These values are read-only and set at [startup](OPERATIONS.md#application-domains).
 
@@ -556,7 +599,7 @@ All three endpoints require a superadmin session after password rotation. The li
 
 POST `{"hostname":"api.apps.example.org","port":8080,"deployment_id":"…","source":"acme-http01"}` to `/api/v1/proxy`. For `custom`, also send the PEM `chain` and `private_key` over a secure connection (combined limit 128 KiB). For HTTP use `none`. The source must match the declared TLS mode. A successful approval returns `{"ok":true}`; poll the list for asynchronous issuance. A declaration mismatch returns 403; conflicting approvals, deployments or DNS records return 409.
 
-For subsequent changes POST `{"generation":"…","action":"disable"}` using the current `generation`. Actions: `enable`, `disable`, `delete`. On 409, refresh before deciding whether to retry. Deletion removes the stored certificate for this host. See [operations](OPERATIONS.md#application-domains).
+For subsequent changes POST `{"generation":"…","action":"disable"}` to `/api/v1/proxy/{host}` using the current `generation`. Actions: `enable`, `disable`, `delete`. Approval bodies are limited to 256 KiB, changes to 4 KiB. Both operations verify the original session under the write lock and commit the change and audit together. Expect HTTP 200 and `{"ok":true}`. On 409, timeout, 503 or malformed success, reread the list before deciding whether to retry: a reload can fail after commit. Deletion removes the stored certificate for this host. See [operations](OPERATIONS.md#application-domains).
 
 While a deployment owns the target, approval and re-enabling return 409. Disabling and deletion remain available. Managed releases with enabled routes require `node.info.proxy_verify: 1`. After local health succeeds, `POST /api/v1/deployments/{id}/status` can show `node.pending_action: {"phase":"verify_proxy"}`. A successful check is recorded as `node.proxy_verified: true` with the terminal journal. The verdict is internal to the original SSH channel; the HTTP API cannot submit it. A negative verdict produces `failure_phase: "verify"` and starts the original rollback plan. A missing success receipt on a gated deployment requires inspection.
 
@@ -694,6 +737,26 @@ Supply at least one bound role. The coder accepts the six worker profiles. Group
 Creating a Run with selected models snapshots them and records a `models.selected` event, including `coder_choice` only for overrides. Rebinding and later Harness changes affect future Runs only. `POST /api/v1/models/{id}/tokens` accepts only a matching shared profile selected for that Run; Runs created without bindings retain instance-profile access only. A personal coder requires dispatch by the eligible Run creator. Only the worker flow issues its credentials; the gateway rechecks ownership and eligibility at issuance and on every request.
 
 `health` counts `samples`, `steps`, `tool_parse_failures`, `edit_failures` and `loops` for up to 50 role attempts with the current Harness since the last selection. More than 10% parse failures over at least 20 steps flags `needs_retest`. Selection resets the window, not the usage history. A report with `usage.unsettled` may omit provider charges for an unanswered request.
+
+### Gateway chat
+
+`POST /api/v1/models/{id}/chat` accepts up to 2 MiB of JSON. Send one
+`x-jewel-gateway-token` header (OpenAPI security scheme `gateway`). No Bearer
+is needed. A legacy client using only the `gateway_token` body field must
+also authenticate as an administrator or with the automation token. A Bearer
+cannot replace a gateway credential. Duplicate headers, contradictory tokens,
+revocation and expiration return 401. A live token for a different model or
+Run returns 403 before reading the provider profile or contacting the provider.
+
+Supply `run_id` and `messages` (1–128 objects). Optional `tools` contains
+up to 128 objects, `max_tokens` defaults to 256 (1–8192), and `stream` defaults
+to false. The upstream model comes from the profile. The gateway does not
+forward the Run or gateway credential fields. Successful responses are private
+and non-cacheable: a JSON object by default, or provider `text/event-stream`
+frames with buffering and transformation disabled for `stream: true`. The
+gateway returns 502 for a non-object or oversized buffered reply (over 4 MiB),
+or a stream without exactly one SSE content type. Invalid replies without
+trustworthy usage retain the reservation; do not automatically replay them.
 
 ### Gateway spending limits
 
@@ -1081,6 +1144,8 @@ Upgraded Linux nodes return RPC error `-32011` if Git staging would exceed 256 M
 `"transport":"auto"` is a human-superadmin preview option only. When both methods are available, `estimate.comparison` contains `relay` and `git-build`, each with `wire_bytes` and `estimate_ms`. The faster estimate wins. A tie, missing link sample, unsupported node or oversized Git snapshot selects relay. The response `transport` and `expected` describe only the selected method. Review the scope and send back that exact `expected`; `expected.transport:"auto"` is rejected (422). A future probe or merge cannot silently enable Git on a relay binding.
 
 Send the complete `expected` object back unchanged on bind. A different target, default branch, commit or config digest returns 409 `release_preview_changed`; refresh and review again. Legacy clients may omit `expected` to bind the current configuration directly; null or an incomplete object returns 422. Neither a preview nor an estimate reserves a target or grants permission.
+
+Preview accepts up to 4 KiB and binding up to 16 KiB. Both require the original human session. Preview rechecks the caller, repository and target after cost estimation. Binding holds the reviewed direct branch at its commit while the write transaction verifies the session, role, repository generation, target and applicable permissions, then stores the binding, optional Git grant and audit together. All three success responses use `private, no-store`. Automation may read the binding but cannot preview or bind. If a binding reply is lost or inconsistent, read `GET …/release` before deciding what to do; never replay the write automatically.
 
 Bind a ready `deploy` target before merging `agent/<run_id>` into the repository's default branch. Binding pins the SHA-256 digest of `.jewel/jewel.yml` on the default branch. The plan requires a health check, rollback commands and a rollback health check. A change to that file stops delivery. After review and merge, poll the binding (`bound` → optional `awaiting_approval` → `queued` → `transferring` → `executing` → `finished`) and read the Run for the result. Manual state changes, execution, cancellation and renewal through the standalone deployment API are rejected for managed deployments.
 

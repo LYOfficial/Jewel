@@ -94,7 +94,7 @@ pub enum ServerAccess {
 }
 
 // The middleware snapshot may predate a session revocation or demotion.
-async fn authority(
+pub(super) async fn authority(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     session: &str,
     server: &str,

@@ -466,6 +466,8 @@ pub struct NodeInfo {
     #[serde(default)]
     pub deployment_policy: u8,
     #[serde(default)]
+    pub manual_fence: u8,
+    #[serde(default)]
     pub proxy_verify: u8,
     #[serde(default)]
     pub port_audit: u8,
@@ -938,6 +940,7 @@ pub async fn node_info() -> NodeInfo {
         cache_probe: u8::from(cfg!(unix)),
         compose_preflight: 1,
         deployment_policy: 1,
+        manual_fence: 1,
         proxy_verify: 1,
         port_audit: u8::from(cfg!(target_os = "linux")),
         podman,
@@ -1608,12 +1611,12 @@ pub async fn dispatch_request(
                         .map_err(|error| NodeRequestError::Deployment(error.to_string()))
                 })
         }
-        "deploy.reconcile" => {
+        "deploy.reconcile" | "deploy.fence_manual" => {
             let params: DeployIdentity = match serde_json::from_value(request.params) {
                 Ok(params) => params,
                 Err(error) => return invalid_params_response(id, error.to_string()),
             };
-            reconcile_deployment(params)
+            reconcile_deployment(params, request.method == "deploy.reconcile")
                 .map_err(NodeRequestError::Deployment)
                 .and_then(|journal| {
                     serde_json::to_value(journal)
@@ -1744,6 +1747,7 @@ pub fn read_messages<R: BufRead, T: DeserializeOwned>(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct DeployStep {
     pub id: String,
     pub command: Vec<String>,
@@ -1752,6 +1756,7 @@ pub struct DeployStep {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct DeploymentPlan {
     pub plan_id: String,
     pub revision: String,
@@ -1814,6 +1819,7 @@ pub struct DeployRenewRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "phase", content = "step", rename_all = "snake_case")]
 pub enum PendingAction {
     Deploy(String),
@@ -1825,6 +1831,7 @@ pub enum PendingAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct DeploymentJournal {
     pub deployment_id: String,
     pub plan_id: String,
@@ -1843,7 +1850,13 @@ pub struct DeploymentJournal {
     pub proxy_verified: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port_audit: Option<PortAudit>,
+    // Both keys have always been emitted, including explicit nulls. A missing
+    // key must not turn a damaged journal into a clean terminal receipt.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[cfg_attr(feature = "utoipa", schema(required = true))]
     pub last_error: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[cfg_attr(feature = "utoipa", schema(required = true))]
     pub lease_expires_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_phase: Option<String>,
@@ -2380,7 +2393,17 @@ fn execution_lock(path: &Path) -> Result<Option<std::fs::File>, String> {
 fn read_deployment_journal(deployment_id: &str) -> Result<DeploymentJournal, String> {
     let path = deployment_path(deployment_id)?;
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+    let journal: DeploymentJournal =
+        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    if journal.deployment_id != deployment_id
+        || journal.next_step != journal.completed_steps.len()
+        || journal.next_step > 128
+        || journal.completed_rollback_steps.len() > 128
+        || (journal.state == "running") != journal.lease_expires_at.is_some()
+    {
+        return Err("inconsistent deployment journal".into());
+    }
+    Ok(journal)
 }
 
 fn lease_expired(journal: &DeploymentJournal) -> bool {
@@ -2658,14 +2681,18 @@ async fn execute_plan(
 // can arrive before that plan, or after a crash that prevented its delivery.
 // Fence the missing ID under the same lock used by deploy_plan: even a delayed
 // first RPC must not switch a target that has already been released to the queue.
-fn reconcile_deployment(identity: DeployIdentity) -> Result<DeploymentJournal, String> {
+fn reconcile_deployment(
+    identity: DeployIdentity,
+    managed: bool,
+) -> Result<DeploymentJournal, String> {
     let path = deployment_path(&identity.deployment_id)?;
-    if identity.plan_id != format!("release-{}", identity.deployment_id)
+    if (identity.plan_id == format!("release-{}", identity.deployment_id)) != managed
+        || identity.plan_id.trim().is_empty()
         || identity.revision.is_empty()
     {
-        return Err("invalid managed deployment identity".into());
+        return Err("invalid deployment identity".into());
     }
-    let lock = journal_lock(&path)?;
+    let _lock = journal_lock(&path)?;
     if path.try_exists().map_err(|e| e.to_string())? {
         let existing = read_deployment_journal(&identity.deployment_id)?;
         if existing.deployment_id != identity.deployment_id
@@ -2674,8 +2701,12 @@ fn reconcile_deployment(identity: DeployIdentity) -> Result<DeploymentJournal, S
         {
             return Err("deployment journal identity mismatch".into());
         }
-        drop(lock);
-        return deploy_status(&identity.deployment_id);
+        // A manual inspection is allowed to clear the controller's hold.
+        // Check ownership even if the journal already claims interruption.
+        if !managed && existing.needs_inspection() && execution_lock(&path)?.is_none() {
+            return Err("deployment owner still active".into());
+        }
+        return status_locked(&path, existing);
     }
     let _owner = execution_lock(&path)?.ok_or("deployment owner still active")?;
     let journal = DeploymentJournal {
@@ -2705,13 +2736,17 @@ fn deploy_status(deployment_id: &str) -> Result<DeploymentJournal, String> {
         return Err("deployment journal not found".into());
     }
     let _lock = journal_lock(&path)?;
-    let mut journal = read_deployment_journal(deployment_id)?;
+    status_locked(&path, read_deployment_journal(deployment_id)?)
+}
+
+// Keep the journal lock across the identity check and the ownership decision.
+fn status_locked(path: &Path, mut journal: DeploymentJournal) -> Result<DeploymentJournal, String> {
     if matches!(
         journal.state.as_str(),
         "running" | "cancelling" | "rolling_back"
-    ) && execution_lock(&path)?.is_some()
+    ) && execution_lock(path)?.is_some()
     {
-        journal.state = if journal.plan_id == format!("release-{deployment_id}") {
+        journal.state = if journal.plan_id == format!("release-{}", journal.deployment_id) {
             "interrupted"
         } else if lease_expired(&journal) {
             "lease_expired"
@@ -2721,7 +2756,7 @@ fn deploy_status(deployment_id: &str) -> Result<DeploymentJournal, String> {
         .into();
         journal.last_error = Some("deployment executor interrupted; verify target manually".into());
         journal.lease_expires_at = None;
-        write_deployment_journal(&path, &journal)?;
+        write_deployment_journal(path, &journal)?;
     }
     Ok(journal)
 }
@@ -2736,6 +2771,8 @@ fn deploy_cancel(deployment_id: &str) -> Result<DeploymentJournal, String> {
         } else if journal.plan_id == format!("release-{deployment_id}") {
             "interrupted"
         } else {
+            journal.last_error =
+                Some("deployment executor interrupted; verify target manually".into());
             "cancelled"
         }
         .into();
@@ -3059,6 +3096,7 @@ mod tests {
         assert_eq!(node.docker_df, 0);
         assert_eq!(node.cache_probe, 0);
         assert_eq!(node.deployment_policy, 0);
+        assert_eq!(node.manual_fence, 0);
         assert_eq!(node.proxy_verify, 0);
         assert_eq!(node.port_audit, 0);
         assert_eq!(node.agent_runtime, None);
@@ -3180,7 +3218,7 @@ mod tests {
         let journal: DeploymentJournal = serde_json::from_value(serde_json::json!({
             "deployment_id": id, "plan_id": "release-deadline", "revision": "r1",
             "state": "running", "next_step": 0, "completed_steps": [],
-            "lease_expires_at": now_epoch_seconds() + 30
+            "lease_expires_at": now_epoch_seconds() + 30, "last_error": null
         }))
         .unwrap();
         write_deployment_journal(&path, &journal).unwrap();
@@ -3984,11 +4022,14 @@ mod tests {
         std::env::set_var("JEWEL_NODE_STATE_DIR", &dir);
         let id = "delayed";
         assert!(deploy_status(id).is_err());
-        let fenced = reconcile_deployment(DeployIdentity {
-            deployment_id: id.into(),
-            plan_id: "release-delayed".into(),
-            revision: "r1".into(),
-        })
+        let fenced = reconcile_deployment(
+            DeployIdentity {
+                deployment_id: id.into(),
+                plan_id: "release-delayed".into(),
+                revision: "r1".into(),
+            },
+            true,
+        )
         .unwrap();
         let response = deploy_plan(DeployPlanRequest {
             port_policy: None,
@@ -4035,6 +4076,62 @@ mod tests {
         assert_eq!(held.pending_action, orphan.pending_action);
         assert_eq!(deploy_cancel(id).unwrap(), held);
         assert_eq!(deploy_status(id).unwrap(), held);
+        let manual = || DeployIdentity {
+            deployment_id: "late".into(),
+            plan_id: "custom".into(),
+            revision: "r1".into(),
+        };
+        assert!(reconcile_deployment(manual(), true).is_err());
+        let blocked = reconcile_deployment(manual(), false).unwrap();
+        assert!(blocked.needs_inspection());
+        {
+            let _owner = execution_lock(&deployment_path("late").unwrap())
+                .unwrap()
+                .unwrap();
+            assert!(reconcile_deployment(manual(), false).is_err());
+        }
+        let delayed = deploy_plan(DeployPlanRequest {
+            deployment_id: "late".into(),
+            port_policy: None,
+            lease_seconds: 60,
+            plan: DeploymentPlan {
+                plan_id: "custom".into(),
+                revision: "r1".into(),
+                steps: vec![DeployStep {
+                    id: "switch".into(),
+                    command: command_that_exits(0),
+                    environment: BTreeMap::new(),
+                }],
+                timeout_seconds: None,
+                rollback_steps: vec![],
+                health_check: None,
+                rollback_health_check: None,
+            },
+        })
+        .await
+        .unwrap();
+        assert_eq!(delayed, serde_json::to_value(blocked).unwrap());
+        let path = deployment_path("late").unwrap();
+        for field in [
+            "last_error",
+            "lease_expires_at",
+            "next_step",
+            "deployment_id",
+        ] {
+            let mut damaged = delayed.clone();
+            match field {
+                "next_step" => damaged[field] = 1.into(),
+                "deployment_id" => damaged[field] = "different".into(),
+                _ => {
+                    damaged.as_object_mut().unwrap().remove(field);
+                }
+            }
+            let bytes = serde_json::to_vec(&damaged).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(reconcile_deployment(manual(), false).is_err());
+            assert!(deploy_cancel("late").is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
         std::env::remove_var("JEWEL_NODE_STATE_DIR");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -4122,6 +4219,7 @@ mod tests {
         .unwrap();
         let cancelled = deploy_cancel("deploy-cancelled").unwrap();
         assert_eq!(cancelled.state, "cancelled");
+        assert!(cancelled.needs_inspection());
         assert!(cancelled.lease_expires_at.is_none());
 
         let expired_path = deployment_path("deploy-expired").unwrap();

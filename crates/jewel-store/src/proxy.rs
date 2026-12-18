@@ -63,20 +63,24 @@ pub(super) async fn advance(
     Ok(())
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct ProxyRoute {
     pub hostname: String,
     pub deployment_id: String,
     pub server_id: String,
     pub current: bool,
+    #[schema(required = true)]
     pub upstream_rtt_us: Option<i64>,
+    #[schema(required = true)]
     pub probed_at: Option<String>,
     pub port: i64,
     pub source: String,
     pub enabled: bool,
+    #[schema(required = true)]
     pub expires: Option<i64>,
     pub retry_at: i64,
     pub failures: i64,
+    #[schema(required = true)]
     pub last_error: Option<String>,
     pub generation: String,
     #[serde(skip)]
@@ -92,30 +96,44 @@ impl ProxyRoute {
     }
 }
 
-impl Store {
-    pub async fn proxy_routes(&self) -> Result<Vec<ProxyRoute>, StoreError> {
-        Ok(sqlx::query_as(
-            "SELECT p.*,d.server_id, c.id IS NOT NULL AS current,
+async fn routes(db: &mut sqlx::SqliteConnection) -> Result<Vec<ProxyRoute>, StoreError> {
+    Ok(sqlx::query_as(
+        "SELECT p.*,d.server_id, c.id IS NOT NULL AS current,
             json_extract(s.last_probe,'$.link.rtt_us') AS upstream_rtt_us,s.probed_at
             FROM proxy_hosts p JOIN deployments d ON d.id=p.deployment_id
             LEFT JOIN server_probes s ON s.server_id=d.server_id
             LEFT JOIN current_proxy_targets c ON c.id=d.id ORDER BY p.hostname",
-        )
-        .fetch_all(&self.pool)
-        .await?)
+    )
+    .fetch_all(db)
+    .await?)
+}
+
+const TARGETS: &str = "SELECT * FROM current_proxy_targets ORDER BY updated_at DESC";
+
+impl Store {
+    pub async fn proxy_snapshot(
+        &self,
+        session: &str,
+    ) -> Result<(Vec<ProxyRoute>, Vec<super::DeploymentRecord>), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        super::admin_session(&mut tx, session).await?;
+        let routes = routes(&mut tx).await?;
+        let targets = sqlx::query_as(TARGETS).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        Ok((routes, targets))
+    }
+
+    pub async fn proxy_routes(&self) -> Result<Vec<ProxyRoute>, StoreError> {
+        routes(&mut *self.pool.acquire().await?).await
     }
 
     pub async fn proxy_targets(&self) -> Result<Vec<super::DeploymentRecord>, StoreError> {
-        Ok(
-            sqlx::query_as("SELECT * FROM current_proxy_targets ORDER BY updated_at DESC")
-                .fetch_all(&self.pool)
-                .await?,
-        )
+        Ok(sqlx::query_as(TARGETS).fetch_all(&self.pool).await?)
     }
 
     pub async fn approve_proxy(
         &self,
-        actor: &str,
+        session: &str,
         host: &str,
         deployment: &str,
         port: u16,
@@ -126,6 +144,7 @@ impl Store {
             return Err(StoreError::Conflict);
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let actor = super::admin_session(&mut tx, session).await?;
         let updated=sqlx::query("INSERT OR IGNORE INTO proxy_hosts(hostname,deployment_id,port,source,generation,certificate,expires)
             SELECT ?,d.id,?,?,?, ?,? FROM current_proxy_targets d JOIN servers s ON s.id=d.server_id WHERE d.id=? AND s.port<>?
             AND NOT EXISTS(SELECT 1 FROM deployments a WHERE a.server_id=d.server_id AND a.state IN ('deploying','verifying'))")
@@ -133,34 +152,36 @@ impl Store {
         if updated.rows_affected() != 1 {
             return Err(StoreError::Conflict);
         }
-        audit(&mut tx, host, actor, "approve", None).await?;
+        audit(&mut tx, host, &actor, "approve", None).await?;
         tx.commit().await?;
         Ok(())
     }
 
     pub async fn change_proxy(
         &self,
-        actor: &str,
+        session: &str,
         host: &str,
         generation: &str,
         action: &str,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let actor = super::admin_session(&mut tx, session).await?;
         let before = snapshot(&mut tx, host).await?;
         let changed=match action {
             "delete" => sqlx::query("DELETE FROM proxy_hosts WHERE hostname=? AND generation=?").bind(host).bind(generation).execute(&mut *tx).await?,
             // Once a deployment claims the target, the set it must verify can
             // shrink (revocation), but cannot grow behind the executor's back.
             "enable" | "disable" => sqlx::query("UPDATE proxy_hosts SET enabled=?,generation=? WHERE hostname=? AND generation=? AND enabled<>?
-                AND (enabled OR NOT EXISTS(SELECT 1 FROM deployments d JOIN deployments a ON a.server_id=d.server_id
-                    WHERE d.id=proxy_hosts.deployment_id AND a.state IN ('deploying','verifying')))")
+                AND (enabled OR (EXISTS(SELECT 1 FROM current_proxy_targets WHERE id=proxy_hosts.deployment_id)
+                    AND NOT EXISTS(SELECT 1 FROM deployments d JOIN deployments a ON a.server_id=d.server_id
+                    WHERE d.id=proxy_hosts.deployment_id AND a.state IN ('deploying','verifying'))))")
                 .bind(action=="enable").bind(uuid::Uuid::now_v7().to_string()).bind(host).bind(generation).bind(action=="enable").execute(&mut *tx).await?,
             _=>return Err(StoreError::InvalidValue("proxy action".into()))
         };
         if changed.rows_affected() != 1 {
             return Err(StoreError::Conflict);
         }
-        audit(&mut tx, host, actor, action, before).await?;
+        audit(&mut tx, host, &actor, action, before).await?;
         tx.commit().await?;
         Ok(())
     }

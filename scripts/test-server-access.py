@@ -4031,7 +4031,16 @@ def check_server_reads(page, base, admin, host, card):
     latest = history['items'][0]
     assert len(history['items']) == 4
     region = card.get_by_role('region', name=m['probeHistory'])
+    interrupted = 'probe_handshake_interrupted_twice'
+    samples = list(history['items'])
+    samples[0] = dict(latest, automatic=True, status='offline', error=interrupted)
+    samples[1] = dict(samples[1], status='ready', error=None)
+    recheck = dict(items=samples, interval_seconds=300, recheck_after_seconds=30)
     for index, bad in enumerate(({}, dict(history, interval_seconds=-1), dict(history, items=[latest, latest]),
+                                 dict(recheck, recheck_after_seconds=0), dict(recheck, interval_seconds=0),
+                                 dict(recheck, items=[dict(samples[0], automatic=False), samples[1]]),
+                                 dict(recheck, items=[samples[0], samples[2]]),
+                                 dict(recheck, items=[dict(samples[0], error='probe_credentials'), samples[1]]),
                                  dict(history, items=history['items'][::-1]),
                                  dict(history, items=[dict(latest, checked_at='invalid')]),
                                  dict(history, items=[dict(latest, error={})]), dict(history, items=[None]),
@@ -4059,6 +4068,31 @@ def check_server_reads(page, base, admin, host, card):
     expect(region.get_by_role('listitem')).to_have_count(3)
     late[0].fulfill(json=dict(history, items=[]))
     expect(region.get_by_text(m['probeSummary'].format(4, 0))).to_be_visible()
+    card.get_by_role('button', name=m['collapse'], exact=True).click()
+    def early_recheck(route):
+        route.fulfill(json=recheck)
+
+    page.route(url, early_recheck)
+    card.get_by_role('button', name=m['details'], exact=True).click()
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        panel = card.get_by_role('region', name=messages['probeHistory'])
+        expect(panel.get_by_text(messages['probeRecheck'].format(30))).to_be_visible()
+        expect(panel.get_by_text(messages['errors'][interrupted], exact=True)).to_be_visible()
+        failures = panel.get_by_role('button', name=messages['probeErrorsOnly'].format(3))
+        failures.click()
+        expect(failures).to_have_attribute('aria-pressed', 'true')
+        expect(panel.get_by_text(messages['probeNoLink'])).to_have_count(0)
+        expect(panel.get_by_role('listitem')).to_have_count(3)
+        panel.get_by_role('button', name=messages['allProbes'].format(4)).click()
+        expect(failures).to_have_attribute('aria-pressed', 'false')
+        expect(panel.get_by_role('listitem')).to_have_count(4)
+        panel.get_by_role('button', name=messages['collapse'], exact=True).click()
+        expect(panel.get_by_role('listitem')).to_have_count(3)
+        expect(panel.get_by_text(messages['probeNoLink'])).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.unroute(url, early_recheck)
     stages = ['probe_handshake', 'probe_login_incomplete', 'probe_node_channel']
     samples = [dict(history['items'][i], error=stage) for i, stage in enumerate(stages)]
     card.get_by_role('button', name=m['collapse'], exact=True).click()
@@ -4609,7 +4643,12 @@ def exercise(directory, admin, password, browser, extra_secrets):
     placement.set_viewport_size(dict(width=360, height=760))
     placement.goto(base + '/#/run/' + run)
     choice = placement.get_by_label(m['selectDeployTarget'])
+    preview_url = base + '/api/v1/' + preview_path
+    placement.route(preview_url, lambda r: r.fulfill(json=dict(plan, steps=-1)), times=1)
     choice.select_option(target)
+    expect(placement.get_by_text(m['releaseEstimateFailed'])).to_be_visible()
+    expect(placement.get_by_role('button', name=m['bindDeployTarget'])).to_be_disabled()
+    placement.get_by_role('button', name=m['refreshReleasePreview']).click()
     expect(placement.get_by_text(m['releaseNoProbe'])).to_be_visible()
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.execute('INSERT INTO server_probes(server_id,last_probe) VALUES(?,?)',
@@ -4631,7 +4670,12 @@ def exercise(directory, admin, password, browser, extra_secrets):
     git_page.goto(base + '/#/run/' + run)
     git_page.get_by_label(m['selectDeployTarget']).select_option(target)
     selector = git_page.locator('select:has(option[value="git-build"])')
+    invalid = dict(picked, estimate=dict(picked['estimate'], comparison={'relay': costs['relay']}))
+    git_page.route(preview_url, lambda r: r.fulfill(json=invalid), times=1)
     selector.select_option('auto')
+    expect(git_page.get_by_text(m['releaseEstimateFailed'])).to_be_visible()
+    expect(git_page.get_by_role('button', name=m['bindDeployTarget'])).to_be_disabled()
+    git_page.get_by_role('button', name=m['refreshReleasePreview']).click()
     expect(git_page.get_by_role('region', name=m['releasePreview'])).to_contain_text(m['relayTransport'])
     selector.select_option('git-build')
     for lang in ('en', 'zh-TW', 'zh-CN'):
@@ -4747,6 +4791,32 @@ def exercise(directory, admin, password, browser, extra_secrets):
     expect(forced).to_be_disabled()
     expect(submit).to_be_enabled()
     print('Mobile release preview: three locales, missing sample, compressed wire estimate, stale HEAD and forced approval OK')
+    binding_url = base + '/api/v1/' + path + '/release'
+    writes = []
+
+    def uncertain(route):
+        if route.request.method != 'POST':
+            return route.continue_()
+        writes.append(route.request.post_data_json)
+        response = route.fetch()
+        assert response.status == 200 and response.json()['require_approval']
+        route.fulfill(json=dict(response.json(), require_approval=False))
+
+    placement.route(binding_url, uncertain)
+    submit.click()
+    for lang in ('en', 'zh-TW', 'zh-CN'):
+        labels = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        placement.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        alert = placement.get_by_role('alert').filter(has_text=labels['releaseUnconfirmed'])
+        expect(alert).to_be_visible()
+        expect(placement.get_by_role('button', name=labels['bindDeployTarget'])).to_have_count(0)
+        assert placement.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    alert.get_by_role('button', name=m['refresh']).click()
+    expect(placement.get_by_text(m['deployAfterApproval'].format('deploy · east'))).to_be_visible()
+    placement.unroute(binding_url, uncertain)
+    assert len(writes) == 1 and writes[0]['require_approval']
+    api(deploy_permissions, grant(alice), admin)
+    print('Release receipts: invalid costs, missing comparison, lost approval, three locales and reread without replay OK')
     for body in (dict(server_id=target), dict(server_id=target, require_approval=False)):
         api(deploy_permissions, grant(alice, deploy=True), admin)
         assert api(path + '/release', body, user)['require_approval'] is True

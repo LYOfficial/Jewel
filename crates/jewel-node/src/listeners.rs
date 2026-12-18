@@ -19,6 +19,7 @@ pub struct PortPolicy {
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     Tcp,
@@ -26,8 +27,10 @@ pub enum Protocol {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct Listener {
     pub protocol: Protocol,
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
     pub address: SocketAddr,
     pub container: Option<String>,
     pub pid: Option<u32>,
@@ -44,6 +47,7 @@ pub struct Inventory {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct PortAudit {
     pub block: bool,
     pub complete: bool,

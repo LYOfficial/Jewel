@@ -9,6 +9,8 @@ import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from remote_contract import PROXY, RemoteContract
+
 
 def compose(*args, data=None):
     return subprocess.check_output(['docker', 'compose', *args], input=data, timeout=40).decode().strip()
@@ -20,6 +22,7 @@ def jewel(*args, data=None):
 
 def main(base, deployment):
     session = sys.stdin.readline().strip()
+    contract = RemoteContract(base, session)
 
     def api(path='/proxy', body=None, expected=200, token=session):
         req = Request(base + '/api/v1' + path, json.dumps(body).encode() if body is not None else None,
@@ -27,12 +30,23 @@ def main(base, deployment):
         try:
             with urlopen(req, timeout=10) as response:
                 assert response.status == expected, (path, response.status)
-                return json.load(response)
+                result = json.load(response)
+                if not path.endswith('/probe'):
+                    assert response.headers['Cache-Control'] == 'private, no-store'
+                    if path == '/proxy':
+                        operation = 'proxy-settings' if body is None else 'approve-proxy'
+                    else:
+                        operation = 'expose' if path.endswith('/expose') else 'change-proxy'
+                    contract.check(operation, body, response.status, result)
+                    if body is not None:
+                        assert result == {'ok': True}
+                return result
         except HTTPError as exc:
             if exc.code == 429 and path.endswith('/probe'):
                 exc.close()
                 return None
-            assert exc.code == expected, (path, exc.code, exc.read()[:300])
+            with exc:
+                assert exc.code == expected, (path, exc.code)
 
     def http(host):
         return jewel('curl', '-sS', '--max-time', '8', '-w', '%{http_code}', '-H', 'Host: ' + host,
@@ -136,7 +150,9 @@ print('ok')
                       data=Path(__file__).with_name('bench-proxy.py').read_bytes()))
         assert route('app.test')['traffic']['samples'] == 256
         compose('stop', 'bench-nginx')
+    stale = route('plain.app.test')['generation']
     change('plain.app.test', 'disable')
+    api('/proxy/plain.app.test', dict(generation=stale, action='delete'), expected=409)
     assert route('plain.app.test')['traffic'] is None
     assert http('plain.app.test') == '404' and json.loads(https('/healthz')) == health
     change('plain.app.test', 'enable')
@@ -221,6 +237,7 @@ print(i + 3)
     requests, failures = totals()
     assert requests == int(expected) and not failures and route('app.test')['traffic']['requests'] == requests
     assert route('app.test')['expires'] == item['expires']
+    contract.require(set(PROXY) | {'proxy-settings'})
     print('HSTS, domain 429 and recovery after Retry-After OK')
     print('Pebble HTTPS: HTTP/1.1 + HTTP/2, WebSocket, SSE, forwarded headers, body limit, hot changes, restart and loopback-only B OK')
 

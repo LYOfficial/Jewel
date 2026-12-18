@@ -321,7 +321,7 @@ fi
     assert info['cache_probe'] == 1
     if role != 'deploy':
         assert not info['docker'] and 'build_cache' not in info
-    assert info['port_audit'] == info['proxy_verify'] == 1
+    assert info['port_audit'] == info['proxy_verify'] == info['manual_fence'] == 1
     if role == 'deploy':
         assert 'workspace_cleanup' not in info
     else:

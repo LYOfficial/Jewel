@@ -5,6 +5,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ import sqlite3
 import subprocess
 import tempfile
 import socket
+import threading
 from urllib.parse import urlsplit
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -40,6 +42,8 @@ def export():
     validate(document)
     assert document['openapi'].startswith('3.1.') and document['security'] == [{'session': []}]
     assert document['components']['securitySchemes']['session']['scheme'].lower() == 'bearer'
+    assert document['components']['securitySchemes']['gateway'] == {
+        'type': 'apiKey', 'in': 'header', 'name': 'x-jewel-gateway-token'}
     ranges = Draft202012Validator(document['components']['schemas']['RunEditSnapshot']['properties']['ranges'])
     assert ranges.is_valid([]) and ranges.is_valid([[1, 2]] * 1024)
     for invalid in ([[1]], [[1, 2, 3]], [[0, 1]], [[1, 1.5]], [[1, 2]] * 1025):
@@ -737,6 +741,118 @@ def check_budget(call, directory, admin, alice, model, run, extra_secrets):
     print('Gateway pricing: session checks, stale writes, audit rollback, token limit and revocation OK')
 
 
+def check_chat(call, spec, check, admin, extra_secrets):
+    key = secrets.token_hex(24)
+    usage = dict(prompt_tokens=12, completion_tokens=7)
+    reply = dict(choices=[dict(message=dict(content='ready'))], usage=usage)
+    stream = 'data: '+json.dumps(reply)+'\r\n\r\ndata: [DONE]\r\n\r\n'
+    calls = []
+
+    class Model(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            calls.append(data)
+            assert self.path == '/v1/chat/completions' and self.headers['Authorization'] == 'Bearer '+key
+            assert 'x-jewel-gateway-token' not in self.headers and not {'run_id', 'gateway_token'} & data.keys()
+            assert data['model'] == 'contract' and data['max_tokens'] == 256
+            mode = data['messages'][0]['content']
+            self.send_response(200)
+            if data['stream']:
+                assert data['stream_options']['include_usage']
+                self.send_header('Content-Type', 'text/html' if mode == 'html' else 'text/event-stream; charset=utf-8')
+                self.end_headers()
+                self.wfile.write(stream.encode())
+            else:
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                if mode == 'oversized':
+                    # No Content-Length. This would be a valid object without a read limit.
+                    self.wfile.write(b' ' * (4 * 1024 * 1024) + b'{}')
+                else:
+                    self.wfile.write(b'[]' if mode == 'array' else json.dumps(reply).encode())
+
+    op = spec['paths']['/api/v1/models/{id}/chat']['post']
+    schema = op['requestBody']['content']['application/json']['schema']
+    assert spec['components']['schemas']['ModelChatRequest']['properties']['gateway_token']['writeOnly']
+    valid = Draft202012Validator(spec).evolve(schema=schema)
+    content = op['responses']['200']['content']
+    assert set(content) == {'application/json', 'text/event-stream'}
+    with ThreadingHTTPServer(('127.0.0.1', 0), Model) as provider, ExitStack() as stack:
+        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        stack.callback(provider.shutdown)
+        call('repositories', dict(owner='admin', name='chat'), 201)
+        model = call('models', dict(name='chat', model='contract', scope='repository:admin/chat', api_key=key,
+                                    base_url=f'http://127.0.0.1:{provider.server_port}/v1'), 201)['id']
+        call('repositories/admin/chat/models', dict(coder=model), method='PUT')
+        task = call('tasks', dict(owner='admin', repository='chat', title='Chat contract'), 201)
+        run = call('tasks/'+task['id']+'/runs', {}, 201)['id']
+        path = 'models/'+model
+        receipt = call(path+'/tokens', dict(run_id=run), 201)
+        gateway = receipt['token']
+        extra_secrets.extend([gateway, key])
+        chat = path+'/chat'
+        server = urlsplit(api.__globals__['base'])
+
+        def send(body, status=200, endpoint=chat, duplicate=False):
+            check(schema, body, 'chat request')
+            payload = json.dumps(body).encode()
+            with closing(HTTPConnection(server.hostname, server.port, timeout=10)) as http:
+                http.putrequest('POST', '/api/v1/'+endpoint)
+                http.putheader('Content-Type', 'application/json')
+                http.putheader('Content-Length', str(len(payload)))
+                http.putheader('x-jewel-gateway-token', gateway)
+                if duplicate:
+                    http.putheader('x-jewel-gateway-token', gateway)
+                http.endheaders(payload)
+                with http.getresponse() as response:
+                    assert response.status == status and str(status) in op['responses'], (endpoint, response.status)
+                    raw = response.read()
+                    if status != 200:
+                        return
+                    media = response.headers.get_content_type()
+                    assert 'private, no-store' in response.headers['Cache-Control']
+                    if body.get('stream'):
+                        assert media == 'text/event-stream' and response.headers['X-Accel-Buffering'] == 'no'
+                        assert 'no-transform' in response.headers['Cache-Control']
+                        value = raw.decode()
+                        assert value == stream
+                    else:
+                        assert media == 'application/json'
+                        value = json.loads(raw)
+                        assert value == reply
+                    check(content[media]['schema'], value, 'chat response')
+
+        body = dict(run_id=run, messages=[dict(role='user', content='hello')])
+        legacy = dict(body, gateway_token=gateway)
+        call(chat, body, 401)
+        call(chat, legacy, 401, token=None)
+        send(body, 401, duplicate=True)
+        send(dict(body, gateway_token='different'), 401)
+        send(dict(body, run_id='other'), 403)
+        send(body, 403, 'models/missing/chat')
+        check_outer_limit(chat, admin)
+        for change in [dict(messages=[]), dict(messages=[None]), dict(messages=[{}]*129), dict(tools=[{}]*129),
+                       dict(tools=[1]), dict(max_tokens=0), dict(max_tokens=8193)]:
+            invalid = dict(legacy, **change)
+            assert not valid.is_valid(invalid)
+            api(chat, invalid, admin, 400)
+        assert not calls
+        send(body)
+        send(dict(body, stream=True))
+        assert call(chat, legacy) == reply
+        assert call(path+'/usage')['items'] == [dict(model_id=model, run_id=run, requests=3, input_tokens=36, output_tokens=21)]
+        for mode in ('html', 'array', 'oversized'):
+            send(dict(body, stream=mode == 'html', messages=[dict(role='user', content=mode)]), 502)
+        call(path+'/tokens/'+receipt['token_id']+'/revoke', status=204, method='POST')
+        send(body, 401)
+        call(chat, legacy, 401)
+        assert len(calls) == 6
+    print('Gateway chat: header scope, duplicate denial, JSON/SSE, settlement, response limits and revocation OK')
+
+
 def check_enrollment(call, spec, admin, alice, extra_secrets):
     schemas = spec['components']['schemas']
     assert schemas['CreateServerRequest']['additionalProperties'] is False
@@ -815,6 +931,23 @@ def check_server_permissions(call, directory, admin, alice, server):
     call(path, dict(change, grant=dict(use, deploy=True)), 400, method='PUT')
     assert call(path, read) == read
     assert call(history, token=alice)['items'] == samples
+    # A fresh failure on a previously ready, pinned server enables one earlier
+    # check. No SSH connection or decryption is needed to read this schedule.
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        with db:
+            db.execute("INSERT INTO server_keys VALUES(?,x'00')", (server,))
+            db.execute("INSERT INTO server_probes(server_id,last_probe) VALUES(?, '{}')", (server,))
+            db.execute("UPDATE servers SET status='offline',host_key_confirmed=1,host_key_fingerprint='pin' WHERE id=?", (server,))
+            db.executemany('INSERT INTO probe_history(server_id,automatic,status,error) VALUES(?,1,?,?)',
+                           [(server, 'ready', None), (server, 'offline', 'probe_handshake_interrupted_twice')])
+        page = call(history, token=alice)
+        assert page['interval_seconds'] == 300 and page['recheck_after_seconds'] == 30
+        assert [s['status'] for s in page['items'][:2]] == ['offline', 'ready']
+        with db:
+            db.execute('DELETE FROM server_keys WHERE server_id=?', (server,))
+            db.execute('DELETE FROM server_probes WHERE server_id=?', (server,))
+            db.execute("UPDATE servers SET status='pending',host_key_confirmed=0,host_key_fingerprint='' WHERE id=?", (server,))
+        assert call(history, token=alice) == dict(interval_seconds=0, items=page['items'])
     visible, = call('servers', token=alice)['items']
     assert visible['permissions'] == read and visible['id'] == server and 'node_upload' not in visible
     assert call(path, change, 409, method='PUT')['error'] == 'server_grant_changed'
@@ -882,6 +1015,8 @@ def check_remote_actions(call, spec, server, admin, alice):
 
 
 def check_server_settings(call, directory, admin, alice, spec):
+    delay = Draft202012Validator(spec['components']['schemas']['ProbeHistory']['properties']['recheck_after_seconds'])
+    assert delay.is_valid(30) and not any(delay.is_valid(v) for v in (None, 0, 29, 31, '30', True))
     original = dict(name='worker-a', region='west', labels=['linux'], capacity=3)
     draft = dict(original, host='localhost', user='demo')
     row = call('servers', draft, 201)
@@ -1529,6 +1664,29 @@ def check_dashboard(call, admin, member, pull):
     print('Dashboard: live lists, human and automation scope, inbox receipts, limits and isolation OK')
 
 
+def check_proxy(call, spec, admin, member):
+    schemas = spec['components']['schemas']
+    assert 'certificate' not in schemas['ProxyRoute']['properties']
+    for name in ('private_key', 'chain'):
+        assert schemas['ProxyApproval']['properties'][name]['writeOnly']
+    settings = Draft202012Validator(spec).evolve(schema=schemas['ProxySettings'])
+    assert not settings.is_valid({'enabled': True})
+    assert call('proxy') == {'enabled': False}
+    approval = dict(hostname='app.test', deployment_id='missing', port=8080, source='none')
+    change = dict(generation='original', action='disable')
+    for token, code in ((None, 401), (fixture['STATIC'], 403), (member, 403), (admin, 503)):
+        if token != admin:
+            call('proxy', token=token, status=code)
+        call('proxy', approval, code, token=token)
+        call('proxy/app.test', change, code, token=token)
+        call('deployments/missing/expose', token=token, status=code)
+    api('proxy', dict(approval, chain='x' * 262144), admin, 413)
+    api('proxy/app.test', dict(change, generation='x' * 4096), admin, 413)
+    api('proxy/app.test', dict(change, extra=True), admin, 422)
+    api('proxy', dict(approval, private_key={'secret': fixture['SECRET']}), admin, 422)
+    print('Proxy: disabled receipt, protected declarations, redacted keys, body limits and admin-only writes OK')
+
+
 def check_deployment_history(call, directory, admin, member, actor, task):
     static = fixture['STATIC']
     assert call('deployments') == {'items': []}
@@ -1599,6 +1757,126 @@ def check_deployment_history(call, directory, admin, member, actor, task):
         call('deployments/a', token=member, status=404)
         assert not call('bootstrap', token=member)['deployments']
     print('Deployment history: cursors, hidden run links, revocation, audited rejection and inspection OK')
+
+
+def check_release(call, directory, spec, admin, member, model):
+    static = fixture['STATIC']
+    call('repositories', dict(owner='admin', name='delivery'), 201)
+    code = 'repositories/admin/delivery/'
+    config = (Path(__file__).parent / 'demo-service/.jewel/jewel.yml').read_text(encoding='utf8')
+    change = dict(branch='main', expected_head='', initialize=True, message='Deployment policy',
+                  changes=[dict(path='.jewel/jewel.yml', content=config, create_only=True)])
+    oid = call(code+'commit', change, 201)['commit_id']
+    call(code+'models', dict(coder=model), method='PUT')
+    task = call('tasks', dict(owner='admin', repository='delivery', title='Bind target'), 201)['id']
+    run = call('tasks/'+task+'/runs', {}, 201)['id']
+    path = 'runs/'+run+'/release'
+    preview = path+'/preview'
+    target = dict(server_id='target')
+    for token, status in ((None, 401), (member, 403), (static, 403)):
+        call(preview, target, status, token=token)
+        call(path, target, status, token=token)
+    call(path, status=404)
+    call(preview, target, 409)
+    schema = Draft202012Validator(spec).evolve(schema=spec['components']['schemas']['BindRelease'])
+    assert schema.is_valid(target) and not schema.is_valid(dict(target, expected=None))
+    api(path, dict(target, expected=None), admin, 422)
+    api(path, dict(server_id='x'*16384), admin, 413)
+    api(preview, dict(server_id='x'*4096), admin, 413)
+    with closing(sqlite3.connect(directory/'jewel.db')) as db:
+        with db:
+            db.execute("UPDATE servers SET host_key_confirmed=1,status='ready' WHERE id='target'")
+        plan = call(preview, target)
+        pin = dict(target, revision=oid, branch='main', config_digest=hashlib.sha256(config.encode()).hexdigest())
+        assert plan['expected'] == pin and plan['estimate'] is None and plan['transport'] == 'relay'
+        assert 'demo-release' not in json.dumps(plan)
+        assert call(path, dict(target, expected=dict(pin, revision='a'*40)), 409)['error'] == 'release_preview_changed'
+        with db:
+            sample = dict(link=dict(rtt_us=200000, bytes_per_second=10000), node=dict(git_build=1))
+            db.execute("INSERT OR REPLACE INTO server_probes(server_id,last_probe) VALUES('target',?)", (json.dumps(sample),))
+        auto = call(preview, dict(target, transport='auto'))
+        estimate = auto['estimate']
+        assert estimate['comparison'][auto['transport']]['estimate_ms'] == estimate['estimate_ms']
+        git = call(preview, dict(target, transport='git-build'))
+        assert git['expected'] == dict(pin, transport='git-build')
+        body = dict(target, expected=git['expected'], require_approval=True)
+        db.executescript("""CREATE TRIGGER fail_binding BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.event'='release.bound' BEGIN SELECT RAISE(ABORT,'fixture'); END;""")
+        api(path, body, admin, 500)
+        call(path, status=404)
+        assert not db.execute('SELECT 1 FROM release_git_grants WHERE run_id=?', (run,)).fetchone()
+        db.executescript('DROP TRIGGER fail_binding;')
+        bound = call(path, body)
+        assert bound == call(path) == call(path, token=static)
+        assert bound['phase'] == 'bound' and bound['require_approval'] and bound['transport'] == 'git-build'
+        assert bound['config_digest'] == pin['config_digest'] and bound['run_id'] == run
+        call(path, body, 409)
+        call(path, token=member, status=403)
+        assert db.execute("SELECT count(*) FROM audit_log WHERE event->>'$.event'='release.bound' AND event->>'$.run_id'=?", (run,)).fetchone() == (1,)
+    print('Managed release: pinned Git, relay and automatic costs, atomic audit, bounds and automation read OK')
+    check_manual_deployment(call, directory, admin, member, run, oid)
+
+
+def check_manual_deployment(call, directory, admin, member, run, oid):
+    create = dict(run_id=run, server_id='target', revision=oid)
+    state = dict(state='failed')
+    execute = dict(plan=dict(plan_id='manual', revision=oid, steps=[dict(id='check', command=['true'])]))
+    for token, status in ((None, 401), (member, 403), (fixture['STATIC'], 403)):
+        call('deployments', create, status, token=token)
+        for op, body in [('state', state), ('plan', {}), ('execute', execute), ('status', None), ('cancel', None), ('renew', {})]:
+            call('deployments/a/' + op, body, status, method='POST', token=token)
+    call('deployments', dict(create, run_id='missing'), 404)
+    call('deployments', dict(create, revision=' '), 400)
+    api('deployments', dict(create, revision='x'*16384), admin, 413)
+    for op, body in [('state', state), ('execute', execute), ('cancel', None), ('renew', {})]:
+        call('deployments/a/' + op, body, 409, method='POST')
+    with closing(sqlite3.connect(directory/'jewel.db')) as db:
+        db.executescript("""CREATE TRIGGER fail_manual BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.event' LIKE 'deployment.%' BEGIN SELECT RAISE(ABORT,'fixture'); END;""")
+        api('deployments', create, admin, 500)
+        assert not db.execute('SELECT 1 FROM deployments WHERE run_id=?', (run,)).fetchone()
+        db.execute('DROP TRIGGER fail_manual')
+        item = call('deployments', create, 201)
+        prefix = 'deployments/' + item['id'] + '/'
+        assert item['state'] == 'queued' and item['health'] == 'pending'
+        preview = call(prefix+'plan', {})
+        assert preview['deployment'] == item and not preview['require_approval']
+        plan = preview['plan']
+        assert plan['revision'] == oid and plan['health_check']['kind'] == 'http'
+        assert plan['steps'][0]['id'] == 'publish' and plan['rollback_steps'][0]['id'] == 'restore'
+        inline = 'deploy:\n  strategy: systemd\n  unit: app\n  health: {kind: command, command: [probe]}\n'
+        other = call(prefix+'plan', dict(config=inline, plan_id='other'))['plan']
+        assert other['plan_id'] == 'other' and other['health_check']['kind'] == 'command'
+        call(prefix+'plan', dict(config='bad'), 400)
+        call(prefix+'execute', dict(plan=dict(plan, revision='stale')), 400)
+        call(prefix+'execute', dict(plan=dict(plan, plan_id='release-'+item['id'])), 400)
+        for invalid in (' ', 'x'*513):
+            call(prefix+'plan', dict(config=inline, plan_id=invalid), 400)
+            call(prefix+'execute', dict(plan=dict(plan, plan_id=invalid)), 400)
+        call(prefix+'execute', dict(plan=plan), 409)  # No fingerprint; no SSH attempt.
+        call(prefix+'status', status=409, method='POST')
+        call(prefix+'cancel', status=409, method='POST')
+        call(prefix+'renew', {}, 409)
+        api(prefix+'renew', dict(lease_seconds=0), admin, 400)
+        for op, body, size in [('plan', {}, 512*1024), ('execute', execute, 1024*1024), ('state', state, 4096), ('renew', {}, 4096)]:
+            api(prefix+op, dict(body, extra='x'*size), admin, 413)
+            assert api(prefix+op, dict(body, extra=True), admin, 422) == {'error': 'invalid_deployment_request'}
+            req = Request(api.__globals__['base']+'/api/v1/'+prefix+op, b'{}', {'Authorization': 'Bearer '+admin})
+            try:
+                urlopen(req, timeout=5).close()
+                raise AssertionError('accepted non-JSON deployment request')
+            except HTTPError as exc:
+                with exc:
+                    assert exc.code == 415 and json.load(exc) == {'error': 'invalid_deployment_request'}
+        assert call('deployments/'+item['id'])['state'] == 'queued'
+        call(prefix+'state', dict(state, inspected=True), 409)
+        call(prefix+'state', dict(state='unknown'), 400)
+        assert call(prefix+'state', state)['state'] == 'failed'
+        for stale in ('queued', 'deploying', 'verifying', 'succeeded'):
+            call(prefix+'state', dict(state=stale), 409)
+        events = db.execute("SELECT event->>'$.event' FROM audit_log WHERE event->>'$.deployment_id'=? ORDER BY id", (item['id'],))
+        assert [e for e, in events] == ['deployment.created', 'deployment.state']
+    print('Manual deployments: original admin, real Git and inline plans, audit rollback, managed fences and remote denials OK')
 
 
 def check_outer_limit(path, admin):
@@ -1817,6 +2095,8 @@ def exercise(spec, directory, admin, extra_secrets, password):
             handshake = path in ('/api/v1/oauth/start', '/api/v1/oauth/finish')
             public = handshake or path in ('/api/v1/auth/status', '/api/v1/auth/login', '/api/v1/oauth/providers')
             security = [{}, {'session': []}] if handshake else [] if public else spec['security']
+            if path == '/api/v1/models/{id}/chat':
+                security = [{'gateway': []}]
             assert op.get('security', spec['security']) == security
             assert public or {'401', '403'} <= op['responses'].keys()
             pattern = re.sub(r'\{\w+\}', '[^/]+', path.removeprefix('/api/v1/'))
@@ -2388,10 +2668,11 @@ def exercise(spec, directory, admin, extra_secrets, password):
     check_workflow_values(call, spec, admin, fresh, org['id'], model, extra_secrets)
     check_workflow_triggers(call, directory, admin, fresh, replay)
     check_model_choices(call, admin, fresh, invite['user']['id'], model, directory, extra_secrets)
+    check_chat(call, spec, check, admin, extra_secrets)
     for key, field in [('RepositoryBranchRequest', 'from_branch'), ('CreatePullRequestRequest', 'target_branch')]:
-        model = spec['components']['schemas'][key]
-        assert field not in model['required'] and model['properties'][field]['type'] == 'string'
-        assert 'default' not in model['properties'][field]
+        definition = spec['components']['schemas'][key]
+        assert field not in definition['required'] and definition['properties'][field]['type'] == 'string'
+        assert 'default' not in definition['properties'][field]
     for invalid in ['HEAD', '-option', 'agent', 'agent/run', 'bad..name', 'test\u3000', '界'*84]:
         call('repositories', dict(owner='admin', name='invalid', default_branch=invalid), 400)
     assert not (directory / 'repos/admin/invalid.git').exists()
@@ -2431,7 +2712,9 @@ def exercise(spec, directory, admin, extra_secrets, password):
     check_enrollment(call, spec, admin, fresh, extra_secrets)
     check_server_settings(call, directory, admin, fresh, spec)
     check_handoff(call, directory, admin, fresh, task)
+    check_proxy(call, spec, admin, fresh)
     check_deployment_history(call, directory, admin, fresh, invite['user']['id'], task['id'])
+    check_release(call, directory, spec, admin, fresh, model)
     call('audit', {}, 403, token=fresh)
     # Creation recovery deliberately revokes all of Alice's sessions.
     check_creation(directory, admin, fresh, invite['user']['id'])

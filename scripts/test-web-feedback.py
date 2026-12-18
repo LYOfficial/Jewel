@@ -45,35 +45,73 @@ def exercise(page, base, password):
     # trigger a second operation. The fixture never touches a real proxy.
     pending = []
     host = 'fixture.example'
+    target = dict(id=str(uuid4()), run_id=str(uuid4()), revision='a' * 40, server_id='fixture',
+                  created_at='2026-12-15 11:10:00', updated_at='2026-12-15 11:12:00',
+                  state='succeeded', health='healthy', rollback_revision=None)
     route = dict(hostname=host, enabled=True, current=True, active=True, source='none',
                  traffic=dict(requests=317, errors_5xx=1, samples=256, p95_us=2450),
                  upstream_rtt_us=560, probed_at='2026-12-15 11:12:13',
-                 server_id='fixture', generation='1', port=8080)
+                 deployment_id=target['id'], retry_at=0, expires=None, failures=0, last_error=None,
+                 server_id='fixture', generation=str(uuid4()), port=8080)
     url = base + '/api/v1/proxy'
-    page.route(url, lambda r: r.fulfill(json=dict(enabled=True, targets=[], suffixes=[], acme=False, items=[route],
-                                                 global_rps=120, domain_rps=50, hsts_seconds=300)))
+    settings = dict(enabled=True, targets=[target], suffixes=['example'], acme=False, items=[route],
+                    directory='https://ca.example/directory', global_rps=120, domain_rps=50, hsts_seconds=300)
+    page.route(url, lambda r: r.fulfill(json=settings))
     page.route(url + '/' + host, lambda r: pending.append(r))
     page.set_viewport_size(dict(width=375, height=812))
     page.goto(base + '/#/servers/proxy')
-    for status in (409, 200):
+    refresh = page.locator('main').get_by_role('button', name=messages['zh-TW']['refresh'], exact=True)
+    for status, body, failure in [(409, {}, 'theDomainIsTakenOrDeploymentStatus'), (200, {}, 'proxyUnconfirmed'),
+                                  (202, {'ok': True}, 'proxyUnconfirmed'), (200, {'ok': True}, None)]:
         action = page.get_by_role('button', name=messages['zh-TW']['disable'], exact=True)
         with page.expect_request(url + '/' + host):
             action.click()
         picker.select_option('en')
-        pending.pop().fulfill(status=status, json={})
+        request = pending.pop()
+        assert request.request.post_data_json == dict(generation=route['generation'], action='disable')
+        request.fulfill(status=status, json=body)
         for lang in messages:
             picker.select_option(lang)
             m = messages[lang]
-            text = (m['actionCompleted'].format(host, m['disable']) if status == 200
-                    else m['theDomainIsTakenOrDeploymentStatus'])
+            text = m[failure] if failure else m['actionCompleted'].format(host, m['disable'])
             expect(page.get_by_text(text, exact=True)).to_be_visible()
             for key, args in [('routeRequests', (317,)), ('routeFailures', (1,)), ('routeLatency', (2.45, 256)),
                               ('proxyGlobalRate', (120,)), ('proxyDomainRate', (50,)), ('proxyHsts', (300,))]:
                 expect(page.get_by_text(m[key].format(*args), exact=True)).to_be_visible()
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         picker.select_option('zh-TW')
+        if failure:
+            expect(action).to_be_disabled()
+            route['generation'] = str(uuid4())
+            refresh.click()
         expect(action).to_be_enabled()
-    assert calls.count(url + '/' + host) == 2 and calls.count(base + '/api/v1/bootstrap') == 1
+    page.route(url, lambda r: r.fulfill(json=dict(settings, items=[route, route])), times=1)
+    refresh.click()
+    tw = messages['zh-TW']
+    expect(page.locator('main').get_by_role('alert')).to_have_text(tw['couldNotLoadDataTryAgain'])
+    expect(action).to_have_count(0)
+    refresh.click()
+    page.get_by_role('button', name=tw['addDomain'], exact=True).click()
+    expose = base + '/api/v1/deployments/' + target['id'] + '/expose'
+    entry = dict(host='cert.example', port=3000, tls=True)
+    page.route(expose, lambda r: r.fulfill(json={'items': [entry]}))
+    page.route(expose, lambda r: r.fulfill(json={'items': [entry, entry]}), times=1)
+    form = page.locator('main form')
+    form.locator('select').first.select_option(target['id'])
+    expect(form.get_by_role('alert')).to_have_text(tw['couldNotLoadDataTryAgain'])
+    expect(form.locator('select').nth(1)).to_be_disabled()
+    refresh.click()
+    form.locator('select').nth(1).select_option(entry['host'])
+    for name in ('chain', 'key'):
+        form.locator(f'[name={name}]').fill('fixture-' + name)
+    page.route(url, lambda r: r.fulfill(status=400, json={}), times=1)
+    with page.expect_request(url) as submission:
+        form.get_by_role('button', name=tw['approveAndEnable']).click()
+    assert submission.value.post_data_json == dict(hostname=entry['host'], deployment_id=target['id'],
+                                                   port=3000, source='custom', chain='fixture-chain', private_key='fixture-key')
+    for name in ('chain', 'key'):
+        expect(form.locator(f'[name={name}]')).to_have_value('')
+    assert calls.count(url + '/' + host) == 4 and calls.count(base + '/api/v1/bootstrap') == 1
     assert not errors, errors
     print('Saved locale on OAuth return, in-flight failure, success and no duplicate mutations OK')
     picker.select_option('zh-CN')

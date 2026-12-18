@@ -295,9 +295,95 @@ def check_compose(revision):
     print('Compose preflight: implicit, interpolated, profiled, host and merged ports blocked; validated snapshot applied')
 
 
+def check_manual(base, server, run, revision):
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+    from remote_contract import DEPLOYMENT, RemoteContract
+
+    assert os.environ['COMPOSE_PROJECT_NAME'].startswith('jewel-e2e-')
+    token = sys.stdin.readline().strip()
+    contract = RemoteContract(base, token)
+    headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}
+
+    def post(path, body=None, expected=(200,)):
+        req = Request(base + '/api/v1/deployments' + path, None if body is None else json.dumps(body).encode(), headers, method='POST')
+        try:
+            response = urlopen(req, timeout=55)
+        except HTTPError as error:
+            response = error
+        with response:
+            status = response.status
+            assert status in expected, (path, status)
+            if status >= 400:
+                return None
+            assert response.headers.get('Cache-Control') == 'private, no-store'
+            value = json.load(response)
+        contract.check('deploy-' + path.rsplit('/', 1)[-1], body, status, value)
+        return value
+
+    # Never replace the service selected for the later proxy test. Cancel a
+    # harmless command and verify rollback over a second SSH connection.
+    item = post('', dict(server_id=server, run_id=run, revision=revision), (201,))
+    prefix = '/' + item['id'] + '/'
+    plan = dict(plan_id='cancel-test', revision=revision, timeout_seconds=35,
+                steps=[dict(id='wait', command=['sleep', '30'])],
+                rollback_steps=[dict(id='restore', command=['true'])],
+                rollback_health_check=dict(kind='http', host='127.0.0.1', port=8080, path='/healthz'))
+    execute = dict(plan=plan, lease_seconds=20)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(post, prefix+'execute', execute)
+        deadline = time.monotonic() + 12
+        while True:
+            if future.done():
+                future.result()
+                raise AssertionError('deployment ended before cancellation')
+            snapshot = post(prefix+'status', expected=(200, 409, 502))
+            if snapshot and snapshot['node'].get('pending_action') == dict(phase='deploy', step='wait'):
+                break
+            assert time.monotonic() < deadline, 'manual deployment did not start'
+            time.sleep(.25)
+        assert snapshot['deployment']['state'] == 'deploying' and snapshot['node']['state'] == 'running'
+        post(prefix+'execute', execute, (409,))
+        post(prefix+'state', dict(state='succeeded'), (409,))
+        post(prefix+'state', dict(state='failed', inspected=True, plan_id=plan['plan_id']), (409,))
+        renewed = post(prefix+'renew', dict(lease_seconds=60))
+        assert renewed['node']['lease_expires_at'] > snapshot['node']['lease_expires_at']
+        cancelled = post(prefix+'cancel')
+        assert cancelled['node']['state'] == 'cancelling'
+        result = future.result(timeout=40)
+    assert result == post(prefix+'status')
+    assert result['deployment']['state'] == result['node']['state'] == 'rolled_back'
+    assert result['node']['completed_rollback_steps'] == ['restore'] and 'cancelled' in result['node']['last_error']
+    post(prefix+'execute', execute, (409,))
+    post(prefix+'renew', {}, (409,))
+    # Lose a reply inside the disposable SSH target. The controller must keep
+    # ownership until the operator supplies the matching plan and checks it.
+    held = post('', dict(server_id=server, run_id=run, revision=revision), (201,))
+    prefix = '/' + held['id'] + '/'
+    stop = '''import os, signal, pathlib
+parent = os.getppid()
+assert pathlib.Path(f'/proc/{parent}/exe').resolve() == pathlib.Path('/home/jewel/.jewel/bin/jewel-node')
+os.kill(parent, signal.SIGKILL)'''
+    interrupted = dict(plan, plan_id='interrupt-test', steps=[dict(id='interrupt', command=['python3', '-I', '-c', stop])])
+    post(prefix+'execute', dict(plan=interrupted), (502,))
+    snapshot = post(prefix+'status')
+    assert snapshot['deployment']['state'] == 'deploying' and 'verify target manually' in snapshot['node']['last_error']
+    post(prefix+'state', dict(state='failed'), (409,))
+    post(prefix+'state', dict(state='failed', inspected=True, plan_id='wrong'), (409,))
+    inspection = dict(state='failed', inspected=True, plan_id=interrupted['plan_id'])
+    assert post(prefix+'state', inspection)['state'] == 'failed'
+    post(prefix+'state', inspection, (409,))
+    post(prefix+'execute', dict(plan=interrupted), (409,))
+    contract.require(DEPLOYMENT)
+    print('Manual deployment: single claim, renewal, cancellation, verified rollback and interrupted executor inspection OK')
+
+
 if __name__ == '__main__':
     if sys.argv[1] == 'compose':
         check_compose(sys.argv[2])
+    elif sys.argv[1] == 'manual':
+        check_manual(*sys.argv[2:])
     elif sys.argv[1] in ('inspect', 'approve'):
         inspect_in_browser(*sys.argv[2:])
     else:

@@ -154,6 +154,7 @@ def api(path, data=None, token=None, status=200, *, method=None):
         raw = response.read()
         assert response.status == status, (path, response.status, status)
         if status == 200 and (path in ('git-keys', 'git-tokens', 'admin/agent-git-tokens', 'proxy') or
+                              re.fullmatch(r'runs/[^/]+/release(?:/preview)?', path) or
                               re.fullmatch(r'models/[^/]+/(usage|adaptation-reports|adapt|harness)|runs/[^/]+/(edits|children/diff)/\d+', path)):
             assert response.headers.get('Cache-Control') == 'private, no-store', path
         if status == 201 and re.fullmatch(r'models/[^/]+/tokens', path):

@@ -510,7 +510,7 @@ pub struct JewelConfig {
     pub deploy: Option<DeployConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DeployStrategy {
     Compose,
@@ -795,7 +795,7 @@ fn validate_commands(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, Eq, PartialEq, utoipa::ToSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum TransportStrategy {
     GitBuild,

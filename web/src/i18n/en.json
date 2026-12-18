@@ -125,6 +125,7 @@
   "releaseArchiveLimit": "The archive exceeds the 64 MiB SSH transfer limit. Reduce its size and refresh.",
   "releaseEstimateFailed": "Could not generate the deployment preview. Try refreshing later.",
   "releasePreviewChanged": "The target or default branch changed. Refresh the preview and review it again.",
+  "releaseUnconfirmed": "Could not confirm the deployment binding. Refresh and check the current target before trying again.",
   "nodeAgentRuntime": "Agent runtime",
   "nodeAgentSandbox": "Agent and evaluation sandbox",
   "nodeSandbox": "Offline job sandbox",

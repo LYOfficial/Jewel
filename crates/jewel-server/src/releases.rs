@@ -11,7 +11,8 @@ mod retention;
 pub(super) use retention::collect_archives;
 
 // Auto is only a preview request. A binding always authorizes one concrete transport.
-#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, utoipa::ToSchema)]
+#[schema(as = ReleasePreference)]
 #[serde(rename_all = "kebab-case")]
 enum Preference {
     #[default]
@@ -23,17 +24,18 @@ enum Preference {
 const CONFIG: &str = ".jewel/jewel.yml";
 const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct BindRelease {
     server_id: String,
     #[serde(default)]
     require_approval: bool,
     #[serde(default, deserialize_with = "expected_pin")]
+    #[schema(value_type = ReleasePin, required = false)]
     expected: Option<ReleasePin>,
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Deserialize, Serialize, PartialEq, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct ReleasePin {
     #[serde(default, skip_serializing_if = "Transport::is_relay")]
@@ -49,7 +51,8 @@ fn expected_pin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Release
     ReleasePin::deserialize(d).map(Some)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = ReleasePreviewRequest)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Preview {
     server_id: String,
@@ -160,18 +163,19 @@ pub(super) fn config_at(
     Ok((digest(config.as_bytes()), plan))
 }
 
-async fn authorize(
-    store: &Store,
-    run: &str,
-    server: &str,
-    actor: &jewel_store::AuthUserRecord,
-) -> Result<(), StoreError> {
-    if !actor.is_superadmin {
-        store
-            .check_run_server(run, &actor.user.id, Some(server), true)
-            .await?;
+fn changed() -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({"error":"release_preview_changed"})),
+    )
+        .into_response()
+}
+
+fn release_error(error: StoreError) -> Response {
+    match error {
+        StoreError::InvalidTransition(ref code) if code == "release_preview_changed" => changed(),
+        other => store_error(other),
     }
-    Ok(())
 }
 
 struct Source {
@@ -181,29 +185,17 @@ struct Source {
 }
 
 async fn source(
-    store: &Store,
-    run: &str,
+    context: &jewel_store::ReleaseContext,
     server_id: String,
     expected: Option<ReleasePin>,
     transport: Transport,
 ) -> Result<Source, Response> {
-    let task = store.task_for_run(run).await.map_err(store_error)?;
-    let repository = store
-        .repository(&task.repository_id)
-        .await
-        .map_err(store_error)?;
+    let repository = &context.repository;
     let repo = browse_repository_path(&repository.owner, &repository.name)
         .map_err(IntoResponse::into_response)?;
-    let branch = repository.default_branch;
+    let branch = repository.default_branch.clone();
     tokio::task::spawn_blocking(move || {
         let revision = branch_head(&repo, &branch).map_err(git_edit_error)?;
-        let changed = || {
-            (
-                StatusCode::CONFLICT,
-                Json(json!({"error":"release_preview_changed"})),
-            )
-                .into_response()
-        };
         if expected.as_ref().is_some_and(|pin| {
             pin.revision != revision || pin.server_id != server_id || pin.branch != branch
         }) {
@@ -227,10 +219,40 @@ async fn source(
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, utoipa::ToSchema)]
 struct WireCost {
     wire_bytes: usize,
     estimate_ms: u64,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct TransportComparison {
+    relay: WireCost,
+    #[serde(rename = "git-build")]
+    git: WireCost,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct ReleaseEstimate {
+    link: relay::Link,
+    probed_at: Option<String>,
+    #[serde(flatten)]
+    cost: WireCost,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comparison: Option<TransportComparison>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub(super) struct ReleasePreview {
+    expected: ReleasePin,
+    strategy: jewel_actions::DeployStrategy,
+    require_approval: bool,
+    timeout_seconds: u64,
+    steps: usize,
+    rollback_steps: usize,
+    transport: Transport,
+    archive_bytes: usize,
+    estimate: Option<ReleaseEstimate>,
 }
 
 async fn preview_costs(
@@ -241,7 +263,7 @@ async fn preview_costs(
     link: Option<relay::Link>,
     probed_at: Option<String>,
     slot: tokio::sync::SemaphorePermit<'static>,
-) -> Result<(usize, Transport, Option<serde_json::Value>)> {
+) -> Result<(usize, Transport, Option<ReleaseEstimate>)> {
     let revision = &source.pin.revision;
     let mut archive = archive(source.repo.clone(), revision).await?;
     let size = archive.len();
@@ -287,39 +309,45 @@ async fn preview_costs(
             (
                 transport,
                 cost,
-                git.map(|git| json!({"relay":relay,"git-build":git})),
+                git.map(|git| TransportComparison { relay, git }),
             )
         };
-        let mut estimate = json!({"link":link, "probed_at":probed_at,
-            "wire_bytes":cost.wire_bytes, "estimate_ms":cost.estimate_ms});
-        if let Some(costs) = comparison {
-            estimate["comparison"] = costs;
-        }
+        let estimate = ReleaseEstimate {
+            link,
+            probed_at,
+            cost,
+            comparison,
+        };
         Ok((size, transport, Some(estimate)))
     })
     .await?
 }
 
+/// Estimate delivery for a ready target. Only human superadmins can compare or select Git builds.
+#[utoipa::path(post,path="/api/v1/runs/{id}/release/preview",operation_id="preview_release",tag="Deployments",request_body=Preview,
+    responses((status=200,body=ReleasePreview),(status=400,description="Invalid deployment configuration"),
+    (status=404,description="Missing Run, target or branch"),(status=409,description="Target unavailable or changed"),
+    (status=413,description="Request exceeds 4 KiB or snapshot exceeds 64 MiB"),(status=422,description="Invalid request"),
+    (status=429,description="Preview slots busy"),(status=502,description="Snapshot unavailable"),(status=504,description="Estimation timed out")))]
 pub(super) async fn preview(
     State(store): State<Store>,
     Path(run): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<Preview>,
 ) -> Result<Response, Response> {
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    let actor = auth.ok_or_else(|| store_error(StoreError::Forbidden))?;
-    authorize(&store, &run, &request.server_id, &actor)
-        .await
+    let reader = ReplayReader::capture(Some(server_access::member_session(&auth, &headers)?))
         .map_err(store_error)?;
-    let target = store
-        .server(&request.server_id)
+    let (context, target) = store
+        .release_context(
+            reader,
+            &run,
+            &request.server_id,
+            request.transport != Preference::Relay,
+        )
         .await
-        .map_err(store_error)?;
-    if request.transport != Preference::Relay
-        && (!actor.is_superadmin || actor.user.kind != "human")
-    {
-        return Err(store_error(StoreError::Forbidden));
-    }
+        .map_err(release_error)?;
     let git_capable = target
         .last_probe
         .as_ref()
@@ -342,7 +370,7 @@ pub(super) async fn preview(
     } else {
         Transport::Relay
     };
-    let source = source(&store, &run, request.server_id, None, initial).await?;
+    let source = source(&context, request.server_id, None, initial).await?;
     let link = target
         .last_probe
         .as_ref()
@@ -373,79 +401,90 @@ pub(super) async fn preview(
     })?;
     let Source { mut pin, plan, .. } = source;
     pin.transport = transport;
-    authorize(&store, &run, &pin.server_id, &actor)
+    store
+        .verify_release_preview(&context, transport == Transport::GitBuild)
         .await
-        .map_err(store_error)?;
-    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(json!({
-        "expected":pin, "strategy":plan.strategy, "require_approval":plan.require_approval,
-        "timeout_seconds":plan.timeout_seconds, "steps":plan.steps.len(), "rollback_steps":plan.rollback_steps.len(),
-        "transport":transport, "archive_bytes":archive_bytes, "estimate":estimate
-    }))).into_response())
+        .map_err(release_error)?;
+    Ok(private_json(ReleasePreview {
+        expected: pin,
+        strategy: plan.strategy,
+        require_approval: plan.require_approval,
+        timeout_seconds: plan.timeout_seconds,
+        steps: plan.steps.len(),
+        rollback_steps: plan.rollback_steps.len(),
+        transport,
+        archive_bytes,
+        estimate,
+    }))
 }
 
+/// Bind a reviewed configuration and target. Omit expected only for legacy relay clients.
+#[utoipa::path(post,path="/api/v1/runs/{id}/release",operation_id="bind_release",tag="Deployments",request_body=BindRelease,
+    responses((status=200,body=ManagedRelease),(status=400,description="Invalid deployment configuration"),
+    (status=404,description="Missing Run, target or branch"),(status=409,description="Stale preview, existing binding or unavailable target"),
+    (status=413,description="Body exceeds 16 KiB"),(status=422,description="Invalid request or null pin")))]
 pub(super) async fn bind(
     State(store): State<Store>,
     Path(run): Path<String>,
     auth: server_access::Session,
+    headers: HeaderMap,
     Json(request): Json<BindRelease>,
-) -> Response {
-    let Some(ref actor) = auth else {
-        return store_error(StoreError::Forbidden);
-    };
-    if let Err(e) = authorize(&store, &run, &request.server_id, actor).await {
-        return store_error(e);
-    }
+) -> Result<Response, Response> {
+    let reader = ReplayReader::capture(Some(server_access::member_session(&auth, &headers)?))
+        .map_err(store_error)?;
     let transport = request
         .expected
         .as_ref()
         .map(|p| p.transport)
         .unwrap_or_default();
-    if transport == Transport::GitBuild && (!actor.is_superadmin || actor.user.kind != "human") {
-        return store_error(StoreError::Forbidden);
-    }
-    let Source { pin, plan, .. } =
-        match source(&store, &run, request.server_id, request.expected, transport).await {
-            Ok(source) => source,
-            Err(response) => return response,
-        };
-    if let Err(error) = store
-        .bind_release_policy(
-            &run,
-            &pin.server_id,
-            &pin.config_digest,
-            &actor.user.id,
-            jewel_store::ReleasePolicy {
-                delegated: !actor.is_superadmin,
-                require_approval: request.require_approval || plan.require_approval,
-                git_build: transport == Transport::GitBuild,
-            },
-        )
+    let git_build = transport == Transport::GitBuild;
+    let (context, _) = store
+        .release_context(reader, &run, &request.server_id, git_build)
         .await
-    {
-        return store_error(error);
-    }
-    get(State(store), Path(run), auth).await
+        .map_err(release_error)?;
+    let Source { repo, pin, plan } =
+        source(&context, request.server_id, request.expected, transport).await?;
+    let approval = request.require_approval || plan.require_approval;
+    // Lock the branch before acquiring the SQLite writer. Git only verifies;
+    // after SQLite commits its receipt is authoritative even if unlocking fails.
+    tokio::task::spawn_blocking(move || {
+        let mut receipt = None;
+        let verified =
+            jewel_git::with_branch_at(&repo, &pin.branch, &pin.revision, |_| {
+                receipt = Some(tokio::runtime::Handle::current().block_on(
+                    store.bind_release_policy(&context, &pin.config_digest, approval, git_build),
+                ));
+                Ok(())
+            });
+        match receipt {
+            Some(result) => result.map(private_json).map_err(release_error),
+            None => Err(match verified {
+                Err(GitError::CasRejected) => changed(),
+                Err(e) => git_edit_error(e),
+                Ok(()) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }),
+        }
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
 }
 
+/// Read a release as an administrator, automation or the owner with a live target grant.
+#[utoipa::path(get,path="/api/v1/runs/{id}/release",operation_id="get_release",tag="Deployments",
+    responses((status=200,body=ManagedRelease),(status=404,description="No release binding")))]
 pub(super) async fn get(
     State(store): State<Store>,
     Path(run): Path<String>,
     auth: server_access::Session,
-) -> Response {
-    match store.release(&run).await {
-        Ok(binding) => {
-            if let Some(user) = auth.filter(|u| !u.is_superadmin) {
-                if let Err(e) = store
-                    .check_run_server(&run, &user.user.id, Some(&binding.server_id), true)
-                    .await
-                {
-                    return store_error(e);
-                }
-            }
-            Json(binding).into_response()
-        }
-        Err(error) => store_error(error),
-    }
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let reader = ReplayReader::capture(server_access::optional_session(&auth, &headers)?)
+        .map_err(store_error)?;
+    store
+        .visible_release(&reader, &run)
+        .await
+        .map(private_json)
+        .map_err(store_error)
 }
 
 #[derive(Debug)]

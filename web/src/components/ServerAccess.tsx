@@ -2,12 +2,12 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
+import { ApiError, asError, MessageError, parseDate, useFeedback, useLanguage } from "../i18n";
+import type { Api } from "./JewelApp";
 import { useRefresh } from "./Inbox";
 import { NodeDisk, type DiskSample } from "./NodeDisk";
 import { count, validDisk } from "./serverRead";
 
-type Api = <T>(url: string, init?: RequestInit) => Promise<T>;
 type User = { id: string; username: string };
 export type Grant = { user_id: string; manage: boolean; operate: boolean; can_use: boolean; deploy: boolean };
 type Permissions = { items: Grant[]; users: User[] };
@@ -341,7 +341,16 @@ type Target = {
 };
 type Transport = "relay" | "git-build";
 type Preference = Transport | "auto";
-type Binding = { server_id: string; deployment_id?: string | null; require_approval: boolean; transport: Transport };
+type Binding = {
+  run_id: string;
+  server_id: string;
+  config_digest: string;
+  phase: string;
+  deployment_id: string | null;
+  follow_up_task_id: string | null;
+  require_approval: boolean;
+  transport: Transport;
+};
 type ReleasePreview = {
   expected: { server_id: string; branch: string; revision: string; config_digest: string; transport?: Transport };
   transport: Transport;
@@ -359,6 +368,70 @@ type ReleasePreview = {
     comparison?: Record<Transport, { wire_bytes: number; estimate_ms: number }>;
   };
 };
+
+const positive = (value: unknown) => count(value) && value > 0;
+const text = (value: unknown): value is string => typeof value === "string" && !!value.trim();
+const digest = (value: unknown) => text(value) && /^[a-f0-9]{64}$/.test(value);
+function validBinding(row: Binding, run: string) {
+  return (
+    row?.run_id === run &&
+    text(row.server_id) &&
+    digest(row.config_digest) &&
+    (row.transport === "relay" || row.transport === "git-build") &&
+    typeof row.require_approval === "boolean" &&
+    ["bound", "awaiting_approval", "queued", "transferring", "executing", "inspection", "finished"].includes(
+      row.phase,
+    ) &&
+    (row.phase === "bound" ? row.deployment_id === null : text(row.deployment_id)) &&
+    (row.follow_up_task_id === null || (row.phase === "finished" && text(row.follow_up_task_id)))
+  );
+}
+
+function validPreview(plan: ReleasePreview, target: string, preference: Preference) {
+  const pin = plan?.expected;
+  if (
+    !pin ||
+    pin.server_id !== target ||
+    !text(pin.branch) ||
+    !text(pin.revision) ||
+    !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(pin.revision) ||
+    !digest(pin.config_digest) ||
+    !["relay", "git-build"].includes(plan.transport) ||
+    (pin.transport === undefined ? "relay" : pin.transport) !== plan.transport ||
+    (preference !== "auto" && preference !== plan.transport) ||
+    typeof plan.require_approval !== "boolean" ||
+    !["script", "systemd", "compose"].includes(plan.strategy) ||
+    !positive(plan.steps) ||
+    !positive(plan.rollback_steps) ||
+    !positive(plan.timeout_seconds) ||
+    plan.timeout_seconds > 86400 ||
+    !positive(plan.archive_bytes) ||
+    plan.archive_bytes > 64 * 1024 * 1024
+  )
+    return false;
+  const { estimate } = plan;
+  const fallback = preference !== "auto" || plan.transport === "relay";
+  if (estimate === null) return fallback;
+  const cost = (v: { wire_bytes: number; estimate_ms: number }) => positive(v?.wire_bytes) && positive(v.estimate_ms);
+  if (
+    !cost(estimate) ||
+    !positive(estimate.link?.rtt_us) ||
+    estimate.link.rtt_us > 5_000_000 ||
+    !positive(estimate.link.bytes_per_second) ||
+    !text(estimate.probed_at) ||
+    !Number.isFinite(+parseDate(estimate.probed_at))
+  )
+    return false;
+  const { comparison } = estimate;
+  if (comparison === undefined) return fallback;
+  if (preference !== "auto" || !cost(comparison?.relay) || !cost(comparison?.["git-build"])) return false;
+  const winner = comparison["git-build"].estimate_ms < comparison.relay.estimate_ms ? "git-build" : "relay";
+  return (
+    winner === plan.transport &&
+    comparison[winner].estimate_ms === estimate.estimate_ms &&
+    comparison[winner].wire_bytes === estimate.wire_bytes
+  );
+}
 
 function ReleaseSummary({ plan, auto }: { plan: ReleasePreview; auto: boolean }) {
   const { tr, time, locale } = useLanguage();
@@ -432,6 +505,8 @@ export function ReleaseTarget({
   const { tr } = useLanguage();
   const url = `/api/v1/runs/${encodeURIComponent(run)}/release`;
   const [bound, setBound] = useState<Binding | null>();
+  const [readVersion, setReadVersion] = useState(0);
+  const writing = useRef<AbortController | null>(null);
   const [target, setTarget] = useState("");
   const [transport, setTransport] = useState<Preference>("relay");
   const [approval, setApproval] = useState(false);
@@ -445,39 +520,41 @@ export function ReleaseTarget({
   const [error, setError] = useFeedback();
   useEffect(() => {
     const controller = new AbortController();
-    const { signal } = controller;
-    api<Binding>(url, { signal })
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+    api<Binding>(url, { signal }, 200)
       .then((row) => {
-        if (!signal.aborted) setBound(row);
+        signal.throwIfAborted();
+        if (!validBinding(row, run)) throw new MessageError("releaseUnconfirmed");
+        setBound(row);
       })
       .catch((e) => {
-        if (signal.aborted) return;
+        if (controller.signal.aborted) return;
         if (e instanceof ApiError && e.status === 404) setBound(null);
         else if (!bindable && e instanceof ApiError && e.status === 403) return;
         else setError(asError(e));
       });
-    return () => controller.abort();
-  }, [api, url, setError, bindable]);
+    return () => {
+      controller.abort();
+      writing.current?.abort();
+    };
+  }, [api, url, run, setError, bindable, readVersion]);
   const ready = bindable && bound === null && selected?.status === "ready";
   useEffect(() => {
     if (!ready) return;
     const controller = new AbortController();
-    api<ReleasePreview>(`${url}/preview`, {
-      method: "POST",
-      body: JSON.stringify({ server_id: target, transport }),
-      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(35000)]),
-    })
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(35000)]);
+    api<ReleasePreview>(
+      `${url}/preview`,
+      {
+        method: "POST",
+        body: JSON.stringify({ server_id: target, transport }),
+        signal,
+      },
+      200,
+    )
       .then((data) => {
-        if (controller.signal.aborted) return;
-        if (
-          data.expected?.server_id !== target ||
-          !data.expected.revision ||
-          !data.expected.config_digest ||
-          (transport !== "auto" && data.transport !== transport) ||
-          (data.transport !== "relay" && data.transport !== "git-build") ||
-          (transport === "auto" && data.transport === "git-build" && !data.estimate?.comparison) ||
-          (data.expected.transport ?? "relay") !== data.transport
-        ) {
+        signal.throwIfAborted();
+        if (!validPreview(data, target, transport)) {
           setError("releaseEstimateFailed");
           return;
         }
@@ -502,25 +579,50 @@ export function ReleaseTarget({
   const canBind =
     ready && preview?.expected.server_id === target && !busy && (preview.transport !== "git-build" || canGit);
   async function bind() {
-    if (!preview || !canBind) return;
+    if (!preview || !canBind || writing.current) return;
+    const controller = new AbortController();
+    writing.current = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+    const required = approval || preview.require_approval;
     setBusy(true);
     setError("");
     try {
-      const result = await api<Binding>(url, {
-        method: "POST",
-        body: JSON.stringify({
-          server_id: target,
-          require_approval: approval || preview.require_approval,
-          expected: preview.expected,
-        }),
-        signal: AbortSignal.timeout(30000),
-      });
+      const result = await api<Binding>(
+        url,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            server_id: target,
+            require_approval: required,
+            expected: preview.expected,
+          }),
+          signal,
+        },
+        200,
+      );
+      signal.throwIfAborted();
+      if (
+        !validBinding(result, run) ||
+        result.phase !== "bound" ||
+        result.server_id !== target ||
+        result.config_digest !== preview.expected.config_digest ||
+        result.transport !== preview.transport ||
+        result.require_approval !== required
+      )
+        throw new MessageError("releaseUnconfirmed");
       setBound(result);
     } catch (e) {
+      if (controller.signal.aborted) return;
       setPreview(undefined);
       if (e instanceof ApiError && e.code === "release_preview_changed") setError("releasePreviewChanged");
-      else setError(e instanceof ApiError && e.status === 400 ? "releaseConfigRequired" : asError(e));
+      else if (e instanceof ApiError && [400, 413, 415, 422].includes(e.status))
+        setError(e.status === 400 ? "releaseConfigRequired" : asError(e));
+      else {
+        setBound(undefined);
+        setError("releaseUnconfirmed");
+      }
     } finally {
+      writing.current = null;
       setBusy(false);
     }
   }
@@ -629,6 +731,20 @@ export function ReleaseTarget({
       {error && (
         <p role="alert" className="text-[var(--bad)]">
           {error}
+          {bound === undefined && (
+            <button
+              className="j-btn j-btn-sm ml-2"
+              disabled={busy}
+              onClick={() => {
+                reset("");
+                setTransport("relay");
+                setApproval(false);
+                setReadVersion((v) => v + 1);
+              }}
+            >
+              {tr("refresh")}
+            </button>
+          )}
         </p>
       )}
     </section>

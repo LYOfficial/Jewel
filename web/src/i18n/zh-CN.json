@@ -125,6 +125,7 @@
   "releaseArchiveLimit": "当前归档超出 SSH 传输的 64 MiB 上限。请缩小归档后刷新。",
   "releaseEstimateFailed": "无法生成部署预览，请稍后刷新。",
   "releasePreviewChanged": "部署目标或默认分支已变更。请刷新预览后重新核对。",
+  "releaseUnconfirmed": "无法确认部署绑定结果。请刷新并核对当前目标后再操作。",
   "nodeAgentRuntime": "智能体运行环境",
   "nodeAgentSandbox": "智能体与评测沙箱",
   "nodeSandbox": "作业离线沙箱",

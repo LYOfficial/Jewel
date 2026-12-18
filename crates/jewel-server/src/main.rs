@@ -240,11 +240,6 @@ async fn serve() -> Result<()> {
         .route("/metrics", get(metrics::scrape))
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
-        .route(
-            "/api/v1/runs/{id}/release",
-            get(releases::get).post(releases::bind),
-        )
-        .route("/api/v1/runs/{id}/release/preview", post(releases::preview))
         .route("/api/v1/deployments", post(create_deployment))
         .route(
             "/api/v1/deployments/{id}/state",

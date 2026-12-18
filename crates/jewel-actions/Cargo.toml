@@ -10,3 +10,4 @@ jewel-core = { path = "../jewel-core" }
 serde.workspace = true
 serde_yaml.workspace = true
 thiserror.workspace = true
+utoipa.workspace = true

@@ -90,7 +90,10 @@ pub(super) async fn available(
     Ok(())
 }
 
-async fn snapshot(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Snapshot, StoreError> {
+pub(super) async fn snapshot(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: &str,
+) -> Result<Snapshot, StoreError> {
     let mut row: Snapshot = sqlx::query_as(
         "SELECT r.owner,r.name,r.default_branch,
         json_array(r.id,r.owner,r.name,r.default_branch,v.version) AS revision FROM repositories r

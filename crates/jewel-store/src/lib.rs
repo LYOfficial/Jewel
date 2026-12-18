@@ -85,7 +85,7 @@ mod release_archives;
 pub use release_archives::ReleaseArchive;
 mod releases;
 pub use releases::{
-    DeploymentDetail, ManagedRelease, PortReport, RelayUpdate, ReleaseOutcome, ReleasePolicy,
+    DeploymentDetail, ManagedRelease, PortReport, RelayUpdate, ReleaseContext, ReleaseOutcome,
 };
 mod repository_creation;
 pub use repository_creation::RepositoryCreation;
@@ -2839,9 +2839,16 @@ impl Store {
     }
 
     pub async fn server(&self, id: &str) -> Result<ServerRecord, StoreError> {
+        Self::server_in(&mut *self.pool.acquire().await?, id).await
+    }
+
+    async fn server_in(
+        db: &mut sqlx::SqliteConnection,
+        id: &str,
+    ) -> Result<ServerRecord, StoreError> {
         sqlx::query_as("SELECT s.*, p.last_probe, p.probed_at FROM servers s LEFT JOIN server_probes p ON p.server_id=s.id WHERE s.id = ?")
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(db)
             .await?
             .ok_or(StoreError::NotFound)
     }

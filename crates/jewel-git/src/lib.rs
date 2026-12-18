@@ -1857,8 +1857,26 @@ pub fn with_branch_pair(
     if current.0 == target.0 {
         return Err(GitError::InvalidRef);
     }
+    with_verified_branches(repo, &[current, target], publish)
+}
+
+/// Hold the direct branch at the reviewed revision through a binding transaction.
+pub fn with_branch_at(
+    repo: &Path,
+    branch: &str,
+    revision: &str,
+    publish: impl FnOnce(&Path) -> Result<(), GitError>,
+) -> Result<(), GitError> {
+    with_verified_branches(repo, &[(branch, revision)], publish)
+}
+
+fn with_verified_branches(
+    repo: &Path,
+    branches: &[(&str, &str)],
+    publish: impl FnOnce(&Path) -> Result<(), GitError>,
+) -> Result<(), GitError> {
     let mut commands = String::new();
-    for (branch, oid) in [current, target] {
+    for &(branch, oid) in branches {
         validate_branch(branch)?;
         check_oid(oid)?;
         if branch_head(repo, branch)? != oid
@@ -3294,6 +3312,21 @@ mod tests {
                 .success());
         }
         let head = branch_head(&repo, "main").unwrap();
+        with_branch_at(&repo, "main", &head, |locked| {
+            assert!(run_git(
+                locked,
+                &["update-ref", "-d", "refs/heads/main", &head],
+                None
+            )
+            .is_err());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(branch_head(&repo, "main").unwrap(), head);
+        assert!(matches!(
+            with_branch_at(&repo, "main", &"0".repeat(40), |_| panic!("stale release")),
+            Err(GitError::CasRejected)
+        ));
         let aborted = std::panic::catch_unwind(|| {
             create_branch_cas(&repo, "agent/editor", "main", |_| {
                 panic!("policy check failed")

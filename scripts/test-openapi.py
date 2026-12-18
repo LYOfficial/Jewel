@@ -1740,6 +1740,63 @@ def check_deployment_history(call, directory, admin, member, actor, task):
     print('Deployment history: cursors, hidden run links, revocation, audited rejection and inspection OK')
 
 
+def check_release(call, directory, spec, admin, member, model):
+    static = fixture['STATIC']
+    call('repositories', dict(owner='admin', name='delivery'), 201)
+    code = 'repositories/admin/delivery/'
+    config = (Path(__file__).parent / 'demo-service/.jewel/jewel.yml').read_text(encoding='utf8')
+    change = dict(branch='main', expected_head='', initialize=True, message='Deployment policy',
+                  changes=[dict(path='.jewel/jewel.yml', content=config, create_only=True)])
+    oid = call(code+'commit', change, 201)['commit_id']
+    call(code+'models', dict(coder=model), method='PUT')
+    task = call('tasks', dict(owner='admin', repository='delivery', title='Bind target'), 201)['id']
+    run = call('tasks/'+task+'/runs', {}, 201)['id']
+    path = 'runs/'+run+'/release'
+    preview = path+'/preview'
+    target = dict(server_id='target')
+    for token, status in ((None, 401), (member, 403), (static, 403)):
+        call(preview, target, status, token=token)
+        call(path, target, status, token=token)
+    call(path, status=404)
+    call(preview, target, 409)
+    schema = Draft202012Validator(spec).evolve(schema=spec['components']['schemas']['BindRelease'])
+    assert schema.is_valid(target) and not schema.is_valid(dict(target, expected=None))
+    api(path, dict(target, expected=None), admin, 422)
+    api(path, dict(server_id='x'*16384), admin, 413)
+    api(preview, dict(server_id='x'*4096), admin, 413)
+    with closing(sqlite3.connect(directory/'jewel.db')) as db:
+        with db:
+            db.execute("UPDATE servers SET host_key_confirmed=1,status='ready' WHERE id='target'")
+        plan = call(preview, target)
+        pin = dict(target, revision=oid, branch='main', config_digest=hashlib.sha256(config.encode()).hexdigest())
+        assert plan['expected'] == pin and plan['estimate'] is None and plan['transport'] == 'relay'
+        assert 'demo-release' not in json.dumps(plan)
+        assert call(path, dict(target, expected=dict(pin, revision='a'*40)), 409)['error'] == 'release_preview_changed'
+        with db:
+            sample = dict(link=dict(rtt_us=200000, bytes_per_second=10000), node=dict(git_build=1))
+            db.execute("INSERT OR REPLACE INTO server_probes(server_id,last_probe) VALUES('target',?)", (json.dumps(sample),))
+        auto = call(preview, dict(target, transport='auto'))
+        estimate = auto['estimate']
+        assert estimate['comparison'][auto['transport']]['estimate_ms'] == estimate['estimate_ms']
+        git = call(preview, dict(target, transport='git-build'))
+        assert git['expected'] == dict(pin, transport='git-build')
+        body = dict(target, expected=git['expected'], require_approval=True)
+        db.executescript("""CREATE TRIGGER fail_binding BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.event'='release.bound' BEGIN SELECT RAISE(ABORT,'fixture'); END;""")
+        api(path, body, admin, 500)
+        call(path, status=404)
+        assert not db.execute('SELECT 1 FROM release_git_grants WHERE run_id=?', (run,)).fetchone()
+        db.executescript('DROP TRIGGER fail_binding;')
+        bound = call(path, body)
+        assert bound == call(path) == call(path, token=static)
+        assert bound['phase'] == 'bound' and bound['require_approval'] and bound['transport'] == 'git-build'
+        assert bound['config_digest'] == pin['config_digest'] and bound['run_id'] == run
+        call(path, body, 409)
+        call(path, token=member, status=403)
+        assert db.execute("SELECT count(*) FROM audit_log WHERE event->>'$.event'='release.bound' AND event->>'$.run_id'=?", (run,)).fetchone() == (1,)
+    print('Managed release: pinned Git, relay and automatic costs, atomic audit, bounds and automation read OK')
+
+
 def check_outer_limit(path, admin):
     # The outer limit rejects Content-Length before reading any body. Sending
     # the entire 2 MiB can race the early close and hide the 413 on Windows.
@@ -2531,9 +2588,9 @@ def exercise(spec, directory, admin, extra_secrets, password):
     check_model_choices(call, admin, fresh, invite['user']['id'], model, directory, extra_secrets)
     check_chat(call, spec, check, admin, extra_secrets)
     for key, field in [('RepositoryBranchRequest', 'from_branch'), ('CreatePullRequestRequest', 'target_branch')]:
-        model = spec['components']['schemas'][key]
-        assert field not in model['required'] and model['properties'][field]['type'] == 'string'
-        assert 'default' not in model['properties'][field]
+        definition = spec['components']['schemas'][key]
+        assert field not in definition['required'] and definition['properties'][field]['type'] == 'string'
+        assert 'default' not in definition['properties'][field]
     for invalid in ['HEAD', '-option', 'agent', 'agent/run', 'bad..name', 'test\u3000', '界'*84]:
         call('repositories', dict(owner='admin', name='invalid', default_branch=invalid), 400)
     assert not (directory / 'repos/admin/invalid.git').exists()
@@ -2575,6 +2632,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     check_handoff(call, directory, admin, fresh, task)
     check_proxy(call, spec, admin, fresh)
     check_deployment_history(call, directory, admin, fresh, invite['user']['id'], task['id'])
+    check_release(call, directory, spec, admin, fresh, model)
     call('audit', {}, 403, token=fresh)
     # Creation recovery deliberately revokes all of Alice's sessions.
     check_creation(directory, admin, fresh, invite['user']['id'])

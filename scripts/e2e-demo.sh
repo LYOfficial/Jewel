@@ -1336,6 +1336,7 @@ done
 python3 scripts/test-release-archives.py "$deployment_id" "$failed_deployment" --verify
 echo "[13/16] exercise command failure, SSH disconnect, lease expiry and journal replay"
 broken_revision=$(demo_git ls-remote "$git_url" refs/heads/main | cut -f1)
+test "$broken_revision" = "$held_head"
 test "$broken_revision" != "$revision"
 python3 scripts/test-deploy-recovery.py "$revision" "$broken_revision"
 check_service

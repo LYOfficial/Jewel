@@ -34,7 +34,7 @@ jobs:
           # Include manual runs, initial pushes and pushes spanning multiple commits.
           if [[ -z "$BEFORE" ]] || ! git diff --quiet "$BEFORE" HEAD -- \
             .github/workflows/demo.yml Dockerfile docker-compose.yml .dockerignore \
-            scripts/{boot-install-vm.sh,guest-install.sh,load-runtime.sh,test-compose-install.py,e2e-demo.sh,compose-demo.yml,Dockerfile.demo-node,demo*}; then
+            scripts/{boot-install-vm.sh,guest-install.sh,load-runtime.sh,test-compose-install.py,test-deploy-recovery.py,e2e-demo.sh,compose-demo.yml,Dockerfile.demo-node,demo*}; then
             echo 'install=true' >> "$GITHUB_OUTPUT"
           fi
       - name: Check Compose and Linux traffic shaping

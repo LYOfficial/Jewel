@@ -52,4 +52,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    HTTPServer(("127.0.0.1", 8080), Handler).serve_forever()
+    import os
+
+    with HTTPServer(("127.0.0.1", 8080), Handler) as server:
+        # Listening and healthy are different: the failure revision must serve 503.
+        if (fd := os.environ.pop('DEMO_LISTEN_FD', None)) is not None:
+            with os.fdopen(int(fd), 'wb') as ready:
+                ready.write(b'1')
+        server.serve_forever()

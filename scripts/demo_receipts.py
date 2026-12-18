@@ -23,6 +23,8 @@ REASONS = (
     ('missing verified Git archive', 'git_receipt'), ('record already exists', 'conflict'),
     ('database error:', 'database'), ('deadline has elapsed', 'deadline'), ('node ', 'execution'),
     ('HTTP health check', 'http'), ('proxy health check', 'proxy'),
+    ('step publish exited with status 21', 'stop'), ('step publish exited with status 22', 'listen'),
+    ('step publish exited with status', 'stage'), ('deployment lease expired', 'expired'),
 )
 
 FIELDS = {
@@ -37,6 +39,16 @@ FIELDS = {
     **{k: '[0-9]{1,10}' for k in ('manifests', 'confirmed', 'total', 'resumed_at', 'wait_ms')},
 }
 PREFIX = 'Release diagnostic: '
+RECOVERY_OK = ('Recovery OK: SSH dropped during verification, expiry, cancellation, renewal past original lease, '
+               'replay and no late actions')
+PROXY_OK = 'Proxy verification: forwarded-only 503 rolled back; HTTPS passed and lost verdict reconciled without a second switch OK'
+RECOVERY_ERROR = re.compile(
+    r'Recovery diagnostic: case=(?:setup|command|disconnect|cancel|renew|rollback_health|interrupted|unstable|deadline|'
+    r'ports-incomplete|ports-local|ports-warn|ports-block|unknown) line=[0-9]{1,6} '
+    r'state=(?:running|cancelling|rolling_back|rolled_back|succeeded|failed|rollback_failed|interrupted|lease_expired|cancelled|unknown) '
+    r'failure=(?:preflight|deploy|verify|unknown) '
+    r'reason=(?:timeout|json|rollback_health|lease_expired|cancelled|deadline|health|port_exposed|interrupted|assertion|other)'
+)
 ID = r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
 
 
@@ -89,7 +101,7 @@ print(json.dumps(dict(journal=j.get('state'), failure=j.get('failure_phase'),
 def guest(image):
     steps = re.findall(r'^echo "(\[[0-9]+/16\] [^"]+)"$', Path(__file__).with_name('e2e-demo.sh').read_text(), re.M)
     step = probes = 0
-    verified = passed = resumed = recovered = failed = False
+    verified = passed = resumed = recovered = replayed = proxied = failed = False
     pattern = ' '.join(f'{k}=(?:{v}|unknown)' for k, v in FIELDS.items())
     for raw in sys.stdin.buffer:
         line = raw.rstrip(b'\r\n').decode(errors='replace')
@@ -103,15 +115,21 @@ def guest(image):
             resumed = step == 10
         elif re.fullmatch(r'HTTP 503 triggered rollback to [a-f0-9]{40}; follow-up task ' + ID, line):
             recovered = step == 10 and resumed and probes == 2
+        elif line == RECOVERY_OK:
+            replayed = step == 13 and recovered
+        elif line == PROXY_OK:
+            proxied = step == 16 and replayed
         elif line == 'E2E demo passed (16/16)':
-            passed = step == 16
+            passed = step == 16 and proxied
         elif re.fullmatch(r'::error file=scripts/e2e-demo\.sh,line=[0-9]+::Compose acceptance (assertion failed|exited with status [0-9]+)', line):
             failed = True
         elif re.fullmatch(r'No plaintext demo keys: [0-9]+ API responses, [0-9]+ log rows, [0-9]+ checkpoints, service logs, SQLite/WAL and worker/trusted/deploy state OK', line):
             pass
         elif line.startswith('qdisc netem ') and 'delay 200ms loss 2% rate 2Mbit' in line:
             line = 'qdisc netem delay 200ms loss 2% rate 2Mbit'
-        elif not re.fullmatch(PREFIX + pattern, line):
+        elif RECOVERY_ERROR.fullmatch(line) or re.fullmatch(PREFIX + pattern, line):
+            failed = True
+        else:
             continue
         print(line, flush=True)
     if failed or not (step == len(steps) == 16 and verified and recovered and passed):

@@ -6,7 +6,52 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import traceback
 from urllib.parse import urlsplit
+
+
+SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+       '-o', 'UserKnownHostsFile=/data/demo_known_hosts', '-i', '/data/demo_ed25519',
+       'jewel@sshd-deploy', '.jewel/bin/jewel-node']
+
+
+class RecoveryDiagnostic:
+    def __init__(self):
+        self.begin('setup')
+
+    def begin(self, case):
+        self.case = case
+        self.journal = {}
+
+    def report(self, error):
+        def field(value, allowed):
+            return value if value in allowed.split() else 'unknown'
+
+        line = next((f.lineno for f in reversed(traceback.extract_tb(error.__traceback__)) if f.filename == __file__), 0)
+        case = field(self.case, 'setup command disconnect cancel renew rollback_health interrupted unstable deadline '
+                                'ports-incomplete ports-local ports-warn ports-block')
+        journal = self.journal if isinstance(self.journal, dict) else {}
+        state = field(journal.get('state'), 'running cancelling rolling_back rolled_back succeeded failed '
+                                            'rollback_failed interrupted lease_expired cancelled')
+        failure = field(journal.get('failure_phase'), 'preflight deploy verify')
+        detail = str(journal.get('last_error') or '')
+        if isinstance(error, subprocess.TimeoutExpired):
+            reason = 'timeout'
+        elif isinstance(error, json.JSONDecodeError):
+            reason = 'json'
+        elif isinstance(error, AssertionError):
+            reason = next((code for text, code in (
+                ('rollback: health:', 'rollback_health'), ('lease expired', 'lease_expired'),
+                ('cancelled', 'cancelled'), ('timed out', 'deadline'), ('health', 'health'),
+                ('port_exposed', 'port_exposed'), ('interrupted', 'interrupted'),
+            ) if text in detail), 'assertion')
+        else:
+            reason = 'other'
+        print(f'Recovery diagnostic: case={case} line={line} state={state} failure={failure} reason={reason}',
+              file=sys.stderr, flush=True)
+
+
+diagnostic = RecoveryDiagnostic()
 
 
 def compose(service, *args, data=None, expected=0):
@@ -16,33 +61,141 @@ def compose(service, *args, data=None, expected=0):
     return result.stdout
 
 
-def rpc(method, params, disconnect=False, interrupted=False, broken_engine=False):
-    command = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-               '-o', 'UserKnownHostsFile=/data/demo_known_hosts', '-i', '/data/demo_ed25519',
-               'jewel@sshd-deploy', '.jewel/bin/jewel-node']
+def request_line(method, params):
+    return json.dumps(dict(id=1, method='deploy.' + method, params=params)) + '\n'
+
+
+def rpc(method, params, interrupted=False, broken_engine=False):
+    command = SSH.copy()
     if broken_engine:
         command[-1] = 'JEWEL_DOCKER_SOCKET=/dev/null .jewel/bin/jewel-node'
-    if disconnect:
-        command = ['timeout', '2', *command]
-    line = json.dumps(dict(id=1, method='deploy.' + method, params=params)) + '\n'
     # An SSH login shell may exec the node directly (signal) or report 128+9.
-    output = compose('jewel', *command, data=line, expected=124 if disconnect else (137, 255) if interrupted else 0)
+    output = compose('jewel', *command, data=request_line(method, params), expected=(137, 255) if interrupted else 0)
     if interrupted:
         assert not output
         return
-    if not disconnect:
-        response = json.loads(output)
-        assert response['id'] == 1 and 'result' in response, response
-        return response['result']
+    response = json.loads(output)
+    assert response['id'] == 1 and isinstance(response.get('result'), dict), response
+    diagnostic.journal = response['result']
+    return response['result']
+
+
+# Only the first line goes to SSH. The second is a control message for its
+# parent in the controller container, not for docker compose or the node.
+DISCONNECT = '''IFS= read -r request
+(exec "$@" <<EOF
+$request
+EOF
+) &
+client=$!
+action=abort
+IFS= read -r action || action=abort
+kill -KILL "$client"
+status=0
+wait "$client" 2>/dev/null || status=$?
+test "$action" = disconnect && test "$status" = 137'''
+
+# A pending action is only intent. Wait for the actual command on the target,
+# then read its atomic journal. Reconcile would fence a not-yet-delivered plan.
+WAIT_VERIFY = '''import json, pathlib, sys, time
+root = pathlib.Path('/home/jewel/.jewel')
+case = sys.argv[1]
+started = root / (case + '-actions.started')
+path = root / 'deploys' / (case + '.json')
+deadline = time.monotonic() + 15
+while True:
+    ready = started.exists() and started.read_text() == 'started\\n'
+    journal = json.loads(path.read_bytes()) if path.exists() else {}
+    if ready or journal.get('state', 'running') != 'running' or time.monotonic() >= deadline:
+        print(json.dumps([ready, journal, (root / 'current').read_text()]))
+        break
+    time.sleep(.05)'''
+
+
+def assert_verifying(journal, identity):
+    assert all(journal[key] == value for key, value in identity.items()), journal
+    assert journal['state'] == 'running' and journal['completed_steps'] == ['switch'], journal
+    assert journal.get('pending_action') == dict(phase='verify'), journal
+    assert isinstance(journal['lease_expires_at'], int) and journal['lease_expires_at'] > time.time(), journal
+
+
+def disconnect_plan(params, identity):
+    assert os.environ['COMPOSE_PROJECT_NAME'].startswith('jewel-e2e-')
+    command = ['docker', 'compose', 'exec', '-T', 'jewel', 'sh', '-ec', DISCONNECT, 'drop-client', *SSH]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as channel:
+        action = b'abort\n'
+        try:
+            channel.stdin.write(request_line('plan', params).encode())
+            channel.stdin.flush()
+            ready, journal, current = json.loads(compose('sshd-deploy', 'python3', '-I', '-c', WAIT_VERIFY,
+                                                         identity['deployment_id']))
+            diagnostic.journal = journal
+            assert ready and current == identity['revision'], journal
+            assert_verifying(journal, identity)
+            assert channel.poll() is None
+            action = b'disconnect\n'
+        finally:
+            try:
+                output, _ = channel.communicate(action, timeout=10)
+            except subprocess.TimeoutExpired:
+                channel.kill()
+                raise
+        assert channel.returncode == 0 and not output, (channel.returncode, output)
+    result = rpc('reconcile', identity)
+    assert_verifying(result, identity)
+    assert result == journal, result
+    return result
+
+
+def check_disconnect(params, identity, marker):
+    case = identity['deployment_id']
+    result = disconnect_plan(params, identity)
+    assert compose('sshd-deploy', 'cat', '/home/jewel/.jewel/current') == identity['revision']
+    old_expiry = result['lease_expires_at']
+    release = '/home/jewel/' + marker + '.release'
+    if case == 'cancel':
+        result = rpc('cancel', dict(deployment_id=case))
+        assert result['state'] == 'cancelling', result
+    elif case == 'renew':
+        renewed = rpc('renew', dict(deployment_id=case, lease_seconds=30))
+        assert_verifying(renewed, identity)
+        assert renewed['lease_expires_at'] > old_expiry, renewed
+        # The guest and its containers share CLOCK_REALTIME. Keep the probe
+        # blocked past the original epoch expiry and the node's 200ms tick.
+        delay = old_expiry + 1 - time.time()
+        assert delay <= params['lease_seconds'] + 1, delay
+        time.sleep(max(0, delay))
+        assert time.time() > old_expiry
+        result = rpc('reconcile', identity)
+        assert_verifying(result, identity)
+        assert result == renewed, result
+        compose('sshd-deploy', 'touch', release)
+    deadline = time.monotonic() + 20
+    while result['state'] in ('running', 'cancelling', 'rolling_back') and time.monotonic() < deadline:
+        time.sleep(.3)
+        result = rpc('reconcile', identity)
+    if case != 'renew':
+        reason = 'cancelled' if case == 'cancel' else 'lease expired'
+        assert result['failure_phase'] == 'verify' and reason in result['last_error'], result
+        if case == 'disconnect':
+            assert time.time() >= old_expiry
+        # Give a leaked verifier a chance to leave evidence even if curl fails.
+        assert result['state'] == 'rolled_back', result
+        compose('sshd-deploy', 'touch', release)
+    return result
 
 
 def main(good, broken):
+    diagnostic.begin('setup')
     key = compose('sshd-deploy', 'cat', '/etc/ssh/ssh_host_ed25519_key.pub')
     # Pin once in the disposable project volume: the controller restarts before Compose checks.
     compose('jewel', 'sh', '-ec', 'umask 077; cat > /data/demo_known_hosts', data='sshd-deploy ' + key)
     restore = ['python3', '/usr/local/bin/demo-release', 'restore']
-    healthy = dict(kind='http', host='127.0.0.1', port=8080, path='/healthz', timeout_ms=2000)
+    # Match scripts/demo-service/.jewel/jewel.yml, including startup retries.
+    healthy = dict(kind='http', host='127.0.0.1', port=8080, path='/healthz', timeout_ms=2000,
+                   attempts=6, consecutive_successes=2, interval_ms=200)
     for case in ('command', 'disconnect', 'cancel', 'renew', 'rollback_health'):
+        diagnostic.begin(case)
         active = case in ('disconnect', 'cancel', 'renew')
         identity = dict(deployment_id=case, revision=broken, plan_id='release-' + case)
         marker = '.jewel/' + case + '-actions'
@@ -56,32 +209,21 @@ def main(good, broken):
             if case == 'rollback_health':
                 plan['rollback_health_check'] = dict(kind='command', command=['false'], timeout_ms=1000)
         else:
-            # Leave verification pending longer than both the SSH channel and lease.
             if case == 'renew':
                 switch['environment']['JEWEL_ROLLBACK_REVISION'] = good
                 identity['revision'] = plan['revision'] = good
-            plan['health_check'] = dict(kind='command', command=['sh', '-ec',
-                'sleep 7; curl -fsS http://127.0.0.1:8080/healthz; echo verified >> ' + marker], timeout_ms=12000)
-        params = dict(deployment_id=case, plan=plan, lease_seconds=5)
-        result = rpc('plan', params, disconnect=active)
+            probe = '''echo started >> "$1.started"
+while ! test -f "$1.release"; do sleep .05; done
+echo released >> "$1.started"
+curl -fsS http://127.0.0.1:8080/healthz
+echo verified >> "$1"'''
+            plan['health_check'] = dict(kind='command', command=['sh', '-ec', probe, 'verify', marker],
+                                        attempts=1, timeout_ms=45000)
+        params = dict(deployment_id=case, plan=plan, lease_seconds=10)
         if active:
-            result = rpc('reconcile', identity)
-            assert result['state'] == 'running' and result['completed_steps'] == ['switch'], result
-            assert compose('sshd-deploy', 'cat', '/home/jewel/.jewel/current') == identity['revision']
-            if case == 'cancel':
-                result = rpc('cancel', dict(deployment_id=case))
-                assert result['state'] == 'cancelling', result
-            if case == 'renew':
-                renewed = rpc('renew', dict(deployment_id=case, lease_seconds=15))
-                assert renewed['lease_expires_at'] > result['lease_expires_at'], renewed
-            deadline = time.monotonic() + 10
-            while result['state'] in ('running', 'cancelling', 'rolling_back') and time.monotonic() < deadline:
-                time.sleep(.3)
-                result = rpc('reconcile', identity)
-            if case != 'renew':
-                reason = 'cancelled' if case == 'cancel' else 'lease expired'
-                assert result['failure_phase'] == 'verify' and reason in result['last_error'], result
+            result = check_disconnect(params, identity, marker)
         else:
+            result = rpc('plan', params)
             assert result['failure_phase'] == 'deploy' and 'status 7' in result['last_error'], result
             assert 'private-diagnostic' not in str(result)
         expected = {'renew': 'succeeded', 'rollback_health': 'rollback_failed'}.get(case, 'rolled_back')
@@ -94,18 +236,26 @@ def main(good, broken):
         assert compose('sshd-deploy', 'cat', '/home/jewel/.jewel/current') == good
         action = 'verified' if case == 'renew' else 'rollback'
         assert compose('sshd-deploy', 'cat', '/home/jewel/' + marker) == action + '\n'
-        print(case, expected, 'and journal replay OK')
-    # After the original checks would have finished, no late verification may have run.
+        if active:
+            progress = 'started\nreleased\n' if case == 'renew' else 'started\n'
+            assert compose('sshd-deploy', 'cat', '/home/jewel/' + marker + '.started') == progress
+        print(case, expected, 'and journal replay OK', flush=True)
+    # Both gates have been open for the entire renewal and rollback-health cases.
     for case in ('cancel', 'disconnect'):
+        diagnostic.begin(case)
         assert compose('sshd-deploy', 'cat', f'/home/jewel/.jewel/{case}-actions') == 'rollback\n'
+        assert compose('sshd-deploy', 'cat', f'/home/jewel/.jewel/{case}-actions.started') == 'started\n'
+    diagnostic.begin('interrupted')
     check_interrupted_rollback(good)
     check_health_policy(good)
     check_ports(good)
+    print('Recovery OK: SSH dropped during verification, expiry, cancellation, renewal past original lease, replay and no late actions', flush=True)
 
 
 def check_ports(revision):
     # Only inside the disposable SSH target (no host port mappings). The
     # process exits on a marker or a short deadline, even on test failure.
+    diagnostic.begin('ports-incomplete')
     assert os.environ['COMPOSE_PROJECT_NAME'].startswith('jewel-e2e-')
     plan = dict(plan_id='release-ports-incomplete', revision=revision,
                 steps=[dict(id='switch', command=['touch', '.jewel/unexpected-switch'])],
@@ -119,6 +269,7 @@ def check_ports(revision):
         compose('sshd-deploy', 'test', '!', '-e', '/home/jewel/.jewel/unexpected-' + action)
     for case, block, host in [('local', True, '127.0.0.1'), ('warn', False, '0.0.0.0'), ('block', True, '0.0.0.0')]:
         name = 'ports-' + case
+        diagnostic.begin(name)
         marker = '.jewel/' + name
         launch = '''import os, socket, time, pathlib, sys
 s = socket.socket()
@@ -161,15 +312,18 @@ for _ in range(300):
 
 def check_health_policy(revision):
     for case in ('unstable', 'deadline'):
+        diagnostic.begin(case)
         marker = f'.jewel/{case}-probes'
         probe = f'echo probe >> {marker}; test "$(wc -l < {marker})" != 2'
         # A single 200-equivalent success must not promote the deployment. A
         # timeout while waiting for stability must still permit verified rollback.
         health = dict(kind='command', command=['sh', '-ec', probe], attempts=3,
-                      consecutive_successes=2, interval_ms=100 if case == 'unstable' else 3000)
+                      consecutive_successes=2, interval_ms=100 if case == 'unstable' else 10000)
         rollback = dict(kind='command', command=['sh', '-ec', 'echo checked >> ' + marker],
                         attempts=2, consecutive_successes=2)
-        plan = dict(plan_id='release-' + case, revision=revision, timeout_seconds=1 if case == 'deadline' else 10,
+        # The budget includes preflight and durable journal writes on the guest
+        # disk. Allow the first probe to start but never the second one.
+        plan = dict(plan_id='release-' + case, revision=revision, timeout_seconds=5 if case == 'deadline' else 10,
                     steps=[dict(id='prepare', command=['true'])], health_check=health,
                     rollback_steps=[dict(id='restore', command=['sh', '-ec', 'echo restored >> ' + marker])],
                     rollback_health_check=rollback)
@@ -385,4 +539,8 @@ if __name__ == '__main__':
     elif sys.argv[1] in ('inspect', 'approve'):
         inspect_in_browser(*sys.argv[2:])
     else:
-        main(*sys.argv[1:])
+        try:
+            main(*sys.argv[1:])
+        except Exception as error:
+            diagnostic.report(error)
+            raise SystemExit(1) from None

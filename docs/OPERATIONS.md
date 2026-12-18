@@ -99,6 +99,13 @@ and interrupted lease recovery. Check each guest's cleanup and the host's VM
 teardown before counting it as passed. Run the VM scripts only on disposable
 KVM runners; the guest setup installs packages as root.
 
+For a failed demo, check `Release diagnostic` and `Recovery diagnostic` in
+the guest log. `stop` and `listen` identify a failed service switch. Listening
+only confirms the new process bound its socket; the node still checks HTTP
+status and the proxy separately. The SSH recovery test cuts the client during
+verification, then checks expiry, cancellation and renewal through independent
+channels. A successful install or an earlier rollback alone is insufficient.
+
 ### Workflow settings
 
 In **管理 → 工作流密钥与变量**, a signed-in human superadmin can select one repository, organization or the whole instance. Each save uses a fresh data key wrapped by `JEWEL_MASTER_KEY`. Both XChaCha20-Poly1305 envelopes authenticate the scope, type, name and revision. Names, timestamps and revision IDs are visible to administrators. Values cannot be displayed or exported. Keep originals in a separate password manager. If a save or deletion loses its response, refresh and check the revision before submitting again.

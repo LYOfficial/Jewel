@@ -27,6 +27,16 @@ fn oauth_routes(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(oauth::finish).layer(DefaultBodyLimit::max(16 * 1024)))
 }
 
+fn import_routes(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
+    router
+        .routes(routes!(imports::discover).layer(DefaultBodyLimit::max(16 * 1024)))
+        .routes(routes!(imports::preview).layer(DefaultBodyLimit::max(64 * 1024)))
+        .routes(routes!(imports::list, imports::submit).layer(DefaultBodyLimit::max(64 * 1024)))
+        .routes(routes!(imports::report))
+        .routes(routes!(imports::events))
+        .routes(routes!(imports::cancel))
+}
+
 fn accounts_and_servers(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
     router
         .routes(routes!(auth_status))
@@ -248,6 +258,7 @@ fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
 pub(super) fn routes() -> (Router<Store>, OpenApi) {
     let router = accounts_and_servers(OpenApiRouter::default());
     let router = oauth_routes(router);
+    let router = import_routes(router);
     let router = dashboard_routes(router);
     let router = workflows(router);
     let router = gateway_and_tasks(router);

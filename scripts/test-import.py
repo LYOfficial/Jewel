@@ -21,7 +21,7 @@ OTHER = dict(id=99, login='visitor')
 
 
 def git(directory, *args, data=None):
-    return subprocess.run(['git', '-C', directory, *args], check=True, input=data,
+    return subprocess.run(['git', '-C', directory, *args], check=True, input=data, timeout=30,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
 
 
@@ -33,7 +33,8 @@ def fixture(directory):
     git(src, 'config', 'user.email', 'writer@example.org')
     git(src, 'config', 'gpg.format', 'ssh')
     git(src, 'config', 'user.signingkey', str(directory / 'signing'))
-    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', directory / 'signing'], check=True)
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', directory / 'signing'],
+                   check=True, timeout=15, stdin=subprocess.DEVNULL)
     (src / '.gitattributes').write_text('*.bin filter=lfs diff=lfs merge=lfs -text\n')
     (src / 'README.md').write_text('seed\n')
     git(src, 'add', '.')
@@ -51,10 +52,12 @@ def fixture(directory):
 class Forge(oauth['Provider']):
     attempts = {}
     pause = False
+    retry_after = 1
     pause_team = False
     account = WRITER
     writable = True
     on_fetch = None
+    on_account = None
 
     def smart(self, post):
         auth = self.headers.get('Authorization')
@@ -101,6 +104,9 @@ class Forge(oauth['Provider']):
         personal = dict(id=11, full_name='writer/one', owner=WRITER, size=5, default_branch='trunk', private=True)
         team = dict(id=12, full_name='team/two', owner=dict(id=71), size=5, default_branch='trunk', permissions=dict(push=self.writable))
         if path == '/user':
+            if Forge.on_account:
+                callback, Forge.on_account = Forge.on_account, None
+                callback()
             return self.reply(self.account)
         if path == '/user/repos':
             return self.reply([personal])
@@ -130,7 +136,7 @@ class Forge(oauth['Provider']):
         if suffix == '/pulls':
             if self.pause or (self.pause_team and repo is team) or self.attempts[key] == 1:
                 self.send_response(429 if github else 403)
-                self.send_header('Retry-After', '1')
+                self.send_header('Retry-After', str(self.retry_after))
                 self.end_headers()
                 return
             pull = dict(row, id=303, number=8, title='old PR', merged_at=WHEN,

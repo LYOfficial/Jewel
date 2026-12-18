@@ -25,7 +25,7 @@ document does not grant access to the operations it describes.
 The Forge subset covers instance status, dashboard bootstrap, inbox and read receipts, group Run children,
 child patches and edit snapshots,
 deployment lists, detail, decisions and inspections,
-password sessions, GitHub and Gitee OAuth login, linking and client configuration, identities, organization and
+password sessions, GitHub and Gitee OAuth login, linking and client configuration, repository imports, identities, organization and
 repository membership, visibility, Git keys and tokens, the personal SSH vault,
 server listing, SSH identity discovery, registration, settings, permissions,
 probes and history, node installation and updates, managed key rotation,
@@ -38,7 +38,7 @@ submission, full and paginated Run jobs, job details, manual execution,
 cancellation, single and group retries, Run events and Job logs (JSON and SSE), artifact lists and transfers,
 client audit submission and audit search, gateway spending limits, credential issuance and revocation, and instance and model usage reports.
 The handlers and document share route registrations. Other endpoints,
-including repository imports, Git transport
+including Git transport
 and delivery, are described separately below. Error bodies vary by endpoint;
 check HTTP status and content type before decoding them.
 
@@ -74,6 +74,27 @@ required even for the first enable. A stale revision returns 409, including
 after disable/re-enable or unlink/relink. If the response is lost, read the
 current settings or links before deciding whether to submit another change.
 Never replay an authorization code.
+
+### Repository import jobs
+
+Use a human session. Discovery accepts up to 16 KiB of JSON, preview and
+submission up to 64 KiB each. Send a provider PAT (8–4096 visible ASCII
+characters) only in the body. Select 1–20 distinct sources. Preview is not a
+reservation. Verify the ordered mappings, skips, default branches, history
+selection and private visibility before submitting the same request with the
+returned `confirmation`. Verify that the 202 receipt echoes this digest. On
+409, preview again. On an uncertain result, inspect the job list and reports
+before starting another import; the digest is not an idempotency key.
+
+The server rechecks the initiating session and destination permissions after
+provider access and inside the queue transaction. Accepted jobs run independently
+of the browser session. Only the submitting account can read or cancel them;
+another account receives 404, including a superadmin. Successful responses use
+`private, no-store`. Each SSE event contains the current job record plus
+`sequence`, matching the event ID. Numbering starts at one or just above a
+nonempty `Last-Event-ID` (0 through 9007199254740990). Reconnection returns
+the latest snapshot, not missed intermediate states. A revoked session loses
+the stream. Read the final report after cancellation or a terminal snapshot.
 
 ### Repository webhooks
 
@@ -278,10 +299,10 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET/POST | `/api/v1/admin/organizations/{id}/members` | Human superadmin session: read candidates or change one organization-wide role using the current roster revision. |
 | POST | `/api/v1/import-jobs/discover` | `{provider,pat}` → accessible sources, destination owners and organization diagnostics |
 | POST | `/api/v1/import-jobs/preview` | `{access:{provider,pat},repositories:[{source,owner,name,allow_readonly}],history,collision}` → private plan, estimated KiB and confirmation digest; `collision` is `skip`, `rename` or `fail`. The digest binds read-only consent only for sources actually reported as read-only. |
-| GET/POST | `/api/v1/import-jobs` | List own jobs or enqueue the preview request plus `confirmation`; 202 with `{id}`, 409 for changed plans, 507 `import_storage_full` before enqueue if free space cannot cover the estimate and reserve. During execution the item can fail with `import_storage_full` or `import_size_limit` (per-repository or remaining batch limit). |
+| GET/POST | `/api/v1/import-jobs` | List own jobs or enqueue the preview request plus `confirmation`; 202 with `{id,confirmation}`, 409 for changed plans, 507 `import_storage_full` before enqueue if free space cannot cover the estimate and reserve. During execution the item can fail with `import_storage_full` or `import_size_limit` (per-repository or remaining batch limit). |
 | GET | `/api/v1/import-jobs/{id}` | Own job, items, contributor mappings and exclusions. A changed provider account, repository identity, default branch or unconfirmed read-only access blocks publication. `server_access_denied` on an item indicates loss of destination permission. |
 | GET | `/api/v1/import-jobs/{id}/events` | Authenticated SSE snapshots until terminal state; reconnect reads the latest snapshot |
-| POST | `/api/v1/import-jobs/{id}/cancel` | Stop unpublished work and discard the job credential |
+| POST | `/api/v1/import-jobs/{id}/cancel` | No body. 204 stops unpublished work and discards the job credential; already published repositories remain. 409 if already finished. |
 | GET | `/api/v1/pull-requests/{id}/history` | `{pr_id,items}` in chronological order. Each archived comment, inline note or provider review includes its own `id` and `pull_request_id`. The same read transaction checks the original session and project access. Local requests return an empty array. Responses are `private, no-store`; these entries never count as Jewel approvals. |
 | GET | `/api/v1/repositories` | `{items}` contains the same readable repositories and capability flags as `bootstrap.repositories`. Responses are `private, no-store`. |
 | POST | `/api/v1/repositories` | `{owner,name,default_branch?,visibility?}` creates an empty bare repository. Defaults: `main`, `private`. |

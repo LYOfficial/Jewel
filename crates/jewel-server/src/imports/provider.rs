@@ -22,7 +22,8 @@ pub(super) struct Forge {
     pub token: String,
     http: reqwest::Client,
 }
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = ImportRepository)]
 pub(super) struct Repository {
     pub source: String,
     pub id: String,
@@ -35,7 +36,7 @@ pub(super) struct Repository {
     fork: bool,
     archived: bool,
     updated: String,
-    imported: bool,
+    pub imported: bool,
 }
 
 fn text<'a>(row: &'a Value, key: &str) -> &'a str {
@@ -207,7 +208,7 @@ impl Forge {
         ensure!(repo.source == source);
         Ok(repo)
     }
-    pub async fn discover(&mut self, sources: &[String]) -> Result<Value> {
+    pub async fn discover(&self) -> Result<(Vec<Repository>, Vec<String>)> {
         let account = self.account().await?;
         let mut rows = self.pages("/user/repos", None).await?;
         let mut diagnostics = vec![];
@@ -251,15 +252,14 @@ impl Forge {
         let mut items = vec![];
         let mut seen = HashSet::new();
         for row in rows {
-            let Ok(mut repo) = self.describe(&row, &account) else {
+            let Ok(repo) = self.describe(&row, &account) else {
                 continue;
             };
             if seen.insert(repo.id.clone()) {
-                repo.imported = sources.contains(&repo.source);
                 items.push(repo);
             }
         }
-        Ok(json!({"items":items,"diagnostics":diagnostics}))
+        Ok((items, diagnostics))
     }
     fn record(
         &self,

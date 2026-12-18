@@ -25,7 +25,9 @@ from openapi_spec_validator import validate
 from remote_contract import REMOTE, ROUTES
 
 
-fixture = runpy.run_path(str(Path(__file__).with_name('test-oauth.py')))
+imports = runpy.run_path(str(Path(__file__).with_name('test-import.py')))
+fixture = imports['oauth']
+Forge = imports['Forge']
 api = fixture['api']
 
 
@@ -212,12 +214,12 @@ def check_default_branch(call, directory, admin, alice, repo, original, oid):
                 # abandoning the journal or removing the witness on restart.
                 stray = marker/'unexpected'
                 stray.write_bytes(b'preserve')
-                fixture['Provider'].restart()
+                Forge.restart()
                 api('repositories/admin/'+repo['name']+'/tree', token=admin, status=404)
                 assert stray.read_bytes() == b'preserve' and head.samefile(new)
                 assert db.execute('SELECT nonce FROM default_branch_intents').fetchall() == [(nonce,)]
                 stray.unlink()
-            fixture['Provider'].restart()
+            Forge.restart()
             clean('topic' if committed else original)
         task = call('tasks', dict(owner='admin', repository=repo['name'], title='branch fence'), 201)
         run = call(f"tasks/{task['id']}/runs", {}, 201)
@@ -382,7 +384,7 @@ def check_creation(directory, admin, alice, actor):
         data = changed / 'refs/heads/unexpected'
         data.write_bytes(b'preserve')
         db.commit()
-    fixture['Provider'].restart()
+    Forge.restart()
     assert not committed.parent.exists() and not partial.parent.exists()
     assert (target / 'HEAD').read_bytes() == original and not (target / marker).exists()
     assert api('repositories/alice/publication/tree', token=admin)['empty_repository']
@@ -403,7 +405,7 @@ def check_creation(directory, admin, alice, actor):
         path.unlink()
     (failed / marker).unlink()
     os.link(witness, failed / marker)
-    fixture['Provider'].restart()
+    Forge.restart()
     assert not failed.exists() and not changed.exists() and not list(parent.glob('.jewel-create-*'))
     with closing(sqlite3.connect(database)) as db:
         assert not db.execute('SELECT id FROM repository_creations').fetchall()
@@ -1395,14 +1397,14 @@ def check_checkpoints(call, directory, run, admin, member, revoked):
         assert db.execute('SELECT run_id,previous_commit,checkpoint FROM checkpoint_intents').fetchall() == [(run, old, new)]
         call(path, dict(body, expected_commit=new), 409)
         db.executescript('DROP TRIGGER fail_checkpoint;')
-        fixture['Provider'].restart()
+        Forge.restart()
         assert records() == ([old, new], [owner, 'api-token'])
         assert not db.execute('SELECT 1 FROM checkpoint_intents').fetchall()
         # A crash before Git commit must never publish or invent an event.
         db.execute("""INSERT INTO checkpoint_intents(attempt,run_id,repository_id,actor,business_commit,previous_commit,checkpoint,redactions)
             SELECT 'aborted',?,id,'api-token',?,?,?,0 FROM repositories WHERE owner='admin' AND name='demo'""", (run, business, new, old))
         db.commit()
-        fixture['Provider'].restart()
+        Forge.restart()
         assert not db.execute('SELECT 1 FROM checkpoint_intents').fetchall()
         assert records() == ([old, new], [owner, 'api-token'])
         # A different ref tip is ambiguous. Preserve evidence, block appends,
@@ -1410,7 +1412,7 @@ def check_checkpoints(call, directory, run, admin, member, revoked):
         db.execute("""INSERT INTO checkpoint_intents(attempt,run_id,repository_id,actor,business_commit,previous_commit,checkpoint,redactions)
             SELECT 'ambiguous',?,id,'api-token',?,?,?,0 FROM repositories WHERE owner='admin' AND name='demo'""", (run, business, old, business))
         db.commit()
-        fixture['Provider'].restart()
+        Forge.restart()
         assert db.execute('SELECT attempt FROM checkpoint_intents').fetchall() == [('ambiguous',)]
         call(path, dict(body, expected_commit=new), 409)
         assert records() == ([old, new], [owner, 'api-token'])
@@ -1899,6 +1901,105 @@ def exercise(spec, directory, admin, extra_secrets, password):
             assert call('jobs/'+job+'/logs?after=1')['items'][0]['content'] == 'after logout'
         print('JSON/SSE: exclusive cursors, header precedence, live frames, logout and other session isolation OK')
 
+    def check_imports(member):
+        base = 'import-jobs'
+        discover, preview = base+'/discover', base+'/preview'
+        access = dict(provider='github', pat=imports['PAT'])
+        extra_secrets.append(imports['PAT'])
+        Forge.src = imports['fixture'](directory)
+        for path, limit in [(discover, 16384), (preview, 65536), (base, 65536)]:
+            api(path, dict(padding='x'*limit), admin, 413)
+            api(path, dict(unexpected=True), admin, 422)
+        catalog = call(discover, access)
+        assert catalog['default_owner'] == 'admin' and 'admin' in catalog['owners']
+        selection = dict(source=catalog['items'][0]['source'], owner='admin', name='from-github')
+        plan = dict(access=access, repositories=[selection], history=True, collision='skip')
+        snapshot = call(preview, plan)
+        assert snapshot['visibility'] == 'private' and not snapshot['items'][0]['skip']
+        submit = dict(plan, confirmation=snapshot['confirmation'])
+        call(base, dict(submit, history=False), 409)
+
+        def session():
+            token = call('auth/login', dict(username='admin', password=password), token=None)['token']
+            extra_secrets.append(token)
+            return token
+
+        # Lose the initiating session while the provider is serving /user.
+        for path, body in [(discover, access), (preview, plan), (base, submit)]:
+            call(path, body, 403, token=fixture['STATIC'])
+            revoked = session()
+            Forge.on_account = lambda token=revoked: api('auth/logout', token=token, method='POST', status=204)
+            call(path, body, 403, token=revoked)
+            assert Forge.on_account is None
+        assert not call(base)['items']
+        with closing(sqlite3.connect(directory/'jewel.db')) as db:
+            db.executescript("""CREATE TRIGGER reject_import BEFORE INSERT ON audit_log
+                WHEN NEW.event->>'$.event' GLOB 'import.*' BEGIN SELECT RAISE(ABORT,'fixture'); END;""")
+            call(base, submit, 500)
+            for table in ['import_jobs', 'import_items', 'import_queue', 'import_results']:
+                assert not db.execute('SELECT 1 FROM '+table).fetchall()
+            db.execute('DROP TRIGGER reject_import')
+            Forge.pause = True
+            ticket = call(base, submit, 202)
+            assert ticket['confirmation'] == submit['confirmation']
+            job = ticket['id']
+            path = base+'/'+job
+            cancel, events = path+'/cancel', path+'/events'
+            assert call(base)['items'][0]['id'] == job and not call(base, token=member)['items']
+            for token, status in [(member, 404), (fixture['STATIC'], 403), (None, 401)]:
+                call(path, token=token, status=status)
+                call(cancel, method='POST', token=token, status=status)
+                call(events, token=token, status=status)
+            reader = session()
+            imports['wait'](path, admin, lambda j: '限流' in (j['cursor'] or ''))
+            url = api.__globals__['base']+'/api/v1/'+events
+            op = spec['paths']['/api/v1/import-jobs/{id}/events']['get']
+            schema = op['responses']['200']['content']['text/event-stream']['schema']
+            def stream(cursor):
+                headers = {'Authorization': 'Bearer '+reader, 'Last-Event-ID': str(cursor)}
+                return urlopen(Request(url, headers=headers), timeout=5)
+            for bad in ('invalid', -1, 2**53-1):
+                try:
+                    with stream(bad):
+                        raise AssertionError('accepted invalid cursor')
+                except HTTPError as e:
+                    e.close()
+                    assert e.code == 400
+            with stream(41) as response:
+                assert response.status == 200 and response.headers.get_content_type() == 'text/event-stream'
+                assert response.headers['X-Accel-Buffering'] == 'no'
+                assert 'private, no-store' in response.headers['Cache-Control']
+                frame = ''
+                while (line := response.readline()) != b'\n':
+                    assert line and len(frame) < 8192
+                    frame += line.decode()
+                check(schema, frame, op['operationId'])
+                fields = dict(line.split(':', 1) for line in frame.splitlines())
+                row = json.loads(fields['data'])
+                assert row.pop('sequence') == int(fields['id']) == 42 and row['id'] == job
+                check(spec['components']['schemas']['ImportJobRecord'], row, 'import event')
+                seen.add(op['operationId'])
+                call('auth/logout', status=204, token=reader, method='POST')
+                assert response.readline() == b''
+            db.executescript("""CREATE TRIGGER reject_cancel BEFORE INSERT ON audit_log
+                WHEN NEW.event->>'$.event'='import.finished' BEGIN SELECT RAISE(ABORT,'fixture'); END;""")
+            call(cancel, method='POST', status=500)
+            assert db.execute('SELECT job_id FROM import_queue').fetchall() == [(job,)]
+            db.execute('DROP TRIGGER reject_cancel')
+            call(cancel, method='POST', status=204)
+            call(cancel, method='POST', status=409)
+            assert call(path)['job']['state'] == 'cancelled'
+            assert not db.execute('SELECT 1 FROM import_queue').fetchall()
+        Forge.pause = False
+        selection['name'] = 'from-github-complete'
+        ticket = call(base, dict(plan, confirmation=call(preview, plan)['confirmation']), 202)
+        path = base+'/'+ticket['id']
+        imports['wait'](path, admin, lambda j: j['state'] not in ('queued', 'running'))
+        report = call(path)
+        assert report['job']['imported'] == 1 and len(report['items'][0]['summary']['contributors']) == 3
+        assert {'contributors', 'unclaimed'} <= set(spec['components']['schemas']['ImportSummary']['required'])
+        print('Imports: TLS, Git publication, account logout during provider I/O, SSE, owner scope and audit rollback OK')
+
     call('auth/status', token=None)
     call('auth/me')
     invite = call('admin/members', dict(username='alice'), 201)
@@ -2287,6 +2388,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
             schema = root.evolve(schema=body['content']['application/json']['schema'])
             assert schema.is_valid({}) and not schema.is_valid(None)
     check_oauth(call, directory, admin, fresh, extra_secrets)
+    check_imports(fresh)
     check_enrollment(call, spec, admin, fresh, extra_secrets)
     check_server_settings(call, directory, admin, fresh, spec)
     check_handoff(call, directory, admin, fresh, task)
@@ -2310,5 +2412,5 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         host = Path(tmp) / 'host'
         subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', host], check=True, timeout=10)
-        with fixture['instance'](git_host_key=host, extra_secrets=extra_secrets) as (directory, admin, password):
+        with fixture['instance'](Forge, git_host_key=host, extra_secrets=extra_secrets) as (directory, admin, password):
             exercise(contract, directory, admin, extra_secrets, password)

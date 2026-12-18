@@ -243,15 +243,6 @@ async fn serve() -> Result<()> {
         .route("/metrics", get(metrics::scrape))
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
-        .route("/api/v1/import-jobs/discover", post(imports::discover))
-        .route("/api/v1/import-jobs/preview", post(imports::preview))
-        .route(
-            "/api/v1/import-jobs",
-            get(imports::list).post(imports::submit),
-        )
-        .route("/api/v1/import-jobs/{id}", get(imports::report))
-        .route("/api/v1/import-jobs/{id}/cancel", post(imports::cancel))
-        .route("/api/v1/import-jobs/{id}/events", get(imports::events))
         .route(
             "/api/v1/runs/{id}/release",
             get(releases::get).post(releases::bind),

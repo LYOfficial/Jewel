@@ -6,7 +6,7 @@ use anyhow::{bail, ensure};
 use jewel_core::{validate_import_repository_name as valid_name, validate_import_source};
 use jewel_store::{
     imports::{Job, Plan, Publication},
-    ImportItemRecord, ImportJobRecord, UserRecord,
+    ImportItemRecord, ImportJobRecord,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -43,20 +43,24 @@ fn directory() -> PathBuf {
 fn error(message: &str) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({"error":message}))).into_response()
 }
-pub(super) async fn actor(store: &Store, headers: &HeaderMap) -> Result<UserRecord, Response> {
-    store
-        .session_auth_user(bearer_token(headers).unwrap_or_default())
-        .await
-        .map_err(store_error)?
-        .filter(|a| !a.must_change_password)
-        .map(|a| a.user)
-        .ok_or_else(|| StatusCode::FORBIDDEN.into_response())
+fn reader(auth: &server_access::Session, headers: &HeaderMap) -> Result<ReplayReader, Response> {
+    ReplayReader::capture(Some(server_access::member_session(auth, headers)?)).map_err(store_error)
 }
 
-#[derive(Deserialize)]
+fn failure(err: StoreError) -> Response {
+    match err {
+        StoreError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        StoreError::Conflict => StatusCode::CONFLICT.into_response(),
+        other => store_error(other),
+    }
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = ImportAccess)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Access {
     provider: ExternalProvider,
+    #[schema(write_only, min_length = 8, max_length = 4096)]
     pat: String,
 }
 
@@ -66,26 +70,46 @@ impl Access {
     }
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct ImportCatalog {
+    items: Vec<provider::Repository>,
+    diagnostics: Vec<String>,
+    owners: Vec<String>,
+    default_owner: String,
+    max_mib: u64,
+}
+
+/// Discover accessible repositories and currently authorized destinations.
+#[utoipa::path(post,path="/api/v1/import-jobs/discover",operation_id="discover_imports",tag="Imports",request_body=Access,
+    responses((status=200,body=ImportCatalog),(status=400),(status=413),(status=422)))]
 pub(super) async fn discover(
     State(store): State<Store>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Json(input): Json<Access>,
 ) -> ApiResult {
-    let user = actor(&store, &headers).await?;
-    let mut forge = input.connect()?;
-    let sources = store
-        .imported_sources(&user.id)
+    let reader = reader(&auth, &headers)?;
+    store.import_destinations(&reader).await.map_err(failure)?;
+    let (mut items, diagnostics) = input
+        .connect()?
+        .discover()
         .await
-        .map_err(store_error)?;
-    let owners = store.import_owners(&user.id).await.map_err(store_error)?;
-    let mut page = forge.discover(&sources).await.map_err(provider::failure)?;
-    page["owners"] = json!(owners);
-    page["default_owner"] = json!(user.username);
-    page["max_mib"] = json!(max_size() >> 20);
-    Ok(Json(page).into_response())
+        .map_err(provider::failure)?;
+    let (default_owner, owners, sources) = store.import_catalog(&reader).await.map_err(failure)?;
+    for repo in &mut items {
+        repo.imported = sources.contains(&repo.source);
+    }
+    Ok(private_json(ImportCatalog {
+        items,
+        diagnostics,
+        owners,
+        default_owner,
+        max_mib: max_size() >> 20,
+    }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = ImportSelection)]
 #[serde(deny_unknown_fields)]
 struct Selection {
     source: String,
@@ -94,17 +118,20 @@ struct Selection {
     #[serde(default)]
     allow_readonly: bool,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = ImportCollision)]
 #[serde(rename_all = "lowercase")]
 enum Collision {
     Skip,
     Rename,
     Fail,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = ImportRequest)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RequestPlan {
     access: Access,
+    #[schema(min_items = 1, max_items = 20)]
     repositories: Vec<Selection>,
     history: bool,
     collision: Collision,
@@ -113,14 +140,14 @@ pub(super) struct RequestPlan {
 
 async fn prepare(
     store: &Store,
-    user: &UserRecord,
+    reader: &ReplayReader,
     request: &RequestPlan,
 ) -> Result<(String, Vec<Plan>, String), Response> {
     if !(1..=20).contains(&request.repositories.len()) {
         return Err(error("每次请选择 1–20 个仓库"));
     }
     let forge = request.access.connect()?;
-    let owners = store.import_owners(&user.id).await.map_err(store_error)?;
+    let owners = store.import_destinations(reader).await.map_err(failure)?;
     let mut seen = HashSet::new();
     for s in &request.repositories {
         if !owners.contains(&s.owner)
@@ -193,31 +220,61 @@ async fn prepare(
             skip,
         });
     }
-    let digest = hex::encode(Sha256::digest(json!([user.id, account, plans]).to_string()));
+    let digest = hex::encode(Sha256::digest(
+        json!([reader.actor(), account, plans]).to_string(),
+    ));
     Ok((account, plans, digest))
 }
 
-pub(super) async fn preview(
-    State(store): State<Store>,
-    headers: HeaderMap,
-    Json(input): Json<RequestPlan>,
-) -> ApiResult {
-    let user = actor(&store, &headers).await?;
-    let (_, plans, confirmation) = prepare(&store, &user, &input).await?;
-    let size: u64 = plans.iter().filter(|p| !p.skip).map(|p| p.size_kib).sum();
-    Ok(Json(
-        json!({"items":plans,"size_kib":size,"confirmation":confirmation,"visibility":"private"}),
-    )
-    .into_response())
+#[derive(Serialize, utoipa::ToSchema)]
+struct ImportPreview {
+    items: Vec<Plan>,
+    size_kib: u64,
+    confirmation: String,
+    visibility: &'static str,
 }
 
-pub(super) async fn submit(
+/// Preview the exact sources, permissions and destination names. Does not reserve names.
+#[utoipa::path(post,path="/api/v1/import-jobs/preview",operation_id="preview_import",tag="Imports",request_body=RequestPlan,
+    responses((status=200,body=ImportPreview),(status=400),(status=413),(status=422)))]
+pub(super) async fn preview(
     State(store): State<Store>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Json(input): Json<RequestPlan>,
 ) -> ApiResult {
-    let user = actor(&store, &headers).await?;
-    let (account, plans, digest) = prepare(&store, &user, &input).await?;
+    let reader = reader(&auth, &headers)?;
+    let (_, plans, confirmation) = prepare(&store, &reader, &input).await?;
+    let allowed = store.import_destinations(&reader).await.map_err(failure)?;
+    if plans.iter().any(|p| !allowed.contains(&p.owner)) {
+        return Err(failure(StoreError::Forbidden));
+    }
+    let size: u64 = plans.iter().filter(|p| !p.skip).map(|p| p.size_kib).sum();
+    Ok(private_json(ImportPreview {
+        items: plans,
+        size_kib: size,
+        confirmation,
+        visibility: "private",
+    }))
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct ImportTicket {
+    id: String,
+    confirmation: String,
+}
+
+/// Submit the preview request with its confirmation. Only the owner may inspect or cancel it.
+#[utoipa::path(post,path="/api/v1/import-jobs",operation_id="submit_import",tag="Imports",request_body=RequestPlan,
+    responses((status=202,body=ImportTicket),(status=400),(status=409),(status=413),(status=422),(status=500),(status=507)))]
+pub(super) async fn submit(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    Json(input): Json<RequestPlan>,
+) -> ApiResult {
+    let reader = reader(&auth, &headers)?;
+    let (account, plans, digest) = prepare(&store, &reader, &input).await?;
     if input.confirmation.as_ref() != Some(&digest) {
         return Err((StatusCode::CONFLICT, Json(json!({"error":CHANGED}))).into_response());
     }
@@ -232,7 +289,7 @@ pub(super) async fn submit(
     let id = uuid::Uuid::now_v7().to_string();
     let job = Job {
         id: id.clone(),
-        user: user.id,
+        user: reader.actor().to_owned(),
         provider: oauth::name(input.access.provider).into(),
         account,
         plans,
@@ -240,48 +297,93 @@ pub(super) async fn submit(
         seconds: config::get().import.timeout as i64,
     };
     store
-        .enqueue_import(job, &configured_master_key().map_err(store_error)?)
+        .enqueue_import(&reader, job, &configured_master_key().map_err(store_error)?)
         .await
-        .map_err(store_error)?;
-    Ok((StatusCode::ACCEPTED, Json(json!({"id":id}))).into_response())
+        .map_err(failure)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        private_json(ImportTicket {
+            id,
+            confirmation: digest,
+        }),
+    )
+        .into_response())
 }
 
-pub(super) async fn list(State(store): State<Store>, headers: HeaderMap) -> ApiResult {
-    let user = actor(&store, &headers).await?;
-    Ok(
-        Json(json!({"items":store.user_imports(&user.id).await.map_err(store_error)?}))
-            .into_response(),
-    )
+/// List this account's imports, newest first.
+#[utoipa::path(get,path="/api/v1/import-jobs",operation_id="list_imports",tag="Imports",
+    responses((status=200,body=openapi::Items<ImportJobRecord>)))]
+pub(super) async fn list(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> ApiResult {
+    let items = store
+        .user_imports(&reader(&auth, &headers)?)
+        .await
+        .map_err(failure)?;
+    Ok(private_json(openapi::Items { items }))
 }
-async fn own(store: &Store, headers: &HeaderMap, id: &str) -> Result<ImportJobRecord, Response> {
-    let user = actor(store, headers).await?;
-    let job = store.import_job(id).await.map_err(store_error)?;
-    if job.user_id != user.id {
-        return Err(StatusCode::NOT_FOUND.into_response());
-    }
-    Ok(job)
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct ImportReport {
+    job: ImportJobRecord,
+    items: Vec<jewel_store::imports::ImportResult>,
+    excluded: Vec<&'static str>,
 }
+
+/// Read the job and contributor mappings from one authorization snapshot.
+#[utoipa::path(get,path="/api/v1/import-jobs/{id}",operation_id="import_report",tag="Imports",
+    responses((status=200,body=ImportReport),(status=404)))]
 pub(super) async fn report(
     State(store): State<Store>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult {
-    let job = own(&store, &headers, &id).await?;
-    let mut items = vec![];
-    for item in store.import_items(&id).await.map_err(store_error)? {
-        let summary = store.import_summary(&item.id).await.map_err(store_error)?;
-        items.push(json!({"item":item,"summary":summary}));
-    }
-    Ok(Json(json!({"job":job,"items":items,"excluded":["Release 与附件","Wiki","Git LFS 对象（仅保留指针）","Actions 历史","Projects","Discussions","Star","Webhook","分支保护","Secrets（无法导出）","团队和成员","标签与里程碑","头像"]})).into_response())
+    let (job, items) = store
+        .import_report(&reader(&auth, &headers)?, &id)
+        .await
+        .map_err(failure)?;
+    Ok(private_json(ImportReport {
+        job,
+        items,
+        excluded: vec![
+            "Release 与附件",
+            "Wiki",
+            "Git LFS 对象（仅保留指针）",
+            "Actions 历史",
+            "Projects",
+            "Discussions",
+            "Star",
+            "Webhook",
+            "分支保护",
+            "Secrets（无法导出）",
+            "团队和成员",
+            "标签与里程碑",
+            "头像",
+        ],
+    }))
 }
+
+/// Cancel pending work, retaining already published repositories.
+#[utoipa::path(post,path="/api/v1/import-jobs/{id}/cancel",operation_id="cancel_import",tag="Imports",
+    responses((status=204),(status=404),(status=409),(status=500)))]
 pub(super) async fn cancel(
     State(store): State<Store>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult {
-    own(&store, &headers, &id).await?;
-    store.finish_import(&id, true).await.map_err(store_error)?;
-    Ok(StatusCode::NO_CONTENT.into_response())
+    store
+        .finish_import(&id, Some(&reader(&auth, &headers)?))
+        .await
+        .map_err(failure)?;
+    Ok((
+        StatusCode::NO_CONTENT,
+        [(header::CACHE_CONTROL, "private, no-store")],
+    )
+        .into_response())
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -309,26 +411,35 @@ pub(super) async fn history(
     )
         .into_response())
 }
+/// Snapshot stream. Each connection starts with the latest job above the supplied event ID.
+#[utoipa::path(get,path="/api/v1/import-jobs/{id}/events",operation_id="import_events",tag="Imports",
+    params(("Last-Event-ID"=Option<String>,Header,description="Previous nonnegative snapshot number")),
+    responses((status=200,body=String,content_type="text/event-stream"),(status=400),(status=404)))]
 pub(super) async fn events(
     State(store): State<Store>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult {
-    own(&store, &headers, &id).await?;
+    let reader = reader(&auth, &headers)?;
+    let mut job = store.own_import(&reader, &id).await.map_err(failure)?;
+    const MAX_SEQUENCE: u64 = (1 << 53) - 1;
+    let mut sequence = match headers.get("last-event-id").filter(|v| !v.is_empty()) {
+        None => 0,
+        Some(raw) => raw
+            .to_str()
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v < MAX_SEQUENCE)
+            .ok_or_else(|| error("Last-Event-ID"))?,
+    };
     let (tx, rx) = mpsc::channel::<Result<Event, std::convert::Infallible>>(4);
     tokio::spawn(async move {
         let mut last = String::new();
-        let mut sequence = headers
-            .get("last-event-id")
-            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-            .unwrap_or_default();
-        while !tx.is_closed() {
-            let Ok(job) = own(&store, &headers, &id).await else {
-                break;
-            };
+        while !tx.is_closed() && sequence < MAX_SEQUENCE {
             let data = json!(job).to_string();
             if data != last {
-                sequence = sequence.saturating_add(1);
+                sequence += 1;
                 let mut snapshot = json!(job);
                 snapshot["sequence"] = json!(sequence);
                 if tx
@@ -345,12 +456,27 @@ pub(super) async fn events(
             if !matches!(job.state.as_str(), "queued" | "running") {
                 break;
             }
-            sleep(Duration::from_millis(500)).await;
+            tokio::select! {
+                _=tx.closed()=>break,
+                _=sleep(Duration::from_millis(500))=>(),
+            }
+            let Ok(next) = store.own_import(&reader, &id).await else {
+                break;
+            };
+            job = next;
         }
     });
-    Ok(Sse::new(ReceiverStream::new(rx))
+    let mut response = Sse::new(ReceiverStream::new(rx))
         .keep_alive(KeepAlive::default())
-        .into_response())
+        .into_response();
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store, no-transform"),
+    );
+    Ok(response)
 }
 
 pub(super) async fn scheduler(store: Store) {
@@ -372,7 +498,7 @@ pub(super) async fn scheduler(store: Store) {
             if recover(&store).await.is_err() {
                 tracing::warn!(job=%id, "import install recovery unavailable");
             }
-            let _ = store.finish_import(&id, false).await;
+            let _ = store.finish_import(&id, None).await;
         }
         sleep(Duration::from_millis(750)).await;
     }

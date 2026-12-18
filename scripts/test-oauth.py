@@ -137,6 +137,8 @@ def api(path, data=None, token=None, status=200, *, method=None):
         assert SECRET.encode() not in raw and ACCESS.encode() not in raw
         if path.startswith(('oauth/', 'admin/oauth', 'external-identities')) and status == 200:
             assert response.headers['Cache-Control'] == 'private, no-store'
+        if path.startswith('import-jobs') and status < 300:
+            assert response.headers['Cache-Control'] == 'private, no-store'
         return json.loads(raw) if raw and response.headers.get_content_type() == 'application/json' else None
 
 

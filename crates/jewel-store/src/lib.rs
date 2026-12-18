@@ -614,12 +614,13 @@ pub struct ExternalIdentityRecord {
     pub linked_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct ImportJobRecord {
     pub id: String,
     pub user_id: String,
     pub provider: String,
     pub state: String,
+    #[schema(required = true)]
     pub cursor: Option<String>,
     pub imported: i64,
     pub skipped: i64,
@@ -628,7 +629,7 @@ pub struct ImportJobRecord {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
 pub struct ImportItemRecord {
     pub id: String,
     pub job_id: String,
@@ -636,6 +637,7 @@ pub struct ImportItemRecord {
     pub target_owner: String,
     pub target_name: String,
     pub state: String,
+    #[schema(required = true)]
     pub error: Option<String>,
 }
 
@@ -10638,6 +10640,73 @@ mod tests {
             INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('admin','unused',0);")
             .execute(store.pool()).await?;
         store.issue_password_session("admin", "unused").await
+    }
+
+    #[tokio::test]
+    async fn import_writes_recheck_the_exact_session_after_lock_wait() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let session = trigger_admin(&store).await?;
+        let other = store.issue_password_session("admin", "unused").await?;
+        let key = MasterKey::generate();
+        let job = |id: &str| imports::Job {
+            id: id.to_string(),
+            user: "admin".into(),
+            provider: "github".into(),
+            account: "31".into(),
+            secret: "temporary".into(),
+            seconds: 60,
+            plans: vec![imports::Plan {
+                source: "https://github.com/writer/one".into(),
+                owner: "admin".into(),
+                name: "one".into(),
+                remote_id: "11".into(),
+                branch: "main".into(),
+                size_kib: 1,
+                allow_readonly: false,
+                history: false,
+                skip: false,
+            }],
+        };
+        with_request_actor("admin".into(), async {
+            let reader = ReplayReader::capture(Some(&session))?;
+            let live = ReplayReader::capture(Some(&other))?;
+            store.enqueue_import(&reader, job("first"), &key).await?;
+            let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+                .bind(hash_token(&session))
+                .execute(&mut *lock)
+                .await?;
+            let pending = async {
+                tokio::join!(
+                    store.enqueue_import(&reader, job("second"), &key),
+                    store.finish_import("first", Some(&reader))
+                )
+            };
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending)
+                    .await
+                    .is_err()
+            );
+            lock.commit().await?;
+            assert!(matches!(
+                pending.await,
+                (Err(StoreError::Forbidden), Err(StoreError::Forbidden))
+            ));
+            assert!(matches!(
+                store.import_report(&reader, "first").await,
+                Err(StoreError::Forbidden)
+            ));
+            let jobs = store.user_imports(&live).await?;
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].state, "queued");
+            store.finish_import("first", Some(&live)).await?;
+            assert!(store.next_import().await?.is_none());
+            Ok::<_, StoreError>(())
+        })
+        .await?;
+        remove_fixture(store, path).await;
+        Ok(())
     }
 
     #[tokio::test]

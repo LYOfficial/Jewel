@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { asError, useFeedback, useLanguage } from "../i18n";
+import { ApiError, asError, MessageError, useFeedback, useLanguage } from "../i18n";
 import { type Origin, attribution } from "./attribution";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { subscribe, type ReplayState } from "./replay";
 import type { Api, PullRequest } from "./JewelApp";
 import { useResource } from "./useResource";
-import { unique, uuid } from "./workflowTriggers";
+import { count, text, unique, uuid } from "./workflowTriggers";
 
 type Note = Origin & {
   id: string;
@@ -118,6 +118,8 @@ export function HistoricalPull({ api, pr }: { api: Api; pr: PullRequest }) {
 }
 
 type Repo = {
+  id: string;
+  branch: string;
   source: string;
   owner: string;
   name: string;
@@ -131,13 +133,20 @@ type Repo = {
 };
 type Catalog = { items: Repo[]; owners: string[]; default_owner: string; diagnostics: string[]; max_mib: number };
 type Selection = { source: string; owner: string; name: string; allow_readonly: boolean };
-type Preview = { items: (Selection & { skip: boolean; branch: string })[]; confirmation: string; size_kib: number };
+type Preview = {
+  items: (Selection & { skip: boolean; branch: string; remote_id: string; size_kib: number; history: boolean })[];
+  confirmation: string;
+  size_kib: number;
+  visibility: string;
+};
 type Job = {
   id: string;
+  user_id: string;
   provider: string;
   created_at: string;
+  updated_at: string;
   state: string;
-  cursor?: string;
+  cursor: string | null;
   imported: number;
   skipped: number;
   failed: number;
@@ -158,7 +167,15 @@ type Summary = {
 type Report = {
   job: Job;
   items: {
-    item: { id: string; target_owner: string; target_name: string; state: string; error?: string; source_url: string };
+    item: {
+      id: string;
+      job_id: string;
+      target_owner: string;
+      target_name: string;
+      state: string;
+      error: string | null;
+      source_url: string;
+    };
     summary: Summary | null;
   }[];
   excluded: string[];
@@ -167,7 +184,168 @@ const root = "/api/v1/import-jobs";
 const size = (k: number) => (k >= 1024 ? `${(k / 1024).toFixed(1)} MiB` : `${k} KiB`);
 const active = (j: Job) => ["queued", "running"].includes(j.state);
 
-export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refresh: () => Promise<void> }) {
+const strings = (v: string[]) => Array.isArray(v) && v.every((s) => typeof s === "string");
+const namePart = (s: string) =>
+  text(s) && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/.test(s) && !s.includes("..") && !/(?:\.git|\.)$/i.test(s);
+const host = (provider: string) => (provider === "github" ? "https://github.com/" : "https://gitee.com/");
+
+function validCatalog(c: Catalog, provider: string) {
+  return (
+    strings(c?.owners) &&
+    unique(c.owners) &&
+    text(c.default_owner) &&
+    strings(c.diagnostics) &&
+    count(c.max_mib) &&
+    c.max_mib > 0 &&
+    Array.isArray(c.items) &&
+    c.items.every(
+      (r) =>
+        text(r?.id) &&
+        namePart(r.owner) &&
+        namePart(r.name) &&
+        r.source === `${host(provider)}${r.owner}/${r.name}` &&
+        text(r.branch) &&
+        ["owner", "admin", "write", "read"].includes(r.permission) &&
+        count(r.size_kib) &&
+        typeof r.updated === "string" &&
+        [r.private, r.archived, r.fork, r.imported].every((v) => typeof v === "boolean"),
+    ) &&
+    unique(c.items.map((r) => r.id)) &&
+    unique(c.items.map((r) => r.source))
+  );
+}
+
+function validPreview(p: Preview, catalog: Catalog, selected: Selection[], history: boolean, collision: string) {
+  if (
+    p?.visibility !== "private" ||
+    !text(p.confirmation) ||
+    !/^[0-9a-f]{64}$/.test(p.confirmation) ||
+    !count(p.size_kib) ||
+    !Array.isArray(p.items) ||
+    p.items.length !== selected.length
+  )
+    return false;
+  let total = 0;
+  for (const [i, row] of p.items.entries()) {
+    const target = selected[i];
+    const source = catalog.items.find((repo) => repo.source === target.source);
+    if (
+      !source ||
+      row?.source !== target.source ||
+      row.remote_id !== source.id ||
+      row.owner !== target.owner ||
+      !namePart(row.name) ||
+      row.branch !== source.branch ||
+      row.history !== history ||
+      typeof row.skip !== "boolean" ||
+      (row.skip && collision !== "skip") ||
+      !count(row.size_kib) ||
+      typeof row.allow_readonly !== "boolean" ||
+      (row.allow_readonly && !target.allow_readonly)
+    )
+      return false;
+    if (row.name !== target.name) {
+      const suffix = Number(row.name.slice(target.name.length + 1));
+      if (
+        collision !== "rename" ||
+        !count(suffix) ||
+        suffix < 2 ||
+        suffix > 1000 ||
+        row.name !== `${target.name}-${suffix}`
+      )
+        return false;
+    }
+    if (!row.skip) total += row.size_kib;
+  }
+  return (
+    total === p.size_kib &&
+    unique(p.items.filter((item) => !item.skip).map((r) => `${r.owner}/${r.name}`.toLowerCase()))
+  );
+}
+
+function validJob(j: Job, user?: string) {
+  return (
+    !!user &&
+    uuid(j?.id) &&
+    j.user_id === user &&
+    ["github", "gitee"].includes(j.provider) &&
+    text(j.created_at) &&
+    text(j.updated_at) &&
+    (j.cursor === null || typeof j.cursor === "string") &&
+    [j.imported, j.skipped, j.failed].every(count) &&
+    j.imported + j.skipped + j.failed <= 20 &&
+    (active(j) || ["cancelled", "succeeded", "failed"].includes(j.state))
+  );
+}
+
+function validSummary(s: Summary) {
+  return (
+    text(s?.branch) &&
+    [s.commits, s.refs, s.issues, s.pulls, s.comments].every(count) &&
+    typeof s.history === "boolean" &&
+    typeof s.lfs === "boolean" &&
+    strings(s.missing) &&
+    strings(s.unclaimed) &&
+    Array.isArray(s.contributors) &&
+    s.contributors.every(
+      (c) => typeof c?.email === "string" && count(c.commits) && (c.user === null || text(c.user)),
+    ) &&
+    unique(s.contributors.map((c) => c.email))
+  );
+}
+
+function validReport(r: Report, id: string, user?: string) {
+  if (
+    !validJob(r?.job, user) ||
+    r.job.id !== id ||
+    !strings(r.excluded) ||
+    !Array.isArray(r.items) ||
+    !r.items.length ||
+    r.items.length > 20
+  )
+    return false;
+  const job = r.job;
+  for (const row of r.items) {
+    const item = row?.item;
+    if (
+      !uuid(item?.id) ||
+      item.job_id !== id ||
+      !namePart(item.target_name) ||
+      !namePart(item.target_owner) ||
+      !text(item.source_url) ||
+      !item.source_url.startsWith(host(job.provider)) ||
+      !(item.error === null || typeof item.error === "string") ||
+      !["queued", "running", "cancelled", "skipped", "failed", "succeeded"].includes(item.state)
+    )
+      return false;
+    const parts = item.source_url.slice(host(job.provider).length).split("/");
+    if (parts.length !== 2 || !parts.every(namePart)) return false;
+    if (item.state === "succeeded" ? !row.summary || !validSummary(row.summary) : row.summary !== null) return false;
+  }
+  if (!unique(r.items.map(({ item }) => item.id)) || !unique(r.items.map(({ item }) => item.source_url))) return false;
+  if (active(job)) return true;
+  const inState = (state: string) => r.items.filter(({ item }) => item.state === state).length;
+  return (
+    !inState("queued") &&
+    !inState("running") &&
+    job.imported === inState("succeeded") &&
+    job.failed === inState("failed") &&
+    job.skipped === inState("skipped") &&
+    (job.state === "cancelled" || (!inState("cancelled") && (job.state === "failed") === job.failed > 0))
+  );
+}
+
+export function ImportPage({
+  api,
+  id,
+  user,
+  refresh,
+}: {
+  api: Api;
+  id?: string;
+  user?: string;
+  refresh: () => Promise<void>;
+}) {
   const { tr, term, time, diagnostic } = useLanguage();
   function progress(cursor: string) {
     const prefix = cursor.match(/^[^:]+: /)?.[0] ?? "";
@@ -203,82 +381,127 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
   const [history, setHistory] = useState(true);
   const [collision, setCollision] = useState("skip");
   const [preview, setPreview] = useState<Preview>();
-  const [report, setReport] = useState<Report>();
   const [stream, setStream] = useState<ReplayState>();
-  const [jobs, setJobs] = useState<Job[]>([]);
+  const [live, setLive] = useState<Job>();
+  const [attempt, retry] = useState(0);
+  const [uncertain, setUncertain] = useState(false);
+  const pending = useRef<AbortController | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useFeedback();
   const access = { provider, pat };
   const plan = { access, repositories: selected, history, collision };
+  const validJobs = useCallback(
+    (v: { items: Job[] }) =>
+      Array.isArray(v?.items) && v.items.every((j) => validJob(j, user)) && unique(v.items.map((j) => j.id)),
+    [user],
+  );
+  const validate = useCallback((v: Report) => !!id && validReport(v, id, user), [id, user]);
+  const path = id && uuid(id) ? `${root}/${id}` : undefined;
+  const list = useResource(api, id ? undefined : root, attempt, 15000, validJobs);
+  const detail = useResource(api, path, attempt, 15000, validate);
+  const report = detail.value;
+  const jobs = list.value?.items ?? [];
+  const problem = id && !path ? tr("couldNotLoadDataTryAgain") : list.error || detail.error;
+  const reread = useCallback(() => {
+    setLive(undefined);
+    setStream(undefined);
+    retry((n) => n + 1);
+  }, []);
+  useEffect(() => () => pending.current?.abort(), []);
   useEffect(() => {
-    let ignore = false;
-    let stop: (() => void) | undefined;
-    if (!id) {
-      void api<{ items: Job[] }>(root)
-        .then((r) => setJobs(r.items))
-        .catch((e) => setError(asError(e)));
+    if (!report || !path) return;
+    if (!active(report.job)) {
+      setStep(5);
+      void refresh();
       return;
     }
-    const path = `${root}/${encodeURIComponent(id)}`;
-    async function load() {
-      try {
-        const r = await api<Report>(path);
-        if (ignore) return;
-        setReport(r);
-        if (!active(r.job)) {
-          setStep(5);
-          void refresh();
-          return;
+    // A terminal snapshot is a signal to fetch the committed item summaries.
+    const stop = subscribe<Job & { sequence: number }>(
+      path + "/events",
+      0,
+      (rows) => {
+        const job = rows.at(-1)!;
+        if (active(job)) setLive(job);
+        else {
+          stop();
+          reread();
         }
-        // Import progress is a snapshot stream numbered from one.
-        stop = subscribe<Job & { sequence: number }>(
-          path + "/events",
-          0,
-          (rows) => {
-            const job = rows.at(-1)!;
-            setReport((old) => (old ? { ...old, job } : old));
-            if (!active(job)) {
-              stop?.();
-              void load();
-            }
-          },
-          setStream,
-        );
-      } catch (e) {
-        if (!ignore) setError(asError(e));
-      }
-    }
-    void load();
-    return () => {
-      ignore = true;
-      stop?.();
-    };
-  }, [api, id, refresh]);
+      },
+      setStream,
+      undefined,
+      (j) =>
+        validJob(j, user) &&
+        j.id === id &&
+        j.provider === report.job.provider &&
+        j.created_at === report.job.created_at,
+    );
+    return stop;
+  }, [id, path, refresh, report, reread, user]);
+  const job = live ?? report?.job;
   async function advance() {
+    if (disabled || pending.current) return;
+    if (step === 4 && !confirm(tr("cancelUnpublishedImportsImportedRepositoriesWillBe"))) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(step === 4 ? 15000 : 75000)]);
     setBusy(true);
     setError("");
-    const post = <T,>(suffix: string, body: unknown) =>
-      api<T>(root + suffix, { method: "POST", body: JSON.stringify(body) });
+    const post = async <T,>(suffix: string, body?: unknown, status = 200) => {
+      const result = await api<T>(root + suffix, { method: "POST", body: JSON.stringify(body), signal }, status);
+      signal.throwIfAborted();
+      return result;
+    };
     try {
       if (step === 0) {
-        setCatalog(await post<Catalog>("/discover", access));
+        const c = await post<Catalog>("/discover", access);
+        if (!validCatalog(c, provider)) throw new MessageError("couldNotLoadDataTryAgain");
+        if (!c.owners.some(namePart)) throw new MessageError("importNoDestination");
+        setCatalog(c);
         select([]);
       }
-      if (step === 2) setPreview(await post<Preview>("/preview", plan));
+      if (step === 2) {
+        const result = await post<Preview>("/preview", plan);
+        if (!catalog || !validPreview(result, catalog, selected, history, collision))
+          throw new MessageError("importPlanChanged");
+        setPreview(result);
+      }
       if (step === 3) {
-        const job = await post<{ id: string }>("", { ...plan, confirmation: preview?.confirmation });
+        const ticket = await post<{ id: string; confirmation: string }>(
+          "",
+          { ...plan, confirmation: preview!.confirmation },
+          202,
+        );
+        if (!uuid(ticket?.id) || ticket.confirmation !== preview!.confirmation || jobs.some((j) => j.id === ticket.id))
+          throw new MessageError("importUnconfirmed");
         setPat("");
-        location.hash = `/imports/${job.id}`;
+        location.hash = `/imports/${ticket.id}`;
         return;
       }
       if (step === 4) {
-        if (confirm(tr("cancelUnpublishedImportsImportedRepositoriesWillBe"))) await post(`/${id}/cancel`, {});
+        await post(`/${id}/cancel`, undefined, 204);
+        reread();
         return;
       }
       setStep(step + 1);
     } catch (e) {
-      setError(asError(e));
+      if (controller.signal.aborted) return;
+      if (step === 3 && e instanceof ApiError && e.status === 409) {
+        setStep(2);
+        setPreview(undefined);
+        setError("importPlanChanged");
+      } else if (step >= 3 && !(e instanceof ApiError && [400, 413, 422, 507].includes(e.status))) {
+        setUncertain(true);
+        setError("importUnconfirmed");
+        setPat("");
+        if (!id) {
+          setStep(0);
+          setCatalog(undefined);
+          setPreview(undefined);
+          select([]);
+        }
+      } else setError(asError(e));
     } finally {
+      pending.current = null;
       setBusy(false);
     }
   }
@@ -286,9 +509,13 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
     select(selected.map((v) => (v === s ? { ...v, ...patch } : v)));
   const disabled =
     busy ||
-    (!step && !pat.trim()) ||
+    uncertain ||
+    (!id && !list.value) ||
+    (!step && !/^[!-~]{8,4096}$/.test(pat)) ||
     (step === 1 && !selected.length) ||
-    (step === 2 && selected.some((s) => !s.name.trim()));
+    (step === 2 && selected.some((s) => !s.name.trim() || !namePart(s.owner))) ||
+    (step === 3 && !preview) ||
+    (step === 4 && (!report || !active(report.job) || stream === "stopped"));
   return (
     <div className="grid min-w-0 gap-4 break-words text-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -320,6 +547,29 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
             {error}
           </p>
         )}
+        {problem && (
+          <p role="alert" className="p-4 text-[var(--bad)]">
+            {problem}
+          </p>
+        )}
+        {(problem || uncertain || stream === "stopped") && (
+          <button
+            className="j-btn m-4"
+            disabled={busy}
+            onClick={() => {
+              setUncertain(false);
+              setError("");
+              reread();
+            }}
+          >
+            {tr("refresh")}
+          </button>
+        )}
+        {!problem && !report && !list.value && (
+          <p role="status" className="px-4 pt-3">
+            {tr("loadingDetails")}
+          </p>
+        )}
         <div className={`grid min-w-0 gap-4 p-[18px] ${step < 4 ? "max-[700px]:hidden" : ""}`}>
           <h2 className="font-bold">{steps[step]}</h2>
           {step === 0 && (
@@ -329,6 +579,7 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
                   <button
                     className={`j-btn ${provider === name.toLowerCase() ? "j-btn-primary" : ""}`}
                     key={name}
+                    disabled={busy || uncertain}
                     onClick={() => {
                       setProvider(name.toLowerCase());
                       setPat("");
@@ -343,6 +594,8 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
                 <input
                   className="j-input"
                   type="password"
+                  disabled={busy || uncertain}
+                  maxLength={4096}
                   autoComplete="off"
                   placeholder={tr("grantReadAccessOnlyToTheSelected")}
                   value={pat}
@@ -384,7 +637,11 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
                                 ...selected,
                                 {
                                   source: r.source,
-                                  owner: catalog.owners.includes(r.owner) ? r.owner : catalog.default_owner,
+                                  owner: catalog.owners.includes(r.owner)
+                                    ? r.owner
+                                    : catalog.owners.includes(catalog.default_owner) && namePart(catalog.default_owner)
+                                      ? catalog.default_owner
+                                      : "",
                                   name: r.name,
                                   allow_readonly: r.permission === "read",
                                 },
@@ -421,21 +678,32 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
           {step === 2 && catalog && (
             <>
               {selected.map((s) => (
-                <div key={s.source} className="grid grid-cols-[1.4fr_1fr_1fr] items-center gap-3">
+                <div
+                  key={s.source}
+                  className="grid min-w-0 grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)] items-center gap-3 max-[960px]:grid-cols-1"
+                >
                   <span>{s.source}</span>
                   <select
                     aria-label={tr("destinationOwner")}
-                    className="j-input"
+                    className="j-input min-w-0"
+                    disabled={busy}
                     value={s.owner}
                     onChange={(e) => change(s, { owner: e.target.value })}
                   >
-                    {catalog.owners.map((o) => (
+                    {!s.owner && (
+                      <option value="" disabled>
+                        {tr("destinationOwner")}
+                      </option>
+                    )}
+                    {catalog.owners.filter(namePart).map((o) => (
                       <option key={o}>{o}</option>
                     ))}
                   </select>
                   <input
                     aria-label={tr("destinationRepository")}
-                    className="j-input"
+                    className="j-input min-w-0"
+                    disabled={busy}
+                    maxLength={100}
                     value={s.name}
                     onChange={(e) => change(s, { name: e.target.value })}
                   />
@@ -443,14 +711,24 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
               ))}
               <label className="grid max-w-sm gap-2">
                 {tr("nameConflicts")}
-                <select className="j-input" value={collision} onChange={(e) => setCollision(e.target.value)}>
+                <select
+                  className="j-input"
+                  disabled={busy}
+                  value={collision}
+                  onChange={(e) => setCollision(e.target.value)}
+                >
                   <option value="skip">{tr("skipped")}</option>
                   <option value="rename">{tr("addNumericSuffix")}</option>
                   <option value="fail">{tr("stopAndNotify")}</option>
                 </select>
               </label>
               <label>
-                <input type="checkbox" checked={history} onChange={(e) => setHistory(e.target.checked)} />{" "}
+                <input
+                  type="checkbox"
+                  disabled={busy}
+                  checked={history}
+                  onChange={(e) => setHistory(e.target.checked)}
+                />{" "}
                 {tr("includePullRequestsIssuesAndComments")}
               </label>
             </>
@@ -467,19 +745,17 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
                   <b>
                     {s.owner}/{s.name}
                   </b>{" "}
-                  · {s.skip ? tr("skipped") : s.branch}
+                  · {s.skip ? tr("skipped") : `${s.branch} · ${size(s.size_kib)}`}
                 </div>
               ))}
               <p className="text-[var(--muted)]">{tr("oneTimeImportWorkflowsReviewsAndDeployments")}</p>
             </>
           )}
-          {report && (
+          {report && job && (
             <>
-              <p>
-                {term(report.job.provider)} · {states[report.job.state]} ·{" "}
-                {report.job.cursor
-                  ? progress(report.job.cursor)
-                  : tr("importCounts", report.job.imported, report.job.skipped, report.job.failed)}
+              <p role="status">
+                {term(job.provider)} · {states[job.state]} ·{" "}
+                {job.cursor ? progress(job.cursor) : tr("importCounts", job.imported, job.skipped, job.failed)}
               </p>
               {report.items.map(({ item, summary: s }) => (
                 <section key={item.id} className="grid min-w-0 gap-2 rounded-lg bg-[var(--bg2)] p-4">
@@ -538,7 +814,7 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
               )}
             </>
           )}
-          {step < 5 && (
+          {step < 5 && (step !== 4 || (report && active(report.job))) && (
             <div className="flex justify-end gap-2">
               {step > 0 && step < 4 && (
                 <button
@@ -546,6 +822,7 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
                   className="j-btn"
                   onClick={() => {
                     setStep(step - 1);
+                    setPreview(undefined);
                     setError("");
                   }}
                 >
@@ -577,7 +854,7 @@ export function ImportPage({ api, id, refresh }: { api: Api; id?: string; refres
               href={`#/imports/${job.id}`}
             >
               <span>
-                {term(job.provider)} · {time(job.created_at)}
+                {term(job.provider)} · {time(job.created_at)} · {job.id.slice(-8)}
               </span>
               {states[job.state]} →
             </a>

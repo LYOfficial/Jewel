@@ -3821,7 +3821,7 @@ function Application() {
     );
   else if (path === "/repos") content = <RepositoriesPage data={data} onNewRepo={() => setModal("repo")} />;
   else if (path === "/imports" || path.startsWith("/imports/"))
-    content = <ImportPage key={path} api={api} id={path.split("/")[2]} refresh={load} />;
+    content = <ImportPage key={path} api={api} id={path.split("/")[2]} user={data.identity?.user.id} refresh={load} />;
   else if (path.startsWith("/r/"))
     content = (
       <RepositoryPage

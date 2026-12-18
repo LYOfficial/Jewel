@@ -3253,6 +3253,116 @@ def check_review(page, directory, admin):
     print('Deferred PR: missing chunk leaves navigation available, reload recovers the same PR OK')
 
 
+def check_imports(playwright):
+    imports = runpy.run_path(str(ROOT / 'scripts/test-import.py'))
+    forge, pat, api = imports['Forge'], imports['PAT'], imports['api']
+    with imports['oauth']['instance'](forge, extra_secrets=[pat]) as (directory, admin, _):
+        forge.src = imports['fixture'](directory)
+        base = api.__globals__['base']
+        root = base + '/api/v1/import-jobs'
+        browser = playwright.chromium.launch(channel='chrome')
+        try:
+            page = browser.new_page(viewport=dict(width=820, height=900))
+            page.set_default_timeout(9000)
+            page.goto(base)
+            page.evaluate('v=>localStorage.setItem("jewel_token",v)', admin)
+            page.reload()
+            page.locator('aside nav').wait_for(state='attached')
+            m = messages['zh-CN']
+            errors, writes = [], []
+            page.on('pageerror', lambda e: errors.append(str(e)))
+            page.on('request', lambda r: writes.append(r.url) if r.method == 'POST' and
+                    (r.url == root or r.url.endswith('/cancel')) else None)
+            def button(key):
+                return page.get_by_role('button', name=m[key], exact=True)
+            def widths(key):
+                for lang, width in [('en', 360), ('zh-TW', 375), ('zh-CN', 820)]:
+                    page.set_viewport_size(dict(width=width, height=844))
+                    page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+                    expect(page.get_by_role('heading', name=messages[lang][key], exact=True)).to_be_visible()
+                    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            def setup(name):
+                token.fill(pat)
+                button('findRepositories').click()
+                page.locator('fieldset label').filter(has_text='one').get_by_role('checkbox').check()
+                button('next').click()
+                page.get_by_label(m['destinationRepository'], exact=True).fill(name)
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            token = page.locator('main input[type=password]')
+            page.route(root, lambda r: r.fulfill(json=dict(items=[{}])), times=1)
+            page.goto(base + '/#/imports')
+            expect(page.get_by_text(m['couldNotLoadDataTryAgain'], exact=True)).to_be_visible()
+            button('refresh').click()
+            page.route(root+'/discover', lambda r: r.fulfill(json=dict(items=[{}])), times=1)
+            token.fill(pat)
+            button('findRepositories').click()
+            expect(page.get_by_text(m['couldNotLoadDataTryAgain'], exact=True)).to_be_visible()
+            setup('web-import')
+            def changed(route):
+                preview = route.fetch().json()
+                preview['items'][0]['name'] = 'wrong-name'
+                route.fulfill(json=preview)
+            page.route(root+'/preview', changed, times=1)
+            button('generatePreview').click()
+            expect(page.get_by_text(m['importPlanChanged'], exact=True)).to_be_visible()
+            button('generatePreview').click()
+            page.route(root, lambda r: r.fulfill(status=409, json=dict(error='changed')), times=1)
+            button('confirmImport').click()
+            expect(page.get_by_text(m['importPlanChanged'], exact=True)).to_be_visible()
+            button('generatePreview').click()
+            def damaged(route):
+                response = route.fetch()
+                assert response.status == 202
+                route.fulfill(status=202, json=dict(response.json(), confirmation='0'*64))
+            page.route(root, damaged, times=1)
+            button('confirmImport').click()
+            expect(page.get_by_text(m['importUnconfirmed'], exact=True)).to_be_visible()
+            expect(token).to_have_value('')
+            expect(token).to_be_disabled()
+            assert writes == [root, root] and len(api('import-jobs', token=admin)['items']) == 1
+            button('refresh').click()
+            link = page.locator('main a[href^="#/imports/"]')
+            link.click()
+            view = page.get_by_role('link', name=m['viewRepository'])
+            expect(view).to_have_attribute('href', '#/r/admin~web-import', timeout=18000)
+            widths('importReport')
+            path = root+'/'+page.url.split('/')[-1]
+            def bad_report(route):
+                report = route.fetch().json()
+                report['items'][0]['item']['job_id'] = str(uuid4())
+                route.fulfill(json=report)
+            page.route(path, bad_report, times=1)
+            page.reload()
+            expect(page.get_by_text(m['couldNotLoadDataTryAgain'], exact=True)).to_be_visible()
+            expect(view).to_have_count(0)
+            button('refresh').click()
+            page.get_by_role('link', name=m['backToImports'], exact=True).click()
+            forge.retry_after, forge.pause = 15, True
+            page.get_by_role('button', name='Gitee', exact=True).click()
+            setup('cancel-test')
+            button('generatePreview').click()
+            def wrong_task(route):
+                row = api('import-jobs', token=admin)['items'][0]
+                frame = json.dumps(dict(row, id=str(uuid4()), sequence=1, cursor='foreign'))
+                route.fulfill(content_type='text/event-stream', body=f'id: 1\ndata: {frame}\n\n')
+            page.route(root+'/*/events', wrong_task, times=1)
+            button('confirmImport').click()
+            expect(page.get_by_text(m['streamRetrying'], exact=True)).to_be_visible()
+            with page.expect_request(root+'/*/events') as reconnect:
+                expect(page.get_by_text('foreign', exact=False)).to_have_count(0)
+            assert reconnect.value.headers['last-event-id'] == '0'
+            widths('importProgress')
+            page.once('dialog', lambda dialog: dialog.accept())
+            button('cancelImport').click()
+            expect(page.get_by_role('heading', name=m['importReport'], exact=True)).to_be_visible()
+            assert api('import-jobs', token=admin)['items'][0]['state'] == 'cancelled'
+            assert len(writes) == 4 and writes[-1].endswith('/cancel') and not errors
+            assert not page.evaluate('p=>[localStorage,sessionStorage].some(s=>JSON.stringify(s).includes(p))', pat)
+            print('Imports: TLS, rejected stale preview, lost receipt, report recovery, SSE identity, cancellation and mobile OK')
+        finally:
+            browser.close()
+
+
 def check_imported_history(page, directory, admin):
     api = fixture['api']
     base = api.__globals__['base']
@@ -3541,3 +3651,4 @@ if __name__ == '__main__':
             check_oauth_changes(page, admin)
         finally:
             browser.close()
+        check_imports(playwright)

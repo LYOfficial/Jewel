@@ -53,24 +53,25 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 
 ## 本机快速开始
 
-在已安装 Docker 与 Compose v2 的 Linux 上，从仓库根目录运行：
+在已安装 Docker 与 Compose 插件的 Linux 上，从仓库根目录运行。新安装可以从源码构建；Linux amd64 也可[导入同一版本通过验收的镜像](docs/OPERATIONS.md#install-from-a-verified-archive)，跳过本机编译。
 
 ```sh
 docker compose build jewel
-docker compose run --rm --no-deps jewel gen-master-key
+docker compose run --rm --no-deps --pull never jewel gen-master-key
 ```
 
 把生成的密钥保存到本机 `.env` 的 `JEWEL_MASTER_KEY`，单独备份，再启动：
 
 ```sh
-docker compose up -d jewel
+docker compose up -d --no-build --pull never --wait jewel
+curl -fsS http://127.0.0.1:3000/readyz
 docker compose exec jewel cat /data/bootstrap-admin.txt
 ```
 
-在 [本机工作台](http://127.0.0.1:3000) 使用初始管理员账号登录并改密。完整演示使用独立的临时数据卷；若 3000 已占用，可改用其他回环端口：
+在 [本机工作台](http://127.0.0.1:3000) 使用初始管理员账号登录并改密。完整演示使用独立的临时数据卷，默认自动选择空闲回环端口：
 
 ```sh
-JEWEL_HTTP_BIND=127.0.0.1:33134 JEWEL_E2E_URL=http://127.0.0.1:33134 sh scripts/e2e-demo.sh
+sh scripts/e2e-demo.sh
 ```
 
 演示需要 Git、Python 3、curl、Linux `netem` 和支持特权测试容器的 Docker。使用脚本模型、本地 GitHub/Gitee 夹具与 Pebble，无需真实模型或第三方账号。详见[运维手册](docs/OPERATIONS.md)。

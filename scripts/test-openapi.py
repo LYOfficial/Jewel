@@ -5,6 +5,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ import sqlite3
 import subprocess
 import tempfile
 import socket
+import threading
 from urllib.parse import urlsplit
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -40,6 +42,8 @@ def export():
     validate(document)
     assert document['openapi'].startswith('3.1.') and document['security'] == [{'session': []}]
     assert document['components']['securitySchemes']['session']['scheme'].lower() == 'bearer'
+    assert document['components']['securitySchemes']['gateway'] == {
+        'type': 'apiKey', 'in': 'header', 'name': 'x-jewel-gateway-token'}
     ranges = Draft202012Validator(document['components']['schemas']['RunEditSnapshot']['properties']['ranges'])
     assert ranges.is_valid([]) and ranges.is_valid([[1, 2]] * 1024)
     for invalid in ([[1]], [[1, 2, 3]], [[0, 1]], [[1, 1.5]], [[1, 2]] * 1025):
@@ -735,6 +739,118 @@ def check_budget(call, directory, admin, alice, model, run, extra_secrets):
         events = call('admin/audit/search', dict(q='gateway.budget'))['items']
         assert [r['resource_id'] for r in events] == [model, model]
     print('Gateway pricing: session checks, stale writes, audit rollback, token limit and revocation OK')
+
+
+def check_chat(call, spec, check, admin, extra_secrets):
+    key = secrets.token_hex(24)
+    usage = dict(prompt_tokens=12, completion_tokens=7)
+    reply = dict(choices=[dict(message=dict(content='ready'))], usage=usage)
+    stream = 'data: '+json.dumps(reply)+'\r\n\r\ndata: [DONE]\r\n\r\n'
+    calls = []
+
+    class Model(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            calls.append(data)
+            assert self.path == '/v1/chat/completions' and self.headers['Authorization'] == 'Bearer '+key
+            assert 'x-jewel-gateway-token' not in self.headers and not {'run_id', 'gateway_token'} & data.keys()
+            assert data['model'] == 'contract' and data['max_tokens'] == 256
+            mode = data['messages'][0]['content']
+            self.send_response(200)
+            if data['stream']:
+                assert data['stream_options']['include_usage']
+                self.send_header('Content-Type', 'text/html' if mode == 'html' else 'text/event-stream; charset=utf-8')
+                self.end_headers()
+                self.wfile.write(stream.encode())
+            else:
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                if mode == 'oversized':
+                    # No Content-Length. This would be a valid object without a read limit.
+                    self.wfile.write(b' ' * (4 * 1024 * 1024) + b'{}')
+                else:
+                    self.wfile.write(b'[]' if mode == 'array' else json.dumps(reply).encode())
+
+    op = spec['paths']['/api/v1/models/{id}/chat']['post']
+    schema = op['requestBody']['content']['application/json']['schema']
+    assert spec['components']['schemas']['ModelChatRequest']['properties']['gateway_token']['writeOnly']
+    valid = Draft202012Validator(spec).evolve(schema=schema)
+    content = op['responses']['200']['content']
+    assert set(content) == {'application/json', 'text/event-stream'}
+    with ThreadingHTTPServer(('127.0.0.1', 0), Model) as provider, ExitStack() as stack:
+        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        stack.callback(provider.shutdown)
+        call('repositories', dict(owner='admin', name='chat'), 201)
+        model = call('models', dict(name='chat', model='contract', scope='repository:admin/chat', api_key=key,
+                                    base_url=f'http://127.0.0.1:{provider.server_port}/v1'), 201)['id']
+        call('repositories/admin/chat/models', dict(coder=model), method='PUT')
+        task = call('tasks', dict(owner='admin', repository='chat', title='Chat contract'), 201)
+        run = call('tasks/'+task['id']+'/runs', {}, 201)['id']
+        path = 'models/'+model
+        receipt = call(path+'/tokens', dict(run_id=run), 201)
+        gateway = receipt['token']
+        extra_secrets.extend([gateway, key])
+        chat = path+'/chat'
+        server = urlsplit(api.__globals__['base'])
+
+        def send(body, status=200, endpoint=chat, duplicate=False):
+            check(schema, body, 'chat request')
+            payload = json.dumps(body).encode()
+            with closing(HTTPConnection(server.hostname, server.port, timeout=10)) as http:
+                http.putrequest('POST', '/api/v1/'+endpoint)
+                http.putheader('Content-Type', 'application/json')
+                http.putheader('Content-Length', str(len(payload)))
+                http.putheader('x-jewel-gateway-token', gateway)
+                if duplicate:
+                    http.putheader('x-jewel-gateway-token', gateway)
+                http.endheaders(payload)
+                with http.getresponse() as response:
+                    assert response.status == status and str(status) in op['responses'], (endpoint, response.status)
+                    raw = response.read()
+                    if status != 200:
+                        return
+                    media = response.headers.get_content_type()
+                    assert 'private, no-store' in response.headers['Cache-Control']
+                    if body.get('stream'):
+                        assert media == 'text/event-stream' and response.headers['X-Accel-Buffering'] == 'no'
+                        assert 'no-transform' in response.headers['Cache-Control']
+                        value = raw.decode()
+                        assert value == stream
+                    else:
+                        assert media == 'application/json'
+                        value = json.loads(raw)
+                        assert value == reply
+                    check(content[media]['schema'], value, 'chat response')
+
+        body = dict(run_id=run, messages=[dict(role='user', content='hello')])
+        legacy = dict(body, gateway_token=gateway)
+        call(chat, body, 401)
+        call(chat, legacy, 401, token=None)
+        send(body, 401, duplicate=True)
+        send(dict(body, gateway_token='different'), 401)
+        send(dict(body, run_id='other'), 403)
+        send(body, 403, 'models/missing/chat')
+        check_outer_limit(chat, admin)
+        for change in [dict(messages=[]), dict(messages=[None]), dict(messages=[{}]*129), dict(tools=[{}]*129),
+                       dict(tools=[1]), dict(max_tokens=0), dict(max_tokens=8193)]:
+            invalid = dict(legacy, **change)
+            assert not valid.is_valid(invalid)
+            api(chat, invalid, admin, 400)
+        assert not calls
+        send(body)
+        send(dict(body, stream=True))
+        assert call(chat, legacy) == reply
+        assert call(path+'/usage')['items'] == [dict(model_id=model, run_id=run, requests=3, input_tokens=36, output_tokens=21)]
+        for mode in ('html', 'array', 'oversized'):
+            send(dict(body, stream=mode == 'html', messages=[dict(role='user', content=mode)]), 502)
+        call(path+'/tokens/'+receipt['token_id']+'/revoke', status=204, method='POST')
+        send(body, 401)
+        call(chat, legacy, 401)
+        assert len(calls) == 6
+    print('Gateway chat: header scope, duplicate denial, JSON/SSE, settlement, response limits and revocation OK')
 
 
 def check_enrollment(call, spec, admin, alice, extra_secrets):
@@ -1817,6 +1933,8 @@ def exercise(spec, directory, admin, extra_secrets, password):
             handshake = path in ('/api/v1/oauth/start', '/api/v1/oauth/finish')
             public = handshake or path in ('/api/v1/auth/status', '/api/v1/auth/login', '/api/v1/oauth/providers')
             security = [{}, {'session': []}] if handshake else [] if public else spec['security']
+            if path == '/api/v1/models/{id}/chat':
+                security = [{'gateway': []}]
             assert op.get('security', spec['security']) == security
             assert public or {'401', '403'} <= op['responses'].keys()
             pattern = re.sub(r'\{\w+\}', '[^/]+', path.removeprefix('/api/v1/'))
@@ -2388,6 +2506,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     check_workflow_values(call, spec, admin, fresh, org['id'], model, extra_secrets)
     check_workflow_triggers(call, directory, admin, fresh, replay)
     check_model_choices(call, admin, fresh, invite['user']['id'], model, directory, extra_secrets)
+    check_chat(call, spec, check, admin, extra_secrets)
     for key, field in [('RepositoryBranchRequest', 'from_branch'), ('CreatePullRequestRequest', 'target_branch')]:
         model = spec['components']['schemas'][key]
         assert field not in model['required'] and model['properties'][field]['type'] == 'string'

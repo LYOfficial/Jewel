@@ -324,19 +324,7 @@ async fn check(
         return Ok(report);
     }
     let streaming = matches!(capability, Capability::Streaming);
-    if streaming
-        && !response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| {
-                s.split(';')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .eq_ignore_ascii_case("text/event-stream")
-            })
-    {
+    if streaming && !model_wire::is_event_stream(response.headers()) {
         return Ok(report);
     }
     let mut bytes = Vec::new();

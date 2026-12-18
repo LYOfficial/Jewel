@@ -5,7 +5,7 @@ use axum::extract::DefaultBodyLimit;
 use utoipa::openapi::{
     path::{ParameterBuilder, ParameterIn},
     schema::{AdditionalProperties, Schema},
-    security::{Http, HttpAuthScheme, SecurityRequirement, SecurityScheme},
+    security::{ApiKey, ApiKeyValue, Http, HttpAuthScheme, SecurityRequirement, SecurityScheme},
     OpenApi, RefOr, Required, Response as ResponseDoc,
 };
 use utoipa::{PartialSchema, ToSchema};
@@ -156,6 +156,7 @@ fn gateway_and_tasks(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         )
         .routes(routes!(issue_model_token).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(revoke_model_token))
+        .routes(routes!(model_chat))
         .routes(routes!(list_tasks, create_task))
         .routes(routes!(create_task_run))
         .routes(routes!(get_task))
@@ -295,6 +296,10 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
     components.add_security_scheme(
         "session",
         SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer)),
+    );
+    components.add_security_scheme(
+        "gateway",
+        SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::new("x-jewel-gateway-token"))),
     );
     api.security = Some(vec![SecurityRequirement::new(
         "session",

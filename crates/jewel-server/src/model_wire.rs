@@ -265,6 +265,33 @@ fn count(value: &Value) -> Option<u32> {
     value.as_u64()?.try_into().ok()
 }
 
+pub(super) fn is_event_stream(headers: &HeaderMap) -> bool {
+    let mut types = headers.get_all(header::CONTENT_TYPE).iter();
+    types.next().and_then(|v| v.to_str().ok()).is_some_and(|s| {
+        s.split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("text/event-stream")
+    }) && types.next().is_none()
+}
+
+/// Bound buffered replies even when the provider omits Content-Length.
+pub(super) async fn chat_json(mut response: reqwest::Response) -> Option<Value> {
+    const LIMIT: usize = 4 * 1024 * 1024;
+    if response.content_length().is_some_and(|n| n > LIMIT as u64) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > LIMIT - bytes.len() {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).ok().filter(Value::is_object)
+}
+
 pub(super) fn usage(value: &Value) -> Option<(u32, u32)> {
     let u = &value["usage"];
     Some((

@@ -3502,6 +3502,35 @@ impl Store {
         Ok(found.is_some())
     }
 
+    /// Check both dimensions before reading provider settings. Reservation
+    /// repeats authorization under the writer lock on every actual attempt.
+    pub async fn gateway_profile(
+        &self,
+        token: &str,
+        run: &str,
+        model: &str,
+    ) -> Result<ModelProfileRecord, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let scoped = sqlx::query_scalar::<_, bool>(
+            "SELECT run_id=? AND model_id=? FROM gateway_tokens
+             WHERE token_hash=? AND expires_at>CURRENT_TIMESTAMP AND revoked=0",
+        )
+        .bind(run)
+        .bind(model)
+        .bind(hash_token(token))
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        if !scoped {
+            return Err(StoreError::Forbidden);
+        }
+        sqlx::query_as("SELECT * FROM model_profile_details WHERE id=?")
+            .bind(model)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(StoreError::Forbidden)
+    }
+
     async fn managed_model(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         model_id: &str,

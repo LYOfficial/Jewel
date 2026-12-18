@@ -248,7 +248,6 @@ async fn serve() -> Result<()> {
             get(releases::get).post(releases::bind),
         )
         .route("/api/v1/runs/{id}/release/preview", post(releases::preview))
-        .route("/api/v1/models/{id}/chat", post(model_chat))
         .route("/api/v1/deployments", post(create_deployment))
         .route(
             "/api/v1/deployments/{id}/state",
@@ -2730,16 +2729,22 @@ async fn model_key(store: &Store, id: &str) -> Result<String, StoreError> {
     String::from_utf8(key).map_err(|_| StoreError::Encryption)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct ModelChatRequest {
+    #[schema(min_length = 1)]
     run_id: String,
+    /// Legacy body credential for otherwise authenticated clients. Prefer the gateway header.
     #[serde(default)]
+    #[schema(write_only)]
     gateway_token: String,
     #[serde(default)]
+    #[schema(value_type = Vec<Object>, required = true, min_items = 1, max_items = 128)]
     messages: Vec<serde_json::Value>,
     #[serde(default)]
+    #[schema(value_type = Vec<Object>, max_items = 128)]
     tools: Vec<serde_json::Value>,
     #[serde(default)]
+    #[schema(minimum = 1, maximum = 8192, default = 256)]
     max_tokens: Option<u32>,
     #[serde(default)]
     stream: bool,
@@ -2841,27 +2846,43 @@ async fn model_usage(
         .map_err(store_error)
 }
 
+/// Send a request using the Run's pinned model. The gateway header suffices without a Bearer.
+/// A legacy body token requires separate administrator or automation authentication.
+/// Set stream=true for provider SSE frames. Both formats retain provider-specific fields.
+#[utoipa::path(post, path = "/api/v1/models/{id}/chat", tag = "Gateway", security(("gateway" = [])),
+    request_body = ModelChatRequest,
+    responses((status = 200, content((Object = "application/json"), (String = "text/event-stream"))),
+        (status = 400, description = "Invalid chat request or provider rejection"),
+        (status = 401, description = "Missing, ambiguous, expired or revoked credential"),
+        (status = 403, description = "Wrong model or Run, or insufficient permission"),
+        (status = 413, description = "Body exceeds 2 MiB"), (status = 422, description = "Invalid fields"),
+        (status = 429, description = "Request, token, spending or provider limit"),
+        (status = 502, description = "Provider unavailable or invalid response"),
+        (status = 504, description = "Gateway timeout"), (status = "default", description = "Provider rejection or internal error")))]
 async fn model_chat(
     State(store): State<Store>,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(request): Json<ModelChatRequest>,
 ) -> Response {
-    let token = headers
-        .get("x-jewel-gateway-token")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or(&request.gateway_token);
+    let mut credentials = headers.get_all("x-jewel-gateway-token").iter();
+    let token = match credentials.next() {
+        Some(value) if credentials.next().is_none() => value.to_str().unwrap_or_default(),
+        Some(_) => return StatusCode::UNAUTHORIZED.into_response(),
+        None => &request.gateway_token,
+    };
     if token.is_empty() || (!request.gateway_token.is_empty() && token != request.gateway_token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let profile = match store.model_profile(&id).await {
-        Ok(profile) => profile,
-        Err(error) => return store_error(error),
-    };
     if request.run_id.trim().is_empty()
         || request.messages.is_empty()
         || request.messages.len() > 128
         || request.tools.len() > 128
+        || !request
+            .messages
+            .iter()
+            .chain(&request.tools)
+            .all(serde_json::Value::is_object)
     {
         return store_error(StoreError::InvalidValue("model chat request".into()));
     }
@@ -2869,6 +2890,11 @@ async fn model_chat(
     if max_tokens == 0 || max_tokens > 8192 {
         return store_error(StoreError::InvalidValue("model chat token limit".into()));
     }
+    let profile = match store.gateway_profile(token, &request.run_id, &id).await {
+        Ok(profile) => profile,
+        Err(StoreError::NotFound) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(error) => return store_error(error),
+    };
     let anthropic = profile.protocol == "anthropic";
     let body = match model_wire::provider_body(&profile.model, &request, max_tokens, anthropic) {
         Ok(body) => body,
@@ -2892,30 +2918,30 @@ async fn model_chat(
         Ok(result) => result,
         Err(response) => return response,
     };
-    let status = response.status();
+    if response.status() != StatusCode::OK {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
     if request.stream {
-        let content_type = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .cloned()
-            .unwrap_or_else(|| HeaderValue::from_static("text/event-stream"));
+        if !model_wire::is_event_stream(response.headers()) {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
         Response::builder()
-            .status(status)
-            .header(header::CONTENT_TYPE, content_type)
-            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "private, no-store, no-transform")
+            .header("x-accel-buffering", "no")
             .body(model_wire::relay_stream(response, store, usage_id))
             .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
     } else {
-        match response.json::<serde_json::Value>().await {
-            Ok(value) => {
+        match model_wire::chat_json(response).await {
+            Some(value) => {
                 if let Some((input, output)) = model_wire::usage(&value) {
                     if let Err(error) = store.settle_gateway_usage(&usage_id, input, output).await {
                         return store_error(error);
                     }
                 }
-                (status, Json(value)).into_response()
+                private_json(value)
             }
-            Err(_) => (
+            None => (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({"error": "invalid model provider response"})),
             )

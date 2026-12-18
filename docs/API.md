@@ -36,7 +36,7 @@ agent dispatch, manual and `jewel.run` workflow previews, manual launches, workf
 post-merge grant preview and revocation, UTC timers and push checks, direct workflow
 submission, full and paginated Run jobs, job details, manual execution,
 cancellation, single and group retries, Run events and Job logs (JSON and SSE), artifact lists and transfers,
-client audit submission and audit search, gateway spending limits, credential issuance and revocation, and instance and model usage reports.
+client audit submission and audit search, gateway spending limits, credential issuance and revocation, model chat (JSON and SSE), and instance and model usage reports.
 The handlers and document share route registrations. Other endpoints,
 including Git transport
 and delivery, are described separately below. Error bodies vary by endpoint;
@@ -694,6 +694,26 @@ Supply at least one bound role. The coder accepts the six worker profiles. Group
 Creating a Run with selected models snapshots them and records a `models.selected` event, including `coder_choice` only for overrides. Rebinding and later Harness changes affect future Runs only. `POST /api/v1/models/{id}/tokens` accepts only a matching shared profile selected for that Run; Runs created without bindings retain instance-profile access only. A personal coder requires dispatch by the eligible Run creator. Only the worker flow issues its credentials; the gateway rechecks ownership and eligibility at issuance and on every request.
 
 `health` counts `samples`, `steps`, `tool_parse_failures`, `edit_failures` and `loops` for up to 50 role attempts with the current Harness since the last selection. More than 10% parse failures over at least 20 steps flags `needs_retest`. Selection resets the window, not the usage history. A report with `usage.unsettled` may omit provider charges for an unanswered request.
+
+### Gateway chat
+
+`POST /api/v1/models/{id}/chat` accepts up to 2 MiB of JSON. Send one
+`x-jewel-gateway-token` header (OpenAPI security scheme `gateway`). No Bearer
+is needed. A legacy client using only the `gateway_token` body field must
+also authenticate as an administrator or with the automation token. A Bearer
+cannot replace a gateway credential. Duplicate headers, contradictory tokens,
+revocation and expiration return 401. A live token for a different model or
+Run returns 403 before reading the provider profile or contacting the provider.
+
+Supply `run_id` and `messages` (1–128 objects). Optional `tools` contains
+up to 128 objects, `max_tokens` defaults to 256 (1–8192), and `stream` defaults
+to false. The upstream model comes from the profile. The gateway does not
+forward the Run or gateway credential fields. Successful responses are private
+and non-cacheable: a JSON object by default, or provider `text/event-stream`
+frames with buffering and transformation disabled for `stream: true`. The
+gateway returns 502 for a non-object or oversized buffered reply (over 4 MiB),
+or a stream without exactly one SSE content type. Invalid replies without
+trustworthy usage retain the reservation; do not automatically replay them.
 
 ### Gateway spending limits
 

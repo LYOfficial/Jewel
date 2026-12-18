@@ -24,6 +24,81 @@ docker compose exec jewel cat /data/bootstrap-admin.txt
 
 Sign in locally or over HTTPS, then change the initial password.
 
+### Install from a verified archive
+
+For a **new Linux amd64 host** with Docker Engine, the Compose plugin, Bash,
+Python 3, curl and a checkout of the intended commit, you can skip compiling.
+Use the successful **Compose acceptance** main push for that full SHA and its
+`jewel-linux-amd64-<SHA>` ZIP (retained for one day). Check the scan from the
+same run and compare the **ZIP** SHA-256 to the Actions artifact digest before
+extracting. The ID inside the ZIP alone does not authenticate the download.
+Use a private empty directory for extraction; the two files should be
+`image.tar.gz` and `image.id`. Do not run this sequence against an existing
+Compose project, `.env` or data volume. Use a clean checkout. This path
+requires Docker's classic image store so the loaded image ID is the scanned
+config digest. On a new Engine 29+ host, set
+`{"features":{"containerd-snapshotter":false}}` in `/etc/docker/daemon.json`
+**before first starting Docker**, as the acceptance guests do. Do not switch
+storage backends on an existing host; use the source build there instead.
+
+```sh
+set -eu
+umask 077
+test ! -e .env && test ! -L .env || exit 1
+unset JEWEL_IMAGE JEWEL_MASTER_KEY JEWEL_API_TOKEN JEWEL_HTTP_BIND JEWEL_PUBLIC_BASE_URL
+unset COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_DISABLE_ENV_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME
+compose() { docker compose -p jewel -f docker-compose.yml "$@"; }
+containers=$(docker ps -aq --filter label=com.docker.compose.project=jewel)
+volumes=$(docker volume ls -q --filter 'name=^jewel_jewel-data$')
+test -z "$containers$volumes"
+sha=$(git rev-parse HEAD)
+# Replace the two paths and the digest (64 hex digits without the sha256: prefix).
+zip=/path/to/download.zip
+digest=REPLACE_WITH_ACTIONS_DIGEST
+printf '%s  %s\n' "$digest" "$zip" | sha256sum --check -
+archive=$(mktemp -d)
+python3 -m zipfile -e "$zip" "$archive"
+bash scripts/load-runtime.sh "$sha" "$archive"
+image=jewel:verified-$sha
+test "$(JEWEL_IMAGE="$image" compose config --images jewel)" = "$image"
+master=$(JEWEL_IMAGE="$image" compose run --rm --no-deps -T --pull never jewel gen-master-key)
+test -n "$master"
+(set -C; printf 'COMPOSE_PROJECT_NAME=jewel\nCOMPOSE_FILE=docker-compose.yml\nJEWEL_IMAGE=%s\nJEWEL_MASTER_KEY=%s\n' "$image" "$master" > .env)
+unset master
+test "$(compose config --images jewel)" = "$image"
+compose up -d --no-build --pull never --wait --wait-timeout 60 jewel
+test "$(docker inspect --format '{{.Image}}' "$(compose ps -q jewel)")" = "$(cat "$archive/image.id")"
+curl -fsS http://127.0.0.1:3000/readyz
+compose exec jewel cat /data/bootstrap-admin.txt
+```
+
+Back up the master key separately, sign in locally and change the initial
+password. Keep `JEWEL_IMAGE` in `.env` for subsequent starts. The loader
+rejects an existing release tag; after an interrupted load, inspect the tag
+and compare its full ID to `image.id` before deciding how to resume.
+
+### Clean guest acceptance
+
+When installation or demo inputs change, the Compose workflow passes its
+scanned archive to separate KVM guests for Ubuntu 22.04 (`jammy`), Ubuntu
+24.04 (`noble`) and Debian 12 (`bookworm`). Manual main runs also exercise
+these guests. They use independent disks, kernels and Docker daemons. The
+600-second installation target starts **before loading the local archive**
+and ends at the first verified `/readyz` response, including key generation
+and startup. VM provisioning, file transfer and Docker installation are
+separate preparation costs. This is neither a cold source build measurement
+nor a download-time guarantee. Keep the per-guest times and target verdict
+even if later checks fail.
+
+The stock install test verifies the private push by reading the remote ref,
+backs up offline, restores onto a second volume, then compares the cloned
+commit, file bytes, paused Run and events. The 16-scenario demo runs on a
+separate temporary project using that same runtime ID, building only the
+fixture worker. The initial Compose job also covers browser handoff, OpenAPI
+and interrupted lease recovery. Check each guest's cleanup and the host's VM
+teardown before counting it as passed. Run the VM scripts only on disposable
+KVM runners; the guest setup installs packages as root.
+
 ### Workflow settings
 
 In **管理 → 工作流密钥与变量**, a signed-in human superadmin can select one repository, organization or the whole instance. Each save uses a fresh data key wrapped by `JEWEL_MASTER_KEY`. Both XChaCha20-Poly1305 envelopes authenticate the scope, type, name and revision. Names, timestamps and revision IDs are visible to administrators. Values cannot be displayed or exported. Keep originals in a separate password manager. If a save or deletion loses its response, refresh and check the revision before submitting again.
@@ -87,6 +162,11 @@ Cleanup errors fail the run. `KEEP_JEWEL_E2E=1` retains the project and tags
 for debugging. `JEWEL_E2E_IMAGE` requests an extra output tag only after
 all 16 scenarios pass; use a new tag and remove it when finished. Shared base
 images are not pruned.
+
+To reuse a loaded runtime **on a disposable demo host**, set
+`JEWEL_E2E_RUNTIME_ID` to its full `sha256:…` Docker image ID. The demo
+checks the controller ID after startup and recreation. It never exports a
+borrowed image as a verified release; `JEWEL_E2E_IMAGE` must be unset.
 
 If a host crash or SIGKILL bypasses the exit trap, the next demo or stock
 install test checks `~/.local/state/jewel/acceptance`. To run the same check

@@ -8,7 +8,7 @@
 
 - **线上**：已有真实 Git 托管、网页编辑、任务与智能体、审校、检查、合并、服务器池和部署操作。专用私有仓库的 12 次真实模型运行中，11 次经审批合并，1 次历史失败已转人工处理。四个角色使用同一个模型，追加审批来自管理员会话，尚未证明不同模型独立审校后自动合并。
 - **隔离环境**：`19e15e1` 的 [CI](https://github.com/LYOfficial/Jewel/actions/runs/50246014808) 和 [Compose](https://github.com/LYOfficial/Jewel/actions/runs/50246014971) 通过。16/16 场景使用真实 Git、SSH、Docker 和数据库，模型、外部代码平台与证书服务使用测试替身。新卷安装、跨卷恢复、中断回收、残留检查通过，镜像扫描无高危或严重发现。
-- **已提交、待上线**：`19e15e1` 隔离异常运行并保护中断恢复；`c4f27a1` 改进三语手机导航、焦点和大字号布局；`ba32a2e` 让演示避开已占用端口并检查实际映射。`c4f27a1` 排队中的 Compose 被新提交替代，不能算通过。最终代码的 [CI](https://github.com/LYOfficial/Jewel/actions/runs/50247802356) 和 [Compose](https://github.com/LYOfficial/Jewel/actions/runs/50247802374) 在本次记录时仍在运行。
+- **已验证、待上线**：`19e15e1` 隔离异常运行并保护中断恢复；`c4f27a1` 改进三语手机导航、焦点和大字号布局；`ba32a2e` 让演示避开已占用端口并检查实际映射。三者合并后的 [CI](https://github.com/LYOfficial/Jewel/actions/runs/50247802356) 和 [Compose](https://github.com/LYOfficial/Jewel/actions/runs/50247802374) 已通过。后续纯文档 `18999a7` 无同 SHA 的 push Compose，随下一实质性批次重新验收。最新交付证据见[状态日志](STATUS.md)。
 - **本地验证**：Rust 283/283；三语、四页、四种宽度、三种字号共 144 组布局通过。四页手机模拟浅深色 Lighthouse 性能 91–96、无障碍 100。物理手机、读屏和其余页面仍需验收。
 
 ## 长期工作复盘

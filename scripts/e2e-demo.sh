@@ -21,8 +21,26 @@ cd "$ROOT"
 # Do not inherit the installed service's .env, public bind or API origin.
 unset COMPOSE_ENV_FILES COMPOSE_PROFILES
 export COMPOSE_DISABLE_ENV_FILE=1 COMPOSE_PATH_SEPARATOR=:
+# A disposable VM may borrow a verified local image. The CI output tag must
+# always come from a fresh release build, never from a borrowed runtime.
+if [ "${JEWEL_E2E_RUNTIME_ID+x}" = x ]; then
+  if [ "${JEWEL_E2E_IMAGE+x}" = x ]; then
+    echo 'JEWEL_E2E_RUNTIME_ID cannot be combined with JEWEL_E2E_IMAGE' >&2
+    exit 1
+  fi
+  if [ "${#JEWEL_E2E_RUNTIME_ID}" -ne 71 ] || ! printf '%s\n' "$JEWEL_E2E_RUNTIME_ID" | LC_ALL=C grep -Eq '^sha256:[0-9a-f]{64}$'; then
+    echo 'JEWEL_E2E_RUNTIME_ID must be sha256: followed by 64 lowercase hex digits' >&2
+    exit 1
+  fi
+fi
 JEWEL_HTTP_BIND=$(python3 scripts/demo_endpoint.py select)
 export JEWEL_HTTP_BIND
+if [ -n "${JEWEL_E2E_RUNTIME_ID:-}" ]; then
+  if ! local_id=$(docker image inspect --format '{{.Id}}' "$JEWEL_E2E_RUNTIME_ID") || [ "$local_id" != "$JEWEL_E2E_RUNTIME_ID" ]; then
+    echo 'JEWEL_E2E_RUNTIME_ID did not match a local Docker image' >&2
+    exit 1
+  fi
+fi
 BASE_URL=http://$JEWEL_HTTP_BIND
 export NO_PROXY="127.0.0.1,localhost,${NO_PROXY:-}" no_proxy="127.0.0.1,localhost,${no_proxy:-}"
 lease=$(python3 scripts/demo_lease.py begin)
@@ -31,13 +49,24 @@ flock -n 9
 run_key=${lease##*-}
 export COMPOSE_PROJECT_NAME="jewel-e2e-$run_key"
 export COMPOSE_FILE="docker-compose.yml:scripts/compose-demo.yml"
-export JEWEL_IMAGE="jewel:e2e-$run_key"
+export JEWEL_IMAGE="${JEWEL_E2E_RUNTIME_ID:-jewel:e2e-$run_key}"
 export JEWEL_DEMO_NODE="jewel:node-$run_key"
 export JEWEL_RELAY_BYTES_PER_SECOND=131072
 export JEWEL_DEMO_DOMAIN_RPS=2000
 JEWEL_MASTER_KEY=$(python3 -c 'import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())')
 JEWEL_API_TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 export JEWEL_MASTER_KEY JEWEL_API_TOKEN
+
+verify_runtime() {
+  [ -n "${JEWEL_E2E_RUNTIME_ID:-}" ] || return 0
+  controller=$(docker compose ps -q jewel)
+  actual_id=$(docker inspect --type container --format '{{.Image}}' "$controller")
+  if [ "$actual_id" != "$JEWEL_E2E_RUNTIME_ID" ]; then
+    echo 'Running controller image does not match JEWEL_E2E_RUNTIME_ID' >&2
+    fail "${LINENO:-1}"
+  fi
+  echo "Verified controller image: $actual_id"
+}
 
 api_curl() {
   if [ -n "${JEWEL_API_TOKEN:-}" ]; then
@@ -67,6 +96,7 @@ cleanup() {
   if [ "${KEEP_JEWEL_E2E:-0}" != 1 ]; then
     python3 scripts/demo_lease.py helpers "$COMPOSE_PROJECT_NAME" || failed=1
     docker compose --profile demo down --volumes --remove-orphans || failed=1
+    # Only owner-labelled tags for this lease, never the borrowed image ID.
     python3 scripts/demo_lease.py images "$COMPOSE_PROJECT_NAME" || failed=1
   fi
   if [ "$failed" = 0 ]; then
@@ -99,7 +129,7 @@ prepare_fixtures() {
 }
 prepare_fixtures
 # Keep all layers and cache mounts out of the host's shared builder. Remove
-# the dedicated builder immediately after loading the two runtime images.
+# the dedicated builder immediately after loading the demo images.
 # BuildKit v0.35.2 is not a library image. Google's cache may miss; only
 # accept the identical manifest from the upstream registry in that case.
 buildkit=moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
@@ -123,12 +153,15 @@ if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
 fi
 builder=$COMPOSE_PROJECT_NAME
 docker buildx create "$@" --name "$builder" >/dev/null
-docker buildx build --builder "$builder" --load --label "io.jewel.acceptance=$builder" -f "$runtime_file" -t "$JEWEL_IMAGE" .
+if [ -z "${JEWEL_E2E_RUNTIME_ID:-}" ]; then
+  docker buildx build --builder "$builder" --load --label "io.jewel.acceptance=$builder" -f "$runtime_file" -t "$JEWEL_IMAGE" .
+fi
 docker buildx build --builder "$builder" --load --label "io.jewel.acceptance=$builder" -f "$worker_file" -t "$JEWEL_DEMO_NODE" .
 docker buildx rm "$builder"
 builder=
 rm -f -- "$demo_dir/buildkitd.toml" "$demo_dir/Dockerfile.runtime" "$demo_dir/Dockerfile.worker"
 docker compose up -d --no-build --pull never jewel mock-llm >/dev/null
+verify_runtime
 python3 scripts/demo_endpoint.py verify
 echo "Disposable Jewel: $BASE_URL"
 # Reuse the exact running fixture for volume helpers. Don't overwrite any
@@ -403,6 +436,7 @@ dispatch "$run_id" all
 guide coder
 echo "[7/16] wait for independent reviewer rejection, rework and approval"
 python3 scripts/test-publication.py recover "$run_id"
+verify_runtime
 published=$(wait_review 2)
 check_guidance coder
 python3 - "$run_api" "$base" <<'PY'
@@ -1325,6 +1359,7 @@ curl -fsS -H "Authorization: Bearer $session" -X POST "$detail/status" | python3
 n=json.load(sys.stdin)["node"]; assert n["state"]=="interrupted" and not n["completed_steps"] and n["pending_action"]==dict(phase="deploy",step="publish"),n'
 docker compose restart jewel >/dev/null
 docker compose up -d --no-deps --no-build --pull never --wait jewel >/dev/null
+verify_runtime
 python3 scripts/demo_endpoint.py verify
 api_curl -fsS "$detail" | python3 -c 'import sys,json
 d=json.load(sys.stdin); assert d["release_phase"]=="inspection" and d["state"]=="deploying" and d["retry"] is None,d'
@@ -1378,6 +1413,7 @@ docker compose up -d --pull never pebble >/dev/null
 docker compose cp pebble:/test/certs/pebble.minica.pem "$demo_dir/pebble.pem"
 docker compose exec -T jewel sh -ec 'cat > /data/pebble.minica.pem' < "$demo_dir/pebble.pem"
 printf '%s\n' "$session" | python3 scripts/test-proxy.py "$BASE_URL" "$deployment_id"
+verify_runtime
 proxy_release() {
   task=$(api_curl -fsS -H 'content-type: application/json' \
     -d '{"owner":"acme","repository":"e2e-api","title":"Proxy '"$1"'","description":"Verify forwarded health"}' \
@@ -1441,7 +1477,7 @@ echo 'Proxy verification: forwarded-only 503 rolled back; HTTPS passed and lost 
 docker compose exec -T jewel jewel doctor
 printf '%s\n' "$session" | python3 scripts/test-demo-secrets.py "$BASE_URL"
 echo "E2E demo passed (16/16)"
-if [ -n "${JEWEL_E2E_IMAGE:-}" ]; then
+if [ -z "${JEWEL_E2E_RUNTIME_ID:-}" ] && [ -n "${JEWEL_E2E_IMAGE:-}" ]; then
   if docker image inspect "$JEWEL_E2E_IMAGE" >/dev/null 2>&1; then
     echo 'Refusing to replace an existing output image' >&2
     exit 1

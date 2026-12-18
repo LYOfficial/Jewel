@@ -17,12 +17,26 @@ jobs:
   demo:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
+    outputs:
+      clean-install: ${{ steps.scope.outputs.install }}
     env:
       JEWEL_E2E_IMAGE: jewel:verified-${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Select clean VM checks for installation and demo changes
+        id: scope
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          # Include manual runs, initial pushes and pushes spanning multiple commits.
+          if [[ -z "$BEFORE" ]] || ! git diff --quiet "$BEFORE" HEAD -- \
+            .github/workflows/demo.yml Dockerfile docker-compose.yml .dockerignore \
+            scripts/{boot-install-vm.sh,guest-install.sh,load-runtime.sh,test-compose-install.py,e2e-demo.sh,compose-demo.yml,Dockerfile.demo-node,demo*}; then
+            echo 'install=true' >> "$GITHUB_OUTPUT"
+          fi
       - name: Check Compose and Linux traffic shaping
         run: |
           docker compose version
@@ -103,3 +117,34 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+
+  clean-install:
+    needs: demo
+    if: github.ref == 'refs/heads/main' && needs.demo.outputs.clean-install == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        guest: [jammy, noble, bookworm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: jewel-linux-amd64-${{ github.sha }}
+          path: ${{ runner.temp }}/verified
+          digest-mismatch: error
+      - name: Prepare disposable KVM host
+        timeout-minutes: 6
+        run: |
+          test -c /dev/kvm
+          sudo apt-get -o Acquire::Retries=2 update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils genisoimage acl
+          if [[ ! -w /dev/kvm && $(stat -c %g /dev/kvm) == 0 ]]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          fi
+      - name: Check fresh install, private push, cross-volume restore and all 16 scenarios
+        timeout-minutes: 55
+        run: bash scripts/boot-install-vm.sh "${{ matrix.guest }}" "$RUNNER_TEMP/verified"

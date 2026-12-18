@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# One ephemeral GitHub-hosted ubuntu-24.04 runner per guest.
+set +x
+set -euo pipefail
+umask 077
+ulimit -c 0
+
+if [[ $# != 2 || ! $1 =~ ^(jammy|noble|bookworm)$ || $2 != /* ]]; then
+  echo 'usage: bash scripts/boot-install-vm.sh jammy|noble|bookworm /absolute/path/to/verified' >&2
+  exit 2
+fi
+
+fail() {
+  echo "VM preparation failed: $1" >&2
+  exit 1
+}
+
+# Grant only this process tree the KVM device group. Never change /dev/kvm
+# permissions, run QEMU as root or pass the job's credentials to the VM tools.
+if [[ $0 == "${BASH_SOURCE[0]}" ]]; then
+  cd -- "$(dirname -- "$0")/.."
+  [[ $EUID != 0 && -c /dev/kvm ]] || fail 'expected a non-root runner with /dev/kvm'
+  as_runner=()
+  if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+    kvm_gid=$(stat -c %g /dev/kvm)
+    [[ $kvm_gid != 0 ]] || fail 'expected a dedicated KVM device group'
+    as_runner=(sudo -n /usr/bin/setpriv --reuid="$EUID" --regid="$kvm_gid" --clear-groups --no-new-privs)
+  fi
+  exec "${as_runner[@]}" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C \
+    RUNNER_TRACKING_ID="${RUNNER_TRACKING_ID:-}" /usr/bin/timeout -k 15s 53m \
+    /bin/bash -c 'source scripts/boot-install-vm.sh' boot-install-vm "$@"
+fi
+
+SECONDS=0
+suite=$1
+verified=$2
+[[ $EUID != 0 && -r /dev/kvm && -w /dev/kvm ]] || fail 'KVM unavailable'
+for name in image.tar.gz image.id; do
+  [[ -f $verified/$name && ! -L $verified/$name && -s $verified/$name ]] || fail "invalid $name"
+done
+sha=$(git rev-parse --verify HEAD)
+[[ $sha =~ ^[0-9a-f]{40}$ ]] || fail 'expected a full Git commit ID'
+
+case $suite in
+  jammy)
+    base=https://cloud-images.ubuntu.com/releases/jammy/release-20261213
+    image=ubuntu-22.04-server-cloudimg-amd64.img
+    digest=3b788f8261b332ecda073aae2d3eed458b54a824479c045a4902bc4861932143 ;;
+  noble)
+    base=https://cloud-images.ubuntu.com/releases/noble/release-20261213
+    image=ubuntu-24.04-server-cloudimg-amd64.img
+    digest=ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2 ;;
+  bookworm)
+    base=https://cloud.debian.org/images/cloud/bookworm/20261217-2695
+    image=debian-12-generic-amd64-20261217-2695.qcow2
+    digest=f06282cbd7cff52406d93e1bf205ec41c0d841bbac9664fc32044b148bb96033fff736655b5dff045f887927c41973ba7a697198af8ed6a6bca4ff38872f9ef9 ;;
+esac
+
+vm=
+phase=archive
+vm_is_child() {
+  # A failed QEMU may already have been reaped. Avoid signalling a reused PID.
+  grep -qx "PPid:[[:space:]]*$$" "/proc/$vm/status" 2>/dev/null
+}
+cleanup() {
+  local status=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  set +e
+  if [[ -n $vm ]]; then
+    if vm_is_child && kill -TERM "$vm" 2>/dev/null; then
+      for _ in {1..30}; do
+        kill -0 "$vm" 2>/dev/null || break
+        sleep 0.1
+      done
+      if vm_is_child; then kill -KILL "$vm" 2>/dev/null; fi
+    fi
+    wait "$vm" 2>/dev/null
+  fi
+  cd /
+  if rm -rf -- "$work"; then
+    echo 'VM cleanup: no guest process or temporary directory remains'
+  else
+    echo 'VM temporary directory cleanup failed' >&2
+    if (( status == 0 )); then status=1; fi
+  fi
+  printf 'VM result: suite=%s commit=%s phase=%s status=%d total=%ds\n' "$suite" "$sha" "$phase" "$status" "$SECONDS"
+  exit "$status"
+}
+work=$(mktemp -d /tmp/jewel-install.XXXXXXXXXX)
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+export HOME=$work TMPDIR=$work
+
+# Only committed files, without .git, checkout credentials or local overrides.
+git archive HEAD > "$work/source.tar"
+[[ $(git get-tar-commit-id < "$work/source.tar") == "$sha" ]] || fail 'HEAD changed during export'
+cd "$work"
+phase=download
+printf 'VM source: suite=%s commit=%s image=%s/%s\n' "$suite" "$sha" "$base" "$image"
+manifest=SHA256SUMS
+check=sha256sum
+if [[ $suite == bookworm ]]; then
+  manifest=SHA512SUMS
+  check=sha512sum
+fi
+download() {
+  timeout --foreground -k 5s "$1" curl -qfsSL --proto '=https' --proto-redir '=https' \
+    --connect-timeout 15 --max-time 240 --retry 3 --retry-all-errors -o "$3" "$base/$2"
+}
+download 60s "$manifest" sums
+# Match both the filename and the pinned release digest. Never let a remote
+# manifest select local paths for the checksum tool to open.
+grep -Fxq -e "$digest *$image" -e "$digest  $image" sums || fail 'official checksum differs from pin'
+download 7m "$image" guest.qcow2
+printf '%s  guest.qcow2\n' "$digest" | "$check" --check --status || fail 'cloud image checksum mismatch'
+printf 'VM image verified: %s %s elapsed=%ds\n' "$manifest" "$digest" "$SECONDS"
+qemu-img resize -q -f qcow2 guest.qcow2 36G
+
+phase=seed
+# Pin the guest host key before first contact. Only the client PUBLIC key goes
+# into NoCloud; neither the seed nor the guest console is printed on failure.
+ssh-keygen -q -t ed25519 -N '' -C client -f client
+ssh-keygen -q -t ed25519 -N '' -C guest -f host
+printf 'jewel-guest %s\n' "$(<host.pub)" > known_hosts
+printf 'instance-id: %s\nlocal-hostname: jewel-%s\n' "${work##*/}" "$suite" > meta-data
+cat > user-data <<EOF
+#cloud-config
+users: []
+manage_etc_hosts: true
+disable_root: false
+ssh_pwauth: false
+allow_public_ssh_keys: false
+ssh_authorized_keys:
+  - $(<client.pub)
+ssh_keys:
+  ed25519_public: $(<host.pub)
+  ed25519_private: |
+$(sed 's/^/    /' host)
+growpart:
+  mode: auto
+  devices: ['/']
+resize_rootfs: true
+EOF
+cloud-localds seed.img user-data meta-data
+
+phase=boot
+boot=$SECONDS
+qemu-system-x86_64 -accel kvm -cpu host -smp 2 -m 5G -no-reboot -nodefaults -no-user-config \
+  -display none -serial null -monitor none -device virtio-rng-pci \
+  -drive file=guest.qcow2,if=virtio,format=qcow2,discard=unmap \
+  -drive file=seed.img,if=virtio,format=raw,readonly=on \
+  -nic user,model=virtio-net-pci,ipv6=off,hostfwd=tcp:127.0.0.1:0-:22 \
+  </dev/null >qemu.log 2>&1 &
+vm=$!
+
+# Let the kernel allocate the port at bind time; select only our QEMU PID.
+port=
+until [[ $port =~ ^[0-9]+$ ]]; do
+  vm_is_child || fail 'QEMU exited during startup'
+  (( SECONDS - boot < 30 )) || fail 'QEMU did not bind a loopback SSH port'
+  sleep 0.2
+  port=$(ss -H -4 -ltnp | awk -v pid="$vm" '
+    $4 ~ /^127\.0\.0\.1:[0-9]+$/ && index($0, "pid=" pid ",") {sub(/.*:/, "", $4); print $4}')
+done
+guest=(ssh -F /dev/null -T -i "$work/client" -p "$port" -o BatchMode=yes -o IdentitiesOnly=yes
+  -o PreferredAuthentications=publickey -o HostKeyAlgorithms=ssh-ed25519
+  -o IdentityAgent=none -o ForwardAgent=no -o ClearAllForwardings=yes -o HostKeyAlias=jewel-guest
+  -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$work/known_hosts" -o GlobalKnownHostsFile=/dev/null
+  -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 root@127.0.0.1)
+until timeout --foreground -k 2s 10s "${guest[@]}" true </dev/null >/dev/null 2>&1; do
+  vm_is_child || fail 'QEMU exited before SSH was ready'
+  (( SECONDS - boot < 180 )) || fail 'authenticated SSH timed out'
+  sleep 2
+done
+phase=cloud-init
+timeout --foreground -k 5s 2m "${guest[@]}" 'cloud-init status --wait >/dev/null &&
+  test "$(id -u)" = 0 && test "$(blockdev --getsize64 /dev/vda)" = 38654705664 &&
+  test "$(df -B1 --output=size / | tail -1)" -ge 32212254720 &&
+  mkdir -m 700 /var/tmp/jewel /var/tmp/verified' </dev/null >/dev/null 2>&1 || fail 'cloud-init or disk growth failed'
+printf 'VM ready: KVM 2 CPUs 5 GiB RAM 36 GiB disk, cloud-init complete in %ds\n' "$((SECONDS - boot))"
+
+phase=transfer
+timeout --foreground -k 5s 2m "${guest[@]}" 'tar -xf - -C /var/tmp/jewel' < source.tar
+tar -cf - -C "$verified" image.tar.gz image.id |
+  timeout --foreground -k 5s 3m "${guest[@]}" 'tar -xf - -C /var/tmp/verified'
+printf 'VM preparation: %ds (archive, download, verification, boot, cloud-init and staging; excluded from guest-install)\n' "$SECONDS"
+phase=guest-install
+timeout --foreground -k 10s 43m "${guest[@]}" \
+  "cd /var/tmp/jewel && exec bash scripts/guest-install.sh $suite $sha" </dev/null
+phase=complete

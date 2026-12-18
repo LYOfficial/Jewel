@@ -45,7 +45,7 @@ esac
 [[ $(dpkg --print-architecture) == amd64 ]] || fail 'expected an amd64 guest'
 printf 'Guest: %s %s (%s) amd64 kernel=%s virt=%s commit=%s UTC=%s\n' \
   "$ID" "$VERSION_ID" "$suite" "$(uname -r)" "$virt" "$sha" "$(date -u +%FT%TZ)"
-for file in docker-compose.yml scripts/load-runtime.sh scripts/test-compose-install.py scripts/e2e-demo.sh "$profile" \
+for file in docker-compose.yml scripts/load-runtime.sh scripts/test-compose-install.py scripts/e2e-demo.sh scripts/demo_receipts.py "$profile" \
             "$archive" /var/tmp/verified/image.id; do
   [[ -f $file && ! -L $file && -s $file ]] || fail "missing or invalid input: $file"
 done
@@ -235,12 +235,6 @@ phase=demo
 demo_start=$SECONDS
 RUNNER_ENVIRONMENT=github-hosted JEWEL_E2E_RUNTIME_ID=$image_id JEWEL_E2E_NETEM=1 \
   GITHUB_ACTIONS=true bash --posix scripts/e2e-demo.sh 2>&1 |
-  awk -v id="$image_id" '
-    /^::error file=scripts\/[a-z0-9_.-]+,line=[0-9]+::/ {print $1, $2; fflush()}
-    /^\[[0-9]+\/16\] / && $1 == "[" (step+1) "/16]" {step++; print; fflush()}
-    $0 == "Verified controller image: " id {verified=1; print; fflush()}
-    /^qdisc netem / || /^No plaintext demo keys: [0-9]+ API responses,/ {print; fflush()}
-    $0 == "E2E demo passed (16/16)" {passed=1; print}
-    END {if (step != 16 || !verified || !passed) exit 1}'
+  python3 scripts/demo_receipts.py "$image_id"
 printf 'Demo: 16/16 netem=1 elapsed=%ds\n' "$((SECONDS - demo_start))"
 phase=complete

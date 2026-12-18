@@ -76,6 +76,13 @@ api_curl() {
   fi
 }
 
+# Read the whole scrape before matching. grep -q can close a large metrics
+# pipe early, making curl report a write error despite a matching sample.
+check_metric() {
+  samples=$(api_curl -fsS "$BASE_URL/metrics") || return 1
+  printf '%s\n' "$samples" | grep -Fx "$1" >/dev/null
+}
+
 json_field() {
   field=$1
   python3 -c "import json,sys; value=json.load(sys.stdin); print(value${field})"
@@ -328,7 +335,11 @@ print(json.dumps(p["expected"]))' "${3:-relay}") || fail "${LINENO:-1}"
   curl -fsS -H "Authorization: Bearer $session" -H 'content-type: application/json' \
     -d '{"server_id":"'"$deploy_id"'","require_approval":'"${2:-false}"',"expected":'"$expected"'}' "$BASE_URL/api/v1/runs/$1/release" | grep -q '"phase":"bound"'
 }
+release_diagnostic() {
+  printf '%s\n' "$result" | python3 scripts/demo_receipts.py release "$BASE_URL" "$1" "$2" "$3" >&2 || true
+}
 wait_release() {
+  started=$(python3 -c 'import time; print(time.monotonic_ns())')
   i=0
   while :; do
     result=$(api_curl -fsS "$BASE_URL/api/v1/runs/$1/release")
@@ -336,17 +347,14 @@ wait_release() {
     [ "$phase" != finished ] || break
     i=$((i+1))
     if [ "$i" -ge 150 ]; then
-      echo "Release stalled: $result" >&2
-      api_curl -fsS "$BASE_URL/api/v1/runs/$1/events" >&2
+      release_diagnostic "$2" stalled "$started"
       fail "${LINENO:-1}"
     fi
     sleep 1
   done
   actual=$(api_curl -fsS "$BASE_URL/api/v1/runs/$1" | json_field '["state"]')
   if [ "$actual" != "$2" ]; then
-    echo "Expected $2, got $actual" >&2
-    api_curl -fsS "$BASE_URL/api/v1/runs/$1/events" >&2
-    docker compose exec -T sshd-deploy cat /home/jewel/.jewel/health.log >&2 || true
+    release_diagnostic "$2" "$actual" "$started"
     fail "${LINENO:-1}"
   fi
   printf '%s\n' "$result"
@@ -595,10 +603,17 @@ netem() {
   python3 scripts/demo_lease.py run --network "container:$target" --cap-drop ALL --cap-add NET_ADMIN \
     --entrypoint /usr/sbin/tc "$JEWEL_DEMO_NODE" "$@"
 }
-if [ "${JEWEL_E2E_NETEM:-1}" = 1 ]; then
+start_netem() {
+  [ "${JEWEL_E2E_NETEM:-1}" = 1 ] || return 0
   netem qdisc add dev eth0 root netem delay 200ms loss 2% rate 2mbit
   netem qdisc show dev eth0
-fi
+}
+stop_netem() {
+  [ "${JEWEL_E2E_NETEM:-1}" = 1 ] || return 0
+  netem -s qdisc show dev eth0
+  netem qdisc del dev eth0 root
+}
+start_netem
 # Drop the first partial and final acknowledgements on the isolated deployment node.
 inject_lost_replies() {
   docker compose exec -T sshd-deploy sh -ec '
@@ -659,7 +674,7 @@ print("Unconfirmed switch: journal-only retry",r)'; do
   [ "$i" -lt 120 ] || { echo 'Journal retry did not appear' >&2; fail "${LINENO:-1}"; }
   sleep 1
 done
-api_curl -fsS "$BASE_URL/metrics" | grep -qx 'jewel_releases_retrying 1'
+check_metric 'jewel_releases_retrying 1'
 docker compose exec -T sshd-deploy sh -ec 'cd /home/jewel/.jewel && test -f dropped-plan && touch allow-reconcile'
 release=$(wait_release "$run_id" Succeeded)
 docker compose exec -T sshd-deploy sh -ec 'cd /home/jewel/.jewel && test "$(grep -xc deploy.plan release-calls)" = 1 && test "$(grep -xc deploy.reconcile release-calls)" -ge 2'
@@ -691,6 +706,7 @@ check_service() {
   docker compose exec -T sshd-deploy curl -fsS http://127.0.0.1:8080/healthz | python3 -c 'import json,sys; assert json.load(sys.stdin)==dict(status="ok",version=1)'
 }
 check_service
+stop_netem
 
 # The same definition ran before merge. Its second graph must be independent,
 # pinned to the actual merge. Only its explicitly granted report is privileged.
@@ -924,7 +940,29 @@ d=json.loads(events[-2]["message"])
 assert (d["source_oid"],d["target_oid"],d["paths"])==(sys.argv[1],sys.argv[2],["health.py"]),d
 print("Git conflict on health.py: PR open, both refs unchanged, Run in NeedsHuman")' "$source" "$revision"
 
+# A scheduled check may have overlapped a lossy transfer. Recheck the
+# authenticated node and its link before preview and after recovery.
+probe_deploy() {
+  printf '%s\n' "$session" | python3 -c 'import json,sys,time,urllib.request,urllib.error
+url=sys.argv[1]+"/api/v1/servers/"+sys.argv[2]
+headers={"Authorization":"Bearer "+sys.stdin.readline().strip()}
+deadline=time.monotonic()+50
+while True:
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url+"/probe",headers=headers,method="POST"),timeout=50) as response:
+            probe=json.load(response)
+        break
+    except urllib.error.HTTPError as error:
+        with error:
+            if error.code!=429 or json.load(error).get("error")!="probe_busy" or time.monotonic()>=deadline:
+                raise
+        time.sleep(1)
+assert probe["server"]["id"]==sys.argv[2] and probe["server"]["status"]=="ready"
+assert probe["node"]["git_build"]==1 and probe["link"]["bytes_per_second"]>0
+print("Deployment target: SSH, Git build and link OK")' "$BASE_URL" "$deploy_id"
+}
 echo "[10/16] fail health, roll back, and create a follow-up Task"
+probe_deploy
 failure_task=$(api_curl --fail --silent -X POST -H 'content-type: application/json' \
   -d '{"owner":"acme","repository":"e2e-api","title":"Failure task","description":"rollback","max_rework":2}' \
   "$BASE_URL/api/v1/tasks")
@@ -955,6 +993,8 @@ assert any(n["resource"]==sys.argv[1] and n["state"]=="awaiting_approval" for n 
 api_curl -fsS "$held_url" | python3 -c 'import sys,json
 d=json.load(sys.stdin); assert d["state"]==d["release_phase"]=="awaiting_approval" and d["transfer"] is None and d["revision"]==sys.argv[1],d' "$held_head"
 check_service
+# Approval is the first point at which the Git transfer can start.
+start_netem
 if [ "${JEWEL_E2E_BROWSER:-0}" = 1 ]; then
   printf '%s\n' "$account" | python3 scripts/test-deploy-recovery.py approve "$BASE_URL" "$held" "$held_head"
 else
@@ -979,43 +1019,19 @@ sent=[json.loads(m) for m in messages if "\"git-build.sending\"" in m]
 elapsed=[json.loads(m)["elapsed_ms"] for m in messages if "\"git-build.confirmed\"" in m]
 assert [s["offset"] for s in sent]==[0,524288] and len(elapsed)==1, messages
 assert all(s["link"]["bytes_per_second"]<=131072 for s in sent),sent
+if sys.argv[2]=="1": assert all(s["link"]["rtt_us"]>=180000 for s in sent),sent
 p=json.loads(sys.argv[1])["transfer"]
 chunk=sent[1]; ms=elapsed[0]
 assert p["pass_estimate_ms"]==chunk["remaining_ms"]==chunk["estimate_ms"] and ms==p["elapsed_ms"],p
 assert ms+1 >= chunk["wire_bytes"]*1000/131072 and ms<chunk["deadline_ms"], (chunk,ms)
-print("Git bundle resumed at 524288; bytes, estimated ms, observed ms:",chunk["wire_bytes"],chunk["estimate_ms"],ms)' "$rollback_detail"
-if [ "${JEWEL_E2E_NETEM:-1}" = 1 ]; then
-  netem -s qdisc show dev eth0
-  netem qdisc del dev eth0 root
-fi
-# A scheduled check may still be running against the lossy link or the
-# fault adapter. Require a fresh, successful SSH check on the restored host
-# before asserting the three ready nodes in the persisted metrics.
-printf '%s\n' "$session" | python3 -c 'import json,sys,time,urllib.request,urllib.error
-url=sys.argv[1]+"/api/v1/servers/"+sys.argv[2]
-headers={"Authorization":"Bearer "+sys.stdin.readline().strip()}
-with urllib.request.urlopen(urllib.request.Request(url+"/probe-history",headers=headers),timeout=10) as response:
-    previous=json.load(response)["items"][0]
-print("Deployment target before recovery probe:",previous["status"],previous["error"])
-deadline=time.monotonic()+50
-while True:
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url+"/probe",headers=headers,method="POST"),timeout=50) as response:
-            probe=json.load(response)
-        break
-    except urllib.error.HTTPError as error:
-        with error:
-            if error.code!=429 or json.load(error).get("error")!="probe_busy" or time.monotonic()>=deadline:
-                raise
-        time.sleep(1)
-assert probe["server"]["id"]==sys.argv[2] and probe["server"]["status"]=="ready"
-assert probe["node"]["git_build"]==1 and probe["link"]["bytes_per_second"]>0
-print("Deployment target recovered after fault injection: SSH, node and link OK")' "$BASE_URL" "$deploy_id"
+print("Git bundle resumed at 524288; bytes, estimated ms, observed ms:",chunk["wire_bytes"],chunk["estimate_ms"],ms)' "$rollback_detail" "${JEWEL_E2E_NETEM:-1}"
+stop_netem
+probe_deploy
 follow_up=$(printf '%s' "$failure" | json_field '["follow_up_task_id"]')
 api_curl -fsS "$BASE_URL/api/v1/tasks/$follow_up" | python3 -c 'import json,sys; d=json.loads(json.load(sys.stdin)["description"]); assert d["rollback_revision"]==sys.argv[1] and "503" in d["reason"] and d["result"]=="RolledBack", d' "$revision"
 check_service
 echo "HTTP 503 triggered rollback to $revision; follow-up task $follow_up"
-api_curl -fsS "$BASE_URL/metrics" | grep -qx 'jewel_release_archive_receipts 2'
+check_metric 'jewel_release_archive_receipts 2'
 python3 scripts/test-release-archives.py "$deployment_id" "$failed_deployment"
 
 echo "[11/16] plan two parallel worktrees and verify the combined commit"
@@ -1312,7 +1328,7 @@ echo 'Workspace limit: stopped after the second step, preserved logs and suppres
 printf '%s\n' "$account" | python3 scripts/test-job-execution.py "$BASE_URL" "$run_id"
 python3 scripts/test-job-artifacts.py "$artifact_job" --verify-cleanup
 i=0
-until api_curl -fsS "$BASE_URL/metrics" | grep -qx 'jewel_release_archive_receipts 1'; do
+until check_metric 'jewel_release_archive_receipts 1'; do
   i=$((i+1))
   [ "$i" -lt 45 ] || fail "${LINENO:-1}"
   sleep 2
@@ -1354,7 +1370,7 @@ until api_curl -fsS "$detail" | grep -q '"release_phase":"inspection"'; do
   [ "$i" -lt 90 ] || { api_curl -fsS "$detail" >&2; fail "${LINENO:-1}"; }
   sleep 1
 done
-api_curl -fsS "$BASE_URL/metrics" | grep -qx 'jewel_releases_interrupted 1'
+check_metric 'jewel_releases_interrupted 1'
 curl -fsS -H "Authorization: Bearer $session" -X POST "$detail/status" | python3 -c 'import json,sys
 n=json.load(sys.stdin)["node"]; assert n["state"]=="interrupted" and not n["completed_steps"] and n["pending_action"]==dict(phase="deploy",step="publish"),n'
 docker compose restart jewel >/dev/null
@@ -1382,7 +1398,7 @@ fi
 unset account
 test "$(inspect_target "$docs_head")" = 409
 wait_release "$docs_run" NeedsHuman | grep -q '"follow_up_task_id":"'
-api_curl -fsS "$BASE_URL/metrics" | grep -qx 'jewel_releases_interrupted 0'
+check_metric 'jewel_releases_interrupted 0'
 api_curl -fsS "$BASE_URL/api/v1/runs/$docs_run/events" | python3 -c 'import json,sys
 events=[json.loads(e["message"]) for e in json.load(sys.stdin)["items"] if e["message"].startswith("{")]
 assert [e["kind"] for e in events if e.get("kind", "").startswith("release_")]==["release_interrupted","release_inspected"]

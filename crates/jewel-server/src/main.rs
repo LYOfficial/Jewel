@@ -243,16 +243,6 @@ async fn serve() -> Result<()> {
         .route("/metrics", get(metrics::scrape))
         .route("/manifest.webmanifest", get(manifest))
         .route("/sw.js", get(service_worker))
-        .route("/api/v1/external-identities", get(oauth::links))
-        .route(
-            "/api/v1/external-identities/{provider}/unlink",
-            post(oauth::unlink),
-        )
-        .route("/api/v1/admin/oauth", get(oauth::settings))
-        .route("/api/v1/admin/oauth/{provider}", post(oauth::configure))
-        .route("/api/v1/oauth/providers", get(oauth::providers))
-        .route("/api/v1/oauth/start", post(oauth::start))
-        .route("/api/v1/oauth/finish", post(oauth::finish))
         .route("/api/v1/import-jobs/discover", post(imports::discover))
         .route("/api/v1/import-jobs/preview", post(imports::preview))
         .route(

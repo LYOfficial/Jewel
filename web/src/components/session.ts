@@ -3,6 +3,7 @@ import { MessageError } from "../i18n";
 import type { Api } from "./JewelApp";
 
 export const oauthBrowserKey = "jewel_oauth_browser";
+export const oauthSecret = (v: unknown): v is string => typeof v === "string" && /^[\w-]{43}$/.test(v);
 
 // The user can decline a storage-triggered reload to copy an unsaved draft.
 // Never run that document's requests with a different tab's new identity.
@@ -31,15 +32,30 @@ export function finishOAuth(api: Api) {
   const code = params.get("code"),
     state = params.get("state"),
     browser = sessionStorage.getItem(oauthBrowserKey);
-  const destination = sessionToken() ? "/#/settings" : "/#/login";
+  const linking = !!sessionToken();
+  const destination = linking ? "/#/settings" : "/#/login";
   history.replaceState(null, "", destination);
   sessionStorage.removeItem(oauthBrowserKey);
-  if (!browser || !code || !state)
+  if (
+    !oauthSecret(browser) ||
+    !code ||
+    !oauthSecret(state) ||
+    params.has("error") ||
+    params.getAll("state").length !== 1 ||
+    params.getAll("code").length !== 1
+  )
     return Promise.reject(new MessageError("authorizationWasCancelledOrExpiredTryAgain"));
-  return api<{ token: string | null }>("/api/v1/oauth/finish", {
-    method: "POST",
-    body: JSON.stringify({ provider, code, state, browser }),
-  }).then(({ token }) => {
+  return api<{ token: string | null }>(
+    "/api/v1/oauth/finish",
+    {
+      method: "POST",
+      body: JSON.stringify({ provider, code, state, browser }),
+      signal: AbortSignal.timeout(35000),
+    },
+    200,
+  ).then((receipt) => {
+    const token = receipt?.token;
+    if (linking ? token !== null : !oauthSecret(token)) throw new MessageError("authorizationFailed");
     if (token) saveSession(token);
     history.replaceState(null, "", token ? "/#/" : "/#/settings");
     location.reload();

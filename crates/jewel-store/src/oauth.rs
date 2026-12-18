@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Only provider-verified links participate in authentication and attribution.
-use super::{hash_token, random_token, MasterKey, Store, StoreError};
-use sqlx::SqlitePool;
+use super::{admin_session, hash_token, human_session, random_token, MasterKey, Store, StoreError};
+use sqlx::{Sqlite, SqlitePool, Transaction};
 
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     // Do not promote legacy, caller-supplied external_identities to login methods.
@@ -29,6 +29,30 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     )
     .execute(pool)
     .await?;
+    // Deleting a client or a link must not restore the version of an older
+    // disabled/unlinked state. Keep tombstones, never credentials, for CAS.
+    sqlx::raw_sql("CREATE TABLE IF NOT EXISTS oauth_disabled_versions(
+        provider TEXT PRIMARY KEY, version TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS oauth_client_removed AFTER DELETE ON oauth_clients BEGIN
+            INSERT INTO oauth_disabled_versions VALUES(OLD.provider,hex(randomblob(32)))
+            ON CONFLICT(provider) DO UPDATE SET version=excluded.version;
+        END;
+        CREATE TABLE IF NOT EXISTS oauth_link_versions(
+            user_id TEXT REFERENCES users(id) ON DELETE CASCADE,provider TEXT NOT NULL,
+            version TEXT NOT NULL,PRIMARY KEY(user_id,provider));
+        CREATE TRIGGER IF NOT EXISTS oauth_link_added AFTER INSERT ON oauth_links BEGIN
+            INSERT INTO oauth_link_versions VALUES(NEW.user_id,NEW.provider,hex(randomblob(32)))
+            ON CONFLICT(user_id,provider) DO UPDATE SET version=excluded.version;
+        END;
+        CREATE TRIGGER IF NOT EXISTS oauth_link_removed AFTER DELETE ON oauth_links BEGIN
+            INSERT INTO oauth_link_versions VALUES(OLD.user_id,OLD.provider,hex(randomblob(32)))
+            ON CONFLICT(user_id,provider) DO UPDATE SET version=excluded.version;
+        END;
+        CREATE VIEW IF NOT EXISTS oauth_settings AS
+            SELECT p.provider,c.client_id,coalesce(c.generation,v.version,'') AS generation
+            FROM (SELECT 'github' AS provider UNION ALL SELECT 'gitee') p
+            LEFT JOIN oauth_clients c USING(provider) LEFT JOIN oauth_disabled_versions v USING(provider);")
+        .execute(pool).await?;
     Ok(())
 }
 
@@ -53,16 +77,82 @@ pub struct ProviderProfile {
     pub verified_emails: Vec<String>,
 }
 
-#[derive(serde::Serialize, sqlx::FromRow)]
-pub struct Link {
+#[derive(serde::Serialize, sqlx::FromRow, utoipa::ToSchema)]
+pub struct OAuthLink {
+    #[schema(value_type = jewel_core::ExternalProvider)]
     provider: String,
     external_id: String,
     login: String,
     linked_at: String,
     aliases: i64,
+    revision: String,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct OAuthLinkPin {
+    user: String,
+    session_hash: String,
+    revision: String,
+}
+
+fn revision(owner: &str, provider: &str, generation: &str) -> String {
+    hash_token(&serde_json::json!([owner, provider, generation]).to_string())
+}
+
+async fn link_pin(
+    tx: &mut Transaction<'_, Sqlite>,
+    token: &str,
+    provider: &str,
+) -> Result<OAuthLinkPin, StoreError> {
+    // The public callback has no middleware actor. Pin both the original
+    // human identity and the link generation before leaving for the provider.
+    let session_hash = hash_token(token);
+    let (user, generation): (String, String) = sqlx::query_as("SELECT s.user_id,coalesce(v.version,'')
+        FROM auth_sessions s JOIN auth_accounts a USING(user_id) JOIN users u ON u.id=s.user_id
+        LEFT JOIN oauth_link_versions v ON v.user_id=s.user_id AND v.provider=?
+        WHERE s.token_hash=? AND s.expires_at>CURRENT_TIMESTAMP AND NOT a.must_change_password AND u.kind='human'")
+        .bind(provider).bind(&session_hash).fetch_optional(&mut **tx).await?.ok_or(StoreError::Forbidden)?;
+    Ok(OAuthLinkPin {
+        session_hash,
+        revision: revision(&user, provider, &generation),
+        user,
+    })
 }
 
 impl Store {
+    pub async fn oauth_settings(
+        &self,
+        session: &str,
+    ) -> Result<Vec<(String, Option<String>, String)>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        admin_session(&mut tx, session).await?;
+        let mut rows: Vec<(String, Option<String>, String)> =
+            sqlx::query_as("SELECT * FROM oauth_settings ORDER BY provider DESC")
+                .fetch_all(&mut *tx)
+                .await?;
+        for (provider, _, generation) in &mut rows {
+            *generation = revision("client", provider, generation);
+        }
+        Ok(rows)
+    }
+
+    pub async fn enabled_oauth(&self) -> Result<Vec<String>, StoreError> {
+        Ok(
+            sqlx::query_scalar("SELECT provider FROM oauth_clients ORDER BY provider DESC")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn oauth_link_pin(
+        &self,
+        session: &str,
+        provider: &str,
+    ) -> Result<OAuthLinkPin, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        link_pin(&mut tx, session, provider).await
+    }
+
     pub async fn oauth_client(&self, provider: &str) -> Result<Option<OAuthClient>, StoreError> {
         Ok(
             sqlx::query_as(
@@ -76,11 +166,22 @@ impl Store {
 
     pub async fn configure_oauth(
         &self,
-        actor: &str,
+        session: &str,
         provider: &str,
+        expected: &str,
         credentials: Option<(&str, &str, &MasterKey)>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<String, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let actor = admin_session(&mut tx, session).await?;
+        let current: String =
+            sqlx::query_scalar("SELECT generation FROM oauth_settings WHERE provider=?")
+                .bind(provider)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+        if revision("client", provider, &current) != expected {
+            return Err(StoreError::Conflict);
+        }
         if let Some((client, secret, key)) = credentials {
             let aad = format!("oauth:{provider}:{client}");
             let ciphertext = key.seal(secret.as_bytes(), aad.as_bytes())?;
@@ -95,21 +196,46 @@ impl Store {
         }
         sqlx::query("INSERT INTO audit_log(event) VALUES(json_object('kind','oauth.config','actor',?,'provider',?,'enabled',?))")
             .bind(actor).bind(provider).bind(credentials.is_some()).execute(&mut *tx).await?;
+        let after: String =
+            sqlx::query_scalar("SELECT generation FROM oauth_settings WHERE provider=?")
+                .bind(provider)
+                .fetch_one(&mut *tx)
+                .await?;
+        if after == current {
+            return Err(StoreError::Conflict);
+        }
         tx.commit().await?;
-        Ok(())
+        Ok(revision("client", provider, &after))
     }
 
-    pub async fn oauth_links(&self, user: &str) -> Result<Vec<Link>, StoreError> {
-        Ok(sqlx::query_as("SELECT l.*,(SELECT count(*) FROM contributor_aliases a WHERE a.provider=l.provider AND a.external_id=l.external_id) AS aliases
-            FROM oauth_links l WHERE l.user_id=? ORDER BY provider").bind(user).fetch_all(&self.pool).await?)
+    pub async fn oauth_links(&self, session: &str) -> Result<Vec<OAuthLink>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let user = human_session(&mut tx, session, false).await?;
+        let mut links: Vec<OAuthLink> = sqlx::query_as("SELECT l.*,coalesce(v.version,'') AS revision,
+            (SELECT count(*) FROM contributor_aliases a WHERE a.provider=l.provider AND a.external_id=l.external_id) AS aliases
+            FROM oauth_links l LEFT JOIN oauth_link_versions v USING(user_id,provider)
+            WHERE l.user_id=? ORDER BY l.provider").bind(&user).fetch_all(&mut *tx).await?;
+        for link in &mut links {
+            link.revision = revision(&user, &link.provider, &link.revision);
+        }
+        Ok(links)
     }
 
-    pub async fn unlink_oauth(&self, user: &str, provider: &str) -> Result<(), StoreError> {
+    pub async fn unlink_oauth(
+        &self,
+        session: &str,
+        provider: &str,
+        expected: &str,
+    ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let user = human_session(&mut tx, session, false).await?;
+        if link_pin(&mut tx, session, provider).await?.revision != expected {
+            return Err(StoreError::Conflict);
+        }
         let result = sqlx::query("DELETE FROM oauth_links WHERE user_id=? AND provider=? AND (
             EXISTS(SELECT 1 FROM auth_accounts WHERE user_id=?) OR EXISTS(
             SELECT 1 FROM oauth_links JOIN oauth_clients USING(provider) WHERE user_id=? AND provider<>?))")
-            .bind(user).bind(provider).bind(user).bind(user).bind(provider).execute(&mut *tx).await?;
+            .bind(&user).bind(provider).bind(&user).bind(&user).bind(provider).execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
             return Err(StoreError::InvalidTransition(
                 "关联不存在或是唯一的登录方式".into(),
@@ -128,7 +254,7 @@ impl Store {
         provider: &str,
         generation: &str,
         profile: ProviderProfile,
-        session: Option<&str>,
+        session: Option<(&str, &OAuthLinkPin)>,
     ) -> Result<Option<String>, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let current: bool = sqlx::query_scalar(
@@ -149,9 +275,12 @@ impl Store {
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
-        let user = if let Some(token) = session {
-            let user: String = sqlx::query_scalar("SELECT s.user_id FROM auth_sessions s JOIN auth_accounts a ON a.user_id=s.user_id WHERE token_hash=? AND expires_at>CURRENT_TIMESTAMP AND NOT must_change_password")
-                .bind(hash_token(token)).fetch_optional(&mut *tx).await?.ok_or(StoreError::NotFound)?;
+        let user = if let Some((token, expected)) = session {
+            let current = link_pin(&mut tx, token, provider).await?;
+            if &current != expected {
+                return Err(StoreError::Conflict);
+            }
+            let user = current.user;
             if linked.as_ref().is_some_and(|v| v != &user) {
                 return Err(StoreError::Conflict);
             }
@@ -164,7 +293,10 @@ impl Store {
             }
             user
         } else {
-            linked.ok_or(StoreError::NotFound)?
+            let user = linked.ok_or(StoreError::NotFound)?;
+            sqlx::query("SELECT 1 FROM users u JOIN auth_accounts a ON a.user_id=u.id WHERE u.id=? AND u.kind='human' AND NOT a.must_change_password")
+                .bind(&user).fetch_optional(&mut *tx).await?.ok_or(StoreError::Forbidden)?;
+            user
         };
         sqlx::query("UPDATE oauth_links SET login=? WHERE provider=? AND external_id=?")
             .bind(&profile.login)

@@ -135,8 +135,8 @@ def api(path, data=None, token=None, status=200, *, method=None):
         if status == 429:
             assert 1 <= int(response.headers['Retry-After']) <= 60
         assert SECRET.encode() not in raw and ACCESS.encode() not in raw
-        if path in ('oauth/start', 'oauth/finish') and status == 200:
-            assert response.headers['Cache-Control'] == 'no-store'
+        if path.startswith(('oauth/', 'admin/oauth', 'external-identities')) and status == 200:
+            assert response.headers['Cache-Control'] == 'private, no-store'
         return json.loads(raw) if raw and response.headers.get_content_type() == 'application/json' else None
 
 
@@ -146,7 +146,9 @@ def begin(provider, session=None, **account):
 
 
 def configure(provider, admin):
-    api('admin/oauth/' + provider, dict(enabled=True, client_id='demo-' + provider, client_secret=SECRET), admin)
+    current = next(c for c in api('admin/oauth', token=admin)['items'] if c['provider'] == provider)
+    return api('admin/oauth/' + provider, dict(expected_revision=current['revision'], enabled=True,
+                                               client_id='demo-' + provider, client_secret=SECRET), admin)
 
 
 def exercise(directory, admin):
@@ -177,12 +179,16 @@ def exercise(directory, admin):
                                 'renamed@users.noreply.github.com'} if provider == 'github' else set())
         db.close()
         pending = begin(provider)
-        configure(provider, admin)
+        updated = configure(provider, admin)
         api('oauth/finish', pending, status=409)
-        api('external-identities/' + provider + '/unlink', {}, admin)
+        pending = begin(provider, admin)
+        link, = api('external-identities', token=admin)['items']
+        api('external-identities/' + provider + '/unlink', dict(expected_revision=link['revision']), admin)
+        api('oauth/finish', pending, admin, 409)
+        assert pending['code'] in Provider.codes  # rejected before contacting the provider
         assert api('external-identities', token=admin)['items'] == []
         api('oauth/finish', begin(provider), status=403)
-        api('admin/oauth/' + provider, dict(enabled=False), admin)
+        api('admin/oauth/' + provider, dict(enabled=False, expected_revision=updated['revision']), admin)
         assert api('oauth/providers')['items'] == []
         print(provider, 'OAuth TLS, PKCE, session binding, stable ID, aliases, disabled signup, rotation and unlink OK')
 

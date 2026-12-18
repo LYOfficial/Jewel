@@ -105,6 +105,7 @@ impl TryFrom<String> for MergeMethod {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ExternalProvider {
     Github,

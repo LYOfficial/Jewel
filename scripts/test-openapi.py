@@ -48,6 +48,86 @@ def export():
     return document
 
 
+def check_oauth(call, directory, admin, member, extra_secrets):
+    settings, links = 'admin/oauth', 'external-identities'
+    configure, remove = settings+'/github', links+'/github/unlink'
+    start, finish = 'oauth/start', 'oauth/finish'
+    def current():
+        return next(row for row in call(settings)['items'] if row['provider'] == 'github')
+
+    original = current()
+    assert original['client_id'] is None and call('oauth/providers', token=None) == {'items': []}
+    body = dict(enabled=True, client_id='demo-github', client_secret=fixture['SECRET'], expected_revision=original['revision'])
+    for token in (member, fixture['STATIC']):
+        call(settings, status=403, token=token)
+        call(configure, body, 403, token=token)
+    call(links, status=403, token=fixture['STATIC'])
+    call(configure, dict(body, enabled=False), 400)
+    for path, limit in [(configure, 32768), (remove, 4096), (start, 4096), (finish, 16384)]:
+        api(path, dict(payload='x'*limit), admin, 413)
+        api(path, dict(unexpected=True), admin, 422)
+    with closing(sqlite3.connect(directory/'jewel.db')) as db:
+        def deny():
+            db.executescript("""CREATE TRIGGER decline_oauth BEFORE INSERT ON audit_log
+                WHEN NEW.event->>'$.kind' GLOB 'oauth.*' BEGIN SELECT RAISE(ABORT,'fixture'); END;""")
+
+        def allow():
+            db.executescript('DROP TRIGGER decline_oauth;')
+
+        def flow(token):
+            auth = call(start, dict(provider='github', intent='link' if token else 'login'), token=token)
+            pending = dict(browser=auth['browser'], **fixture['authorize'](auth['url']))
+            extra_secrets.extend([pending['browser'], pending['code'], pending['state']])
+            return pending
+
+        deny()
+        call(configure, body, 500)
+        assert current() == original
+        allow()
+        receipt = call(configure, body)
+        assert receipt == dict(ok=True, enabled=True, provider='github', revision=current()['revision'])
+        call(configure, body, 409)
+        assert call('oauth/providers', token=None)['items'] == ['github']
+        call(start, dict(provider='github', intent='login'), 409)
+        call(start, dict(provider='github', intent='link'), 403, token=None)
+        deny()
+        call(finish, flow(member), 500, token=member)
+        assert call(links, token=member)['items'] == []
+        allow()
+        late = flow(member)
+        assert call(finish, flow(member), token=member) == {'token': None}
+        assert call(links)['items'] == []
+        old, = call(links, token=member)['items']
+        assert old['aliases'] == 3 and old['external_id'] == '31'
+        pin = dict(expected_revision=old['revision'])
+        call(remove, pin, 409)
+        deny()
+        call(remove, pin, 500, token=member)
+        assert call(links, token=member)['items'] == [old]
+        sessions = db.execute('SELECT count(*) FROM auth_sessions').fetchone()
+        call(finish, flow(None), 500, token=None)
+        assert db.execute('SELECT count(*) FROM auth_sessions').fetchone() == sessions
+        allow()
+        assert call(remove, pin, token=member) == dict(ok=True, provider='github', removed_revision=old['revision'])
+        call(finish, late, 409, token=member)
+        assert not db.execute('SELECT 1 FROM contributor_aliases').fetchall()
+        call(finish, flow(member), token=member)
+        call(remove, pin, 409, token=member)
+        login = call(finish, flow(None), token=None)['token']
+        extra_secrets.append(login)
+        new, = call(links, token=login)['items']
+        assert old['revision'] != new['revision']
+        revoked = flow(login)
+        call('auth/logout', status=204, method='POST', token=login)
+        call(finish, revoked, 403, token=login)
+        assert revoked['code'] in fixture['Provider'].codes
+        call(remove, dict(expected_revision=new['revision']), token=member)
+        call(configure, dict(enabled=False, expected_revision=receipt['revision']))
+        assert current()['client_id'] is None and current()['revision'] != original['revision']
+        call(configure, body, 409)
+    print('OAuth: real TLS callbacks, original session, stale settings and links, atomic audit and ABA OK')
+
+
 def check_default_branch(call, directory, admin, alice, repo, original, oid):
     rid = repo['id']
     bare = directory / 'repos/admin' / (repo['name']+'.git')
@@ -1693,8 +1773,10 @@ def exercise(spec, directory, admin, extra_secrets, password):
         for method, op in entry.items():
             if method == 'parameters':
                 continue
-            public = path in ('/api/v1/auth/status', '/api/v1/auth/login')
-            assert op.get('security', spec['security']) == ([] if public else spec['security'])
+            handshake = path in ('/api/v1/oauth/start', '/api/v1/oauth/finish')
+            public = handshake or path in ('/api/v1/auth/status', '/api/v1/auth/login', '/api/v1/oauth/providers')
+            security = [{}, {'session': []}] if handshake else [] if public else spec['security']
+            assert op.get('security', spec['security']) == security
             assert public or {'401', '403'} <= op['responses'].keys()
             pattern = re.sub(r'\{\w+\}', '[^/]+', path.removeprefix('/api/v1/'))
             routes[method, pattern] = op
@@ -2204,6 +2286,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
             assert not body.get('required')
             schema = root.evolve(schema=body['content']['application/json']['schema'])
             assert schema.is_valid({}) and not schema.is_valid(None)
+    check_oauth(call, directory, admin, fresh, extra_secrets)
     check_enrollment(call, spec, admin, fresh, extra_secrets)
     check_server_settings(call, directory, admin, fresh, spec)
     check_handoff(call, directory, admin, fresh, task)

@@ -16,6 +16,17 @@ use utoipa_axum::{
 
 // Each routes! expansion creates a path, schemas and a method router. Keep
 // the debug-build stack bounded even on Windows as the contract grows.
+fn oauth_routes(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
+    router
+        .routes(routes!(oauth::links))
+        .routes(routes!(oauth::unlink).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(oauth::settings))
+        .routes(routes!(oauth::configure).layer(DefaultBodyLimit::max(32 * 1024)))
+        .routes(routes!(oauth::providers))
+        .routes(routes!(oauth::start).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(oauth::finish).layer(DefaultBodyLimit::max(16 * 1024)))
+}
+
 fn accounts_and_servers(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
     router
         .routes(routes!(auth_status))
@@ -236,6 +247,7 @@ fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
 
 pub(super) fn routes() -> (Router<Store>, OpenApi) {
     let router = accounts_and_servers(OpenApiRouter::default());
+    let router = oauth_routes(router);
     let router = dashboard_routes(router);
     let router = workflows(router);
     let router = gateway_and_tasks(router);
@@ -340,6 +352,15 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
                         .entry(status.to_string())
                         .or_insert_with(|| ResponseDoc::new(description).into());
                 }
+            } else if matches!(
+                path.as_str(),
+                "/api/v1/oauth/start" | "/api/v1/oauth/finish"
+            ) {
+                // Login omits the bearer; linking requires the original session.
+                operation.security = Some(vec![
+                    SecurityRequirement::default(),
+                    SecurityRequirement::new("session", Vec::<String>::new()),
+                ]);
             } else {
                 operation.security = Some(vec![]);
             }

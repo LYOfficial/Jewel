@@ -3400,12 +3400,100 @@ def check_deferred_login(page, admin, password):
 
     page.route('https://github.com/login/oauth/authorize**', redirect)
     page.reload()
+    login = page.get_by_role('button', name=m['providerLogin'].format('GitHub'))
+
+    def excessive_scope(route):
+        result = route.fetch().json()
+        result['url'] += '&scope=repo'
+        route.fulfill(json=result)
+
+    page.route(base + '/api/v1/oauth/start', excessive_scope, times=1)
+    login.click()
+    expect(page.get_by_text(m['authorizationFailed'], exact=True)).to_be_visible()
+    assert page.evaluate('sessionStorage.getItem("jewel_oauth_browser")') is None
+    page.route(base + '/api/v1/oauth/finish', lambda r: r.fulfill(json=dict(token='malformed')), times=1)
+    with page.expect_response(base + '/api/v1/oauth/finish'):
+        login.click()
+    expect(page.get_by_text(m['authorizationFailed'], exact=True)).to_be_visible()
+    assert page.url == base + '/#/login' and page.evaluate('localStorage.getItem("jewel_token")') is None
+    assert page.evaluate('sessionStorage.getItem("jewel_oauth_browser")') is None
     with page.expect_response(base + '/api/v1/oauth/finish') as finish:
-        page.get_by_role('button', name=m['providerLogin'].format('GitHub')).click()
+        login.click()
     assert finish.value.status == 200
     expect(page.locator('aside nav')).to_be_attached()
     assert page.url == base + '/#/' and page.evaluate('sessionStorage.getItem("jewel_oauth_browser")') is None
     print('Deferred OAuth: password login despite missing chunk, local TLS callback and tab secret removal OK')
+
+
+def check_oauth_changes(page, admin):
+    api = fixture['api']
+    base = api.__globals__['base']
+    m = messages['zh-CN']
+    endpoint = base + '/api/v1/admin/oauth'
+    page.route(endpoint, lambda r: r.fulfill(json=dict(items=[{}])), times=1)
+    page.goto(base + '/#/admin/users')
+    panel = page.get_by_role('region', name=m['thirdPartySignIn'])
+    expect(panel.get_by_role('alert')).to_have_text(m['couldNotLoadDataTryAgain'])
+    panel.get_by_role('button', name=m['refresh'], exact=True).click()
+    github = panel.locator('form').filter(has_text='GitHub')
+    secret = github.locator('[name=client_secret]')
+    expect(github.locator('[name=client_id]')).to_have_value('demo-github')
+    fixture['configure']('github', admin)
+    secret.fill(fixture['SECRET'])
+    github.locator('button.j-btn-primary').click()
+    expect(panel.get_by_role('alert')).to_have_text(m['oauthChanged'])
+    expect(secret).to_have_value('')
+    expect(secret).to_be_disabled()
+    for lang, width in [('en', 360), ('zh-TW', 820), ('zh-CN', 375)]:
+        page.set_viewport_size(dict(width=width, height=844))
+        page.locator('select:has(option[value="zh-TW"])').select_option(lang)
+        card = page.get_by_role('region', name=messages[lang]['thirdPartySignIn'])
+        expect(card.get_by_role('alert')).to_have_text(messages[lang]['oauthChanged'])
+        assert card.evaluate('e=>e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().right <= innerWidth')
+    panel.get_by_role('button', name=m['refresh'], exact=True).click()
+    lost = []
+
+    def corrupt(route):
+        receipt = route.fetch().json()
+        assert receipt['ok'] and receipt['provider'] == 'github'
+        lost.append(route.request.url)
+        route.fulfill(json=dict(receipt, provider='gitee'))
+
+    page.route(endpoint + '/github', corrupt, times=1)
+    page.once('dialog', lambda d: d.accept())
+    github.get_by_role('button', name=m['disable'], exact=True).click()
+    expect(panel.get_by_role('alert')).to_have_text(m['oauthUnconfirmed'])
+    expect(secret).to_be_disabled()
+    panel.get_by_role('button', name=m['refresh'], exact=True).click()
+    expect(github.locator('[name=client_id]')).to_have_value('')
+    assert api('oauth/providers')['items'] == []
+    github.locator('[name=client_id]').fill('demo-github')
+    secret.fill(fixture['SECRET'])
+    github.locator('button.j-btn-primary').click()
+    expect(github.get_by_role('button', name=m['disable'], exact=True)).to_be_enabled()
+    expect(secret).to_have_value('')
+    page.goto(base + '/#/settings')
+    accounts = page.locator('.j-card').filter(has=page.get_by_role('heading', name=m['linkedAccounts'], exact=True))
+    remove = base + '/api/v1/external-identities/github/unlink'
+    page.route(remove, corrupt, times=1)
+    page.once('dialog', lambda d: d.accept())
+    unlink = accounts.get_by_role('button', name=m['unlink']+' GitHub', exact=True)
+    unlink.click()
+    expect(accounts.get_by_role('alert')).to_have_text(m['oauthUnconfirmed'])
+    expect(unlink).to_be_disabled()
+    accounts.get_by_role('button', name=m['refresh'], exact=True).click()
+    link = accounts.get_by_role('button', name=m['link']+' GitHub', exact=True)
+    expect(link).to_be_enabled()
+    assert lost == [endpoint + '/github', remove] and not api('external-identities', token=admin)['items']
+    token = page.evaluate('localStorage.jewel_token')
+    page.route(base + '/api/v1/oauth/finish', lambda r: r.fulfill(json=dict(token='x'*43)), times=1)
+    link.click()
+    expect(page.get_by_text(m['authorizationFailed'], exact=True)).to_be_visible()
+    assert page.evaluate('localStorage.jewel_token') == token
+    link.click()
+    expect(unlink).to_be_enabled(timeout=10000)
+    assert page.evaluate('localStorage.jewel_token') == token and page.url == base + '/#/settings'
+    print('OAuth UI: stale credentials, three locales, invalid receipts, re-read, session isolation and real link OK')
 
 
 def check_logout(page, admin):
@@ -3450,5 +3538,6 @@ if __name__ == '__main__':
             check_offline_app(page)
             check_logout(page, admin)
             check_deferred_login(page, admin, password)
+            check_oauth_changes(page, admin)
         finally:
             browser.close()

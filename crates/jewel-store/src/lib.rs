@@ -75,7 +75,7 @@ pub use pr_changes::PullRequestChange;
 pub mod pr_watches;
 pub use path_approvals::{MergePaths, PathApproval, PathPolicy};
 mod probes;
-pub use oauth::{OAuthClient, ProviderProfile};
+pub use oauth::{OAuthClient, OAuthLink, OAuthLinkPin, ProviderProfile};
 pub use probes::{ProbeFailure, ProbeSample};
 mod proxy;
 pub mod pushes;
@@ -10638,6 +10638,57 @@ mod tests {
             INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('admin','unused',0);")
             .execute(store.pool()).await?;
         store.issue_password_session("admin", "unused").await
+    }
+
+    #[tokio::test]
+    async fn oauth_rechecks_revocation_after_waiting_for_the_writer() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let revoked = trigger_admin(&store).await?;
+        let other = store.issue_password_session("admin", "unused").await?;
+        let provider = "github";
+        let profile = || ProviderProfile {
+            external_id: "31".into(),
+            login: "writer".into(),
+            verified_emails: vec![],
+        };
+        with_request_actor("admin".into(), async {
+            let initial = store.oauth_settings(&revoked).await?.remove(0);
+            assert_eq!(initial.0, provider);
+            let revision = store.configure_oauth(&revoked, provider, &initial.2,
+                Some(("client", "secret", &MasterKey::generate()))).await?;
+            let generation = store.oauth_client(provider).await?.unwrap().generation;
+            let pin = store.oauth_link_pin(&revoked, provider).await?;
+            let mut lock = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM auth_sessions WHERE token_hash=?")
+                .bind(hash_token(&revoked)).execute(&mut *lock).await?;
+            {
+                let pending = async {
+                    tokio::join!(
+                        store.configure_oauth(&revoked, provider, &revision, None),
+                        store.finish_oauth(provider, &generation, profile(), Some((&revoked, &pin)))
+                    )
+                };
+                tokio::pin!(pending);
+                assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending).await.is_err());
+                lock.commit().await?;
+                assert!(matches!(pending.await, (Err(StoreError::Forbidden), Err(StoreError::Forbidden))));
+            }
+            assert!(matches!(store.oauth_settings(&revoked).await, Err(StoreError::Forbidden)));
+            assert!(store.oauth_links(&other).await?.is_empty());
+            assert!(matches!(store.finish_oauth(provider, &generation, profile(), Some((&other, &pin))).await, Err(StoreError::Conflict)));
+            let live = store.oauth_link_pin(&other, provider).await?;
+            store.finish_oauth(provider, &generation, profile(), Some((&other, &live))).await?;
+            for change in ["UPDATE users SET kind='agent' WHERE id='admin'",
+                "UPDATE users SET kind='human' WHERE id='admin'; UPDATE auth_accounts SET must_change_password=1 WHERE user_id='admin'"] {
+                sqlx::raw_sql(change).execute(store.pool()).await?;
+                assert!(matches!(store.oauth_links(&other).await, Err(StoreError::Forbidden)));
+                assert!(matches!(store.unlink_oauth(&other, provider, "old").await, Err(StoreError::Forbidden)));
+                assert!(matches!(store.finish_oauth(provider, &generation, profile(), None).await, Err(StoreError::Forbidden)));
+            }
+            Ok::<_, StoreError>(())
+        }).await?;
+        remove_fixture(store, path).await;
+        Ok(())
     }
 
     #[tokio::test]

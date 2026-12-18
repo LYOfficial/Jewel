@@ -25,7 +25,7 @@ document does not grant access to the operations it describes.
 The Forge subset covers instance status, dashboard bootstrap, inbox and read receipts, group Run children,
 child patches and edit snapshots,
 deployment lists, detail, decisions and inspections,
-password sessions, identities, organization and
+password sessions, GitHub and Gitee OAuth login, linking and client configuration, identities, organization and
 repository membership, visibility, Git keys and tokens, the personal SSH vault,
 server listing, SSH identity discovery, registration, settings, permissions,
 probes and history, node installation and updates, managed key rotation,
@@ -38,13 +38,13 @@ submission, full and paginated Run jobs, job details, manual execution,
 cancellation, single and group retries, Run events and Job logs (JSON and SSE), artifact lists and transfers,
 client audit submission and audit search, gateway spending limits, credential issuance and revocation, and instance and model usage reports.
 The handlers and document share route registrations. Other endpoints,
-including OAuth, Git transport
+including repository imports, Git transport
 and delivery, are described separately below. Error bodies vary by endpoint;
 check HTTP status and content type before decoding them.
 
 After `cargo build --workspace --locked`, run `uv run --no-project --with
 openapi-spec-validator==0.8.5 python scripts/test-openapi.py` to validate the
-document, exercise the local operations and check denial paths for twelve remote
+document, exercise the local operations and check denial paths for fourteen remote
 operations. For the latter's successful requests and responses, install
 `jsonschema==4.26.0` for Python 3 and run `JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`
 on a Linux Compose host. CI runs both suites. The Compose checks use the live
@@ -56,6 +56,24 @@ both direct and streamed receipts, including a rejected second installation.
 apply, `X-Jewel-Node-Receipt: 1` requests HTTP 202 after admission. Read through
 the leading whitespace to the final `{status,body}`. Only an inner status of 200
 with a probe receipt indicates success. Check the installed digest if disconnected.
+
+### OAuth sessions and revisions
+
+For GitHub and Gitee, start (4 KiB) and finish (16 KiB) use the same intent:
+omit Authorization throughout login, or use the same human session throughout
+linking. Store `browser` only in the initiating tab. A flow expires after ten
+minutes; the matching callback consumes it before the code exchange. Changing
+application credentials invalidates pending flows. Unlinking or replacing a link
+also invalidates its pending link flows. Login uses the stable provider ID and
+requires an existing linked human account with the initial password changed.
+No repository scope is requested. Successful OAuth responses are `private, no-store`.
+
+Read the provider's `revision` from the appropriate settings or identity list
+and send it as `expected_revision` for configuration or unlinking. This is
+required even for the first enable. A stale revision returns 409, including
+after disable/re-enable or unlink/relink. If the response is lost, read the
+current settings or links before deciding whether to submit another change.
+Never replay an authorization code.
 
 ### Repository webhooks
 
@@ -250,12 +268,12 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/api/v1/admin/usage` | Human superadmin session: `{days,repositories,models}`. Current UTC day and 29 previous days of model gateway usage. |
 | GET/POST | `/api/v1/users` | List or create local user records |
 | GET | `/api/v1/oauth/providers` | Enabled login providers, `items` of `github` or `gitee` |
-| GET | `/api/v1/admin/oauth` | Superadmin: callback addresses and client IDs |
-| POST | `/api/v1/admin/oauth/{provider}` | Superadmin: `{enabled:true,client_id,client_secret}` or `{enabled:false}` to discard credentials |
+| GET | `/api/v1/admin/oauth` | Human superadmin: `{items:[{provider,callback,client_id,revision}]}`. Disabled providers have `client_id:null`. |
+| POST | `/api/v1/admin/oauth/{provider}` | Human superadmin: `{expected_revision,enabled:true,client_id,client_secret}` or `{expected_revision,enabled:false}` to discard credentials. Returns `{ok:true,provider,enabled,revision}` with a new revision. 32 KiB limit. |
 | POST | `/api/v1/oauth/start` | `{provider,intent}` with `login` (no Authorization) or `link` (local session). Navigate to `url`, keep `browser` in the initiating tab only. |
 | POST | `/api/v1/oauth/finish` | `{provider,state,code,browser}` with original session for links. Returns a Jewel session token for login or `token:null` for a link. |
-| GET | `/api/v1/external-identities` | Current user's verified links and alias counts. No user-supplied identity assertions. |
-| POST | `/api/v1/external-identities/{provider}/unlink` | Remove own link and aliases while preserving a login method |
+| GET | `/api/v1/external-identities` | Human session: verified links, including disabled providers. `{items:[{provider,external_id,login,linked_at,aliases,revision}]}`. |
+| POST | `/api/v1/external-identities/{provider}/unlink` | `{expected_revision}` removes the caller's exact link and aliases while preserving a login method. Returns `{ok:true,provider,removed_revision}`. 4 KiB limit. |
 | GET/POST | `/api/v1/organizations` | List or create organization records |
 | GET/POST | `/api/v1/admin/organizations/{id}/members` | Human superadmin session: read candidates or change one organization-wide role using the current roster revision. |
 | POST | `/api/v1/import-jobs/discover` | `{provider,pat}` → accessible sources, destination owners and organization diagnostics |

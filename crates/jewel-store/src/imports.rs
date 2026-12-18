@@ -9,6 +9,10 @@ use serde_json::{json, Value};
 use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 use uuid::Uuid;
 
+mod grants;
+pub(super) use grants::diagnose;
+pub use grants::{Credential, Grant, GrantOwner, GrantToken, ImportAuthorization};
+
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     sqlx::raw_sql("CREATE TABLE IF NOT EXISTS import_queue (
         job_id TEXT PRIMARY KEY REFERENCES import_jobs(id), secret BLOB NOT NULL,
@@ -42,7 +46,7 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         FROM issues i JOIN repositories r ON i.repository_id=r.id LEFT JOIN import_attribution a ON a.local_id=i.id;
         CREATE VIEW IF NOT EXISTS forge_comments AS SELECT c.*,a.* FROM issue_comments c LEFT JOIN import_attribution a ON a.local_id=c.id;")
         .execute(pool).await?;
-    Ok(())
+    grants::migrate(pool).await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]
@@ -79,7 +83,7 @@ pub struct Job {
     pub provider: String,
     pub account: String,
     pub plans: Vec<Plan>,
-    pub secret: String,
+    pub secret: Credential,
     pub seconds: i64,
 }
 
@@ -322,7 +326,10 @@ impl Store {
         if job.plans.iter().any(|plan| !allowed.contains(&plan.owner)) {
             return Err(StoreError::Forbidden);
         }
-        let secret = key.seal(job.secret.as_bytes(), job.id.as_bytes())?;
+        let secret = match &job.secret {
+            Credential::Pat(pat) => key.seal(pat.as_bytes(), job.id.as_bytes())?,
+            Credential::Grant(_) => vec![],
+        };
         sqlx::query("INSERT INTO import_jobs(id,user_id,provider,state) VALUES(?,?,?,'queued')")
             .bind(&job.id)
             .bind(&job.user)
@@ -336,6 +343,9 @@ impl Store {
             .bind(&job.account)
             .execute(&mut *tx)
             .await?;
+        if let Credential::Grant(id) = &job.secret {
+            grants::claim(&mut tx, reader, &job, id).await?;
+        }
         for plan in &job.plans {
             let item = Uuid::now_v7().to_string();
             sqlx::query("INSERT INTO import_items(id,job_id,source_url,target_owner,target_name,state) VALUES(?,?,?,?,?,?)")
@@ -360,11 +370,21 @@ impl Store {
         )
     }
 
+    pub async fn import_active(&self, job: &str) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM import_queue q JOIN import_jobs j ON j.id=q.job_id
+            WHERE j.id=? AND j.state='running' AND q.deadline>unixepoch())",
+        )
+        .bind(job)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn import_access(
         &self,
         job: &str,
         key: &MasterKey,
-    ) -> Result<(String, String, i64), StoreError> {
+    ) -> Result<(Option<String>, String, i64), StoreError> {
         let (secret, account, seconds): (Vec<u8>, String, i64) = sqlx::query_as(
             "SELECT secret,account,deadline-unixepoch() FROM import_queue WHERE job_id=?",
         )
@@ -372,9 +392,12 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?
         .ok_or(StoreError::NotFound)?;
+        if secret.is_empty() {
+            return Ok((None, account, seconds));
+        }
         let token = String::from_utf8(key.open(&secret, job.as_bytes())?)
             .map_err(|_| StoreError::Encryption)?;
-        Ok((token, account, seconds))
+        Ok((Some(token), account, seconds))
     }
 
     pub async fn import_plan(&self, item: &str) -> Result<Plan, StoreError> {
@@ -556,6 +579,8 @@ impl Store {
              JOIN import_items i ON j.id=i.job_id JOIN import_installs p ON p.item_id=i.id
              WHERE i.id=? AND p.nonce=? AND p.prepared=1 AND i.target_owner=? AND i.target_name=?
              AND i.source_url=? AND j.id=? AND j.state='running' AND i.state='running' AND q.deadline>unixepoch()
+             AND (length(q.secret)>0 OR EXISTS(SELECT 1 FROM import_grants g WHERE g.job_id=j.id
+                 AND g.user_id=j.user_id AND g.provider=j.provider AND g.external_id=q.account))
              AND NOT EXISTS(SELECT 1 FROM repository_creations c WHERE c.owner=i.target_owner COLLATE NOCASE
                  AND c.name=i.target_name COLLATE NOCASE)",
         ).bind(&item.id).bind(nonce).bind(&item.target_owner).bind(&item.target_name)

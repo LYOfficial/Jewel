@@ -299,6 +299,7 @@ async fn serve() -> Result<()> {
     tokio::spawn(reviewer::scheduler(store.clone()));
     tokio::spawn(merge_pool::scheduler(store.clone()));
     tokio::spawn(imports::scheduler(store.clone()));
+    tokio::spawn(oauth::expire_grants(store.clone()));
     let listener = TokioListener::bind((host, port))
         .await
         .context("bind HTTP listener")?;

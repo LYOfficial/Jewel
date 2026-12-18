@@ -503,9 +503,13 @@ pub(super) async fn authorize(
         ["status" | "openapi.json" | "bootstrap" | "models" | "servers" | "deployments" | "runs"
         | "notifications"] => !write,
         ["tasks" | "repositories" | "pull-requests"] => true,
-        ["auth" | "git-keys" | "git-tokens" | "ssh-keys" | "external-identities" | "import-jobs", ..] => {
-            true
-        }
+        ["auth"
+        | "git-keys"
+        | "git-tokens"
+        | "ssh-keys"
+        | "external-identities"
+        | "import-jobs"
+        | "import-authorizations", ..] => true,
         _ => false,
     };
     if !authorized {

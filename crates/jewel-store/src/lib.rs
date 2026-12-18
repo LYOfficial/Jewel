@@ -1206,7 +1206,9 @@ impl Store {
             .fetch_optional(&mut *tx)
             .await?;
         let Some(key) = key else { return Ok(false) };
-        if !workflow_values::diagnose(&mut tx, key).await? {
+        if !workflow_values::diagnose(&mut tx, key).await?
+            || !imports::diagnose(&mut tx, key).await?
+        {
             return Ok(false);
         }
         for (table, column, query) in [
@@ -1215,7 +1217,7 @@ impl Store {
             ("server_rotations", "other_key", "SELECT 'server-key:'||server_id, other_key FROM server_rotations LIMIT 1"),
             ("personal_ssh_keys", "ciphertext", "SELECT 'personal-ssh:'||user_id||':'||id, ciphertext FROM personal_ssh_keys LIMIT 1"),
             ("oauth_clients", "secret", "SELECT 'oauth:'||provider||':'||client_id, secret FROM oauth_clients LIMIT 1"),
-            ("import_queue", "secret", "SELECT job_id, secret FROM import_queue LIMIT 1"),
+            ("import_queue", "secret", "SELECT job_id, secret FROM import_queue WHERE length(secret)>0 LIMIT 1"),
             ("proxy_hosts", "certificate", "SELECT 'proxy:'||hostname, certificate FROM proxy_hosts WHERE certificate IS NOT NULL LIMIT 1"),
             ("acme_accounts", "credentials", "SELECT 'acme:'||directory, credentials FROM acme_accounts LIMIT 1"),
             ("model_profiles", "api_key_ciphertext", "SELECT 'model-profile-api-key', CAST(api_key_ciphertext AS BLOB) FROM model_profiles WHERE api_key_ciphertext<>'' LIMIT 1"),
@@ -10653,7 +10655,7 @@ mod tests {
             user: "admin".into(),
             provider: "github".into(),
             account: "31".into(),
-            secret: "temporary".into(),
+            secret: imports::Credential::Pat("temporary".into()),
             seconds: 60,
             plans: vec![imports::Plan {
                 source: "https://github.com/writer/one".into(),

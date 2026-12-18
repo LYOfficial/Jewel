@@ -29,6 +29,8 @@ fn oauth_routes(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
 
 fn import_routes(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
     router
+        .routes(routes!(imports::authorizations))
+        .routes(routes!(imports::revoke))
         .routes(routes!(imports::discover).layer(DefaultBodyLimit::max(16 * 1024)))
         .routes(routes!(imports::preview).layer(DefaultBodyLimit::max(64 * 1024)))
         .routes(routes!(imports::list, imports::submit).layer(DefaultBodyLimit::max(64 * 1024)))

@@ -90,16 +90,23 @@ pub struct OAuthLink {
 
 #[derive(PartialEq, Eq)]
 pub struct OAuthLinkPin {
-    user: String,
-    session_hash: String,
+    pub(super) user: String,
+    pub(super) session_hash: String,
+    external_id: Option<String>,
     revision: String,
+}
+
+impl OAuthLinkPin {
+    pub fn external_id(&self) -> Option<&str> {
+        self.external_id.as_deref()
+    }
 }
 
 fn revision(owner: &str, provider: &str, generation: &str) -> String {
     hash_token(&serde_json::json!([owner, provider, generation]).to_string())
 }
 
-async fn link_pin(
+pub(super) async fn link_pin(
     tx: &mut Transaction<'_, Sqlite>,
     token: &str,
     provider: &str,
@@ -107,13 +114,15 @@ async fn link_pin(
     // The public callback has no middleware actor. Pin both the original
     // human identity and the link generation before leaving for the provider.
     let session_hash = hash_token(token);
-    let (user, generation): (String, String) = sqlx::query_as("SELECT s.user_id,coalesce(v.version,'')
+    let (user, generation, external_id): (String, String, Option<String>) = sqlx::query_as("SELECT s.user_id,coalesce(v.version,''),l.external_id
         FROM auth_sessions s JOIN auth_accounts a USING(user_id) JOIN users u ON u.id=s.user_id
-        LEFT JOIN oauth_link_versions v ON v.user_id=s.user_id AND v.provider=?
-        WHERE s.token_hash=? AND s.expires_at>CURRENT_TIMESTAMP AND NOT a.must_change_password AND u.kind='human'")
+        LEFT JOIN oauth_link_versions v ON v.user_id=s.user_id AND v.provider=?1
+        LEFT JOIN oauth_links l ON l.user_id=s.user_id AND l.provider=?1
+        WHERE s.token_hash=?2 AND s.expires_at>CURRENT_TIMESTAMP AND NOT a.must_change_password AND u.kind='human'")
         .bind(provider).bind(&session_hash).fetch_optional(&mut **tx).await?.ok_or(StoreError::Forbidden)?;
     Ok(OAuthLinkPin {
         session_hash,
+        external_id,
         revision: revision(&user, provider, &generation),
         user,
     })

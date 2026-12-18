@@ -119,11 +119,50 @@ def check_oauth(call, directory, admin, member, extra_secrets):
         extra_secrets.append(login)
         new, = call(links, token=login)['items']
         assert old['revision'] != new['revision']
+        grants = 'import-authorizations'
+        upgrade = dict(provider='github', intent='import', history=False)
+        call(start, upgrade, 403)
+        call(start, dict(upgrade, intent='link'), 400, token=login)
+        call(start, dict(provider='github', intent='import'), 400, token=login)
+        call(grants, token=fixture['STATIC'], status=403)
+
+        def grant(token, status=200):
+            auth = call(start, upgrade, token=token)
+            pending = dict(browser=auth['browser'], **fixture['authorize'](auth['url'], history=False))
+            extra_secrets.extend([pending['browser'], pending['code'], pending['state']])
+            result = call(finish, pending, status, token=token)
+            if status == 200:
+                assert result['token'] is None
+                item = result['authorization']
+                assert item['external_id'] == '31' and item['history'] is False
+                assert call(grants, token=token)['items'] == [item]
+                return item['id']
+
+        deny()
+        grant(login, 500)
+        assert not call(grants, token=login)['items']
+        allow()
+        gid = grant(login)
+        revoke = f'{grants}/{gid}/revoke'
+        for caller in (admin, member):
+            assert not call(grants, token=caller)['items']
+            call(revoke, method='POST', status=404, token=caller)
+            call('import-jobs/discover', dict(provider='github', grant=gid), 403, token=caller)
+        deny()
+        call(revoke, method='POST', status=500, token=login)
+        assert call(grants, token=login)['items'][0]['id'] == gid
+        allow()
+        call(revoke, method='POST', status=204, token=login)
+        call(revoke, method='POST', status=404, token=login)
+        grant(login)
         revoked = flow(login)
         call('auth/logout', status=204, method='POST', token=login)
+        assert not db.execute('SELECT id FROM import_grants').fetchall()
         call(finish, revoked, 403, token=login)
         assert revoked['code'] in fixture['Provider'].codes
+        grant(member)
         call(remove, dict(expected_revision=new['revision']), token=member)
+        assert not call(grants, token=member)['items']
         call(configure, dict(enabled=False, expected_revision=receipt['revision']))
         assert current()['client_id'] is None and current()['revision'] != original['revision']
         call(configure, body, 409)

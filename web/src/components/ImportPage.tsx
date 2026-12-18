@@ -6,6 +6,8 @@ import { subscribe, type ReplayState } from "./replay";
 import type { Api, PullRequest } from "./JewelApp";
 import { useResource } from "./useResource";
 import { count, text, unique, uuid } from "./workflowTriggers";
+import { ImportAccess } from "./OAuthPanel";
+import type { ImportGrant } from "./session";
 
 type Note = Origin & {
   id: string;
@@ -374,7 +376,10 @@ export function ImportPage({
   };
   const permissions = { owner: tr("owner"), admin: tr("admin"), write: tr("write"), read: tr("readOnly") };
   const [step, setStep] = useState(id ? 4 : 0);
-  const [provider, setProvider] = useState("github");
+  const [provider, setProvider] = useState<ImportGrant["provider"]>(() =>
+    new URLSearchParams(location.hash.split("?")[1]).get("provider") === "gitee" ? "gitee" : "github",
+  );
+  const [grant, setGrant] = useState<ImportGrant>();
   const [pat, setPat] = useState("");
   const [catalog, setCatalog] = useState<Catalog>();
   const [selected, select] = useState<Selection[]>([]);
@@ -388,7 +393,13 @@ export function ImportPage({
   const pending = useRef<AbortController | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useFeedback();
-  const access = { provider, pat };
+  const access = grant ? { provider, grant: grant.id } : { provider, pat };
+  function chooseGrant(next?: ImportGrant) {
+    setGrant(next);
+    setHistory(next?.history ?? true);
+    setPat("");
+    setError("");
+  }
   const plan = { access, repositories: selected, history, collision };
   const validJobs = useCallback(
     (v: { items: Job[] }) =>
@@ -408,6 +419,20 @@ export function ImportPage({
     retry((n) => n + 1);
   }, []);
   useEffect(() => () => pending.current?.abort(), []);
+  useEffect(() => {
+    if (!grant || busy) return;
+    const timer = window.setTimeout(
+      () => {
+        setGrant(undefined);
+        setStep(0);
+        setPreview(undefined);
+        setError("authorizationWasCancelledOrExpiredTryAgain");
+        reread();
+      },
+      Math.min(900000, Math.max(0, grant.expires * 1000 - Date.now())),
+    );
+    return () => window.clearTimeout(timer);
+  }, [grant, busy, reread]);
   useEffect(() => {
     if (!report || !path) return;
     if (!active(report.job)) {
@@ -485,12 +510,19 @@ export function ImportPage({
       setStep(step + 1);
     } catch (e) {
       if (controller.signal.aborted) return;
-      if (step === 3 && e instanceof ApiError && e.status === 409) {
+      if (grant && e instanceof ApiError && e.status === 403) {
+        setStep(0);
+        setGrant(undefined);
+        setPreview(undefined);
+        setError("authorizationWasCancelledOrExpiredTryAgain");
+        reread();
+      } else if (step === 3 && e instanceof ApiError && e.status === 409) {
         setStep(2);
         setPreview(undefined);
         setError("importPlanChanged");
       } else if (step >= 3 && !(e instanceof ApiError && [400, 413, 422, 507].includes(e.status))) {
         setUncertain(true);
+        setGrant(undefined);
         setError("importUnconfirmed");
         setPat("");
         if (!id) {
@@ -511,7 +543,7 @@ export function ImportPage({
     busy ||
     uncertain ||
     (!id && !list.value) ||
-    (!step && !/^[!-~]{8,4096}$/.test(pat)) ||
+    (!step && !grant && !/^[!-~]{8,4096}$/.test(pat)) ||
     (step === 1 && !selected.length) ||
     (step === 2 && selected.some((s) => !s.name.trim() || !namePart(s.owner))) ||
     (step === 3 && !preview) ||
@@ -581,28 +613,41 @@ export function ImportPage({
                     key={name}
                     disabled={busy || uncertain}
                     onClick={() => {
-                      setProvider(name.toLowerCase());
-                      setPat("");
+                      setProvider(name === "Gitee" ? "gitee" : "github");
+                      chooseGrant();
                     }}
                   >
                     {name}
                   </button>
                 ))}
               </div>
-              <label className="grid max-w-xl gap-2">
-                {tr("personalAccessTokenPat")}
-                <input
-                  className="j-input"
-                  type="password"
-                  disabled={busy || uncertain}
-                  maxLength={4096}
-                  autoComplete="off"
-                  placeholder={tr("grantReadAccessOnlyToTheSelected")}
-                  value={pat}
-                  onChange={(e) => setPat(e.target.value)}
-                />
-              </label>
-              <p className="max-w-2xl leading-6 text-[var(--muted)]">{tr("useATokenThatCanReadCode")}</p>
+              <ImportAccess
+                key={`${provider}:${attempt}`}
+                api={api}
+                provider={provider}
+                disabled={busy || uncertain}
+                selected={grant}
+                choose={chooseGrant}
+                lock={setBusy}
+              />
+              {!grant && (
+                <>
+                  <label className="grid max-w-xl gap-2">
+                    {tr("personalAccessTokenPat")}
+                    <input
+                      className="j-input"
+                      type="password"
+                      disabled={busy || uncertain}
+                      maxLength={4096}
+                      autoComplete="off"
+                      placeholder={tr("grantReadAccessOnlyToTheSelected")}
+                      value={pat}
+                      onChange={(e) => setPat(e.target.value)}
+                    />
+                  </label>
+                  <p className="max-w-2xl leading-6 text-[var(--muted)]">{tr("useATokenThatCanReadCode")}</p>
+                </>
+              )}
             </>
           )}
           {step === 1 && catalog && (
@@ -725,7 +770,7 @@ export function ImportPage({
               <label>
                 <input
                   type="checkbox"
-                  disabled={busy}
+                  disabled={busy || grant?.history === false}
                   checked={history}
                   onChange={(e) => setHistory(e.target.checked)}
                 />{" "}
@@ -821,6 +866,7 @@ export function ImportPage({
                   disabled={busy}
                   className="j-btn"
                   onClick={() => {
+                    if (step === 1 && grant) chooseGrant();
                     setStep(step - 1);
                     setPreview(undefined);
                     setError("");

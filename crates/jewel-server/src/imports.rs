@@ -5,7 +5,7 @@ use super::*;
 use anyhow::{bail, ensure};
 use jewel_core::{validate_import_repository_name as valid_name, validate_import_source};
 use jewel_store::{
-    imports::{Job, Plan, Publication},
+    imports::{Credential, GrantOwner, ImportAuthorization, Job, Plan, Publication},
     ImportItemRecord, ImportJobRecord,
 };
 use serde_json::Value;
@@ -57,17 +57,120 @@ fn failure(err: StoreError) -> Response {
 
 #[derive(Deserialize, utoipa::ToSchema)]
 #[schema(as = ImportAccess)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Access {
-    provider: ExternalProvider,
-    #[schema(write_only, min_length = 8, max_length = 4096)]
-    pat: String,
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum Access {
+    Personal {
+        provider: ExternalProvider,
+        #[schema(write_only, min_length = 8, max_length = 4096)]
+        pat: String,
+    },
+    Authorized {
+        provider: ExternalProvider,
+        grant: String,
+    },
+}
+
+// A Gitee refresh token can be single-use. Keep another tab from racing a
+// rotation or claiming a grant mid-refresh. Never hold a DB lock over HTTP.
+static IN_USE: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+struct GrantUse(String);
+impl Drop for GrantUse {
+    fn drop(&mut self) {
+        IN_USE.lock().unwrap().remove(&self.0);
+    }
 }
 
 impl Access {
-    fn connect(&self) -> Result<Forge, Response> {
-        Forge::new(self.provider, &self.pat).map_err(|_| error("请填写有效的访问令牌"))
+    async fn acquire(
+        &self,
+        store: &Store,
+        reader: &ReplayReader,
+    ) -> Result<Option<GrantUse>, Response> {
+        let Self::Authorized { grant, .. } = self else {
+            return Ok(None);
+        };
+        self.recheck(store, reader).await?;
+        if !IN_USE.lock().unwrap().insert(grant.clone()) {
+            return Err(StatusCode::CONFLICT.into_response());
+        }
+        Ok(Some(GrantUse(grant.clone())))
     }
+
+    async fn connect(
+        &self,
+        store: &Store,
+        reader: &ReplayReader,
+        history: bool,
+    ) -> Result<Forge, Response> {
+        match self {
+            Self::Personal { provider, pat } => {
+                Forge::new(*provider, pat).map_err(|_| error("请填写有效的访问令牌"))
+            }
+            Self::Authorized { provider, grant } => {
+                let owner = GrantOwner::Session(reader.clone(), grant.clone());
+                let allowed = store
+                    .import_grant(&owner, &configured_master_key().map_err(failure)?)
+                    .await
+                    .map_err(failure)?;
+                if allowed.info.provider != oauth::name(*provider)
+                    || (history && !allowed.info.history)
+                {
+                    return Err(failure(StoreError::Forbidden));
+                }
+                Forge::authorized(store, owner, *provider, &allowed.info.external_id)
+                    .map_err(provider::failure)
+            }
+        }
+    }
+
+    async fn recheck(&self, store: &Store, reader: &ReplayReader) -> Result<(), Response> {
+        if let Self::Authorized { grant, .. } = self {
+            store
+                .import_grant(
+                    &GrantOwner::Session(reader.clone(), grant.clone()),
+                    &configured_master_key().map_err(failure)?,
+                )
+                .await
+                .map_err(failure)?;
+        }
+        Ok(())
+    }
+}
+
+/// List unused one-shot authorizations of this session. No provider tokens are returned.
+#[utoipa::path(get,path="/api/v1/import-authorizations",operation_id="import_authorizations",tag="Imports",
+    responses((status=200,body=openapi::Items<ImportAuthorization>)))]
+pub(super) async fn authorizations(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> ApiResult {
+    let items = store
+        .import_authorizations(&reader(&auth, &headers)?)
+        .await
+        .map_err(failure)?;
+    Ok(private_json(openapi::Items { items }))
+}
+
+/// Discard the unused credential locally. Cancel a submitted job instead once claimed.
+#[utoipa::path(post,path="/api/v1/import-authorizations/{id}/revoke",operation_id="revoke_import_authorization",tag="Imports",
+    responses((status=204),(status=404),(status=500)))]
+pub(super) async fn revoke(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    store
+        .revoke_import_grant(&reader(&auth, &headers)?, &id)
+        .await
+        .map_err(failure)?;
+    Ok((
+        StatusCode::NO_CONTENT,
+        [(header::CACHE_CONTROL, "private, no-store")],
+    )
+        .into_response())
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -81,7 +184,7 @@ struct ImportCatalog {
 
 /// Discover accessible repositories and currently authorized destinations.
 #[utoipa::path(post,path="/api/v1/import-jobs/discover",operation_id="discover_imports",tag="Imports",request_body=Access,
-    responses((status=200,body=ImportCatalog),(status=400),(status=413),(status=422)))]
+    responses((status=200,body=ImportCatalog),(status=400),(status=409),(status=413),(status=422)))]
 pub(super) async fn discover(
     State(store): State<Store>,
     auth: server_access::Session,
@@ -89,13 +192,16 @@ pub(super) async fn discover(
     Json(input): Json<Access>,
 ) -> ApiResult {
     let reader = reader(&auth, &headers)?;
+    let _guard = input.acquire(&store, &reader).await?;
     store.import_destinations(&reader).await.map_err(failure)?;
     let (mut items, diagnostics) = input
-        .connect()?
+        .connect(&store, &reader, false)
+        .await?
         .discover()
         .await
         .map_err(provider::failure)?;
     let (default_owner, owners, sources) = store.import_catalog(&reader).await.map_err(failure)?;
+    input.recheck(&store, &reader).await?;
     for repo in &mut items {
         repo.imported = sources.contains(&repo.source);
     }
@@ -146,8 +252,11 @@ async fn prepare(
     if !(1..=20).contains(&request.repositories.len()) {
         return Err(error("每次请选择 1–20 个仓库"));
     }
-    let forge = request.access.connect()?;
     let owners = store.import_destinations(reader).await.map_err(failure)?;
+    let forge = request
+        .access
+        .connect(store, reader, request.history)
+        .await?;
     let mut seen = HashSet::new();
     for s in &request.repositories {
         if !owners.contains(&s.owner)
@@ -220,9 +329,11 @@ async fn prepare(
             skip,
         });
     }
-    let digest = hex::encode(Sha256::digest(
-        json!([reader.actor(), account, plans]).to_string(),
-    ));
+    let mut confirmation = json!([reader.actor(), account, plans]);
+    if let Access::Authorized { grant, .. } = &request.access {
+        confirmation.as_array_mut().unwrap().push(json!(grant));
+    }
+    let digest = hex::encode(Sha256::digest(confirmation.to_string()));
     Ok((account, plans, digest))
 }
 
@@ -236,7 +347,7 @@ struct ImportPreview {
 
 /// Preview the exact sources, permissions and destination names. Does not reserve names.
 #[utoipa::path(post,path="/api/v1/import-jobs/preview",operation_id="preview_import",tag="Imports",request_body=RequestPlan,
-    responses((status=200,body=ImportPreview),(status=400),(status=413),(status=422)))]
+    responses((status=200,body=ImportPreview),(status=400),(status=409),(status=413),(status=422)))]
 pub(super) async fn preview(
     State(store): State<Store>,
     auth: server_access::Session,
@@ -244,8 +355,10 @@ pub(super) async fn preview(
     Json(input): Json<RequestPlan>,
 ) -> ApiResult {
     let reader = reader(&auth, &headers)?;
+    let _guard = input.access.acquire(&store, &reader).await?;
     let (_, plans, confirmation) = prepare(&store, &reader, &input).await?;
     let allowed = store.import_destinations(&reader).await.map_err(failure)?;
+    input.access.recheck(&store, &reader).await?;
     if plans.iter().any(|p| !allowed.contains(&p.owner)) {
         return Err(failure(StoreError::Forbidden));
     }
@@ -274,6 +387,7 @@ pub(super) async fn submit(
     Json(input): Json<RequestPlan>,
 ) -> ApiResult {
     let reader = reader(&auth, &headers)?;
+    let _guard = input.access.acquire(&store, &reader).await?;
     let (account, plans, digest) = prepare(&store, &reader, &input).await?;
     if input.confirmation.as_ref() != Some(&digest) {
         return Err((StatusCode::CONFLICT, Json(json!({"error":CHANGED}))).into_response());
@@ -287,13 +401,17 @@ pub(super) async fn submit(
             .into_response());
     }
     let id = uuid::Uuid::now_v7().to_string();
+    let (provider, secret) = match input.access {
+        Access::Personal { provider, pat } => (provider, Credential::Pat(pat)),
+        Access::Authorized { provider, grant } => (provider, Credential::Grant(grant)),
+    };
     let job = Job {
         id: id.clone(),
         user: reader.actor().to_owned(),
-        provider: oauth::name(input.access.provider).into(),
+        provider: oauth::name(provider).into(),
         account,
         plans,
-        secret: input.access.pat,
+        secret,
         seconds: config::get().import.timeout as i64,
     };
     store
@@ -508,7 +626,10 @@ async fn run(store: &Store, id: &str) -> Result<()> {
     let (pat, account, seconds) = store.import_access(id, &configured_master_key()?).await?;
     ensure!(seconds > 0);
     let provider = serde_json::from_value(json!(job.provider))?;
-    let forge = Forge::new(provider, &pat)?;
+    let forge = match pat {
+        Some(pat) => Forge::new(provider, &pat)?,
+        None => Forge::authorized(store, GrantOwner::Job(id.to_owned()), provider, &account)?,
+    };
     let work = async {
         let items = store.import_items(id).await?;
         // Only charge successfully published Git trees, including those from
@@ -529,7 +650,7 @@ async fn run(store: &Store, id: &str) -> Result<()> {
                 _ = async {
                     loop {
                         sleep(Duration::from_millis(500)).await;
-                        if !store.import_job(id).await.is_ok_and(|j| j.state == "running") {
+                        if !store.import_active(id).await.unwrap_or(false) {
                             break;
                         }
                     }

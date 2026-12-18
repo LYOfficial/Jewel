@@ -2,12 +2,44 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
 import { Icon } from "./Icon";
+import { readBlob } from "./repositoryRead";
+import { count, text, unique } from "./workflowTriggers";
+import type { Api } from "./JewelApp";
 
 type Hit = { path: string; mode: string; line: number; before: string; after: string };
 type Result = { head: string; items: Hit[]; skipped: number; scanned: number; truncated: boolean };
+
+function validResults(reply: Result, head: string, scope: string) {
+  return (
+    reply?.head === head &&
+    count(reply.skipped) &&
+    count(reply.scanned) &&
+    reply.scanned + reply.skipped <= 8192 &&
+    typeof reply.truncated === "boolean" &&
+    Array.isArray(reply.items) &&
+    reply.items.length <= 100 &&
+    (!reply.items.length || reply.scanned > 0) &&
+    reply.items.every(
+      (h) =>
+        text(h?.path) &&
+        !/[\\\0]/.test(h.path) &&
+        !h.path.split("/").some((p) => !p || p === "." || p === "..") &&
+        (!scope || h.path.startsWith(scope + "/")) &&
+        (h.mode === "100644" || h.mode === "100755") &&
+        count(h.line) &&
+        h.line > 0 &&
+        h.line <= 1048576 &&
+        typeof h.before === "string" &&
+        [...h.before].length <= 57 &&
+        typeof h.after === "string" &&
+        [...h.after].length <= 111,
+    ) &&
+    unique(reply.items.map((h) => `${h.path}:${h.line}`))
+  );
+}
 export type Location = { line: number; query: string };
 type Props = {
-  api: <T>(path: string, init?: RequestInit) => Promise<T>;
+  api: Api;
   url: string;
   branch: string;
   head: string;
@@ -56,22 +88,24 @@ export default function CodeSearch({ api, url, branch, head, directory, open, cl
     setError("");
     try {
       if (hit) {
-        const { content } = await api<{ content: string }>(
-          url + "/blob?" + new URLSearchParams({ ref_name: head, path: hit.path }),
-          { signal },
-        );
+        const content = await readBlob(api, url, head, hit.path, signal);
         if (controller.signal.aborted) return;
-        if (typeof content !== "string") throw new ApiError("search_failed", 502);
+        const line = content.split(/\r\n?|\n/, hit.line)[hit.line - 1];
+        if (!line?.includes(query)) throw new ApiError("search_failed", 502);
         open({ path: hit.path, mode: hit.mode, oid: head, content, location: { line: hit.line, query } });
       } else {
         setResult(undefined);
-        const reply = await api<Result>(url + "/search", {
-          method: "POST",
-          signal,
-          body: JSON.stringify({ branch, expected_head: head, query, directory: scope }),
-        });
-        if (controller.signal.aborted) return;
-        if (reply.head !== head || !Array.isArray(reply.items)) throw new ApiError("search_failed", 502);
+        const reply = await api<Result>(
+          url + "/search",
+          {
+            method: "POST",
+            signal,
+            body: JSON.stringify({ branch, expected_head: head, query, directory: scope }),
+          },
+          200,
+        );
+        signal.throwIfAborted();
+        if (!validResults(reply, head, scope)) throw new ApiError("search_failed", 502);
         setResult(reply);
       }
     } catch (e) {

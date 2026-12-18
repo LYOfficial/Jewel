@@ -2,10 +2,12 @@
 import { useEffect, useState } from "react";
 import { asError, useFeedback, useLanguage } from "../i18n";
 import { Icon } from "./Icon";
+import { readTree } from "./repositoryRead";
+import type { Api } from "./JewelApp";
 
 type Entry = { kind: string; name: string; mode: string; added?: boolean };
 type Props = {
-  api: <T>(url: string, options: RequestInit) => Promise<T>;
+  api: Api;
   url: string;
   oid: string;
   initial: string;
@@ -25,16 +27,17 @@ function Folder({ props, path, depth, added }: { props: Props; path: string; dep
   const [limit, setLimit] = useState(100);
   const { url, oid, api } = props;
   useEffect(() => {
+    setError("");
     if (added || !oid) {
       setItems([]);
       return;
     }
     const controller = new AbortController();
     const { signal } = controller;
-    setError("");
-    void api<{ items: Entry[] }>(url + "/tree?" + new URLSearchParams({ ref_name: oid, path }), { signal })
+    setItems(undefined);
+    void readTree(api, url, oid, path, signal)
       .then((result) => {
-        if (!signal.aborted) setItems(result.items);
+        if (!signal.aborted) setItems(result);
       })
       .catch((e) => {
         if (!signal.aborted) setError(asError(e));

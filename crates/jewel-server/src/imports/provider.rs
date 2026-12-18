@@ -12,6 +12,9 @@ impl fmt::Display for Diagnostic {
 }
 impl std::error::Error for Diagnostic {}
 pub(super) fn failure(e: anyhow::Error) -> Response {
+    if matches!(e.downcast_ref::<StoreError>(), Some(StoreError::Forbidden)) {
+        return super::failure(StoreError::Forbidden);
+    }
     error(
         e.downcast_ref::<Diagnostic>()
             .map_or("无法读取来源，请检查仓库、令牌与网络", |d| d.0),
@@ -19,7 +22,9 @@ pub(super) fn failure(e: anyhow::Error) -> Response {
 }
 pub(super) struct Forge {
     pub provider: ExternalProvider,
-    pub token: String,
+    token: Option<String>,
+    account: Option<String>,
+    grant: Option<(Store, GrantOwner)>,
     http: reqwest::Client,
 }
 #[derive(Serialize, utoipa::ToSchema)]
@@ -59,9 +64,64 @@ impl Forge {
         ensure!((8..=4096).contains(&token.len()) && token.bytes().all(|c| c.is_ascii_graphic()));
         Ok(Self {
             provider,
-            token: token.to_owned(),
+            token: Some(token.to_owned()),
+            account: None,
+            grant: None,
             http: oauth::http_client()?,
         })
+    }
+    pub fn authorized(
+        store: &Store,
+        owner: GrantOwner,
+        provider: ExternalProvider,
+        account: &str,
+    ) -> Result<Self> {
+        Ok(Self {
+            provider,
+            token: None,
+            account: Some(account.to_owned()),
+            grant: Some((store.clone(), owner)),
+            http: oauth::http_client()?,
+        })
+    }
+
+    // Session operations are exclusive per grant, and the scheduler runs one
+    // migration at a time. Re-read the binding even after rate-limit waits.
+    pub async fn credential(&self, force: bool) -> Result<String> {
+        let Some((store, owner)) = &self.grant else {
+            return self.token.clone().context("missing credential");
+        };
+        let key = configured_master_key()?;
+        let mut grant = store.import_grant(owner, &key).await?;
+        ensure!(
+            grant.info.provider == oauth::name(self.provider)
+                && Some(&grant.info.external_id) == self.account.as_ref()
+        );
+        if !self.github()
+            && grant.token.refresh.is_some()
+            && (force
+                || grant
+                    .token
+                    .expires
+                    .is_some_and(|t| t <= jiff::Timestamp::now().as_second() + 30))
+        {
+            let client = store
+                .oauth_client("gitee")
+                .await?
+                .context("disabled provider")?;
+            oauth::refresh_gitee(&self.http, &client, &mut grant)
+                .await
+                .map_err(|_| Diagnostic("令牌无效或已过期，请重新授权"))?;
+            store.rotate_import_grant(owner, &grant, &key).await?;
+        } else if force
+            || grant
+                .token
+                .expires
+                .is_some_and(|t| t <= jiff::Timestamp::now().as_second())
+        {
+            bail!(Diagnostic("令牌无效或已过期，请重新授权"));
+        }
+        Ok(grant.token.access)
     }
     fn github(&self) -> bool {
         self.provider == ExternalProvider::Github
@@ -80,11 +140,13 @@ impl Forge {
         } else {
             "https://gitee.com/api/v5"
         };
+        let mut refreshed = false;
         for attempt in 0..=3 {
+            let token = self.credential(false).await?;
             let mut response = self
                 .http
                 .get(format!("{root}{path}"))
-                .bearer_auth(&self.token)
+                .bearer_auth(&token)
                 .send()
                 .await?;
             let status = response.status();
@@ -123,6 +185,11 @@ impl Forge {
                 ))
             }
             if status == StatusCode::UNAUTHORIZED {
+                if !self.github() && self.grant.is_some() && !refreshed && attempt < 3 {
+                    self.credential(true).await?;
+                    refreshed = true;
+                    continue;
+                }
                 bail!(Diagnostic("令牌无效或已过期，请重新授权"))
             }
             ensure!(status.is_success());
@@ -132,7 +199,7 @@ impl Forge {
                 bytes.extend(chunk)
             }
             let raw = std::str::from_utf8(&bytes)?;
-            ensure!(!raw.contains(&self.token));
+            ensure!(!raw.contains(&token));
             let value = serde_json::from_str(raw)?;
             if let Some((store, item)) = cache {
                 require_space(bytes.len() as u64)?;
@@ -164,7 +231,12 @@ impl Forge {
     }
     pub async fn account(&self) -> Result<String> {
         let user = self.get("/user", None).await?;
-        identifier(&user["id"])
+        let id = identifier(&user["id"])?;
+        ensure!(
+            self.account.as_ref().is_none_or(|expected| expected == &id),
+            Diagnostic(CHANGED)
+        );
+        Ok(id)
     }
     fn describe(&self, row: &Value, account: &str) -> Result<Repository> {
         let full = text(row, "full_name");

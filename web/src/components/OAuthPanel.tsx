@@ -2,7 +2,7 @@
 import { ApiError, asError, MessageError, useFeedback, useLanguage } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import type { Api } from "./JewelApp";
-import { oauthBrowserKey, oauthSecret } from "./session";
+import { type ImportGrant, oauthBrowserKey, oauthSecret, validGrant } from "./session";
 import { useResource } from "./useResource";
 
 type Provider = "github" | "gitee";
@@ -79,12 +79,23 @@ function useOAuthChange() {
   return { attempt, uncertain, error, setError, refresh, failed };
 }
 
-async function begin(api: Api, provider: Provider, intent: "link" | "login", signal: AbortSignal) {
+async function begin(
+  api: Api,
+  provider: Provider,
+  action: "link" | "login" | { account: string; history: boolean },
+  signal: AbortSignal,
+) {
+  const upgrade = typeof action === "object" ? action : undefined;
+  const scope = !upgrade
+    ? scopes[provider]
+    : provider === "github"
+      ? "repo read:org"
+      : "user_info projects groups" + (upgrade.history ? " pull_requests issues notes" : "");
   const result = await api<{ url: string; browser: string }>(
     `${path}/start`,
     {
       method: "POST",
-      body: JSON.stringify({ provider, intent }),
+      body: JSON.stringify({ provider, intent: upgrade ? "import" : action, history: upgrade?.history }),
       signal,
     },
     200,
@@ -107,13 +118,182 @@ async function begin(api: Api, provider: Provider, intent: "link" | "login", sig
     !oauthSecret(params.get("state")) ||
     !oauthSecret(params.get("code_challenge")) ||
     params.get("code_challenge_method") !== "S256" ||
-    params.get("scope") !== scopes[provider]
+    params.get("scope") !== scope
   )
     throw new MessageError("authorizationFailed");
   if (params.get("redirect_uri") !== `${location.origin}/oauth/${provider}/callback`)
     throw new MessageError("startAuthorizationFromTheJewelAddressConfigured");
-  sessionStorage.setItem(oauthBrowserKey, browser);
+  sessionStorage.setItem(
+    oauthBrowserKey,
+    upgrade ? `${browser}:${provider}:${upgrade.account}:${Number(upgrade.history)}` : browser,
+  );
   location.assign(url);
+}
+
+const grants = "/api/v1/import-authorizations";
+function validGrants(list: Items<ImportGrant>) {
+  return (
+    Array.isArray(list?.items) &&
+    list.items.every(validGrant) &&
+    new Set(list.items.map((g) => g.id)).size === list.items.length &&
+    validProviders({ items: list.items.map((g) => g.provider) })
+  );
+}
+
+export function ImportAccess({
+  api,
+  provider,
+  disabled,
+  selected,
+  choose,
+  lock,
+}: {
+  api: Api;
+  provider: Provider;
+  disabled: boolean;
+  selected?: ImportGrant;
+  choose: (grant?: ImportGrant) => void;
+  lock: (busy: boolean) => void;
+}) {
+  const { tr, time } = useLanguage();
+  const { attempt, uncertain, error, setError, refresh, failed } = useOAuthChange();
+  const enabled = useResource<Items<Provider>>(api, `${path}/providers`, attempt, 12000, validProviders);
+  const available = enabled.value?.items.includes(provider);
+  const accounts = useResource<Items<Link>>(
+    api,
+    available ? "/api/v1/external-identities" : undefined,
+    attempt,
+    12000,
+    validLinks,
+  );
+  const account = accounts.value?.items.find((item) => item.provider === provider);
+  const list = useResource<Items<ImportGrant>>(api, account ? grants : undefined, attempt, 12000, validGrants);
+  const grant = list.value?.items.find((item) => item.provider === provider);
+  const [expired, setExpired] = useState<ImportGrant>();
+  useEffect(() => {
+    // The wizard handles an active selection, including later steps. For an
+    // unused grant, offer an explicit re-read without erasing a typed PAT.
+    if (!grant || selected) return;
+    const timer = window.setTimeout(
+      () => setExpired(grant),
+      Math.min(900000, Math.max(0, grant.expires * 1000 - Date.now())),
+    );
+    return () => window.clearTimeout(timer);
+  }, [grant, selected]);
+  const problem =
+    enabled.error ||
+    accounts.error ||
+    list.error ||
+    (grant && grant.external_id !== account?.external_id && tr("oauthChanged")) ||
+    (grant && grant === expired && tr("authorizationWasCancelledOrExpiredTryAgain"));
+  const [history, setHistory] = useState(false);
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
+  async function act() {
+    if (!account || !list.value || pending.current || disabled || uncertain || problem) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+    lock(true);
+    setError(null);
+    try {
+      if (!grant) return await begin(api, provider, { account: account.external_id, history }, signal);
+      choose();
+      await api(`${grants}/${grant.id}/revoke`, { method: "POST", signal }, 204);
+      signal.throwIfAborted();
+      refresh();
+    } catch (e) {
+      if (controller.signal.aborted) return;
+      if (grant) failed(e);
+      else setError(asError(e));
+    } finally {
+      pending.current = null;
+      if (!controller.signal.aborted) lock(false);
+    }
+  }
+  if (problem || uncertain)
+    return (
+      <div role="alert" className="flex flex-wrap items-center gap-2 text-[var(--bad)]">
+        {problem || error}
+        <button
+          className="j-btn j-btn-sm"
+          disabled={disabled}
+          onClick={() => {
+            if (selected) choose();
+            refresh();
+          }}
+        >
+          {tr("retry")}
+        </button>
+      </div>
+    );
+  if (!available || !accounts.value) return null;
+  if (!account)
+    return (
+      <a className="j-btn w-fit" href="#/settings">
+        {tr("linkedAccounts")} · {labels[provider]}
+      </a>
+    );
+  if (!list.value) return <p role="status">{tr("loadingDetails")}</p>;
+  return (
+    <section
+      className="grid max-w-2xl gap-3 rounded-xl border border-[var(--line2)] p-4"
+      aria-label={tr("importOAuth")}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <b>
+          {tr("importOAuth")} · {labels[provider]}
+        </b>
+        <span className="j-chip">@{account.login}</span>
+      </div>
+      <p className="text-[var(--muted)]">{tr("importGrantHelp")}</p>
+      {provider === "github" ? (
+        <p className="rounded-lg bg-[var(--warn-soft)] p-3 text-[var(--warn)]">{tr("importGitHubWrite")}</p>
+      ) : (
+        <p className="text-[var(--muted)]">{tr("importGiteeScopes")}</p>
+      )}
+      {error && (
+        <p role="alert" className="text-[var(--bad)]">
+          {error}
+        </p>
+      )}
+      {grant ? (
+        <>
+          <p>
+            {tr(grant.history ? "discussionHistoryIncluded" : "gitOnly")}
+            {tr("expiresAt", time(new Date(grant.expires * 1000).toISOString()))}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button
+              className={`j-btn ${selected ? "" : "j-btn-primary"}`}
+              disabled={disabled}
+              onClick={() => choose(selected ? undefined : grant)}
+            >
+              {tr(selected ? "personalAccessTokenPat" : "useImportGrant")}
+            </button>
+            <button className="j-btn" disabled={disabled} onClick={act}>
+              {tr("discardImportGrant")}
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <label>
+            <input
+              type="checkbox"
+              checked={history}
+              disabled={disabled}
+              onChange={(e) => setHistory(e.target.checked)}
+            />{" "}
+            {tr("includePullRequestsIssuesAndComments")}
+          </label>
+          <button className="j-btn w-fit" disabled={disabled} onClick={act}>
+            {tr("requestImportGrant", labels[provider])}
+          </button>
+        </>
+      )}
+    </section>
+  );
 }
 
 export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }) {

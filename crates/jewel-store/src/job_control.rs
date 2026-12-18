@@ -50,12 +50,17 @@ pub(super) enum Operator {
 
 /// Streams and queued operations outlive the request task. Pin the identity,
 /// never a bearer or a role.
+#[derive(Clone)]
 pub struct ReplayReader {
     actor: String,
     token_hash: Option<String>,
 }
 
 impl ReplayReader {
+    pub(super) fn session_hash(&self) -> Result<&str, StoreError> {
+        self.token_hash.as_deref().ok_or(StoreError::Forbidden)
+    }
+
     pub fn actor(&self) -> &str {
         &self.actor
     }

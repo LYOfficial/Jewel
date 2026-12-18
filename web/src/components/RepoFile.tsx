@@ -4,6 +4,8 @@ import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
 import { CodeEditor, lineEnding } from "./CodeEditor";
 import { Icon } from "./Icon";
 import { EditorTree } from "./EditorTree";
+import { readBlob } from "./repositoryRead";
+import type { Api } from "./JewelApp";
 import NewFile from "./NewFile";
 
 type Snapshot = { oid: string; content: string };
@@ -29,7 +31,7 @@ type Props = {
   writable: boolean;
   protectedRef: boolean;
   url: string;
-  api: <T>(url: string, options: RequestInit) => Promise<T>;
+  api: Api;
   editing: boolean;
   loading: boolean;
   committed: string;
@@ -352,10 +354,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
     setOpening(path);
     setError("");
     try {
-      const { content } = await api<{ content: string }>(
-        url + "/blob?" + new URLSearchParams({ ref_name: file.oid, path }),
-        { signal: controller.signal },
-      );
+      const content = await readBlob(api, url, file.oid, path, controller.signal);
       if (controller.signal.aborted) return;
       setTabs((prev) => [...prev, { path, mode, oid: file.oid, content, draft: content }]);
       activate(path);

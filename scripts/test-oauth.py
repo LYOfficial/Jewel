@@ -44,13 +44,16 @@ if os.getenv('GITHUB_ACTIONS') == 'true':
     sys.excepthook = report_failure
 
 
-def authorize(url, account=31, login='writer'):
+def authorize(url, account=31, login='writer', history=None):
     parts = urlsplit(url)
     provider = {'github.com': 'github', 'gitee.com': 'gitee'}[parts.hostname]
     assert parts.scheme == 'https' and parts.path == ('/login/oauth/authorize' if provider == 'github' else '/oauth/authorize')
     params = dict(parse_qsl(parts.query))
     assert params['response_type'] == 'code' and params['client_id'] == 'demo-' + provider
-    assert params['scope'] == ('read:user user:email' if provider == 'github' else 'user_info')
+    scope = 'read:user user:email' if provider == 'github' else 'user_info'
+    if history is not None:
+        scope = 'repo read:org' if provider == 'github' else 'user_info projects groups' + (' pull_requests issues notes' if history else '')
+    assert params['scope'] == scope
     assert params['code_challenge_method'] == 'S256' and len(params['state']) >= 32
     assert params['redirect_uri'] == base + f'/oauth/{provider}/callback'
     code = secrets.token_urlsafe(24)
@@ -61,6 +64,13 @@ def authorize(url, account=31, login='writer'):
 class Provider(BaseHTTPRequestHandler):
     codes = {}
     accounts = {}
+    grants = {}
+    refreshes = {}
+    refreshed = 0
+    refresh_account = None
+    override_scope = False
+    expires_in = 3600
+    on_refresh = None
 
     def log_message(self, *args):
         pass
@@ -83,6 +93,18 @@ class Provider(BaseHTTPRequestHandler):
 
     def do_POST(self):
         params = dict(parse_qsl(self.rfile.read(int(self.headers['Content-Length'])).decode()))
+        assert self.headers['User-Agent'].startswith('Jewel/') and ACCESS not in self.path
+        if params['grant_type'] == 'refresh_token':
+            assert self.headers['Host'] == 'gitee.com' and self.path == '/oauth/token'
+            assert params['client_id'] == 'demo-gitee' and params['client_secret'] == SECRET
+            old = self.refreshes.pop(params['refresh_token'])
+            provider, account, login = self.accounts.pop(old)
+            scope = self.grants.pop(old)
+            Provider.refreshed += 1
+            callback, Provider.on_refresh = Provider.on_refresh, None
+            if callback:
+                callback()
+            return self.issue(provider, self.refresh_account or account, login, scope)
         original, account, login = self.codes.pop(params['code'])
         assert params['client_id'] == original['client_id'] and params['client_secret'] == SECRET
         assert params['grant_type'] == 'authorization_code' and params['redirect_uri'] == original['redirect_uri']
@@ -91,9 +113,22 @@ class Provider(BaseHTTPRequestHandler):
         assert self.path == ('/oauth/token' if provider == 'gitee' else '/login/oauth/access_token')
         challenge = hashlib.sha256(params['code_verifier'].encode()).digest()
         assert base64.urlsafe_b64encode(challenge).decode().rstrip('=') == original['code_challenge']
+        self.issue(provider, account, login, original['scope'])
+
+    def issue(self, provider, account, login, scope):
         token = ACCESS + secrets.token_hex(8)
-        self.accounts['Bearer ' + token] = (provider, account, login)
-        self.reply(dict(access_token=token, token_type='bearer'))
+        bearer = 'Bearer ' + token
+        self.accounts[bearer] = (provider, account, login)
+        payload = dict(access_token=token, token_type='bearer', scope=scope.replace(' ', ',') if provider == 'github' else scope)
+        if self.override_scope is not False:
+            payload['scope'] = self.override_scope
+        if 'repo' in scope or 'projects' in scope:
+            self.grants[bearer] = scope
+            if provider == 'gitee':
+                refresh = ACCESS + secrets.token_hex(16)
+                self.refreshes[refresh] = bearer
+                payload.update(refresh_token=refresh, expires_in=self.expires_in)
+        self.reply(payload)
 
     def do_GET(self):
         assert self.headers['User-Agent'].startswith('Jewel/')
@@ -137,7 +172,7 @@ def api(path, data=None, token=None, status=200, *, method=None):
         assert SECRET.encode() not in raw and ACCESS.encode() not in raw
         if path.startswith(('oauth/', 'admin/oauth', 'external-identities')) and status == 200:
             assert response.headers['Cache-Control'] == 'private, no-store'
-        if path.startswith('import-jobs') and status < 300:
+        if path.startswith(('import-jobs', 'import-authorizations')) and status < 300:
             assert response.headers['Cache-Control'] == 'private, no-store'
         return json.loads(raw) if raw and response.headers.get_content_type() == 'application/json' else None
 
@@ -246,6 +281,8 @@ def instance(handler=Provider, *, git_host_key=None, extra_secrets=()):
             try:
                 restart()
                 handler.restart = staticmethod(restart)
+                handler.doctor = staticmethod(lambda: subprocess.run(
+                    [JEWEL, 'doctor'], env=env, capture_output=True, timeout=15))
                 credentials = dict(line.split('=', 1) for line in (directory / 'bootstrap-admin.txt').read_text().splitlines())
                 admin = api('auth/login', credentials)['token']
                 api('oauth/start', dict(provider='github', intent='link'), admin, 403)

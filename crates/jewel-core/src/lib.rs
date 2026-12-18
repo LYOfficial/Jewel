@@ -141,10 +141,18 @@ impl ExternalProvider {
         }
     }
 
-    pub const fn import_scopes(self) -> &'static [&'static str] {
+    pub const fn import_scopes(self, history: bool) -> &'static [&'static str] {
         match self {
             Self::Github => &["repo", "read:org"],
-            Self::Gitee => &["projects", "groups", "pull_requests", "issues", "notes"],
+            Self::Gitee if history => &[
+                "user_info",
+                "projects",
+                "groups",
+                "pull_requests",
+                "issues",
+                "notes",
+            ],
+            Self::Gitee => &["user_info", "projects", "groups"],
         }
     }
 }
@@ -167,7 +175,7 @@ pub fn build_oauth_authorization_url(
     redirect_uri: &str,
     state: &str,
     code_challenge: &str,
-    migration: bool,
+    import_history: Option<bool>,
 ) -> Result<String, OAuthValidationError> {
     if client_id.trim().is_empty() {
         return Err(OAuthValidationError::MissingClientId);
@@ -181,10 +189,10 @@ pub fn build_oauth_authorization_url(
     {
         return Err(OAuthValidationError::InvalidRedirectUri);
     }
-    let mut scopes = provider.login_scopes().to_vec();
-    if migration {
-        scopes.extend_from_slice(provider.import_scopes());
-    }
+    let scopes = match import_history {
+        Some(history) => provider.import_scopes(history),
+        None => provider.login_scopes(),
+    };
     let query = [
         ("client_id", client_id),
         ("redirect_uri", redirect_uri),
@@ -683,7 +691,7 @@ mod tests {
             "https://jewel.example.com/oauth/callback",
             "state-1",
             "challenge-1",
-            false,
+            None,
         )
         .unwrap();
         assert!(login.starts_with("https://github.com/login/oauth/authorize?"));
@@ -696,7 +704,7 @@ mod tests {
             "https://jewel.example.com/oauth/callback",
             "state-1",
             "challenge-1",
-            true,
+            Some(true),
         )
         .unwrap();
         assert!(migration.contains("projects"));
@@ -717,7 +725,7 @@ mod tests {
                 "http://evil.example.com/callback",
                 "state",
                 "challenge",
-                false,
+                None,
             ),
             Err(OAuthValidationError::InvalidRedirectUri)
         );

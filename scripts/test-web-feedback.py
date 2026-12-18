@@ -2358,6 +2358,16 @@ def check_editor(page, directory, admin):
         if os.getenv('JEWEL_UI_SCREENSHOTS'):
             page.screenshot(path=Path(os.environ['JEWEL_UI_SCREENSHOTS']) / (name + '.png'))
 
+    source = base + '/api/v1/repositories/admin/editor/'
+    def wrong_commit(route):
+        row = route.fetch().json()
+        route.fulfill(json=dict(row, ref='f'*40))
+    page.get_by_text('data.bin', exact=True).wait_for()
+    page.route(source+'tree?*', wrong_commit, times=1)
+    page.reload()
+    expect(page.locator('main').get_by_role('alert')).to_contain_text(m['couldNotLoadDataTryAgain'])
+    expect(page.get_by_text('version.py', exact=True)).to_have_count(0)
+    page.locator('main').get_by_role('button', name=m['refresh'], exact=True).click()
     page.get_by_text('data.bin', exact=True).click()
     expect(page.get_by_text(m['errors']['object is not a text blob'])).to_be_visible()
     page.get_by_text('mixed.txt', exact=True).click()
@@ -2461,7 +2471,14 @@ def check_editor(page, directory, admin):
     (work / notes).write_bytes(b'# Published\n')
     changed = push(5, branch)
     folder = tree.get_by_text('docs', exact=True)
+    page.route(source+'tree?*', wrong_commit, times=1)
     folder.click()
+    expect(tree.get_by_role('alert')).to_contain_text(m['couldNotLoadDataTryAgain'])
+    tree.get_by_role('button', name=m['retry'], exact=True).click()
+    page.route(source+'blob?*', lambda r: r.fulfill(json=dict(r.fetch().json(), path='other.txt')), times=1)
+    tree.get_by_text('说明 文件.md', exact=True).click()
+    expect(card.get_by_role('alert')).to_contain_text(m['couldNotLoadDataTryAgain'])
+    expect(field).to_contain_text('# draft')
     tree.get_by_text('说明 文件.md', exact=True).click()
     panel = card.get_by_role('tabpanel')
     expect(panel).to_contain_text('# Release')  # All tabs read from the original base, even after a push.
@@ -2841,6 +2858,11 @@ def check_code_search(page, directory, admin):
         expect(modal.get_by_role('status')).to_contain_text(m['noMatches'])
         query.fill(needle)
         modal.get_by_role('checkbox').check()
+        if locale == 'en':
+            page.route(base + '/api/v1/' + route, lambda r: r.fulfill(json=found), times=1)
+            query.press('Enter')
+            expect(modal.get_by_role('alert')).to_contain_text(m['errors']['search_failed'])
+            expect(modal.locator('mark')).to_have_count(0)
         with page.expect_response(base + '/api/v1/' + route) as result:
             query.press('Enter')
         assert result.value.headers['cache-control'] == 'private, no-store'
@@ -3358,6 +3380,106 @@ def check_imports(playwright):
             assert api('import-jobs', token=admin)['items'][0]['state'] == 'cancelled'
             assert len(writes) == 4 and writes[-1].endswith('/cancel') and not errors
             assert not page.evaluate('p=>[localStorage,sessionStorage].some(s=>JSON.stringify(s).includes(p))', pat)
+            forge.pause = False
+            oauth = imports['oauth']
+            for source in ('github', 'gitee'):
+                oauth['configure'](source, admin)
+                api('oauth/finish', oauth['begin'](source, admin), admin)
+            page.get_by_role('link', name=m['backToImports'], exact=True).click()
+            for lang in ('en', 'zh-TW', 'zh-CN'):
+                page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+                expect(page.get_by_text(messages[lang]['importGitHubWrite'], exact=True)).to_be_visible()
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            def upgrade(provider, label, history, damaged=False):
+                def redirect(route):
+                    params = oauth['authorize'](route.request.url, history=history)
+                    route.fulfill(status=302, headers={'location': base+f'/oauth/{provider}/callback?'+urlencode(params)})
+                page.route('https://'+provider+'.com/**', redirect, times=1)
+                if history:
+                    button_history.check()
+                with page.expect_response(base+'/api/v1/oauth/finish') as finish:
+                    page.get_by_role('button', name=m['requestImportGrant'].format(label), exact=True).click()
+                assert finish.value.status == 200
+                if damaged:
+                    expect(page.get_by_text(m['authorizationFailed'], exact=True)).to_be_visible()
+                    assert page.evaluate('localStorage.getItem("jewel_token")') == admin
+                else:
+                    expect(button('useImportGrant')).to_be_visible()
+                assert page.url == base+'/#/imports?provider='+provider
+                assert page.evaluate('sessionStorage.getItem("jewel_oauth_browser")') is None
+                assert not page.evaluate('p=>[localStorage,sessionStorage].some(s=>JSON.stringify(s).includes(p))', oauth['ACCESS'])
+            button_history = page.get_by_role('checkbox', name=m['includePullRequestsIssuesAndComments'], exact=True)
+            def damaged_receipt(route):
+                receipt = route.fetch().json()
+                receipt['authorization'].update(damage)
+                route.fulfill(json=receipt)
+            for damage in (dict(external_id='99'), dict(expires=1)):
+                page.route(base+'/api/v1/oauth/finish', damaged_receipt, times=1)
+                upgrade('github', 'GitHub', False, damaged=True)
+                if 'external_id' in damage:
+                    page.reload()
+                    button('discardImportGrant').click()
+                    expect(button_history).to_be_visible()
+            def duplicate_grant(route):
+                grant, = route.fetch().json()['items']
+                route.fulfill(json=dict(items=[grant, dict(grant, provider='gitee')]))
+            page.route(base+'/api/v1/import-authorizations', duplicate_grant, times=1)
+            page.reload()
+            expect(page.locator('main').get_by_role('alert')).to_contain_text(m['couldNotLoadDataTryAgain'])
+            expect(button('useImportGrant')).to_have_count(0)
+            button('retry').click()
+            expect(button('useImportGrant')).to_be_visible()
+            # Recover the real authorization via the authenticated list, never
+            # by reusing the code. Expire both an idle and a selected grant.
+            for selected in (False, True):
+                with closing(sqlite3.connect(directory/'jewel.db')) as db, db:
+                    db.execute('UPDATE import_grants SET expires=unixepoch()+4')
+                page.reload()
+                expect(button('useImportGrant')).to_be_visible()
+                token.fill(pat)
+                if selected:
+                    button('useImportGrant').click()
+                    expect(token).to_have_count(0)
+                expect(page.locator('main').get_by_role('alert')).to_contain_text(
+                    m['authorizationWasCancelledOrExpiredTryAgain'], timeout=7500)
+                if not selected:
+                    button('retry').click()
+                    expect(token).to_have_value(pat)
+                else:
+                    expect(token).to_have_value('')
+                    expect(button('findRepositories')).to_be_disabled()
+                expect(button_history).to_be_visible()
+                if not selected:
+                    upgrade('github', 'GitHub', False)
+            upgrade('github', 'GitHub', True)
+            def lose_revoke(route):
+                assert route.fetch().status == 204
+                route.fulfill(status=200, json={})
+            page.route(base+'/api/v1/import-authorizations/*/revoke', lose_revoke, times=1)
+            button('discardImportGrant').click()
+            expect(page.locator('main').get_by_role('alert')).to_contain_text(m['oauthUnconfirmed'])
+            expect(button('useImportGrant')).to_have_count(0)
+            button('retry').click()
+            expect(button_history).to_be_visible()
+            page.get_by_role('button', name='Gitee', exact=True).click()
+            upgrade('gitee', 'Gitee', False)
+            grant, = api('import-authorizations', token=admin)['items']
+            token.fill(pat)
+            button('useImportGrant').click()
+            expect(token).to_have_count(0)
+            with page.expect_request(root+'/discover') as discover:
+                button('findRepositories').click()
+            assert discover.value.post_data_json == dict(provider='gitee', grant=grant['id'])
+            page.locator('fieldset label').filter(has_text='one').get_by_role('checkbox').check()
+            button('next').click()
+            expect(button_history).to_be_disabled()
+            expect(button_history).not_to_be_checked()
+            page.get_by_label(m['destinationRepository'], exact=True).fill('oauth-web')
+            button('generatePreview').click()
+            button('confirmImport').click()
+            expect(view).to_have_attribute('href', '#/r/admin~oauth-web', timeout=18000)
+            assert not api('import-authorizations', token=admin)['items'] and not errors
+            print('Import OAuth: translated permissions, TLS round trips, lost revoke, code-only grant, private Git publication OK')
             print('Imports: TLS, rejected stale preview, lost receipt, report recovery, SSE identity, cancellation and mobile OK')
         finally:
             browser.close()
@@ -3490,15 +3612,19 @@ def check_deferred_login(page, admin, password):
     m = messages['zh-CN']
     # A deployment can retire a deferred chunk while the shell is still open.
     chunks = ROOT / 'web/dist/_next/static/chunks'
-    panel, = [file.name for file in chunks.glob('*.js') if b'/api/v1/admin/oauth' in file.read_bytes()]
-    url = base + '/_next/static/chunks/' + panel
-    page.route(url, lambda route: route.fulfill(status=404, body=''))
+    # Turbopack may emit the same module in separate import and login chunks.
+    panels = [base + '/_next/static/chunks/' + file.name for file in chunks.glob('*.js')
+              if b'/api/v1/admin/oauth' in file.read_bytes()]
+    assert panels
+    for url in panels:
+        page.route(url, lambda route: route.fulfill(status=404, body=''))
     page.reload()
     expect(page.get_by_role('alert').filter(has_text=m['pageLoadFailed'])).to_be_visible(timeout=10000)
     page.locator('[autocomplete=current-password]').fill(password)
     page.get_by_role('button', name=m['signIn'], exact=True).click()
     expect(page.locator('aside nav')).to_be_attached()
-    page.unroute(url)
+    for url in panels:
+        page.unroute(url)
     check_logout(page, admin)
 
     fixture['configure']('github', admin)

@@ -8,6 +8,7 @@ import { type Bindings, sameModels, validBindings, validProfile } from "./modelB
 import { CardHead, Empty, Field } from "./RunShared";
 import Webhooks from "./Webhooks";
 import { useResource } from "./useResource";
+import { validBranches } from "./repositoryRead";
 
 type Policy = { revision: number; rules: string };
 const bytes = (s: string) => new TextEncoder().encode(s).length;
@@ -202,21 +203,7 @@ type Change = {
   target_oid: string;
   revision: string;
 };
-type Branches = { items: { name: string; object_id: string }[] };
 const digest = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-function validBranches(list: Branches) {
-  return (
-    Array.isArray(list?.items) &&
-    list.items.every(
-      (b) =>
-        typeof b?.name === "string" &&
-        !!b.name &&
-        typeof b.object_id === "string" &&
-        /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(b.object_id),
-    ) &&
-    new Set(list.items.map((b) => b.name)).size === list.items.length
-  );
-}
 
 function DefaultBranch({ repo, api, refresh }: { repo: Repository; api: Api; refresh: () => Promise<void> }) {
   const { tr } = useLanguage();

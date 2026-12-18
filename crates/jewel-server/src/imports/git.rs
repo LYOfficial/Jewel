@@ -92,7 +92,7 @@ async fn git(path: &FsPath, access: Option<(&Forge, u64)>, args: &[&str]) -> Res
             .to_string_lossy()
             .replace('\\', "/");
         cmd.env("GIT_ASKPASS", exe)
-            .env("JEWEL_IMPORT_ASKPASS", &forge.token);
+            .env("JEWEL_IMPORT_ASKPASS", forge.credential(false).await?);
         if let Some((proxy, ca)) = oauth::transport()? {
             cmd.arg("-c")
                 .arg(format!("http.proxy={proxy}"))

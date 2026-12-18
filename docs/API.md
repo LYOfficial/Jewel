@@ -61,12 +61,12 @@ with a probe receipt indicates success. Check the installed digest if disconnect
 
 For GitHub and Gitee, start (4 KiB) and finish (16 KiB) use the same intent:
 omit Authorization throughout login, or use the same human session throughout
-linking. Store `browser` only in the initiating tab. A flow expires after ten
+linking or import authorization. Store `browser` only in the initiating tab. A flow expires after ten
 minutes; the matching callback consumes it before the code exchange. Changing
 application credentials invalidates pending flows. Unlinking or replacing a link
 also invalidates its pending link flows. Login uses the stable provider ID and
 requires an existing linked human account with the initial password changed.
-No repository scope is requested. Successful OAuth responses are `private, no-store`.
+Login and linking request no repository scope. Successful OAuth responses are `private, no-store`.
 
 Read the provider's `revision` from the appropriate settings or identity list
 and send it as `expected_revision` for configuration or unlinking. This is
@@ -77,9 +77,30 @@ Never replay an authorization code.
 
 ### Repository import jobs
 
+For one-time OAuth access, link the provider first. Start a separate flow with
+`{provider,intent:"import",history:false}` for code only or `history:true` for
+discussions too. GitHub requires `repo read:org` in either case: **`repo` permits
+private repository writes** even though Jewel only reads the source. Gitee
+requires `user_info projects groups` plus `pull_requests issues notes` for
+discussions. Missing or mismatched import scopes fail closed. Prefer a
+fine-grained read-only PAT when available.
+
+`finish` returns `{token:null,authorization:{id,provider,external_id,history,expires}}`.
+`expires` is Unix time in seconds. A grant is valid for 15 minutes in the original
+session. A new grant for the same session and provider replaces the unused one.
+Use `{provider,grant:id}` instead of `{provider,pat}` at each step; never send both.
+The confirmation binds the grant ID. Concurrent operations on one grant return
+409. A code-only grant cannot request discussions. Submission atomically moves
+the encrypted credential to a single job; the session can no longer use it.
+Gitee credentials with refresh tokens rotate near expiry or on the first API
+401, subject to the same provider account, scopes, client and live ownership.
+Unlinking, disabling or replacing the client invalidates access. Job completion
+or cancellation deletes the job credential. Local removal does not revoke the
+provider's app authorization.
+
 Use a human session. Discovery accepts up to 16 KiB of JSON, preview and
-submission up to 64 KiB each. Send a provider PAT (8–4096 visible ASCII
-characters) only in the body. Select 1–20 distinct sources. Preview is not a
+submission up to 64 KiB each. If using a PAT instead of OAuth, send it
+only in the body (8–4096 visible ASCII characters). Select 1–20 distinct sources. Preview is not a
 reservation. Verify the ordered mappings, skips, default branches, history
 selection and private visibility before submitting the same request with the
 returned `confirmation`. Verify that the 202 receipt echoes this digest. On
@@ -291,14 +312,16 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/api/v1/oauth/providers` | Enabled login providers, `items` of `github` or `gitee` |
 | GET | `/api/v1/admin/oauth` | Human superadmin: `{items:[{provider,callback,client_id,revision}]}`. Disabled providers have `client_id:null`. |
 | POST | `/api/v1/admin/oauth/{provider}` | Human superadmin: `{expected_revision,enabled:true,client_id,client_secret}` or `{expected_revision,enabled:false}` to discard credentials. Returns `{ok:true,provider,enabled,revision}` with a new revision. 32 KiB limit. |
-| POST | `/api/v1/oauth/start` | `{provider,intent}` with `login` (no Authorization) or `link` (local session). Navigate to `url`, keep `browser` in the initiating tab only. |
-| POST | `/api/v1/oauth/finish` | `{provider,state,code,browser}` with original session for links. Returns a Jewel session token for login or `token:null` for a link. |
+| POST | `/api/v1/oauth/start` | `{provider,intent}` with `login` (no Authorization), `link` (local session) or `import` (linked session, add required `history` boolean). Navigate to `url`, keep `browser` in the initiating tab only. |
+| POST | `/api/v1/oauth/finish` | `{provider,state,code,browser}` with original session for links and imports. Returns a Jewel session token only for login; imports return authorization metadata. |
 | GET | `/api/v1/external-identities` | Human session: verified links, including disabled providers. `{items:[{provider,external_id,login,linked_at,aliases,revision}]}`. |
 | POST | `/api/v1/external-identities/{provider}/unlink` | `{expected_revision}` removes the caller's exact link and aliases while preserving a login method. Returns `{ok:true,provider,removed_revision}`. 4 KiB limit. |
 | GET/POST | `/api/v1/organizations` | List or create organization records |
 | GET/POST | `/api/v1/admin/organizations/{id}/members` | Human superadmin session: read candidates or change one organization-wide role using the current roster revision. |
-| POST | `/api/v1/import-jobs/discover` | `{provider,pat}` → accessible sources, destination owners and organization diagnostics |
-| POST | `/api/v1/import-jobs/preview` | `{access:{provider,pat},repositories:[{source,owner,name,allow_readonly}],history,collision}` → private plan, estimated KiB and confirmation digest; `collision` is `skip`, `rename` or `fail`. The digest binds read-only consent only for sources actually reported as read-only. |
+| GET | `/api/v1/import-authorizations` | `{items}`: unclaimed, unexpired authorizations for this session, without provider tokens. |
+| POST | `/api/v1/import-authorizations/{id}/revoke` | No body. 204 discards an unused local authorization. Unknown, already claimed or another session: 404. |
+| POST | `/api/v1/import-jobs/discover` | Send `access` directly: `{provider,pat}` or `{provider,grant}` → accessible sources, destination owners and organization diagnostics |
+| POST | `/api/v1/import-jobs/preview` | `{access,repositories:[{source,owner,name,allow_readonly}],history,collision}` → private plan, estimated KiB and confirmation digest; `collision` is `skip`, `rename` or `fail`. The digest binds read-only consent only for sources actually reported as read-only. |
 | GET/POST | `/api/v1/import-jobs` | List own jobs or enqueue the preview request plus `confirmation`; 202 with `{id,confirmation}`, 409 for changed plans, 507 `import_storage_full` before enqueue if free space cannot cover the estimate and reserve. During execution the item can fail with `import_storage_full` or `import_size_limit` (per-repository or remaining batch limit). |
 | GET | `/api/v1/import-jobs/{id}` | Own job, items, contributor mappings and exclusions. A changed provider account, repository identity, default branch or unconfirmed read-only access blocks publication. `server_access_denied` on an item indicates loss of destination permission. |
 | GET | `/api/v1/import-jobs/{id}/events` | Authenticated SSE snapshots until terminal state; reconnect reads the latest snapshot |

@@ -1088,7 +1088,16 @@ deadline for login and a valid `node.info`. Within that deadline an automatic
 check retries once after 500 ms if the SSH handshake times out or the connection
 drops before a host key is observed. Both connections use the same pinned
 identity. The check records one final sample. Manual checks, key decisions,
-authentication and node commands are never retried. Workspace cleanup (8 seconds), link
+authentication and node commands are never retried.
+
+If both TCP connections succeed but both SSH handshakes drop or time out
+before a host key is observed, the check records `probe_handshake_interrupted_twice`
+and the host is immediately offline. If the preceding sample was ready, the
+next automatic check is due after 30 seconds instead of the normal interval.
+This applies once per outage, survives restarts and respects disabled checks.
+A new manual sample supersedes this schedule. Busy slots can delay a due check.
+
+Workspace cleanup (8 seconds), link
 and cache sampling (5 seconds each), channel close (1 second) and sandbox
 diagnostics (5 seconds) share the time left until second 43. Optional work
 cannot turn a successful capability check into an offline result. An unconfirmed
@@ -1097,7 +1106,8 @@ cache as unknown. A timed-out RPC channel is not reused for another request.
 Connection failures mark it offline; a missing or invalid previously working node marks it degraded.
 Successful checks restore readiness. The last successful snapshot is retained.
 Managers and operators can expand **Details** for the latest 96 checks, including
-manual failures. The visible pool refreshes every 30 seconds, or every five
+manual failures. **Show failures only** filters the list while keeping the full
+chart and counts for comparison. The visible pool refreshes every 30 seconds, or every five
 seconds during a visible node upload. Audit entries
 are retained separately.
 

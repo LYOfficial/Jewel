@@ -299,6 +299,9 @@ pub struct NodeSession {
 pub enum ConnectStage {
     Connect,
     Handshake,
+    /// Both scheduled connections reached TCP and lost the handshake before
+    /// observing a key. Never set for login failures or host-key decisions.
+    HandshakeInterruptedTwice,
     Login,
     NodeChannel,
 }
@@ -492,6 +495,7 @@ async fn authenticate_at(
     });
     let address = (options.server.host.as_str(), options.server.port);
     let mut retry = matches!(transport, Transport::Probe { scheduled: true });
+    let mut lost_handshake = false;
     let mut session = loop {
         let observed_fingerprint = Arc::new(Mutex::new(None));
         let handler = ClientHandler {
@@ -526,9 +530,14 @@ async fn authenticate_at(
             }
             return Err(error);
         }
+        let interrupted = transient && matches!(*stage, ConnectStage::Handshake);
         if !retry || !transient {
+            if lost_handshake && interrupted {
+                *stage = ConnectStage::HandshakeInterruptedTwice;
+            }
             return Err(error);
         }
+        lost_handshake = interrupted;
         retry = false;
         tokio::time::sleep(Duration::from_millis(500)).await;
     };

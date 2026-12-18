@@ -78,7 +78,7 @@ pub mod pr_watches;
 pub use path_approvals::{MergePaths, PathApproval, PathPolicy};
 mod probes;
 pub use oauth::{OAuthClient, OAuthLink, OAuthLinkPin, ProviderProfile};
-pub use probes::{ProbeFailure, ProbeSample};
+pub use probes::{ProbeFailure, ProbeHistory, ProbeSample};
 mod proxy;
 pub mod pushes;
 pub use models::{CodingOption, ModelBindings, ModelSelection, RepositoryModels};
@@ -6560,6 +6560,85 @@ mod tests {
         );
         store.pool.close().await;
         crate::remove_fixture_files(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_early_recheck_per_handshake_outage_survives_restart() -> Result<(), StoreError> {
+        use ProbeFailure::*;
+        let (store, path) = dispatch_fixture().await?;
+        let session = issue_owner(&store).await;
+        ready_worker(&store, "worker", 1).await;
+        sqlx::raw_sql(
+            "INSERT INTO server_keys VALUES('worker',x'01');
+            INSERT INTO server_grants VALUES('worker','owner',0,1,0,0)",
+        )
+        .execute(store.pool())
+        .await?;
+        let age = "UPDATE probe_history SET checked_at=datetime('now','-40 seconds') WHERE server_id='worker'";
+        for (actor, failure) in [
+            (None, Credentials),
+            (None, Identity),
+            (None, Handshake),
+            (None, Timeout),
+            (None, LoginIncomplete),
+            (Some("owner"), HandshakeInterruptedTwice),
+        ] {
+            store
+                .record_server_probe(&store.server("worker").await?, actor, Err(failure))
+                .await?;
+            sqlx::query(age).execute(store.pool()).await?;
+            assert!(store.due_probes(300).await?.is_empty());
+            isolated_worker(&store, "worker").await;
+        }
+        let down = store
+            .record_server_probe(
+                &store.server("worker").await?,
+                None,
+                Err(HandshakeInterruptedTwice),
+            )
+            .await?;
+        assert_eq!(down.status, "offline");
+        assert!(!store.probe_still_due("worker", 300).await?);
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let history = |seconds| {
+            with_request_actor(
+                "owner".into(),
+                store.visible_probe_history(&session, "worker", seconds),
+            )
+        };
+        let page = history(300).await?;
+        assert_eq!(page.interval_seconds, 300);
+        assert_eq!(page.recheck_after_seconds, Some(30));
+        assert_eq!(
+            page.items[0].error.as_deref(),
+            Some(HandshakeInterruptedTwice.code())
+        );
+        assert!(history(30).await?.recheck_after_seconds.is_none());
+        assert!(history(0).await?.recheck_after_seconds.is_none());
+        sqlx::query(age).execute(store.pool()).await?;
+        assert!(store.due_probes(0).await?.is_empty());
+        assert_eq!(store.due_probes(300).await?, ["worker"]);
+        assert!(store.probe_still_due("worker", 300).await?);
+        store
+            .record_server_probe(&down, None, Err(HandshakeInterruptedTwice))
+            .await?;
+        sqlx::query(age).execute(store.pool()).await?;
+        assert!(!store.probe_still_due("worker", 300).await?);
+        assert!(history(300).await?.recheck_after_seconds.is_none());
+        assert_eq!(store.due_probes(30).await?, ["worker"]);
+        isolated_worker(&store, "worker").await;
+        assert!(!store.probe_still_due("worker", 30).await?);
+        sqlx::query("DELETE FROM server_keys")
+            .execute(store.pool())
+            .await?;
+        assert_eq!(history(300).await?.interval_seconds, 0);
+        sqlx::query("DELETE FROM server_grants")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(history(300).await, Err(StoreError::Forbidden)));
+        remove_fixture(store, path).await;
         Ok(())
     }
 

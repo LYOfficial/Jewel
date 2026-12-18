@@ -931,6 +931,23 @@ def check_server_permissions(call, directory, admin, alice, server):
     call(path, dict(change, grant=dict(use, deploy=True)), 400, method='PUT')
     assert call(path, read) == read
     assert call(history, token=alice)['items'] == samples
+    # A fresh failure on a previously ready, pinned server enables one earlier
+    # check. No SSH connection or decryption is needed to read this schedule.
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        with db:
+            db.execute("INSERT INTO server_keys VALUES(?,x'00')", (server,))
+            db.execute("INSERT INTO server_probes(server_id,last_probe) VALUES(?, '{}')", (server,))
+            db.execute("UPDATE servers SET status='offline',host_key_confirmed=1,host_key_fingerprint='pin' WHERE id=?", (server,))
+            db.executemany('INSERT INTO probe_history(server_id,automatic,status,error) VALUES(?,1,?,?)',
+                           [(server, 'ready', None), (server, 'offline', 'probe_handshake_interrupted_twice')])
+        page = call(history, token=alice)
+        assert page['interval_seconds'] == 300 and page['recheck_after_seconds'] == 30
+        assert [s['status'] for s in page['items'][:2]] == ['offline', 'ready']
+        with db:
+            db.execute('DELETE FROM server_keys WHERE server_id=?', (server,))
+            db.execute('DELETE FROM server_probes WHERE server_id=?', (server,))
+            db.execute("UPDATE servers SET status='pending',host_key_confirmed=0,host_key_fingerprint='' WHERE id=?", (server,))
+        assert call(history, token=alice) == dict(interval_seconds=0, items=page['items'])
     visible, = call('servers', token=alice)['items']
     assert visible['permissions'] == read and visible['id'] == server and 'node_upload' not in visible
     assert call(path, change, 409, method='PUT')['error'] == 'server_grant_changed'
@@ -998,6 +1015,8 @@ def check_remote_actions(call, spec, server, admin, alice):
 
 
 def check_server_settings(call, directory, admin, alice, spec):
+    delay = Draft202012Validator(spec['components']['schemas']['ProbeHistory']['properties']['recheck_after_seconds'])
+    assert delay.is_valid(30) and not any(delay.is_valid(v) for v in (None, 0, 29, 31, '30', True))
     original = dict(name='worker-a', region='west', labels=['linux'], capacity=3)
     draft = dict(original, host='localhost', user='demo')
     row = call('servers', draft, 201)

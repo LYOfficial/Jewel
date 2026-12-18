@@ -4031,7 +4031,16 @@ def check_server_reads(page, base, admin, host, card):
     latest = history['items'][0]
     assert len(history['items']) == 4
     region = card.get_by_role('region', name=m['probeHistory'])
+    interrupted = 'probe_handshake_interrupted_twice'
+    samples = list(history['items'])
+    samples[0] = dict(latest, automatic=True, status='offline', error=interrupted)
+    samples[1] = dict(samples[1], status='ready', error=None)
+    recheck = dict(items=samples, interval_seconds=300, recheck_after_seconds=30)
     for index, bad in enumerate(({}, dict(history, interval_seconds=-1), dict(history, items=[latest, latest]),
+                                 dict(recheck, recheck_after_seconds=0), dict(recheck, interval_seconds=0),
+                                 dict(recheck, items=[dict(samples[0], automatic=False), samples[1]]),
+                                 dict(recheck, items=[samples[0], samples[2]]),
+                                 dict(recheck, items=[dict(samples[0], error='probe_credentials'), samples[1]]),
                                  dict(history, items=history['items'][::-1]),
                                  dict(history, items=[dict(latest, checked_at='invalid')]),
                                  dict(history, items=[dict(latest, error={})]), dict(history, items=[None]),
@@ -4059,6 +4068,31 @@ def check_server_reads(page, base, admin, host, card):
     expect(region.get_by_role('listitem')).to_have_count(3)
     late[0].fulfill(json=dict(history, items=[]))
     expect(region.get_by_text(m['probeSummary'].format(4, 0))).to_be_visible()
+    card.get_by_role('button', name=m['collapse'], exact=True).click()
+    def early_recheck(route):
+        route.fulfill(json=recheck)
+
+    page.route(url, early_recheck)
+    card.get_by_role('button', name=m['details'], exact=True).click()
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        panel = card.get_by_role('region', name=messages['probeHistory'])
+        expect(panel.get_by_text(messages['probeRecheck'].format(30))).to_be_visible()
+        expect(panel.get_by_text(messages['errors'][interrupted], exact=True)).to_be_visible()
+        failures = panel.get_by_role('button', name=messages['probeErrorsOnly'].format(3))
+        failures.click()
+        expect(failures).to_have_attribute('aria-pressed', 'true')
+        expect(panel.get_by_text(messages['probeNoLink'])).to_have_count(0)
+        expect(panel.get_by_role('listitem')).to_have_count(3)
+        panel.get_by_role('button', name=messages['allProbes'].format(4)).click()
+        expect(failures).to_have_attribute('aria-pressed', 'false')
+        expect(panel.get_by_role('listitem')).to_have_count(4)
+        panel.get_by_role('button', name=messages['collapse'], exact=True).click()
+        expect(panel.get_by_role('listitem')).to_have_count(3)
+        expect(panel.get_by_text(messages['probeNoLink'])).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.unroute(url, early_recheck)
     stages = ['probe_handshake', 'probe_login_incomplete', 'probe_node_channel']
     samples = [dict(history['items'][i], error=stage) for i, stage in enumerate(stages)]
     card.get_by_role('button', name=m['collapse'], exact=True).click()

@@ -17,14 +17,21 @@ type Sample = DiskSample & {
   rtt_us: number | null;
   bytes_per_second: number | null;
 };
-type History = { items: Sample[]; interval_seconds: number };
+type History = { items: Sample[]; interval_seconds: number; recheck_after_seconds?: number };
 
 function validHistory(data: History) {
   return (
     count(data?.interval_seconds) &&
-    data.interval_seconds <= 0xffffffff &&
+    (data.interval_seconds === 0 || (data.interval_seconds >= 30 && data.interval_seconds <= 86400)) &&
     Array.isArray(data.items) &&
     data.items.length <= 96 &&
+    (data.recheck_after_seconds === undefined ||
+      (data.recheck_after_seconds === 30 &&
+        data.interval_seconds > data.recheck_after_seconds &&
+        data.items[0]?.automatic &&
+        data.items[0].status === "offline" &&
+        data.items[0].error === "probe_handshake_interrupted_twice" &&
+        data.items[1]?.status === "ready")) &&
     data.items.every(
       (s, index, rows) =>
         count(s?.id) &&
@@ -411,7 +418,7 @@ export function ProbeHistory({ api, server }: { api: Api; server: { id: string }
   const [history, setHistory] = useState<History>();
   const [failed, setFailed] = useState(false);
   const [revision, retry] = useState(0);
-  const [all, setAll] = useState(false);
+  const [view, setView] = useState<"recent" | "all" | "errors">("recent");
   useEffect(() => {
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
@@ -420,13 +427,14 @@ export function ProbeHistory({ api, server }: { api: Api; server: { id: string }
         signal.throwIfAborted();
         if (!validHistory(data)) throw new Error();
         setHistory(data);
+        setView((v) => (v === "errors" && !data.items.some((s) => s.error) ? "recent" : v));
         setFailed(false);
       })
       .catch(() => {
         if (!controller.signal.aborted) {
           setHistory(undefined);
           setFailed(true);
-          setAll(false);
+          setView("recent");
         }
       });
     return () => controller.abort();
@@ -450,8 +458,9 @@ export function ProbeHistory({ api, server }: { api: Api; server: { id: string }
       </section>
     );
   if (!history) return <p role="status">{tr("loadingHistory")}</p>;
-  const { items, interval_seconds } = history;
-  const count = items.filter((sample) => sample.status === "ready").length;
+  const { items, interval_seconds, recheck_after_seconds } = history;
+  const errors = items.filter((sample) => sample.error);
+  const visible = view === "errors" ? errors : view === "all" ? items : items.slice(0, 3);
   const peak = Math.max(1, ...items.map((sample) => sample.rtt_us ?? 0));
   const units = (amount: number, scale: number) =>
     (amount / scale).toLocaleString(locale, { maximumFractionDigits: 2 });
@@ -465,7 +474,23 @@ export function ProbeHistory({ api, server }: { api: Api; server: { id: string }
       </p>
       {items.length ? (
         <>
-          <p>{tr("probeSummary", items.length, count)}</p>
+          {recheck_after_seconds && (
+            <p role="status" className="text-[var(--warn)]">
+              {tr("probeRecheck", recheck_after_seconds)}
+            </p>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p>{tr("probeSummary", items.length, items.length - errors.length)}</p>
+            {errors.length > 0 && errors.length < items.length && (
+              <button
+                className={`j-btn j-btn-sm max-sm:min-h-11 ${view === "errors" ? "j-btn-primary" : ""}`}
+                aria-pressed={view === "errors"}
+                onClick={() => setView(view === "errors" ? "recent" : "errors")}
+              >
+                {tr("probeErrorsOnly", errors.length)}
+              </button>
+            )}
+          </div>
           <div aria-hidden="true" className="flex h-8 items-end gap-px">
             {items.toReversed().map((sample) => (
               <span
@@ -480,8 +505,8 @@ export function ProbeHistory({ api, server }: { api: Api; server: { id: string }
             ))}
           </div>
           <p className="text-[var(--muted)]">{tr("probeChart")}</p>
-          <ol className="max-h-64 space-y-2 overflow-y-auto" tabIndex={all ? 0 : undefined}>
-            {items.slice(0, all ? items.length : 3).map((sample) => (
+          <ol key={view} className="max-h-64 space-y-2 overflow-y-auto" tabIndex={view !== "recent" ? 0 : undefined}>
+            {visible.map((sample) => (
               <li key={sample.id}>
                 <p>{label(sample)}</p>
                 {sample.error ? (
@@ -500,8 +525,12 @@ export function ProbeHistory({ api, server }: { api: Api; server: { id: string }
             ))}
           </ol>
           {items.length > 3 && (
-            <button className="j-btn j-btn-sm" aria-expanded={all} onClick={() => setAll(!all)}>
-              {all ? tr("collapse") : tr("allProbes", items.length)}
+            <button
+              className="j-btn j-btn-sm max-sm:min-h-11"
+              aria-expanded={view === "all"}
+              onClick={() => setView(view === "all" ? "recent" : "all")}
+            >
+              {view === "all" ? tr("collapse") : tr("allProbes", items.length)}
             </button>
           )}
         </>

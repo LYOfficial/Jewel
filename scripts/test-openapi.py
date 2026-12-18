@@ -48,6 +48,144 @@ def export():
     return document
 
 
+def check_default_branch(call, directory, admin, alice, repo, original, oid):
+    rid = repo['id']
+    bare = directory / 'repos/admin' / (repo['name']+'.git')
+    endpoint = f'repositories/{rid}/default-branch'
+    url = endpoint+'?target=topic'
+    head = bare/'HEAD'
+    marker = bare/'jewel-default-pending'
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', bare, *args], timeout=10).strip().decode()
+
+    def change(pin, status=200):
+        return call(endpoint, pin, status, method='PUT')
+
+    initial = call(url)
+    assert initial == dict(repository_id=rid, previous=original, previous_oid=oid, target='topic',
+                           target_oid=oid, revision=initial['revision'])
+    assert re.fullmatch('[0-9a-f]{64}', initial['revision'])
+    for token in [fixture['STATIC'], alice]:
+        call(url, status=403, token=token)
+        call(endpoint, initial, 403, method='PUT', token=token)
+    for target in ('HEAD', 'agent', 'agent/run', '-unsafe', 'bad..name', original):
+        call(endpoint+'?target='+target, status=400)
+        change(dict(initial, target=target), 400)
+    api(endpoint, dict(initial, extra='unexpected'), admin, 422, method='PUT')
+    api(endpoint, dict(initial, extra='x'*4096), admin, 413, method='PUT')
+    for key in ['repository_id', 'previous_oid', 'target_oid', 'revision']:
+        change(dict(initial, **{key: 'f'*40}), 409)
+    git('symbolic-ref', 'refs/heads/alias', 'refs/heads/topic')
+    call(endpoint+'?target=alias', status=409)
+    change(dict(initial, target='alias'), 409)
+    git('symbolic-ref', '--delete', 'refs/heads/alias')
+    git('pack-refs', '--all')
+    with closing(sqlite3.connect(directory/'jewel.db')) as db:
+        def clean(expected):
+            assert git('symbolic-ref', 'HEAD') == 'refs/heads/'+expected
+            assert db.execute('SELECT default_branch FROM repositories WHERE id=?', (rid,)).fetchone() == (expected,)
+            assert not marker.exists() and not db.execute('SELECT 1 FROM default_branch_intents').fetchall()
+
+        db.executescript('''CREATE TRIGGER deny_default AFTER INSERT ON default_branch_intents BEGIN
+            UPDATE auth_accounts SET must_change_password=1 WHERE user_id=NEW.actor; END;''')
+        change(initial, 403)
+        clean(original)
+        db.executescript('''DROP TRIGGER deny_default;
+            UPDATE auth_accounts SET must_change_password=0 WHERE user_id=(SELECT id FROM users WHERE username='admin');
+            CREATE TABLE fail_default(id TEXT REFERENCES repositories(id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER fail_branch AFTER UPDATE OF default_branch ON repositories BEGIN
+            INSERT INTO fail_default VALUES('missing'); END;''')
+        change(initial, 500)
+        clean(original)
+        db.executescript('DROP TRIGGER fail_branch; DROP TABLE fail_default;')
+        assert not db.execute("SELECT 1 FROM audit_log WHERE event->>'$.event'='repository.default_branch'").fetchall()
+        receipt = change(initial)
+        assert receipt['change'] == initial and receipt['revision'] != initial['revision']
+        clean('topic')
+        back = call(endpoint+'?target='+original)
+        assert back['revision'] == receipt['revision']
+        assert db.execute('SELECT target_branch FROM pull_requests WHERE repository_id=?', (rid,)).fetchall() == [(original,)]
+        assert call('repositories/admin/'+repo['name']+'/tree')['ref'] == 'topic'
+        assert change(back)['revision'] != initial['revision']
+        change(initial, 409)  # returning to the same branch and tips must not revive the preview
+        clean(original)
+        # Interrupt on both sides of COMMIT, using the actual hard-link witnesses.
+        for committed in [False, True]:
+            pin = call(url)
+            nonce = secrets.token_hex(32)
+            db.execute('INSERT INTO default_branch_intents VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                       (rid, nonce, 'admin', repo['name'], original, 'topic', oid, oid, pin['revision'], 'fixture', committed))
+            marker.mkdir()
+            os.link(head, marker/(nonce+'.old'))
+            new = marker/(nonce+'.new')
+            new.write_bytes(b'ref: refs/heads/topic\n')
+            sibling = marker/(nonce+'.next')
+            os.link(new, sibling)
+            sibling.replace(head)
+            if committed:
+                db.execute("UPDATE repositories SET default_branch='topic' WHERE id=?", (rid,))
+            db.commit()
+            call(url, status=409)
+            if not committed:
+                # Unknown evidence must isolate just this repository, without
+                # abandoning the journal or removing the witness on restart.
+                stray = marker/'unexpected'
+                stray.write_bytes(b'preserve')
+                fixture['Provider'].restart()
+                api('repositories/admin/'+repo['name']+'/tree', token=admin, status=404)
+                assert stray.read_bytes() == b'preserve' and head.samefile(new)
+                assert db.execute('SELECT nonce FROM default_branch_intents').fetchall() == [(nonce,)]
+                stray.unlink()
+            fixture['Provider'].restart()
+            clean('topic' if committed else original)
+        task = call('tasks', dict(owner='admin', repository=repo['name'], title='branch fence'), 201)
+        run = call(f"tasks/{task['id']}/runs", {}, 201)
+        pin = call(endpoint+'?target='+original)
+        assert change(pin, 409)['error'] == 'default_branch_busy'
+        db.execute("UPDATE runs SET state='Cancelled' WHERE id=?", (run['id'],))
+        db.execute("""INSERT INTO workflow_schedules(id,run_id,actor,repository_id,branch,path,cron,digest,revision,due)
+            SELECT 'branch-fence',?,id,?,'topic','check','* * * * *','pin',?,unixepoch()+3600 FROM users WHERE username='admin'""",
+                   (run['id'], rid, oid))
+        db.commit()
+        assert change(pin, 409)['error'] == 'default_branch_workflows'
+        db.execute("DELETE FROM workflow_schedules WHERE id='branch-fence'")
+        db.commit()
+        jobs = 'runs/'+run['id']+'/jobs'
+        direct = dict(workflow='''jobs:
+  implicit:
+    steps: [{uses: actions/checkout@v4}, {run: echo default}]
+  explicit:
+    steps: [{uses: actions/checkout@v4, with: {ref: topic}}, {run: echo topic}]
+''', labels=['offline-fixture'])
+        rows = call(jobs, direct, 201)['items']
+        assert change(pin, 409)['error'] == 'default_branch_busy'
+        paths = {row['job_key']: 'jobs/'+row['id'] for row in rows}
+        stopped = {row['job_key']: call(paths[row['job_key']]+'/cancel', dict(expected_version=row['state_version']))
+                   for row in rows}
+        group = paths['implicit']+'/retry-group'
+        expected = call(group)['expected']
+        assert len(expected) == 2
+        db.execute('INSERT INTO default_branch_intents VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                   (rid, secrets.token_hex(32), 'admin', repo['name'], 'topic', original, oid, oid, pin['revision'], 'fixture', 0))
+        db.commit()
+        call(jobs, dict(workflow='jobs:\n  fenced:\n    steps: [{run: echo fenced}]'), 409)
+        call(group, dict(expected=expected), 409)
+        retry = dict(expected_version=stopped['explicit']['state_version'])
+        call(paths['explicit']+'/retry', retry, 409)
+        db.execute('DELETE FROM default_branch_intents WHERE repository_id=?', (rid,))
+        db.commit()
+        change(pin)
+        clean(original)
+        call(group, status=409)
+        change(call(url))
+        call(group, dict(expected=expected), 409)
+        call(paths['implicit']+'/retry', dict(expected_version=stopped['implicit']['state_version'], force=True), 409)
+        assert call(paths['explicit']+'/retry', retry)['state'] == 'queued'
+        assert call(paths['implicit']) == stopped['implicit']
+    print('Default branch: packed refs, permissions, CAS, ABA, audit, deferred COMMIT, recovery, isolation and retry fences OK')
+
+
 def check_creation(directory, admin, alice, actor):
     database = directory / 'jewel.db'
     parent = directory / 'repos' / 'alice'
@@ -2039,7 +2177,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
         api('pull-requests', {**project, 'source_branch': 'topic', field: 'bad..branch'}, admin, 400)
     for i, default in enumerate(['next/start', 'refs/tags/v1', 'a'*40]):
         name = f'custom-{i}'
-        call('repositories', dict(owner='admin', name=name, default_branch=default), 201)
+        created = call('repositories', dict(owner='admin', name=name, default_branch=default), 201)['repository']
         custom = f'repositories/admin/{name}/'
         reference = default if not i else 'refs/heads/'+default
         empty = call(custom+'tree')
@@ -2050,6 +2188,8 @@ def exercise(spec, directory, admin, extra_secrets, password):
         assert call(custom+'commits')['head'] == call(custom+'commits?ref_name='+reference)['head'] == oid
         assert call(custom+'branches', dict(name='topic'), 201)['object_id'] == oid
         assert call('pull-requests', dict(project, repository=name, source_branch='topic'), 201)['target_branch'] == default
+        if not i:
+            check_default_branch(call, directory, admin, fresh, created, default, oid)
     for route, size, method in [('ssh-keys', 128 * 1024, 'POST'), (code + 'search', 8192, 'POST'), (code + 'tags', 32768, 'POST'),
                                 (code + 'new-file', 8192, 'POST'), (members, 4096, 'POST'),
                                  (prefix + '/visibility', 4096, 'POST'), (hooks, 4096, 'POST'),

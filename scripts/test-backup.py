@@ -245,6 +245,20 @@ def exercise(root):
     cli('backup', '--output', backup, error='pending repository creation')
     assert not backup.exists() and stage.is_dir()
     stage.rmdir()
+    pending = repo/'jewel-default-pending'
+    pending.mkdir()
+    cli('backup', '--output', backup, error='pending default branch change')
+    assert not backup.exists() and pending.is_dir()
+    pending.rmdir()
+    with closing(sqlite3.connect(data/'jewel.db')) as db:
+        db.execute('''INSERT INTO default_branch_intents SELECT id,?,owner,name,default_branch,
+                   'stable',?,?,?, 'fixture',0 FROM repositories WHERE name='demo' ''',
+                   (secrets.token_hex(32), merged, tip, '0'*64))
+        db.commit()
+        cli('backup', '--output', backup, error='pending default branch change')
+        assert not backup.exists() and db.execute('SELECT count(*) FROM default_branch_intents').fetchone() == (1,)
+        db.execute("DELETE FROM default_branch_intents WHERE actor='fixture'")
+        db.commit()
     cli('backup', '--output', backup)
     cli('backup', '--output', backup, error='already exists')
     cli('restore', '--input', backup, error='empty data directory')

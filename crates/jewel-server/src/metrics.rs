@@ -121,6 +121,11 @@ pub(super) async fn scrape(
             s.pending_repository_creations,
         ),
         (
+            "default_branches_pending",
+            "gauge",
+            s.pending_default_branches,
+        ),
+        (
             "import_installs_unresolved",
             "gauge",
             s.unresolved_import_installs,

@@ -949,6 +949,76 @@ def check_code_refs(bare, git, path, user, head):
     print('Code reads: direct refs, exact commits, hidden checkpoints, aliases and replace refs OK')
 
 
+def check_default_branch(page, base, admin, directory):
+    repo = api('repositories', dict(owner='admin', name='switch-default'), admin, 201)['repository']
+    code = 'repositories/admin/switch-default/'
+    endpoint = base+'/api/v1/repositories/'+repo['id']+'/default-branch'
+    bare = directory/'repos/admin/switch-default.git'
+    branch = 'release/'+'v'*90
+    page.goto(base+'/#/r/admin~switch-default/settings')
+    page.reload()
+    panel = page.locator('#repo-general')
+    page.locator('select:has(option[value="zh-TW"])').first.select_option('zh-CN')
+    panel.get_by_role('button', name=m['switchDefault'], exact=True).click()
+    expect(panel).to_contain_text(m['chooseTwoDifferentNonAgentBranchesYou'])
+    seed = dict(initialize=True, expected_head='', branch='main', message='initial',
+                changes=[dict(path='file.txt', content='hello', create_only=True)])
+    oid = api(code+'commit', seed, admin, 201)['commit_id']
+    api(code+'branches', dict(name=branch), admin, 201)
+    panel.get_by_role('button', name=m['refresh'], exact=True).click()
+    select = panel.locator('select')
+    select.select_option(branch)
+    confirm = panel.locator('button.j-btn-primary')
+    expect(confirm).to_be_enabled()
+    for locale, width in [('en', 360), ('zh-TW', 960), ('zh-CN', 375)]:
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        messages = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        expect(panel).to_contain_text(messages['defaultImpact'])
+        expect(panel.locator('code')).to_have_count(2)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    # A real competing commit invalidates the displayed target.
+    change = dict(branch=branch, expected_head=oid, message='advance', changes=[dict(path='file.txt', content='world')])
+    newer = api(code+'commit', change, admin, 201)['commit_id']
+    with page.expect_response(endpoint) as stale:
+        confirm.click()
+    assert stale.value.status == 409
+    expect(panel.get_by_role('alert')).to_have_text(m['errors']['default_branch_changed'])
+    expect(confirm).to_have_count(0)
+    panel.get_by_role('button', name=m['refresh'], exact=True).click()
+    select.select_option(branch)
+    expect(panel.locator('code').last).to_have_text(newer[:12])
+    with page.expect_response(endpoint) as switched:
+        confirm.click()
+    assert switched.value.status == 200 and 'private, no-store' in switched.value.headers['cache-control']
+    expect(panel.get_by_role('status')).to_have_text(m['defaultSaved'].format(branch))
+    assert api(code+'blob?path=file.txt', token=admin)['content'] == 'world'
+    assert (bare/'HEAD').read_bytes() == ('ref: refs/heads/'+branch+'\n').encode()
+    panel.get_by_role('button', name=m['switchDefault'], exact=True).click()
+    select.select_option('main')
+    expect(confirm).to_be_enabled()
+    writes = []
+
+    def lost_receipt(route):
+        response = route.fetch()
+        assert response.status == 200
+        data = response.json()
+        writes.append(data['change']['target'])
+        data['change']['target_oid'] = '0'*40
+        route.fulfill(response=response, json=data)
+
+    page.route(endpoint, lost_receipt)
+    confirm.click()
+    expect(panel.get_by_role('alert')).to_have_text(m['branchUnconfirmed'])
+    expect(panel.locator('bdi').first).to_have_text('main')
+    expect(confirm).to_have_count(0)
+    panel.get_by_role('button', name=m['refresh'], exact=True).click()
+    expect(select).to_have_value('')
+    assert writes == ['main'] and (bare/'HEAD').read_bytes() == b'ref: refs/heads/main\n'
+    page.unroute(endpoint, lost_receipt)
+    print('Default branch UI: empty, three languages, mobile, stale tip, real switch and lost receipt OK')
+
+
 def check_tag_browser(page, base, path, bare, git, user, head):
     def run(*args):
         return git('-C', bare, *args)
@@ -5022,6 +5092,7 @@ def exercise(directory, admin, password, browser, extra_secrets):
     check_task_dialog(base, page, member, admin, user, model)
     check_issues(directory, base, member, admin, user)
     check_repository_visibility(directory, base, member, admin, user, alice, page)
+    check_default_branch(page, base, admin, directory)
     check_model_revoke(page, member, base, admin, user, alice)
     check_account_change(member, base, password)
     assert not errors, errors

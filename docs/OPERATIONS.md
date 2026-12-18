@@ -387,6 +387,44 @@ If another user starts a push or initializes the repository, copy any drafts
 before refreshing. Check the new branch before trying again. You can also
 initialize the default branch by pushing with Git.
 
+## Switch the default branch
+
+In **Repository settings**, select **Switch default branch**, choose an
+existing branch and compare both commit IDs before confirming. This requires
+a personal repository owner or a human superadmin. New clones, browsing and
+new PRs with no explicit target use the new default. Existing branches and
+PR targets stay in place. The new default and `main` are protected; an old
+non-`main` default loses that protection. Review its permissions and the
+workflow files on the new branch first. In an existing clone, use
+`git fetch origin` and `git remote set-head origin --auto` to refresh the
+remote default without changing your working branch.
+
+Finish active Runs, agent PRs, jobs, handoffs, merges and outstanding
+deliveries first. A merged Run with no pending work is allowed. Stop active
+schedules, push triggers and PR watches, settle pending checks and revoke
+outstanding workflow grants. Re-enable only after reviewing the new default.
+Direct YAML jobs using `actions/checkout` without a ref cannot be retried
+after a switch, even if the original default is restored. This includes
+forced retries and group retries containing such a job. Submit a new plan.
+
+Jewel uses Git's files backend and a volume supporting hard links and atomic
+file replacement. While Git holds the two branch locks, Jewel journals the
+change in `default_branch_intents` and replaces the bare `HEAD`. Startup and
+periodic maintenance use SQLite's committed decision and the hard-link
+witnesses in `jewel-default-pending` to finish or undo an interrupted change.
+No branch tip is reconstructed. A marked repository is hidden from new Git
+and code browsing requests. Other repositories can still be served if the
+marked repository needs inspection. A mismatch without a marker can prevent
+startup. Backup and restore refuse unresolved changes.
+
+If `jewel_default_branches_pending` stays nonzero, stop Jewel, preserve a
+copy of the full data volume including SQLite sidecars, and inspect `HEAD`,
+both branch IDs, the journal and witnesses together. Check for other Git
+processes before investigating stale locks. Jewel never removes unknown files
+or stale Git locks automatically. Do not delete the marker or edit SQLite to
+force progress. Restore a verified backup to a fresh volume if the decision
+cannot be established.
+
 ## Repository creation recovery
 
 The repository volume must support hard links and atomic, same-filesystem

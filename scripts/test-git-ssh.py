@@ -84,7 +84,8 @@ fi
     hook.chmod(0o700)
     try:
         with ThreadPoolExecutor(1) as pool:
-            pending = pool.submit(api, endpoint, body, session, 403)
+            switch = endpoint.endswith('/default-branch')
+            pending = pool.submit(api, endpoint, body, session, 403, method='PUT' if switch else 'POST')
             try:
                 deadline = time.monotonic() + 10
                 while not marker.exists():
@@ -95,7 +96,10 @@ fi
                     time.sleep(.05)
                 if endpoint.endswith('/tags'):
                     assert (bare / 'refs/tags' / (body['name'] + '.lock')).exists()
-                if 'branch' in body or not endpoint.endswith('/tags'):
+                if switch:
+                    for ref in (body['previous'], body['target']):
+                        assert (bare / 'refs/heads' / (ref + '.lock')).exists()
+                elif 'branch' in body or not endpoint.endswith('/tags'):
                     assert (bare / 'refs/heads' / (body.get('branch', body.get('name')) + '.lock')).exists()
                 revoke()
             finally:
@@ -715,6 +719,22 @@ jobs:
             api(hook_url + '/' + hook_id, dict(action='remove'), admin, 204)
             assert not db.execute('SELECT 1 FROM webhook_deliveries').fetchall()
         print('Webhooks: SSH seed, revoked ref rejection, packed tag deletion, static HTTP and each lost callback OK')
+        switch = 'repositories/' + repository['id'] + '/default-branch'
+        pin = api(switch+'?target=key-replaced', token=admin)
+        late = api('auth/login', dict(username='admin', password=password))['token']
+        locked_web_write(bare, switch, pin, late, lambda: api('auth/logout', {}, late, 204))
+        for url in [http, remote]:
+            connection = env if url == remote else dict(env, GIT_CONFIG_VALUE_0='Authorization: Bearer '+fixture['STATIC'])
+            with locked_push(locked, root, bare, connection, url, 'HEAD:refs/heads/stale-receive'):
+                assert api(switch, pin, admin, method='PUT')['change'] == pin
+            git('-C', bare, 'show-ref', '--verify', '--quiet', 'refs/heads/stale-receive', fail=True)
+            assert b'ref: '+target.encode()+b'\tHEAD' in git('ls-remote', '--symref', url, 'HEAD')
+            git('push', url, ':' + target, fail=True)
+            back = api(switch+'?target=trunk', token=admin)
+            api(switch, back, admin, method='PUT')
+            api(switch, pin, admin, 409, method='PUT')
+            pin = api(switch+'?target=key-replaced', token=admin)
+        print('Default branch: locked logout, stale HTTP/SSH pushes, remote HEAD and protection OK')
         git('push', remote, ':' + target)
         print('Live Git access: mid-upload sign-out and same-key re-registration after ref lock rejected OK')
         organization_push(data, admin, root, env, http, remote, git)

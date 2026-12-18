@@ -188,6 +188,8 @@ async fn group_in(
                 (?2 IS NULL OR j.delegated_by IS ?2)) AS allowed,
             (j.workflow_deadline>unixepoch() AND (j.auto_assign OR NOT EXISTS(
                 SELECT 1 FROM servers WHERE id=j.runner_server_id AND status IN ('revoking','revoked')))
+             AND NOT EXISTS(SELECT 1 FROM switching_runs WHERE id=j.run_id)
+             AND NOT EXISTS(SELECT 1 FROM stale_default_checkouts WHERE id=j.id)
              AND (x.job_id IS NULL OR EXISTS(
                 SELECT 1 FROM live_trusted_jobs l WHERE l.job_id=j.id))) AS live
          FROM jobs j LEFT JOIN trusted_jobs x ON x.job_id=j.id
@@ -494,6 +496,8 @@ impl Store {
                     "UPDATE jobs SET state='queued',error=NULL,finished_at=NULL,heartbeat_at=NULL,attempt_deadline=NULL,
                      workflow_deadline=coalesce(workflow_deadline,unixepoch()+?)
                       WHERE id=? AND (workflow_deadline IS NULL OR workflow_deadline>unixepoch())
+                      AND NOT EXISTS(SELECT 1 FROM switching_runs WHERE id=jobs.run_id)
+                      AND NOT EXISTS(SELECT 1 FROM stale_default_checkouts WHERE id=jobs.id)
                       AND (auto_assign OR NOT EXISTS(SELECT 1 FROM servers WHERE id=jobs.runner_server_id AND status IN ('revoking','revoked')))",
                 ).bind(jewel_core::MAX_WORKFLOW_MINUTES * 60).bind(id).execute(&mut **tx).await?;
                 (if force { "job.retry.force" } else { "job.retry" }, changed)

@@ -453,7 +453,7 @@ pub(super) async fn authorize(
     let actor = &user.user.id;
     let authorized = match parts.as_slice() {
         // The store checks the exact session and repository in the access transaction.
-        ["repositories", _, "members" | "visibility"] => true,
+        ["repositories", _, "members" | "visibility" | "default-branch"] => true,
         ["jobs", id, ..] => return store.check_job_owner(id, &user.user.id).await,
         ["repositories", namespace, name, "models" | "coding-options"] => {
             !write && store.project_access(actor, namespace, name).await?

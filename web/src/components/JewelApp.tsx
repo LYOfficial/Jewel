@@ -66,6 +66,7 @@ const SettingsPage = lazy(() => import("./SettingsPage"));
 const AdminPage = lazy(() => import("./AdminPage"));
 const RepositoryMembers = lazy(() => import("./RepositoryMembers"));
 const RepoSettings = lazy(() => import("./RepoSettings"));
+const NewPullRequest = lazy(() => import("./NewPullRequest"));
 const RepoRefs = lazy(() => import("./RepoRefs"));
 const IssuesPage = lazy(() => import("./IssuesPage"));
 
@@ -2362,6 +2363,7 @@ function RepositoriesPage({ data, onNewRepo }: { data: DataState; onNewRepo: () 
 function RepositoryPage({
   slug,
   data,
+  refresh,
   onVisibility,
   onCreated,
   onNewTask,
@@ -2370,6 +2372,7 @@ function RepositoryPage({
 }: {
   slug: string;
   data: DataState;
+  refresh: () => Promise<void>;
   onVisibility: (id: string, visibility: string) => void;
   onCreated: (pr: PullRequest) => void;
   onNewTask: () => void;
@@ -2459,7 +2462,7 @@ function RepositoryPage({
         <div className="grid min-w-0 gap-4 min-[960px]:grid-cols-[200px_minmax(0,1fr)]">
           {repo.project_access && (
             <PageBoundary inline>
-              <RepoSettings key={repo.id} repo={repo} data={data} api={api} />
+              <RepoSettings key={repo.id} repo={repo} data={data} api={api} refresh={refresh} />
             </PageBoundary>
           )}
           {repo.can_manage_members && (
@@ -2495,135 +2498,21 @@ function RepositoryPage({
         />
       )}
       {repo.project_access && proposed !== undefined && (
-        <NewPullRequest
-          api={api}
-          repo={repo}
-          initial={proposed}
-          onCreated={onCreated}
-          onClose={() => setProposed(undefined)}
-        />
+        <PageBoundary inline>
+          <NewPullRequest
+            api={api}
+            repo={repo}
+            initial={proposed}
+            onCreated={onCreated}
+            onClose={() => setProposed(undefined)}
+          />
+        </PageBoundary>
       )}
     </>
   );
 }
 
-type PullDraft = { source: string; target?: string; title?: string; body?: string };
-
-function NewPullRequest({
-  api,
-  repo,
-  initial,
-  onCreated,
-  onClose,
-}: {
-  api: Api;
-  repo: Repository;
-  initial: PullDraft;
-  onCreated: (pr: PullRequest) => void;
-  onClose: () => void;
-}) {
-  const { tr } = useLanguage();
-  const branches = useResource<{ items: BranchSummary[] }>(
-    api,
-    `/api/v1/repositories/${repo.owner}/${repo.name}/branches`,
-  );
-  const choices = branches.value?.items.filter((b) => !b.name.startsWith("agent/")) ?? [];
-  const [source, setSource] = useState(initial.source);
-  const [target, setTarget] = useState(initial.target ?? repo.default_branch);
-  const [error, setError] = useFeedback();
-  const [busy, setBusy] = useState(false);
-  const valid = source !== target && [source, target].every((ref) => choices.some((b) => b.name === ref));
-  async function create(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!valid || busy) return;
-    const fields = new FormData(event.currentTarget);
-    setBusy(true);
-    setError("");
-    try {
-      const pr = await api<PullRequest>("/api/v1/pull-requests", {
-        method: "POST",
-        body: JSON.stringify({
-          owner: repo.owner,
-          repository: repo.name,
-          source_branch: source,
-          target_branch: target,
-          title: String(fields.get("title")).trim(),
-          body: fields.get("body"),
-        }),
-      });
-      onCreated(pr);
-    } catch (e) {
-      setError(asError(e));
-      setBusy(false);
-    }
-  }
-  const options = choices.map((b) => (
-    <option key={b.name} value={b.name}>
-      {b.name} · {shortId(b.object_id)}
-    </option>
-  ));
-  return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-sm">
-      <form
-        role="dialog"
-        aria-label={tr("newPullRequest")}
-        className="j-card max-h-[92dvh] w-full max-w-[600px] space-y-4 overflow-auto p-5"
-        onSubmit={create}
-        onKeyDown={(e) => {
-          if (e.key === "Escape" && !busy) onClose();
-        }}
-      >
-        <h2 className="text-[17px] font-bold">
-          {tr("newPullRequestFor")} {repo.owner}/{repo.name}
-        </h2>
-        {branches.error || error ? (
-          <p className="text-sm text-[var(--bad)]" role="alert">
-            {branches.error || error}
-          </p>
-        ) : null}
-        {!branches.value ? (
-          !branches.error && <p>{tr("loadingBranches")}</p>
-        ) : choices.length < 2 ? (
-          <p>{tr("chooseTwoDifferentNonAgentBranchesYou")}</p>
-        ) : (
-          <>
-            <div className="grid grid-cols-2 gap-3 max-[620px]:grid-cols-1">
-              <Field label={tr("sourceBranch")}>
-                <select className="j-input" required value={source} onChange={(e) => setSource(e.target.value)}>
-                  <option value="">{tr("selectBranch")}</option>
-                  {options}
-                </select>
-              </Field>
-              <Field label={tr("targetBranch")}>
-                <select className="j-input" required value={target} onChange={(e) => setTarget(e.target.value)}>
-                  <option value="">{tr("selectBranch")}</option>
-                  {options}
-                </select>
-              </Field>
-            </div>
-            {source === target && (
-              <p className="text-sm text-[var(--warn)]">{tr("chooseDifferentSourceAndTargetBranches")}</p>
-            )}
-            <Field label={tr("title")}>
-              <input className="j-input" required autoFocus name="title" maxLength={200} defaultValue={initial.title} />
-            </Field>
-            <Field label={tr("description")}>
-              <textarea className="j-input min-h-24 py-2" name="body" defaultValue={initial.body} />
-            </Field>
-          </>
-        )}
-        <div className="flex justify-end gap-2">
-          <button className="j-btn" disabled={busy} type="button" onClick={onClose}>
-            {tr("cancel")}
-          </button>
-          <button className="j-btn j-btn-primary" type="submit" disabled={!valid || busy}>
-            {tr("create")}
-          </button>
-        </div>
-      </form>
-    </div>
-  );
-}
+export type PullDraft = { source: string; target?: string; title?: string; body?: string };
 
 function RepoCode({
   propose,
@@ -3937,6 +3826,7 @@ function Application() {
     content = (
       <RepositoryPage
         key={path.split("/")[2]}
+        refresh={load}
         onVisibility={updateVisibility}
         onCreated={(pr) => {
           setData((current) => ({ ...current, pullRequests: [pr, ...current.pullRequests] }));

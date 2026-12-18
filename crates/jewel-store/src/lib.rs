@@ -32,6 +32,7 @@ pub use artifact_copies::{ArtifactCleanup, ArtifactSource, ArtifactUpload};
 pub use audit::{AuditPage, AuditSearch};
 pub use checkpoints::CheckpointIntent;
 mod dashboard;
+pub mod default_branch;
 pub use dashboard::DashboardRead;
 mod deployment_history;
 pub use deployment_history::{DeploymentCounts, DeploymentPage, DeploymentQuery};
@@ -471,6 +472,7 @@ pub struct ActivityCounts {
     pub release_archive_receipts: i64,
     pub unresolved_import_installs: i64,
     pub pending_repository_creations: i64,
+    pub pending_default_branches: i64,
     pub pending_pushes: i64,
     pub unconfirmed_pushes: i64,
     pub retrying_pushes: i64,
@@ -1102,6 +1104,7 @@ impl Store {
         git_access::migrate(&pool).await?;
         repository_creation::migrate(&pool).await?;
         repository_members::migrate(&pool).await?;
+        default_branch::migrate(&pool).await?;
         git_tokens::migrate(&pool).await?;
         ssh_keys::migrate(&pool).await?;
         server_access::migrate(&pool).await?;
@@ -1251,6 +1254,7 @@ impl Store {
                          count(*) FILTER (WHERE due<=unixepoch()) overdue_artifact_uploads FROM artifact_uploads)
              CROSS JOIN (SELECT count(receipt) release_archive_receipts FROM release_archives)
              CROSS JOIN (SELECT count(*) pending_repository_creations FROM repository_creations)
+             CROSS JOIN (SELECT count(*) pending_default_branches FROM default_branch_intents)
              CROSS JOIN (SELECT count(*) unresolved_import_installs FROM import_installs p
                          JOIN import_items i ON p.item_id=i.id LEFT JOIN import_queue q ON i.job_id=q.job_id
                          WHERE q.job_id IS NULL OR q.deadline<=unixepoch())
@@ -1314,6 +1318,21 @@ impl Store {
         {
             return Err(StoreError::InvalidValue(
                 "database integrity check failed".into(),
+            ));
+        }
+        if sqlx::query(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='default_branch_intents'",
+        )
+        .fetch_optional(&mut db)
+        .await?
+        .is_some()
+            && sqlx::query("SELECT 1 FROM default_branch_intents LIMIT 1")
+                .fetch_optional(&mut db)
+                .await?
+                .is_some()
+        {
+            return Err(StoreError::InvalidValue(
+                "pending default branch change; recover before backup or restore".into(),
             ));
         }
         let repos = sqlx::query_as("SELECT owner,name FROM repositories ORDER BY owner,name")
@@ -1944,6 +1963,7 @@ impl Store {
             return Err(StoreError::Forbidden);
         }
         let target = input.target_branch.unwrap_or(&default);
+        default_branch::available(&mut tx, &repository_id).await?;
         if target.is_empty() || target.contains(' ') || target == input.source_branch {
             return Err(StoreError::InvalidValue("pull request fields".into()));
         }
@@ -2336,7 +2356,8 @@ impl Store {
         if current != edit_revision {
             return Err(StoreError::PullRequestChanged);
         }
-        if state != "open" || sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM merge_intents m JOIN pull_requests p ON p.repository_id=m.repository_id AND p.target_branch=m.target_branch WHERE p.id=?)")
+        if state != "open" || sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM merge_intents m JOIN pull_requests p ON p.repository_id=m.repository_id AND p.target_branch=m.target_branch WHERE p.id=?1)
+            OR EXISTS(SELECT 1 FROM default_branch_intents d JOIN pull_requests p USING(repository_id) WHERE p.id=?1)")
             .bind(id).fetch_one(&mut *transaction).await? {
             return Err(StoreError::Conflict);
         }
@@ -2508,6 +2529,7 @@ impl Store {
         preview: Option<&[ModelSelection]>,
     ) -> Result<RunRecord, StoreError> {
         let task_id = &task.id;
+        default_branch::available(transaction, &task.repository_id).await?;
         let run = sqlx::query_as(
             "INSERT INTO runs (id, task_id, state) VALUES (?, ?, 'Created') RETURNING *",
         )
@@ -2966,7 +2988,8 @@ impl Store {
             return Err(StoreError::InvalidValue("deployment fields".into()));
         }
         let created = sqlx::query("INSERT INTO deployments (id, run_id, server_id, revision, state, health, rollback_revision)
-            SELECT ?1, ?2, id, ?4, 'queued', ?5, ?6 FROM servers WHERE id=?3 AND role='deploy' AND status NOT IN ('revoking','revoked')")
+            SELECT ?1, ?2, id, ?4, 'queued', ?5, ?6 FROM servers WHERE id=?3 AND role='deploy' AND status NOT IN ('revoking','revoked')
+            AND NOT EXISTS(SELECT 1 FROM switching_runs WHERE id=?2)")
             .bind(id)
             .bind(input.run_id)
             .bind(input.server_id)
@@ -3046,6 +3069,7 @@ impl Store {
         let changed = sqlx::query(
             "UPDATE deployments SET state = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
              AND EXISTS (SELECT 1 FROM servers WHERE id=deployments.server_id AND status NOT IN ('revoking','revoked'))
+             AND NOT EXISTS (SELECT 1 FROM switching_runs WHERE id=deployments.run_id)
              AND NOT EXISTS (SELECT 1 FROM run_releases WHERE deployment_id=deployments.id)",
         )
         .bind(state)
@@ -3304,6 +3328,14 @@ impl Store {
             source
         {
             check.validate(tx, first, delegated_by).await?;
+        }
+        if sqlx::query("SELECT 1 FROM switching_runs WHERE id=?")
+            .bind(first.run_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .is_some()
+        {
+            return Err(StoreError::Conflict);
         }
         if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM runs WHERE id=?) AND (? IS NULL OR EXISTS(SELECT 1 FROM servers WHERE id=? AND role='worker' AND status NOT IN ('revoking','revoked')))")
             .bind(first.run_id).bind(first.runner_server_id).bind(first.runner_server_id).fetch_one(&mut **tx).await? {

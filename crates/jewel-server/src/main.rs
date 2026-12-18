@@ -56,6 +56,7 @@ mod checkpoints;
 mod code_search;
 mod config;
 mod data_disk;
+mod default_branch;
 mod doctor;
 mod enrollment;
 mod git_http;
@@ -176,6 +177,9 @@ async fn serve() -> Result<()> {
     imports::recover(&store)
         .await
         .context("reconcile repository imports")?;
+    default_branch::recover(&store)
+        .await
+        .context("reconcile default branch changes")?;
     checkpoints::reconcile(&store, true)
         .await
         .context("reconcile interrupted checkpoint appends")?;
@@ -1215,6 +1219,7 @@ fn browse_repository_path(owner: &str, repo: &str) -> Result<PathBuf, StatusCode
         .unwrap_or_else(|| FsPath::new("data"));
     let path = bare_repo_path(data_dir, owner, repo).map_err(|_| StatusCode::BAD_REQUEST)?;
     if path.is_dir()
+        && default_branch::visible(&path)
         && matches!(std::fs::symlink_metadata(path.join(imports::MARKER)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
     {
         Ok(path)
@@ -1880,17 +1885,7 @@ async fn create_repository(
     if !server_access::owns_namespace(&store, &auth, &request.owner).await {
         return store_error(StoreError::Forbidden);
     }
-    let branch = &request.default_branch;
-    if branch.chars().count() > 128
-        // Leave room for the loose ref's .lock suffix on a 255-byte filesystem.
-        || branch.split('/').any(|segment| segment.len() > 250)
-        || branch.chars().any(char::is_whitespace)
-        || branch.starts_with('-')
-        || branch == "HEAD"
-        || branch == "agent"
-        || branch.starts_with("agent/")
-        || jewel_git::validate_branch(branch).is_err()
-    {
+    if !default_branch::valid(&request.default_branch) {
         return store_error(StoreError::InvalidValue("default branch".into()));
     }
     let session = match server_access::optional_session(&auth, &headers) {

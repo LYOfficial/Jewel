@@ -308,6 +308,13 @@ fn collect_updates(
 
 pub(super) async fn receive() -> Result<()> {
     let phase_name = env::args().nth(2).context("missing phase")?;
+    // Check even static writers and unobserved refs. At prepared, the actual
+    // affected refs are locked: switching to one of them can no longer race us.
+    if matches!(phase_name.as_str(), "capacity" | "prepared") {
+        anyhow::ensure!(
+            git_ssh::default_ref(&env::current_dir()?)? == env::var("JEWEL_RECEIVE_HEAD")?
+        );
+    }
     let transport = env::var("JEWEL_RECEIVE_TRANSPORT").unwrap_or_default();
     let agent = transport == "agent";
     let workflows = env::var_os("JEWEL_RECEIVE_GRANTS").is_some_and(|v| !v.is_empty());

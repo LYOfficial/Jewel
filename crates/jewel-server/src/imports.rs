@@ -360,6 +360,9 @@ pub(super) async fn scheduler(store: Store) {
             if repository_creation::recover(&store).await.is_err() {
                 tracing::warn!("repository creation recovery unavailable");
             }
+            if default_branch::recover(&store).await.is_err() {
+                tracing::warn!("default branch recovery unavailable");
+            }
             cleanup = std::time::Instant::now();
         }
         if let Ok(Some(id)) = store.next_import().await {

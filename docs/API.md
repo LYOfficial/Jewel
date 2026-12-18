@@ -132,6 +132,26 @@ default branch. The same default applies to omitted `from_branch` on branch
 creation and `target_branch` on PR creation. Explicit `main` still means that
 branch. Empty strings and explicit JSON nulls are invalid.
 
+To change the default, use a human superadmin session or the personal
+repository owner's session. A Git token, the static API token or delegated
+membership management does not grant this permission. Both names must meet
+the creation rules and identify different, existing direct branches.
+
+1. `GET /api/v1/repositories/{id}/default-branch?target=<encoded-name>`
+   returns `{repository_id,previous,previous_oid,target,target_oid,revision}`.
+2. Review **both** commit IDs. `PUT` this exact object to the same path
+   without the query (4096 bytes maximum). Success is `200 {change,revision}`:
+   `change` echoes the preview and the outer revision is new, even when
+   switching back to a previous default. Both responses are `private, no-store`.
+
+`409 default_branch_changed` requires a fresh preview. `409 default_branch_busy`
+and `409 default_branch_workflows` identify conflicting work and workflow
+authorizations respectively. See [operational constraints](OPERATIONS.md#switch-the-default-branch).
+After a timeout, missing receipt or `500 default_branch_unconfirmed`, read the
+repository and branch list again before taking any further action. Never retry
+the PUT automatically. Success records `repository.default_branch` in the audit
+log; neither branch tip nor existing PR targets are rewritten.
+
 `POST /api/v1/repositories` reserves the owner and name together, ignoring
 ASCII case for collisions with existing repositories and pending creations
 or imports (400). The server rechecks the original session, password-change
@@ -247,6 +267,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/api/v1/pull-requests/{id}/history` | `{pr_id,items}` in chronological order. Each archived comment, inline note or provider review includes its own `id` and `pull_request_id`. The same read transaction checks the original session and project access. Local requests return an empty array. Responses are `private, no-store`; these entries never count as Jewel approvals. |
 | GET | `/api/v1/repositories` | `{items}` contains the same readable repositories and capability flags as `bootstrap.repositories`. Responses are `private, no-store`. |
 | POST | `/api/v1/repositories` | `{owner,name,default_branch?,visibility?}` creates an empty bare repository. Defaults: `main`, `private`. |
+| GET, PUT | `/api/v1/repositories/{id}/default-branch` | Preview with `?target=...`, then confirm both branch tips and the default revision. |
 | GET | `/api/v1/repositories/{owner}/{repo}/tree?ref_name=main&path=` | List a committed tree directory |
 | GET | `/api/v1/repositories/{owner}/{repo}/blob?ref_name=main&path=README.md` | Read a UTF-8 blob without NUL, up to 1 MiB. Use the full commit ID for a stable view. |
 | POST | `/api/v1/repositories/{owner}/{repo}/search` | Read permission. JSON `{branch,expected_head,query,directory?}` (8 KiB body). Exact branch head required, otherwise 409 `search_stale`. Case-sensitive literal, 1–128 characters, nonblank, single line. Directory is repository-relative, recursive and literal. Returns `{head,items:[{path,mode,line,before,after}],scanned,skipped,truncated}` with one snippet per matching line (1-based; insert the query between `before` and `after`). Use `head` for subsequent blob reads. |
@@ -864,6 +885,8 @@ Repository YAML may use `jobs.<job>.secrets` with up to 16 environment names per
 `items` omits commands, environment, step environments and worker labels. `counts` by trust level, `queued` (any waiting job) and `workers` (distinct assigned servers with a started job) cover **all** visible jobs in that Run, independent of the filter or cursor. The page, totals and any `post_merge_discovery` come from the same read transaction. Delegated access is checked on every request.
 
 Both list formats use `private, no-store`. Session validity, personal Run ownership, delegated job visibility and the returned records share one database snapshot. The compact format omits commands, environment and required labels. A static automation token does not receive `workflow_grant`.
+
+For a direct `actions/checkout` with no `ref`, the default-branch generation is captured at enqueue. Switching the default invalidates subsequent retries, including force and group retries (`409`), even if the default is later switched back. Submit a fresh plan. An explicit checkout ref does not depend on the default generation.
 
 `POST /api/v1/runs/{id}/jobs` accepts a YAML `workflow` string, optional `workflow_name`, `labels`, `runner_server_id` and `trust_level` (default `presubmit`). The request limit is 2 MiB. Members can submit only `presubmit`; direct submissions cannot bind vault secrets. Direct submissions and user-requested PR checks recheck the original session and current authorization after acquiring the write lock. The direct graph and its `workflow.requested` audit (`trigger: direct`, ordered job IDs, no commands or environment) commit together. `201` returns `{workflow,items}` in dependency order. A duplicate Job key in the same Run, even under another workflow name, returns `409 workflow_job_conflict`; no partial batch is visible. The expanded workflow is limited to 256 instances and 8 MiB of serialized plan fields. An include-only matrix creates just its listed combinations.
 

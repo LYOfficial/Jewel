@@ -194,14 +194,226 @@ function validCatalog(value: Catalog) {
   );
 }
 
+type Change = {
+  repository_id: string;
+  previous: string;
+  previous_oid: string;
+  target: string;
+  target_oid: string;
+  revision: string;
+};
+type Branches = { items: { name: string; object_id: string }[] };
+const digest = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+function validBranches(list: Branches) {
+  return (
+    Array.isArray(list?.items) &&
+    list.items.every(
+      (b) =>
+        typeof b?.name === "string" &&
+        !!b.name &&
+        typeof b.object_id === "string" &&
+        /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(b.object_id),
+    ) &&
+    new Set(list.items.map((b) => b.name)).size === list.items.length
+  );
+}
+
+function DefaultBranch({ repo, api, refresh }: { repo: Repository; api: Api; refresh: () => Promise<void> }) {
+  const { tr } = useLanguage();
+  const [open, setOpen] = useState(false);
+  const [attempt, retry] = useState(0);
+  const [target, choose] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useFeedback();
+  const [saved, setSaved] = useState("");
+  const endpoint = `/api/v1/repositories/${repo.id}/default-branch`;
+  const list = useResource(
+    api,
+    open ? `/api/v1/repositories/${repo.owner}/${repo.name}/branches` : undefined,
+    JSON.stringify([repo.default_branch, attempt]),
+    15000,
+    validBranches,
+  );
+  const items = list.value?.items ?? [];
+  const current = items.find((b) => b.name === repo.default_branch);
+  const choices = items.filter(
+    (b) =>
+      b !== current &&
+      !/^(?:agent(?:\/|$)|HEAD$|-)|\s/u.test(b.name) &&
+      [...b.name].length <= 128 &&
+      b.name.split("/").every((part) => bytes(part) <= 250),
+  );
+  const next = choices.find((b) => b.name === target);
+  const validate = useCallback(
+    (pin: Change) =>
+      !!current &&
+      !!next &&
+      pin?.repository_id === repo.id &&
+      pin.previous === current.name &&
+      pin.previous_oid === current.object_id &&
+      pin.target === next.name &&
+      pin.target_oid === next.object_id &&
+      digest(pin.revision) &&
+      Object.keys(pin).length === 6,
+    [current, next, repo.id],
+  );
+  const preview = useResource(
+    api,
+    current && next ? endpoint + "?" + new URLSearchParams({ target }) : undefined,
+    attempt,
+    15000,
+    validate,
+  );
+  const pin = preview.value;
+  const failure = error || list.error || preview.error;
+  function reset(editing: boolean) {
+    choose("");
+    setError(null);
+    setSaved("");
+    setOpen(editing);
+    retry((n) => n + 1);
+  }
+  async function save() {
+    if (!pin || busy || failure || !validate(pin)) return;
+    setBusy(true);
+    try {
+      const signal = AbortSignal.timeout(15000);
+      const receipt = await api<{ change: Change; revision: string }>(
+        endpoint,
+        { method: "PUT", body: JSON.stringify(pin), signal },
+        200,
+      );
+      signal.throwIfAborted();
+      if (
+        !validate(receipt?.change) ||
+        receipt.change.revision !== pin.revision ||
+        !digest(receipt.revision) ||
+        receipt.revision === pin.revision
+      )
+        throw new MessageError("branchUnconfirmed");
+      reset(false);
+      setSaved(pin.target);
+    } catch (err) {
+      reset(true);
+      setError(err instanceof ApiError && [400, 403, 409, 429, 507].includes(err.status) ? err : "branchUnconfirmed");
+    } finally {
+      await refresh();
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="min-w-0 space-y-2 text-sm [overflow-wrap:anywhere]">
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="font-semibold">{tr("defaultBranchLabel")}</h3>
+        <bdi className="rounded-md bg-[var(--brand-soft)] px-2 py-1 font-mono text-[var(--brand)]">
+          {repo.default_branch}
+        </bdi>
+        {!open && (
+          <button
+            type="button"
+            className="j-btn j-btn-sm max-[821px]:min-h-11"
+            disabled={busy}
+            onClick={() => reset(true)}
+          >
+            {tr("switchDefault")}
+          </button>
+        )}
+      </div>
+      {saved &&
+        !busy &&
+        (saved === repo.default_branch ? (
+          <p role="status">{tr("defaultSaved", saved)}</p>
+        ) : (
+          <p role="alert">{tr("branchUnconfirmed")}</p>
+        ))}
+      {open && (
+        <>
+          {failure ? (
+            <p role="alert" className="text-[var(--bad)]">
+              {failure}
+            </p>
+          ) : !list.value ? (
+            <p role="status">{tr("loadingBranches")}</p>
+          ) : !current || !choices.length ? (
+            <p>{tr("chooseTwoDifferentNonAgentBranchesYou")}</p>
+          ) : (
+            <>
+              <select
+                value={target}
+                className="j-input w-full min-w-0 max-w-full"
+                aria-label={tr("targetBranch")}
+                disabled={busy}
+                onChange={(e) => {
+                  choose(e.target.value);
+                  retry((n) => n + 1);
+                }}
+              >
+                <option value="">{tr("selectBranch")}</option>
+                {choices.map((b) => (
+                  <option key={b.name} value={b.name}>
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+              {next &&
+                (pin && validate(pin) ? (
+                  <div aria-live="polite" className="space-y-2 rounded-lg bg-[var(--bg2)] p-3">
+                    {[current, next].map((b) => (
+                      <div key={b.name} className="flex flex-wrap items-center justify-between gap-1">
+                        <span>
+                          {tr(b === current ? "currentBranch" : "targetBranch")} · <bdi>{b.name}</bdi>
+                        </span>
+                        <code title={b.object_id}>{b.object_id.slice(0, 12)}</code>
+                      </div>
+                    ))}
+                    <p className="text-[var(--muted)]">{tr("defaultImpact")}</p>
+                  </div>
+                ) : (
+                  <p role="status">{tr("loadingDetails")}</p>
+                ))}
+            </>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <button className="j-btn max-[821px]:min-h-11" disabled={busy} onClick={() => reset(false)}>
+              {tr("cancel")}
+            </button>
+            {failure || (list.value && (!current || !choices.length)) ? (
+              <button
+                className="j-btn max-[821px]:min-h-11"
+                disabled={busy}
+                onClick={() => {
+                  reset(true);
+                  void refresh();
+                }}
+              >
+                {tr("refresh")}
+              </button>
+            ) : (
+              <button
+                className="j-btn j-btn-primary max-[821px]:min-h-11"
+                disabled={busy || !pin || !validate(pin)}
+                onClick={save}
+              >
+                {tr("confirmAction", tr("switchDefault"))}
+              </button>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 export default function RepoSettings({
   repo,
   data,
   api,
+  refresh,
 }: {
   repo: Repository;
   data: Pick<DataState, "identity" | "organizations">;
   api: Api;
+  refresh: () => Promise<void>;
 }) {
   const { tr } = useLanguage();
   const endpoint = `/api/v1/repositories/${repo.owner}/${repo.name}/models`;
@@ -353,13 +565,7 @@ export default function RepoSettings({
         <div id="repo-general" tabIndex={-1} className="j-card scroll-mt-20">
           <CardHead title={tr("repositorySettings")} />
           <div className="grid gap-4 p-[18px] min-[720px]:grid-cols-2">
-            <div>
-              <h3 className="font-semibold">{tr("defaultBranchLabel")}</h3>
-              <p className="mt-1 text-sm text-[var(--muted)]">
-                {tr("thisRepositorySDefaultBranchIs")} <b>{repo?.default_branch ?? "main"}</b>
-                {tr("period")}
-              </p>
-            </div>
+            <DefaultBranch repo={repo} api={api} refresh={refresh} />
             <div>
               <h3 className="font-semibold">{tr("mergePolicy")}</h3>
               <p className="mt-1 text-sm text-[var(--muted)]">{tr("manualApprovalIsRequiredByDefaultFor")}</p>

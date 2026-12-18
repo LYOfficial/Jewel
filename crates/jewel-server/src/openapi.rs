@@ -186,6 +186,10 @@ fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(server_access::roster, server_access::set_role))
         .routes(routes!(list_repositories, create_repository))
         .routes(
+            routes!(default_branch::preview, default_branch::change)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .routes(
             routes!(webhooks::list_webhooks, webhooks::add_webhook)
                 .layer(DefaultBodyLimit::max(4096)),
         )

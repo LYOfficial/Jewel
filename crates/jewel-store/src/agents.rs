@@ -118,6 +118,7 @@ impl TakeoverPreview {
             (SELECT id FROM run_takeovers WHERE run_id=r.id ORDER BY rowid DESC LIMIT 1) AS previous_lease
             FROM runs r LEFT JOIN agent_return_phases a ON a.run_id=r.id WHERE r.id=?")
             .bind(run).fetch_optional(db).await?.ok_or(StoreError::NotFound)?;
+        super::parse_run_state(&row.state)?;
         let Ok((return_state, _)) = return_target(row.phase.as_deref()) else {
             return Ok(None);
         };
@@ -149,6 +150,8 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     sqlx::query("CREATE INDEX IF NOT EXISTS dispatch_by_pr ON agent_dispatch(pr_id) WHERE pr_id IS NOT NULL")
         .execute(pool).await?;
     sqlx::query("CREATE INDEX IF NOT EXISTS dispatch_waiting ON agent_dispatch(queued_at,run_id) WHERE phase='queued' AND worker IS NULL")
+        .execute(pool).await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS dispatch_quarantine ON agent_dispatch(run_id) WHERE phase='quarantined' AND worker IS NULL")
         .execute(pool).await?;
     // Read the same effective phase for preview, direct resume and lease return.
     // A separate reviewer may continue. Keep the worker slot until actual exit.
@@ -528,6 +531,7 @@ impl Store {
 
     pub async fn agent_heartbeat(&self, claim: &AgentClaim) -> Result<(), StoreError> {
         let updated=sqlx::query("UPDATE agent_dispatch SET expires=datetime('now','+120 seconds') WHERE run_id=? AND attempt=? AND phase='running' AND expires>CURRENT_TIMESTAMP
+            AND EXISTS(SELECT 1 FROM runs r WHERE r.id=agent_dispatch.run_id AND r.state='Working')
             AND NOT EXISTS(SELECT 1 FROM revoked_coding_runs x WHERE x.run_id=agent_dispatch.run_id)
             AND (delegated_by IS NULL OR EXISTS(SELECT 1 FROM authorized_run_servers g WHERE g.run_id=agent_dispatch.run_id AND g.user_id=agent_dispatch.delegated_by AND g.server_id=agent_dispatch.worker AND g.can_use))")
             .bind(&claim.run_id).bind(&claim.attempt).execute(&self.pool).await?;
@@ -750,7 +754,11 @@ impl Store {
     }
 
     pub async fn pending_publications(&self, startup: bool) -> Result<Vec<String>, StoreError> {
-        Ok(sqlx::query_scalar("SELECT attempt FROM publication_intents WHERE ? OR revoked OR created_at<=datetime('now','-30 seconds') ORDER BY rowid")
+        // Inspect every Git receipt at startup. Do not retry a quarantined
+        // receipt every second while waiting for the Run to be repaired.
+        Ok(sqlx::query_scalar("SELECT attempt FROM publication_intents i WHERE ? OR
+            ((revoked OR created_at<=datetime('now','-30 seconds')) AND NOT EXISTS(
+              SELECT 1 FROM runs r WHERE r.id=i.run_id AND r.state NOT IN (SELECT name FROM run_state_names))) ORDER BY rowid")
             .bind(startup).fetch_all(&self.pool).await?)
     }
 
@@ -768,7 +776,7 @@ impl Store {
              WHERE g.run_id=a.run_id AND g.user_id=a.delegated_by AND g.server_id=a.worker AND g.can_use))) active
             FROM publication_intents i JOIN agent_dispatch a ON a.run_id=i.run_id AND a.attempt=i.attempt
             JOIN runs r ON r.id=i.run_id JOIN tasks t ON t.id=r.task_id JOIN repositories repo ON repo.id=t.repository_id
-            WHERE i.attempt=? AND a.phase='publishing' AND r.state='Working' AND repo.default_branch=i.target
+            WHERE i.attempt=? AND a.phase='publishing' AND repo.default_branch=i.target
               AND ((a.pr_id IS NULL AND i.previous IS NULL) OR (i.previous IS NOT NULL AND a.pr_id=i.pr_id AND EXISTS(
               SELECT 1 FROM pull_requests p WHERE p.id=i.pr_id AND p.repository_id=repo.id AND p.state='open'
               AND p.source_branch='agent/'||r.id AND p.target_branch=i.target)))")
@@ -786,6 +794,17 @@ impl Store {
             }
             return Err(StoreError::Conflict);
         };
+        match Self::run_in(&mut tx, &intent.run_id).await {
+            Ok(run) if run.state == "Working" => (),
+            Ok(_) => return Err(StoreError::Conflict),
+            Err(StoreError::CorruptRunState) if recovery => {
+                // Fence late writes and require matching Git evidence even
+                // when the database cannot yet complete the handoff.
+                resolve(&intent)?;
+                return Err(StoreError::CorruptRunState);
+            }
+            Err(error) => return Err(error),
+        }
         if !recovery && !intent.active {
             return Err(StoreError::Conflict);
         }
@@ -898,18 +917,32 @@ impl Store {
     }
 
     pub async fn fail_agent(&self, claim: &AgentClaim, reason: &str) -> Result<(), StoreError> {
+        self.retire_agent(claim, reason, false).await
+    }
+
+    async fn retire_agent(
+        &self,
+        claim: &AgentClaim,
+        reason: &str,
+        expired_only: bool,
+    ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let active = sqlx::query_scalar::<_, String>(
-            "SELECT phase FROM agent_dispatch WHERE run_id=? AND attempt=?",
+        // Recheck expiry after waiting for the writer. In particular, a human
+        // may have retained the workspace since the scheduler's initial scan.
+        let Some(phase) = sqlx::query_scalar::<_, String>(
+            "SELECT phase FROM agent_dispatch WHERE run_id=? AND attempt=? AND worker=?
+             AND phase!='publishing' AND (NOT ? OR expires<=CURRENT_TIMESTAMP)
+             AND NOT EXISTS(SELECT 1 FROM publication_intents i WHERE i.run_id=agent_dispatch.run_id)",
         )
         .bind(&claim.run_id)
         .bind(&claim.attempt)
+        .bind(&claim.worker)
+        .bind(expired_only)
         .fetch_optional(&mut *tx)
-        .await?;
-        if active.as_deref() == Some("publishing") {
+        .await? else {
             return Ok(());
-        }
-        if active.as_deref() == Some("running") {
+        };
+        if phase == "running" {
             Self::transition_in(&mut tx, &claim.run_id, RunState::NeedsHuman, reason).await?;
         }
         sqlx::query("UPDATE agent_dispatch SET worker=NULL,attempt=NULL,expires=NULL WHERE run_id=? AND attempt=?")
@@ -940,8 +973,15 @@ impl Store {
             }
             tx.commit().await?;
         }
-        let runs: Vec<String> = sqlx::query_scalar("SELECT run_id FROM run_takeovers WHERE status='active' AND expires_at<=CURRENT_TIMESTAMP LIMIT 64")
-            .fetch_all(&self.pool).await?;
+        // Filter before LIMIT so unreadable runs cannot starve other leases.
+        // Keep the takeover evidence for recovery after repair.
+        let runs: Vec<String> = sqlx::query_scalar(
+            "SELECT l.run_id FROM run_takeovers l JOIN runs r ON r.id=l.run_id
+            WHERE l.status='active' AND l.expires_at<=CURRENT_TIMESTAMP
+            AND r.state IN (SELECT name FROM run_state_names) LIMIT 64",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         if !runs.is_empty() {
             let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
             for run in runs {
@@ -949,13 +989,41 @@ impl Store {
             }
             tx.commit().await?;
         }
-        let expired:Vec<AgentClaim>=sqlx::query_as("SELECT run_id,attempt,worker,pr_id FROM agent_dispatch WHERE worker IS NOT NULL AND phase!='publishing' AND expires<=CURRENT_TIMESTAMP").fetch_all(&self.pool).await?;
+        let expired: Vec<AgentClaim> = sqlx::query_as(
+            "SELECT run_id,attempt,worker,pr_id FROM agent_dispatch
+             WHERE worker IS NOT NULL AND phase!='publishing' AND expires<=CURRENT_TIMESTAMP",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         for claim in expired {
-            self.fail_agent(
+            self.retire_agent(
                 &claim,
                 "agent lease expired; inspect branch and checkpoint before retry",
+                true,
             )
             .await?;
+        }
+        // Only after both repair and worker exit/expiry can we log a valid
+        // transition. Never put an interrupted edit back into the queue.
+        let repaired: Vec<String> = sqlx::query_scalar(
+            "SELECT a.run_id FROM agent_dispatch a JOIN runs r ON r.id=a.run_id
+             WHERE a.phase='quarantined' AND a.worker IS NULL AND r.state='Working' LIMIT 32",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for run in repaired {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            if sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM agent_dispatch a JOIN runs r ON r.id=a.run_id
+                 WHERE a.run_id=? AND a.phase='quarantined' AND a.worker IS NULL AND r.state='Working')",
+            )
+            .bind(&run)
+            .fetch_one(&mut *tx)
+            .await? {
+                Self::transition_in(&mut tx, &run, RunState::NeedsHuman,
+                    "agent stopped; inspect last event, branch and checkpoint").await?;
+            }
+            tx.commit().await?;
         }
         Ok(())
     }

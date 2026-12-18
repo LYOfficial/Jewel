@@ -112,8 +112,8 @@ pub(super) fn workflow_files(repo: &FsPath, revision: &str) -> Result<Vec<String
 
 impl Snapshot {
     fn plan(&self, path: &str, changes: &[String]) -> Result<CheckPlan, String> {
-        let text =
-            read_blob(&self.repo, &self.target, path, 256 * 1024).map_err(|e| e.to_string())?;
+        let text = read_blob(&self.repo, &self.target, path, 256 * 1024)
+            .map_err(|e| api_error::git(&e))?;
         self.plan_definition(path, changes, &text)?
             .ok_or_else(|| "paths_mismatch".into())
     }
@@ -124,7 +124,7 @@ impl Snapshot {
         changes: &[String],
         text: &str,
     ) -> Result<Option<CheckPlan>, String> {
-        let workflow = parse_workflow(text).map_err(|e| e.to_string())?;
+        let workflow = parse_workflow(text).map_err(api_error::workflow)?;
         let Some(triggers) = &workflow.triggers else {
             return Err("event_mismatch".into());
         };
@@ -318,7 +318,7 @@ struct CheckDefinition {
 impl Snapshot {
     fn preview(&self, path: String, changes: &[String]) -> CheckDefinition {
         let definition = read_blob(&self.repo, &self.target, &path, 256 * 1024)
-            .map_err(|e| e.to_string())
+            .map_err(|e| api_error::git(&e))
             .and_then(|text| {
                 let plan = self.plan_definition(&path, changes, &text)?;
                 Ok((

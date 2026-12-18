@@ -89,11 +89,10 @@ pub async fn add(
     let title = input.title.trim();
     let text = input.public_key.trim();
     let invalid = || {
-        (
+        api_error::response(
             StatusCode::BAD_REQUEST,
-            Json(json!({"error":"请填写名称和一行 OpenSSH Ed25519 公钥"})),
+            "请填写名称和一行 OpenSSH Ed25519 公钥",
         )
-            .into_response()
     };
     if title.is_empty()
         || title.chars().count() > 80
@@ -111,11 +110,9 @@ pub async fn add(
         .add_git_key(session, title, &fingerprint(&key))
         .await
         .map_err(|err| match err {
-            StoreError::Conflict => (
-                StatusCode::CONFLICT,
-                Json(json!({"error":"公钥已登记或已达到 32 把上限"})),
-            )
-                .into_response(),
+            StoreError::Conflict => {
+                api_error::response(StatusCode::CONFLICT, "公钥已登记或已达到 32 把上限")
+            }
             _ => store_error(err),
         })?;
     Ok(StatusCode::CREATED)

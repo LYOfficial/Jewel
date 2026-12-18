@@ -217,11 +217,7 @@ pub(super) async fn manual(
         Err(e) => return store_error(e),
     };
     let Some(guard) = Guard::acquire(&id) else {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({"error":"probe_busy"})),
-        )
-            .into_response();
+        return api_error::response(StatusCode::TOO_MANY_REQUESTS, "probe_busy");
     };
     let result = run(&store, guard, Some(&actor)).await;
     if let Err(e) = store
@@ -597,11 +593,10 @@ pub(super) async fn run(
         || server.host_key_fingerprint.trim().is_empty()
         || server.status == "revoking"
     {
-        return Err((
+        return Err(api_error::response(
             StatusCode::CONFLICT,
-            Json(json!({"error":"probe_unconfirmed"})),
-        )
-            .into_response());
+            "probe_unconfirmed",
+        ));
     }
     let options = if actor.is_some() {
         enrollment::options(store, &server).await
@@ -631,11 +626,11 @@ pub(super) async fn run(
             } else {
                 StatusCode::BAD_GATEWAY
             };
-            Err((
+            Err(api_error::with(
                 status,
-                Json(json!({"error":e.code(),"status":server.status})),
-            )
-                .into_response())
+                e.code(),
+                json!({"status":server.status}),
+            ))
         }
     }
 }

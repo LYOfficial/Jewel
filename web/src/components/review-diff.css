@@ -76,7 +76,7 @@
   outline-offset: -2px;
 }
 .j-gutter button:hover {
-  background: var(--brand);
+  background: var(--brand-fill);
   color: white;
 }
 .j-inline {
@@ -135,9 +135,6 @@
   background: var(--bad-soft);
 }
 @media (width < 820px) {
-  #view:has(.j-inline textarea) + .j-new-task {
-    display: none;
-  }
   .j-diff-nav {
     padding-inline: 8px;
     gap: 4px;

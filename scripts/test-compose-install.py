@@ -8,11 +8,11 @@ from pathlib import Path
 import runpy
 import secrets
 import shutil
-import socket
 import subprocess
 import time
 from urllib.request import urlopen
 
+import demo_endpoint
 import demo_lease
 
 
@@ -26,12 +26,10 @@ def exercise(root, project):
     env['JEWEL_IMAGE'] = image
     shutil.copyfile(ROOT / 'docker-compose.yml', root / 'docker-compose.yml')
     restored = project + '-restore'
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        port = sock.getsockname()[1]
-    base = f'http://127.0.0.1:{port}'
+    bind = demo_endpoint.binding()
+    base = 'http://' + bind
     api.__globals__['base'] = base
-    env.update(JEWEL_HTTP_BIND=f'127.0.0.1:{port}', JEWEL_PUBLIC_BASE_URL=base)
+    env.update(JEWEL_HTTP_BIND=bind, JEWEL_PUBLIC_BASE_URL=base)
 
     def compose(name, *args):
         return subprocess.check_output(['docker', 'compose', '-p', name, *args], cwd=root,
@@ -43,6 +41,8 @@ def exercise(root, project):
     def start(name):
         started = time.monotonic()
         compose(name, 'up', '-d', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '60', 'jewel')
+        if compose(name, 'port', 'jewel', '3000') != bind:
+            raise RuntimeError('Unexpected installation endpoint')
         with urlopen(base + '/readyz', timeout=5) as response:
             assert json.load(response)['status'] == 'ready'
         with urlopen(base + '/', timeout=5) as response:
@@ -64,7 +64,7 @@ def exercise(root, project):
         host = record['HostConfig']
         assert host['ReadonlyRootfs'] and 'ALL' in host['CapDrop']
         assert any(opt.startswith('no-new-privileges') for opt in host['SecurityOpt'])
-        assert record['NetworkSettings']['Ports']['3000/tcp'] == [{'HostIp': '127.0.0.1', 'HostPort': str(port)}]
+        assert record['NetworkSettings']['Ports']['3000/tcp'] == [{'HostIp': '127.0.0.1', 'HostPort': bind.split(':')[1]}]
         data, = [m for m in record['Mounts'] if m['Destination'] == '/data']
         assert data['Type'] == 'volume' and data['RW'] and data['Name'] == name + '_jewel-data'
         assert compose(name, 'exec', '-T', 'jewel', 'id', '-u') == '10001'
@@ -125,6 +125,9 @@ def exercise(root, project):
 
 
 if __name__ == '__main__':
+    for key in ('NO_PROXY', 'no_proxy'):
+        os.environ[key] = '127.0.0.1,localhost,' + os.environ.get(key, '')
+    demo_endpoint.local_engine()
     lease = demo_lease.begin('install')
     fd = os.open(lease, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:

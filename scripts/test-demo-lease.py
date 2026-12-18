@@ -2,10 +2,30 @@
 """Exercise actual Compose and Buildx crash recovery on a disposable runner."""
 import os
 import secrets
+import socket
 import subprocess
 import sys
 
+import demo_endpoint
 import demo_lease as lease
+
+
+def check_endpoint():
+    with socket.socket() as installed:
+        installed.bind(('127.0.0.1', 0))
+        installed.listen()
+        busy = '127.0.0.1:' + str(installed.getsockname()[1])
+        selected = demo_endpoint.binding()
+        assert selected != busy and selected.startswith('127.0.0.1:')
+        assert demo_endpoint.binding('', 'http://' + selected) == selected
+        for bind, url in [(busy, ''), (selected, 'http://' + busy), ('0.0.0.0:3000', ''),
+                          ('', 'http://example.invalid'), ('', 'http://'), ('', 'http://' + selected + '/other')]:
+            try:
+                demo_endpoint.binding(bind, url)
+            except SystemExit:
+                continue
+            raise AssertionError('Unsafe demo endpoint accepted')
+    print('Demo endpoint: occupied, public and mismatched destinations rejected OK')
 
 
 def exercise():
@@ -73,4 +93,5 @@ sys.stdin.read()
 if __name__ == '__main__':
     if os.getenv('GITHUB_ACTIONS') != 'true' or os.getenv('RUNNER_ENVIRONMENT') != 'github-hosted':
         raise SystemExit('Only run on a disposable GitHub-hosted runner')
+    check_endpoint()
     exercise()

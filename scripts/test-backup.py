@@ -298,6 +298,26 @@ def exercise(root):
     cli('migrate')
     assert git('show-ref') == refs
     assert git('show', 'main:hello.txt').strip() == b'original'
+    # Two unreadable Runs must not stop an unrelated rebase from recovering.
+    # Reuse the real single-parent source and root commit for the publication.
+    pending = secrets.token_hex(16)
+    native = secrets.token_hex(16)
+    native_receipt = 'refs/jewel/publications/' + native
+    git('update-ref', 'refs/heads/agent/' + pending, source)
+    git('update-ref', 'refs/jewel/runs/' + pending, target)
+    git('update-ref', native_receipt, source)
+    refs = git('show-ref')
+    with closing(sqlite3.connect(data / 'jewel.db')) as db, db:
+        db.execute("INSERT INTO runs(id,task_id,state) VALUES(?,?,'Working')", (pending, task['id']))
+        db.execute("""INSERT INTO agent_dispatch(run_id,phase,worker,attempt,expires)
+                    VALUES(?,'publishing','live',?,CURRENT_TIMESTAMP)""", (pending, native))
+        db.execute("""INSERT INTO publication_intents(attempt,run_id,pr_id,target,base,revision,checkpoint,redactions)
+                    VALUES(?,?,?,'main',?,?,?,0)""", (native, pending, secrets.token_hex(16), target, source, target))
+        db.execute('UPDATE runs SET state=? WHERE id=?', (b'Working', pending))
+        db.execute('UPDATE runs SET state=? WHERE id=?', (b'Reviewing', reviewed))
+    git('update-ref', native_receipt, merged, source)
+    cli('serve', error='reconcile interrupted agent publications')
+    git('update-ref', native_receipt, source, merged)
     receipt = 'refs/jewel/merges/' + attempt
     git('update-ref', receipt, source, merged)
     cli('serve', error='reconcile interrupted PR merges')
@@ -305,6 +325,26 @@ def exercise(root):
     git('update-ref', pin, target, linear)
     cli('serve', error='reconcile interrupted PR merges')
     git('update-ref', pin, linear, target)
+    server = serve()
+    try:
+        assert api('runs', token=admin)['omitted'] == 2
+        with urlopen(base + '/metrics', timeout=5) as response:
+            metrics = response.read().decode().splitlines()
+            assert 'jewel_runs_unreadable 2' in metrics and 'jewel_runs_total 3' in metrics
+            assert not any(pending in line or reviewed in line for line in metrics)
+        assert api(replay, token=admin)['state'] == 'merged'
+        assert git('show-ref') == refs
+        with closing(sqlite3.connect(data / 'jewel.db')) as db:
+            assert db.execute('SELECT attempt FROM merge_intents').fetchall() == [(attempt,)]
+            assert db.execute('SELECT attempt,revoked FROM publication_intents').fetchall() == [(native, 1)]
+            assert db.execute('SELECT worker FROM agent_slots WHERE run_id=?', (pending,)).fetchone() == ('live',)
+            assert not db.execute('SELECT sequence FROM run_events WHERE run_id=?', (pending,)).fetchall()
+    finally:
+        server.terminate()
+        server.wait(timeout=10)
+    with closing(sqlite3.connect(data / 'jewel.db')) as db, db:
+        db.execute("UPDATE runs SET state='Working' WHERE id=?", (pending,))
+        db.execute("UPDATE runs SET state='Reviewing' WHERE id=?", (reviewed,))
     for restart in range(2):
         server = serve()
         try:
@@ -328,7 +368,14 @@ def exercise(root):
             assert replayed['merge_method'] == 'rebase' and replayed['merge_oid'] == tip
             assert all(replayed[k] == v for k, v in pins.items())
             assert api(f'runs/{reviewed}', token=admin)['state'] == 'Merged'
+            assert api(f'runs/{pending}', token=admin)['state'] == 'Reviewing'
+            with urlopen(base + '/metrics', timeout=5) as response:
+                assert 'jewel_runs_unreadable 0' in response.read().decode().splitlines()
             with closing(sqlite3.connect(data / 'jewel.db')) as db:
+                assert not db.execute('SELECT attempt FROM publication_intents').fetchall()
+                assert not db.execute('SELECT worker FROM agent_slots WHERE run_id=?', (pending,)).fetchall()
+                assert db.execute('SELECT count(*) FROM pull_requests WHERE source_branch=?',
+                                  ('agent/' + pending,)).fetchone() == (1,)
                 assert not db.execute('PRAGMA foreign_key_check').fetchall()
                 assert db.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='servers'").fetchone() == (3,)
                 assert db.execute("SELECT name,status FROM servers WHERE id='retired'").fetchone() == ('reuse', 'revoked')
@@ -350,6 +397,7 @@ def exercise(root):
             server.terminate()
             server.wait(timeout=10)
     print('Legacy server migration, same-name registration, restored views, triggers and isolated probe history OK')
+    print('Corrupt publication and merge: Git receipt enforcement, startup isolation, slot retention and repair OK')
     print('Merge and rebase CAS + SQLite abort, divergent replay, deleted source, wrong pins, two restarts and actor OK')
     print('Offline lock, WAL snapshot, checksum rejection, fresh restore, migration, Git refs and Run replay OK')
     del manifest['sha256'][snapshot]

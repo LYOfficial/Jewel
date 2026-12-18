@@ -164,11 +164,7 @@ pub(super) fn config_at(
 }
 
 fn changed() -> Response {
-    (
-        StatusCode::CONFLICT,
-        Json(json!({"error":"release_preview_changed"})),
-    )
-        .into_response()
+    api_error::response(StatusCode::CONFLICT, "release_preview_changed")
 }
 
 fn release_error(error: StoreError) -> Response {

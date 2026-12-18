@@ -109,9 +109,9 @@ impl WorkflowAction {
             (Advance | Rollback, "VerifyFailed") => (RunState::RollingBack, "rollback started"),
             (Advance, "RollingBack") => (RunState::RolledBack, "rollback completed"),
             (Advance, _) => {
-                return Err(StoreError::InvalidTransition(format!(
-                    "no workflow advance from {state}"
-                )))
+                return Err(StoreError::InvalidTransition(
+                    "workflow cannot advance from the current state".into(),
+                ))
             }
             (Approve, "Reviewing") => (RunState::Approved, "review approved"),
             (RequestChanges, "Reviewing") => (RunState::Rework, "review requested changes"),
@@ -192,10 +192,9 @@ impl Store {
                 return Err(StoreError::Forbidden);
             }
         }
-        if let Some(version) = expected {
-            if Self::run_in(&mut tx, id).await?.state_version != version {
-                return Err(StoreError::RunChanged);
-            }
+        let current = Self::run_in(&mut tx, id).await?;
+        if expected.is_some_and(|version| current.state_version != version) {
+            return Err(StoreError::RunChanged);
         }
         let run = Self::apply_transition(&mut tx, id, next, message).await?;
         tx.commit().await?;

@@ -118,9 +118,9 @@ impl Target {
         &self,
         path: &str,
     ) -> Result<(jewel_actions::Workflow, String), String> {
-        let text =
-            read_blob(&self.repo, &self.revision, path, 256 * 1024).map_err(|e| e.to_string())?;
-        let workflow = parse_workflow(&text).map_err(|e| e.to_string())?;
+        let text = read_blob(&self.repo, &self.revision, path, 256 * 1024)
+            .map_err(|e| api_error::git(&e))?;
+        let workflow = parse_workflow(&text).map_err(api_error::workflow)?;
         Ok((workflow, text))
     }
 
@@ -165,28 +165,26 @@ pub(super) async fn run_graphs(
                 Ok(rows) => rows,
                 Err(e) if e == "event_mismatch" => continue,
                 Err(reason) => {
-                    return Err((
+                    return Err(api_error::with(
                         StatusCode::UNPROCESSABLE_ENTITY,
-                        Json(json!({"error":"invalid_run_workflow","path":path,"reason":reason})),
-                    )
-                        .into_response())
+                        "invalid_run_workflow",
+                        json!({"path":path,"reason":reason}),
+                    ))
                 }
             };
             if !budget.accepts(path, &rows) {
-                return Err((
+                return Err(api_error::response(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(json!({"error":"run_workflow_limit"})),
-                )
-                    .into_response());
+                    "run_workflow_limit",
+                ));
             }
             graphs.push((path.clone(), rows));
         }
         if graphs.is_empty() {
-            return Err((
+            return Err(api_error::response(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({"error":"no_run_workflow"})),
-            )
-                .into_response());
+                "no_run_workflow",
+            ));
         }
         if branch_head(&target.repo, &target.branch).map_err(git_edit_error)? != target.revision {
             return Err(git_edit_error(GitError::CasRejected));

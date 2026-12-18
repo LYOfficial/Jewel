@@ -237,7 +237,8 @@ macro_rules! manual_runs {
     ($suffix:literal) => { concat!("SELECT r.id,t.title,r.state FROM forge_pulls p
     JOIN repositories repo ON repo.id=p.repository_id AND repo.default_branch=p.target_branch
     JOIN tasks t ON t.repository_id=p.repository_id JOIN runs r ON r.task_id=t.id
-    WHERE p.id=?1 AND p.state='open' AND p.imported_at IS NULL AND p.source_branch NOT GLOB 'agent/*' ", $suffix) };
+    WHERE p.id=? AND p.state='open' AND p.imported_at IS NULL AND p.source_branch NOT GLOB 'agent/*'
+    AND r.state IN (SELECT name FROM run_state_names) ", $suffix) };
 }
 
 #[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
@@ -304,8 +305,8 @@ impl CheckSource {
                 return Err(StoreError::Forbidden);
             }
             let eligible = sqlx::query(manual_runs!(
-                "AND r.id=?2 AND EXISTS(
-                SELECT 1 FROM users WHERE id=?3 AND kind='human' AND (is_superadmin OR id=?4))"
+                "AND r.id=? AND EXISTS(
+                SELECT 1 FROM users WHERE id=? AND kind='human' AND (is_superadmin OR id=?))"
             ))
             .bind(&self.pr_id)
             .bind(first.run_id)
@@ -553,13 +554,12 @@ impl Store {
             if !human {
                 return Ok(("unlinked", vec![]));
             }
-            let mut runs: Vec<CheckRun> = sqlx::query_as(manual_runs!(
-                "ORDER BY r.created_at DESC,r.id DESC LIMIT ?2"
-            ))
-            .bind(pr)
-            .bind(if results_only { 1 } else { 50 })
-            .fetch_all(&mut **tx)
-            .await?;
+            let mut runs: Vec<CheckRun> =
+                sqlx::query_as(manual_runs!("ORDER BY r.created_at DESC,r.id DESC LIMIT ?"))
+                    .bind(pr)
+                    .bind(if results_only { 1 } else { 50 })
+                    .fetch_all(&mut **tx)
+                    .await?;
             let Some(first) = runs.first() else {
                 return Ok(("unlinked", vec![]));
             };

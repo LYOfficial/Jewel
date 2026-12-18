@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{metrics, store_error, ModelChatRequest};
+use super::{api_error, metrics, store_error, ModelChatRequest};
 use axum::{
     body::Body,
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    Json,
 };
 use jewel_store::{Store, StoreError};
 use serde_json::{json, Value};
@@ -139,9 +138,9 @@ pub(super) async fn send(
                         StatusCode::TOO_MANY_REQUESTS
                     }
                     StoreError::NotFound => StatusCode::UNAUTHORIZED,
-                    _ => StatusCode::FORBIDDEN,
+                    _ => return store_error(error),
                 };
-                (status, Json(json!({"error": error.to_string()}))).into_response()
+                api_error::response(status, &error.to_string())
             })?;
         let start = Instant::now();
         if start >= deadline {
@@ -156,7 +155,10 @@ pub(super) async fn send(
         let (status, message, delay) = match result {
             Ok(response) if response.status().is_success() => return Ok((response, usage_id)),
             Ok(response) => {
-                let status = response.status();
+                let status = match response.status() {
+                    s if s.is_client_error() || s.is_server_error() => s,
+                    _ => StatusCode::BAD_GATEWAY,
+                };
                 let delay = match status.as_u16() {
                     429 | 503 | 529 => retry_delay(attempt, response.headers()),
                     _ => None,
@@ -170,11 +172,10 @@ pub(super) async fn send(
                 retry_delay(attempt, &HeaderMap::new()),
             ),
             Err(_) => {
-                return Err((
+                return Err(api_error::response(
                     StatusCode::BAD_GATEWAY,
-                    Json(json!({"error":"model provider unavailable"})),
-                )
-                    .into_response())
+                    "model provider unavailable",
+                ))
             }
         };
         // Retain the attempt for RPM and audit totals. Never hold the write
@@ -184,7 +185,7 @@ pub(super) async fn send(
             .await
             .map_err(store_error)?;
         let Some(delay) = delay.filter(|d| Instant::now() + *d < deadline) else {
-            return Err((status, Json(json!({"error":message}))).into_response());
+            return Err(api_error::response(status, message));
         };
         tokio::time::sleep(delay).await;
         attempt += 1;
@@ -192,11 +193,7 @@ pub(super) async fn send(
 }
 
 fn gateway_timeout() -> Response {
-    (
-        StatusCode::GATEWAY_TIMEOUT,
-        Json(json!({"error":"model gateway timeout"})),
-    )
-        .into_response()
+    api_error::response(StatusCode::GATEWAY_TIMEOUT, "model gateway timeout")
 }
 
 pub(super) fn provider_body(

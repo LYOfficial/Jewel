@@ -61,7 +61,7 @@
   background: var(--card);
 }
 .j-run-steps [data-kind="ok"] span {
-  background: var(--ok);
+  background: var(--ok-fill);
   color: white;
 }
 .j-run-steps button:is([aria-current]:not([data-kind="ok"]), :enabled:hover) span {
@@ -72,6 +72,23 @@
   height: 9px;
   border-radius: 50%;
   background: currentColor;
+}
+@media (width < 620px) {
+  .j-run-steps {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    row-gap: 12px;
+    overflow: visible;
+  }
+  .j-run-steps button {
+    min-height: 44px;
+    align-content: start;
+    gap: 4px;
+    line-height: 1.25;
+  }
+  .j-run-steps button:nth-child(5)::before {
+    content: none;
+  }
 }
 .j-run-event {
   display: flex;
@@ -442,7 +459,7 @@ body:has(.j-run-drawer[open]) {
   border-radius: 50%;
 }
 .j-run-follow input:checked {
-  background: var(--brand);
+  background: var(--brand-fill);
 }
 .j-run-follow input:checked::before {
   transform: translateX(16px);
@@ -460,9 +477,6 @@ body:has(.j-run-drawer[open]) {
   border-color: color-mix(in srgb, var(--bad) 45%, transparent);
 }
 @media (width < 820px) {
-  #view:has(.j-run-actions) + .j-new-task {
-    display: none;
-  }
   .j-run-guidance :is(input, button, select) {
     scroll-margin-block: 80px 120px;
   }

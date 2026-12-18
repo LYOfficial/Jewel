@@ -517,6 +517,15 @@ macro_rules! run_states {
 
         impl RunState {
             pub const ALL: &'static [Self] = &[$(Self::$state),+];
+
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$state => stringify!($state)),+ }
+            }
+
+            // SQLite stores the literal state name, never a JSON string.
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name { $(stringify!($state) => Some(Self::$state),)+ _ => None }
+            }
         }
     };
 }

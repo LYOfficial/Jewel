@@ -205,7 +205,7 @@ fn failure(error: StoreError) -> Response {
         ),
         other => return store_error(other),
     };
-    (status, Json(json!({"error":code}))).into_response()
+    api_error::response(status, code)
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]

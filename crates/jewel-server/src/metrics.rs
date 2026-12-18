@@ -89,6 +89,7 @@ pub(super) async fn scrape(
         ),
         ("runs_total", "counter", s.runs),
         ("runs_queued", "gauge", s.queued_runs),
+        ("runs_unreadable", "gauge", s.unreadable_runs),
         ("jobs_total", "counter", s.jobs),
         ("jobs_queued", "gauge", s.queued_jobs),
         ("jobs_running", "gauge", s.running_jobs),

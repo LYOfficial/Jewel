@@ -48,11 +48,8 @@ def api(path, body=None, status=200, token=session):
         if path.endswith(('/file', '/commit', '/list')) and status == 200:
             assert response.headers['Cache-Control'] == 'private, no-store'
         raw = response.read()
-        if status == 422 and response.headers.get_content_type() == 'text/plain':
-            assert b'unknown field' in raw and b'holder' in raw
-            return None
         result = json.loads(raw) if raw else None
-        if '/takeover/' in path and status == 200:
+        if '/takeover/' in path:
             contract.check(path.rsplit('/', 1)[1], body, status, result)
         return result
 
@@ -192,7 +189,8 @@ try:
     api(commit, dict(submit, files={'test_health.py': file['sha256']}), 409)
     api(commit, dict(submit, files={'.git/config': file['sha256']}), 422)
     api(commit, dict(submit, files={}), 422)
-    api(commit, dict(submit, holder='other'), 422)
+    problem = api(commit, dict(submit, holder='other'), 422)
+    assert problem['code'] == 'invalid_fields' and 'holder' not in str(problem)
     assert not events_of('workspace.committed')
     result = api(commit, submit)
     contract.require(WORKSPACE)

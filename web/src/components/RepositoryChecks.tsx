@@ -185,7 +185,7 @@ function Instance({ name }: { name: string }) {
 export default function RepositoryChecks({ api, pr, source, target, locked, refreshDiff }: Props) {
   const { id, edit_revision: editRevision, source_branch, target_branch } = pr;
   const branches = useMemo(() => ({ id, source_branch, target_branch }), [id, source_branch, target_branch]);
-  const { tr, term } = useLanguage();
+  const { tr, term, diagnostic } = useLanguage();
   const url = `/api/v1/pull-requests/${encodeURIComponent(id)}/checks`;
   const [preview, setPreview] = useState<Preview>();
   const [error, setError] = useFeedback();
@@ -583,7 +583,7 @@ export default function RepositoryChecks({ api, pr, source, target, locked, refr
                   ) : (
                     <details className="mt-1 text-xs">
                       <summary className="cursor-pointer py-2 text-[var(--warn)]">{tr("checksInvalid")}</summary>
-                      <code className="j-muted whitespace-pre-wrap">{file?.reason}</code>
+                      <p className="j-muted whitespace-pre-wrap">{file?.reason && diagnostic(file.reason)}</p>
                     </details>
                   )}
                 </div>

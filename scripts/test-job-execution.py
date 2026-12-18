@@ -102,7 +102,8 @@ def exercise(base, run):
                     pending = pool.submit(api, url, body, 403, admin)
                     wait(path, 'running')
                     api('auth/logout', {}, 204, admin)
-                    assert set(pending.result(timeout=25)) == {'error'}
+                    rejected = pending.result(timeout=25)
+                    assert set(rejected) == {'error', 'code', 'message', 'details'} and rejected['code'] == 'server_access_denied'
             else:
                 assert key == 'disconnect'
                 with closing(HTTPConnection(server.hostname, server.port, timeout=10)) as client:

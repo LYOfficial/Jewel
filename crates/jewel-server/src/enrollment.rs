@@ -204,7 +204,7 @@ struct ServerIdentity {
 }
 
 fn error(status: StatusCode, text: &str) -> Response {
-    (status, Json(json!({"error": text}))).into_response()
+    api_error::response(status, text)
 }
 
 // Serde diagnostics can quote a supplied secret, including an invalid enum

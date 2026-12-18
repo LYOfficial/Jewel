@@ -61,10 +61,14 @@ CREATE TRIGGER IF NOT EXISTS webhook_review AFTER INSERT ON reviews BEGIN
     INSERT INTO webhook_events SELECT repository_id,'review',json_object('id',NEW.id,'pr_id',NEW.pull_request_id,'decision',NEW.decision)
         FROM pull_requests WHERE id=NEW.pull_request_id AND NOT EXISTS (SELECT 1 FROM import_origins WHERE local_id=NEW.pull_request_id);
 END;
-CREATE TRIGGER IF NOT EXISTS webhook_run_created AFTER INSERT ON runs BEGIN
+DROP TRIGGER IF EXISTS webhook_run_created;
+DROP TRIGGER IF EXISTS webhook_run_changed;
+CREATE TRIGGER webhook_run_created AFTER INSERT ON runs
+WHEN NEW.state IN (SELECT name FROM run_state_names) BEGIN
     INSERT INTO webhook_events SELECT repository_id,'run',json_object('id',NEW.id,'state',NEW.state) FROM tasks WHERE id=NEW.task_id;
 END;
-CREATE TRIGGER IF NOT EXISTS webhook_run_changed AFTER UPDATE OF state ON runs WHEN OLD.state!=NEW.state BEGIN
+CREATE TRIGGER webhook_run_changed AFTER UPDATE OF state ON runs
+WHEN OLD.state!=NEW.state AND NEW.state IN (SELECT name FROM run_state_names) BEGIN
     INSERT INTO webhook_events SELECT repository_id,'run',json_object('id',NEW.id,'state',NEW.state) FROM tasks WHERE id=NEW.task_id;
 END;
 CREATE TRIGGER IF NOT EXISTS webhook_deploy_created AFTER INSERT ON deployments BEGIN

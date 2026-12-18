@@ -36,6 +36,9 @@ async fn authorized(
     if reader.check_run(tx, run).await?.member().is_some() && write {
         return Err(StoreError::Forbidden);
     }
+    if write {
+        Store::run_in(tx, run).await?;
+    }
     Store::task_for_run_in(tx, run).await
 }
 
@@ -124,6 +127,9 @@ impl Store {
             return Err(StoreError::RunChanged);
         }
         if published {
+            // Never copy an unknown state into the event log. Preserve the
+            // intent for reconciliation after the run has been repaired.
+            Self::run_in(&mut tx, run).await?;
             let event = serde_json::json!({"kind":"checkpoint.appended", "run_id":run,
                 "business_commit":intent.business_commit, "checkpoint":intent.checkpoint,
                 "redactions":intent.redactions})

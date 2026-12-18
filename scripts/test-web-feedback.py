@@ -191,12 +191,19 @@ def exercise(page, base, password):
     select.select_option(key['id'])
     dialog.get_by_role('button', name=m['readServerIdentity']).click()
     dialog.get_by_role('checkbox').check()
-    page.route(register, lambda r: r.fulfill(status=502, json=dict(error='server_registration_unknown')), times=1)
+    login_error = 'SSH 登录失败，请检查用户名、登录方式和凭据。'
+    rejected = dict(code='ssh_login_failed', message=login_error, details=dict(http_status=502), error=login_error)
+    page.route(register, lambda r: r.fulfill(status=502, json=rejected), times=1)
+    dialog.get_by_role('button', name=m['signInAndAdd']).click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['errors'][login_error])
+    expect(dialog.locator('button[type=submit]')).to_be_enabled()
+    unknown = dict(code='bad_gateway', message='bad gateway', details=dict(http_status=502), error='bad_gateway')
+    page.route(register, lambda r: r.fulfill(status=502, json=unknown), times=1)
     with page.expect_response(base + '/api/v1/bootstrap'):
         dialog.get_by_role('button', name=m['signInAndAdd']).click()
     expect(dialog.get_by_role('alert')).to_have_text(m['errors']['server_registration_unknown'])
     expect(dialog.locator('button[type=submit]')).to_be_disabled()
-    assert calls.count(register) == 3
+    assert calls.count(register) == 4
     dialog.get_by_role('button', name=m['close'], exact=True).click()
     page.goto(base + '/#/settings')
     vault = page.locator('section').filter(has_text=m['personalKeyVault']).filter(has_text='fixture')
@@ -920,11 +927,72 @@ def check_quick_search(page, admin):
     page.unroute(unavailable)
     error.get_by_role('button').click()
     expect(page.locator('#view h1')).to_be_visible()
-    for lang, width in [('en', 360), ('zh-TW', 390), ('zh-CN', 1440)]:
+    # The first Tab must bypass both the desktop rail and mobile search. A
+    # skip action must not replace the hash or trigger a second bootstrap.
+    page.keyboard.press('Tab')
+    skip = page.locator('.j-skip')
+    expect(skip).to_be_focused()
+    expect(skip).to_be_in_viewport()
+    view = page.locator('#view')
+    home = page.url
+    skip.press('Enter')
+    expect(view).to_be_focused()
+    page.keyboard.press('Tab')
+    assert view.evaluate('el => el.contains(document.activeElement)') and page.url == home
+    for lang, width in [('en', 360), ('zh-TW', 390), ('zh-CN', 360), ('zh-CN', 1440)]:
         page.set_viewport_size(dict(width=width, height=844 if width < 400 else 900))
         picker.select_option(lang)
         picker.focus()
         w = messages[lang]
+        expect(skip).to_have_accessible_name(w['skipNavigation'])
+        expect(page).to_have_title(w['dashboard'] + ' · Jewel')
+        if width >= 820:
+            page.evaluate('document.documentElement.style.fontSize = "32px"')
+            for screen in (820, width):
+                page.set_viewport_size(dict(width=screen, height=900))
+                assert page.locator('.j-quick label').evaluate('''el => el.scrollHeight <= el.clientHeight + 1
+                    && el.scrollWidth <= el.clientWidth + 1 && el.querySelector('input').clientWidth >= 44''')
+            page.evaluate('document.documentElement.style.removeProperty("font-size")')
+        navigation = page.get_by_role('navigation', name=w['navigation'], exact=True)
+        expect(navigation.get_by_role('link', name=w['dashboard'], exact=True)).to_have_attribute('aria-current', 'page')
+        if width < 400:
+            assert navigation.locator('a').evaluate_all('links => links.length === 5 && links.every(a => a.offsetHeight >= 44 && a.offsetWidth >= 44)')
+            # Larger browser defaults used to collapse search under the language
+            # picker, then push the profile button beyond the viewport.
+            for size in [16, 24, 32]:
+                page.evaluate('em => document.documentElement.style.fontSize = em + "px"', size)
+                assert page.evaluate('''() => {
+                    const dock = document.querySelector('main > nav');
+                    const rect = dock.getBoundingClientRect();
+                    let right = 0;
+                    if (dock.children.length !== 6 || ![...dock.children].every(el => {
+                        const box = el.getBoundingClientRect();
+                        const ok = box.width >= 44 && box.height >= 44 && box.left >= right && box.right <= innerWidth
+                            && box.top >= rect.top && box.bottom <= rect.bottom && el.scrollWidth <= el.clientWidth + 1;
+                        right = box.right;
+                        return ok;
+                    })) return false;
+                    const controls = document.querySelectorAll('main > header > a, .j-quick label, main > header select, main > header button[aria-expanded]');
+                    let edge = 0;
+                    return document.documentElement.scrollWidth <= innerWidth && controls.length === 4 && [...controls].every(el => {
+                        const box = el.getBoundingClientRect();
+                        const ok = box.width >= 44 && box.height >= 44 && box.left >= edge && box.right <= innerWidth;
+                        edge = box.right;
+                        return ok;
+                    });
+                }'''), (lang, size)
+            page.locator('.j-quick label').click()
+            expect(listing).to_be_visible()
+            expect(page.locator('.j-new-task')).to_be_hidden()
+            page.keyboard.press('Escape')
+            page.evaluate('document.documentElement.style.removeProperty("font-size")')
+            launch = page.locator('.j-new-task')
+            launch.click()
+            expect(page.locator('dialog.j-task [name=title]')).to_be_focused()
+            page.keyboard.press('Escape')
+            expect(launch).to_be_focused()
+            expect(launch).to_have_css('opacity', '1')
+            picker.focus()
         search = page.get_by_role('combobox', name=w['globalSearch'])
         page.keyboard.press('Meta+k' if lang == 'zh-TW' else 'Control+k')
         expect(search).to_be_focused()
@@ -992,6 +1060,14 @@ def check_quick_search(page, admin):
     search.press('Enter')
     page.wait_for_url(base + '/#/run/' + run)
     expect(page.locator('#view h1')).to_contain_text('Quickfind 21')
+    expect(page).to_have_title(w['runDetails'] + ' · Jewel')
+    expect(view).to_have_accessible_name(w['runDetails'])
+    expect(view).to_be_focused()
+    expect(navigation.get_by_role('link', name=w['runs'], exact=True)).to_have_attribute('aria-current', 'location')
+    navigation.get_by_role('link', name=w['repositories'], exact=True).press('Enter')
+    page.wait_for_url(base + '/#/repos')
+    expect(view).to_be_focused()
+    expect(navigation.get_by_role('link', name=w['repositories'], exact=True)).to_have_attribute('aria-current', 'page')
     for path, heading in [('states', 'statusComponents'), ('setup', 'initialSetup')]:
         page.goto(base + '/#/' + path)
         expect(page.get_by_role('heading', name=w[heading], exact=True)).to_be_visible()
@@ -1095,7 +1171,9 @@ def check_legacy_job(page, directory, admin):
     base = api.__globals__['base']
     chunks = ROOT / 'web/dist/_next/static/chunks'
     panel, = [file.name for file in chunks.glob('*.js') if b'j-manual-workflow' in file.read_bytes()]
-    assert panel not in (ROOT / 'web/dist/index.html').read_text(encoding='utf8')
+    activity, = [file.name for file in chunks.glob('*.js') if b'j-run-event' in file.read_bytes()]
+    initial = (ROOT / 'web/dist/index.html').read_text(encoding='utf8')
+    assert panel != activity and panel not in initial and activity not in initial
     url = base + '/_next/static/chunks/' + panel
     page.route(url, lambda route: route.fulfill(status=404, body=''))
     page.goto(base + '/#/run/' + run)
@@ -1105,10 +1183,23 @@ def check_legacy_job(page, directory, admin):
     expect(page.locator('.j-run-panels')).to_be_visible()
     expect(page.get_by_role('heading', name='Recovery', exact=True)).to_be_visible()
     page.unroute(url)
-    alert.get_by_role('button', name=m['refresh']).click()
+    # Retire just the activity script on the next document. The heading and
+    # jobs should survive even when the panel was requested during bootstrap.
+    activity_url = base + '/_next/static/chunks/' + activity + '*'
+    page.route(activity_url, lambda route: route.fulfill(status=404, body=''))
+    with page.expect_response(activity_url) as unavailable:
+        alert.get_by_role('button', name=m['refresh']).click()
+    assert unavailable.value.status == 404
+    expect(alert).to_be_visible(timeout=10000)
+    expect(page.get_by_role('heading', name='Recovery', exact=True)).to_be_visible()
+    expect(page.locator('.j-run-panels')).to_have_count(0)
     timer = page.get_by_role('button').filter(has_text='timer')
+    expect(timer).to_be_visible()
+    page.unroute(activity_url)
+    alert.get_by_role('button', name=m['refresh']).click()
+    expect(page.locator('.j-run-panels')).to_be_visible()
     timer.click()
-    print('Deferred jobs: missing script isolated to the job card; run panels and refresh recovery OK')
+    print('Deferred jobs and activity: independent failures, usable sibling and same-Run reload recovery OK')
     for lang, m in messages.items():
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
         expect(page.get_by_text(m['errors']['job has no commands'], exact=True)).to_be_visible(timeout=12000)
@@ -1724,6 +1815,37 @@ def check_run_controls(page, directory, admin):
     expect(page.get_by_text(m['runUnconfirmed'], exact=True)).to_have_count(0)
     print('Run controls: conflict, lost receipts, locked retry, trilingual recovery, resume, review and cancellation OK')
 
+    # One unreadable record must not prevent navigation to another Run.
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        with db:
+            db.execute('UPDATE runs SET state=? WHERE id=?', (r'\u0043reated', run))
+        page.goto(root+'/#/runs')
+        page.reload()
+        view = page.locator('#view')
+        broken = view.locator(f'a[href="#/run/{run}"]')
+        working = view.locator(f'a[href="#/run/{review}"]')
+        for lang, text in messages.items():
+            picker.select_option(lang)
+            expect(view.get_by_role('status').filter(has_text=text['omittedRuns'].format(1))).to_be_visible()
+            expect(broken).to_have_count(0)
+            expect(working).to_be_visible()
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        with db:
+            db.execute("UPDATE runs SET state='Cancelled' WHERE id=?", (run,))
+    snapshot = api('bootstrap', token=admin)
+    malformed = dict(snapshot, runs=[dict(snapshot['runs'][0], state='constructor'), *snapshot['runs'][1:]])
+    for bad in (dict(snapshot, omittedRuns='1'), dict(snapshot, omittedRuns=0), malformed):
+        page.route(root+'/api/v1/bootstrap', lambda r, _req, data=bad: r.fulfill(json=data), times=1)
+        page.reload()
+        expect(view.get_by_role('alert')).to_contain_text(m['couldNotLoadDataTryAgain'])
+        expect(working).to_have_count(0)
+    view.get_by_role('button', name=m['refresh'], exact=True).click()
+    expect(broken).to_be_visible()
+    expect(view.get_by_text(m['omittedRuns'].format(1))).to_have_count(0)
+    working.click()
+    expect(pause).to_be_enabled()
+    print('Run list: trilingual isolation, invalid counts and state rejection, repair and detail navigation OK')
+
 
 def check_run_panels(page, directory, admin):
     api = fixture['api']
@@ -1848,6 +1970,14 @@ def check_run_panels(page, directory, admin):
         expect(grips).to_have_count(0)
         for lang, m in messages.items():
             picker.select_option(lang)
+            assert page.locator('.j-run-steps').evaluate('''rail => {
+                const box = rail.getBoundingClientRect();
+                return rail.children.length === 8 && [...rail.children].every(el => {
+                    const r = el.getBoundingClientRect();
+                    return r.left >= box.left && r.right <= box.right && r.width >= 44 && r.height >= 44
+                        && el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1;
+                });
+            }'''), (lang, width)
             toggle.first.click()
             expect(page.locator('#run-timeline')).to_be_visible()
             page.locator('.j-run-event').first.click()

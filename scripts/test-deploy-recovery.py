@@ -315,12 +315,10 @@ def check_manual(base, server, run, revision):
         with response:
             status = response.status
             assert status in expected, (path, status)
-            if status >= 400:
-                return None
             assert response.headers.get('Cache-Control') == 'private, no-store'
             value = json.load(response)
         contract.check('deploy-' + path.rsplit('/', 1)[-1], body, status, value)
-        return value
+        return value if status < 400 else None
 
     # Never replace the service selected for the later proxy test. Cancel a
     # harmless command and verify rollback over a second SSH connection.

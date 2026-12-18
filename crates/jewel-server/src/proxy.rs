@@ -551,11 +551,10 @@ pub(super) async fn create(
         ("custom", Some(chain), Some(private)) => match manager.seal(&host, &chain, &private) {
             Ok(c) => Some(c),
             Err(_) => {
-                return (
+                return api_error::response(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({"error":"请检查证书有效期、域名及私钥是否匹配"})),
+                    "请检查证书有效期、域名及私钥是否匹配",
                 )
-                    .into_response()
             }
         },
         _ => return StatusCode::BAD_REQUEST.into_response(),
@@ -564,7 +563,10 @@ pub(super) async fn create(
         timeout(Duration::from_secs(5), manager.check_dns(&host)).await,
         Ok(Ok(()))
     ) {
-        return (StatusCode::CONFLICT, Json(json!({"error":"请将该域名的所有 A / AAAA 记录指向 Jewel 入口，待 DNS 生效后重试。"}))).into_response();
+        return api_error::response(
+            StatusCode::CONFLICT,
+            "请将该域名的所有 A / AAAA 记录指向 Jewel 入口，待 DNS 生效后重试。",
+        );
     }
     let result = store
         .approve_proxy(

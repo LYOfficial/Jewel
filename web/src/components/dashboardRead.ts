@@ -1,9 +1,51 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import type { DataState, Deployment } from "./JewelApp";
+import type { DataState, Deployment, Run } from "./JewelApp";
 import type { Inbox } from "./Inbox";
 import { count, validServers } from "./serverRead";
 
 const text = (s: unknown) => typeof s === "string" && s.length > 0;
+
+// Persisted Run states are exact names. Historical events can also carry
+// stage labels and must not be treated as authoritative Run receipts.
+const phases: Record<string, number> = {
+  Created: 0,
+  Queued: 1,
+  Planning: 2,
+  Working: 3,
+  PrCreated: 4,
+  Reviewing: 5,
+  Rework: 3,
+  Approved: 6,
+  Merging: 6,
+  Merged: 6,
+  Deploying: 7,
+  Verifying: 7,
+  Succeeded: 8,
+  MergeConflict: 6,
+  DeployFailed: 7,
+  VerifyFailed: 7,
+  RollingBack: 7,
+  RolledBack: 7,
+  Paused: 1,
+  Cancelled: 1,
+  NeedsHuman: 3,
+};
+
+export function phaseIndex(value: string) {
+  if (Object.hasOwn(phases, value)) return phases[value];
+  return value === "PR" ? 4 : value === "Review" ? 5 : value === "Merge" ? 6 : 1;
+}
+
+export function validRecord(run: Run, id: string) {
+  return (
+    run?.id === id &&
+    typeof run.state === "string" &&
+    Object.hasOwn(phases, run.state) &&
+    [run.task_id, run.created_at, run.updated_at].every(text) &&
+    count(run.state_version) &&
+    count(run.rework_count)
+  );
+}
 
 function rows<T extends { id: string }>(items: T[], validate: (item: T) => boolean) {
   if (!Array.isArray(items)) return false;
@@ -99,11 +141,8 @@ export function validDashboard(data: DataState) {
         [t.repository_id, t.repository_name, t.repository_owner, t.created_at].every(text) &&
         typeof t.title === "string",
     ) &&
-    rows(
-      data.runs,
-      (r) =>
-        [r.task_id, r.state, r.created_at, r.updated_at].every(text) && count(r.state_version) && count(r.rework_count),
-    ) &&
+    (data.omittedRuns === undefined || (count(data.omittedRuns) && data.omittedRuns > 0)) &&
+    rows(data.runs, (run) => validRecord(run, run.id)) &&
     rows(
       data.pullRequests,
       (p) =>

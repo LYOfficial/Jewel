@@ -80,7 +80,9 @@ def main(base, deploy, worker, revision):
                 contract.check('docker', body, response.status, result)
                 return result['docker']
         except HTTPError as exc:
-            assert exc.code == expected, (method, exc.code, exc.read()[:300])
+            with exc:
+                assert exc.code == expected, (method, exc.code)
+                contract.check('docker', body, exc.code, json.load(exc))
 
     for service in ('jewel', 'sshd-worker'):
         compose('exec', '-T', service, 'test', '!', '-S', '/var/run/docker.sock')

@@ -45,7 +45,7 @@ fn null_key() -> utoipa::openapi::schema::Object {
 }
 
 fn error(status: StatusCode, code: &str) -> Response {
-    (status, Json(json!({"error":code}))).into_response()
+    api_error::response(status, code)
 }
 
 fn remote(e: SshClientError) -> Response {

@@ -44,16 +44,10 @@ fn destination(raw: &str) -> Option<reqwest::Url> {
 
 fn failure(error: StoreError) -> Response {
     match error {
-        StoreError::Conflict => (
-            StatusCode::CONFLICT,
-            Json(json!({"error":"webhook_conflict"})),
-        )
-            .into_response(),
-        StoreError::InvalidMasterKey => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error":"webhook_key_unavailable"})),
-        )
-            .into_response(),
+        StoreError::Conflict => api_error::response(StatusCode::CONFLICT, "webhook_conflict"),
+        StoreError::InvalidMasterKey => {
+            api_error::response(StatusCode::SERVICE_UNAVAILABLE, "webhook_key_unavailable")
+        }
         StoreError::Database(_) | StoreError::Encryption => {
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }

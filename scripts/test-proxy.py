@@ -27,16 +27,18 @@ def main(base, deployment):
     def api(path='/proxy', body=None, expected=200, token=session):
         req = Request(base + '/api/v1' + path, json.dumps(body).encode() if body is not None else None,
                       {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
+        if path == '/proxy':
+            operation = 'proxy-settings' if body is None else 'approve-proxy'
+        elif path.endswith('/probe'):
+            operation = 'probe'
+        else:
+            operation = 'expose' if path.endswith('/expose') else 'change-proxy'
         try:
             with urlopen(req, timeout=10) as response:
                 assert response.status == expected, (path, response.status)
                 result = json.load(response)
                 if not path.endswith('/probe'):
                     assert response.headers['Cache-Control'] == 'private, no-store'
-                    if path == '/proxy':
-                        operation = 'proxy-settings' if body is None else 'approve-proxy'
-                    else:
-                        operation = 'expose' if path.endswith('/expose') else 'change-proxy'
                     contract.check(operation, body, response.status, result)
                     if body is not None:
                         assert result == {'ok': True}
@@ -47,6 +49,7 @@ def main(base, deployment):
                 return None
             with exc:
                 assert exc.code == expected, (path, exc.code)
+                contract.check(operation, body, exc.code, json.load(exc))
 
     def http(host):
         return jewel('curl', '-sS', '--max-time', '8', '-w', '%{http_code}', '-H', 'Host: ' + host,

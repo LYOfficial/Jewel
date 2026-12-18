@@ -117,13 +117,7 @@ pub(super) async fn guide(
         jewel_store::ReplayReader::capture(Some(server_access::member_session(&auth, &headers)?))
             .map_err(store_error)?;
     input.text = input.text.trim().to_owned();
-    let invalid = || {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":"guidance_invalid"})),
-        )
-            .into_response()
-    };
+    let invalid = || api_error::response(StatusCode::BAD_REQUEST, "guidance_invalid");
     if input.text.is_empty()
         || input.text.chars().count() > 500
         || input.text.chars().any(char::is_control)
@@ -154,11 +148,10 @@ pub(super) async fn guide(
         Ok(sequence) => {
             Ok((StatusCode::ACCEPTED, Json(GuidanceReceipt { sequence })).into_response())
         }
-        Err(StoreError::Conflict) => Err((
+        Err(StoreError::Conflict) => Err(api_error::response(
             StatusCode::CONFLICT,
-            Json(json!({"error":"guidance_changed"})),
-        )
-            .into_response()),
+            "guidance_changed",
+        )),
         Err(e) => Err(store_error(e)),
     }
 }
@@ -178,7 +171,7 @@ fn inspect_publication(
         intent.previous.as_deref(),
         &intent.checkpoint,
     )
-    .map_err(|e| StoreError::InvalidTransition(e.to_string()))
+    .map_err(|e| StoreError::InvalidTransition(api_error::git(&e)))
 }
 
 pub(super) async fn reconcile(store: &Store, startup: bool) -> Result<()> {

@@ -196,7 +196,7 @@ def check_limits(directory, admin, plan):
     request['confirmation'] = preview['confirmation']
     before = api('import-jobs', token=admin)
     storage(directory, admin, 4294967295)
-    assert api('import-jobs', request, admin, 507) == {'error': 'import_storage_full'}
+    assert api('import-jobs', request, admin, 507)['code'] == 'import_storage_full'
     assert api('import-jobs', token=admin) == before
     storage(directory, admin, 32)
     Forge.pause = True

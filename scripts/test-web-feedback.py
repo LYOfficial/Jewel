@@ -191,12 +191,19 @@ def exercise(page, base, password):
     select.select_option(key['id'])
     dialog.get_by_role('button', name=m['readServerIdentity']).click()
     dialog.get_by_role('checkbox').check()
-    page.route(register, lambda r: r.fulfill(status=502, json=dict(error='server_registration_unknown')), times=1)
+    login_error = 'SSH 登录失败，请检查用户名、登录方式和凭据。'
+    rejected = dict(code='ssh_login_failed', message=login_error, details=dict(http_status=502), error=login_error)
+    page.route(register, lambda r: r.fulfill(status=502, json=rejected), times=1)
+    dialog.get_by_role('button', name=m['signInAndAdd']).click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['errors'][login_error])
+    expect(dialog.locator('button[type=submit]')).to_be_enabled()
+    unknown = dict(code='bad_gateway', message='bad gateway', details=dict(http_status=502), error='bad_gateway')
+    page.route(register, lambda r: r.fulfill(status=502, json=unknown), times=1)
     with page.expect_response(base + '/api/v1/bootstrap'):
         dialog.get_by_role('button', name=m['signInAndAdd']).click()
     expect(dialog.get_by_role('alert')).to_have_text(m['errors']['server_registration_unknown'])
     expect(dialog.locator('button[type=submit]')).to_be_disabled()
-    assert calls.count(register) == 3
+    assert calls.count(register) == 4
     dialog.get_by_role('button', name=m['close'], exact=True).click()
     page.goto(base + '/#/settings')
     vault = page.locator('section').filter(has_text=m['personalKeyVault']).filter(has_text='fixture')

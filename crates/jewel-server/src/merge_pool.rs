@@ -242,7 +242,7 @@ async fn advance(store: &Store, c: &Candidate) -> Result<()> {
 }
 
 fn git_error(error: GitError) -> StoreError {
-    StoreError::InvalidTransition(error.to_string())
+    StoreError::InvalidTransition(api_error::git(&error))
 }
 
 pub(super) fn prepare(

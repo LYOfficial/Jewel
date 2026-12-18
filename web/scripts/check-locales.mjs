@@ -31,13 +31,14 @@ for (const locale of ["zh-TW", "en"]) {
 }
 console.log(`Verified ${Object.keys(reference.signature).length} messages and placeholders in all three languages`);
 
-// Group strings by language for compression. Derive every column from the
-// same key order, including when a translator reordered the source file.
+// Keep each pair of Chinese translations inside gzip's sliding window,
+// with English in its own column. All positions follow the reference keys.
 function pack(values) {
   const keys = Object.keys(values[0]);
-  const columns = values.map((messages) => keys.map((key) => messages[key]));
-  for (const column of columns) assert.ok(column.every((text) => typeof text === "string"));
-  return { keys, columns };
+  const zh = keys.flatMap((key) => [values[0][key], values[1][key]]);
+  const en = keys.map((key) => values[2][key]);
+  assert.ok([...zh, ...en].every((text) => typeof text === "string"));
+  return { keys, zh, en };
 }
 if (process.argv.includes("--pack")) {
   const packed = {

@@ -497,7 +497,7 @@ def exercise(directory, provider, node, base):
                 api(path + '/chat', dict(run_id=run, gateway_token=credential, messages=[dict(role='user', content='stop')]))
             except HTTPError as error:
                 with error:
-                    assert error.code == 429 and json.load(error) == {'error': 'gateway_budget_exceeded'}
+                    assert error.code == 429 and json.load(error)['code'] == 'gateway_budget_exceeded'
             else:
                 raise AssertionError('over-budget request accepted')
             assert provider.calls == before
@@ -663,7 +663,7 @@ def exercise(directory, provider, node, base):
             stream('complete')
         except HTTPError as error:
             with error:
-                assert error.code == 429 and json.load(error) == {'error': 'gateway_budget_exceeded'}
+                assert error.code == 429 and json.load(error)['code'] == 'gateway_budget_exceeded'
         else:
             raise AssertionError('incomplete usage released reservation')
         assert before == provider.calls

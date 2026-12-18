@@ -39,8 +39,38 @@ submission, full and paginated Run jobs, job details, manual execution,
 cancellation, single and group retries, Run events and Job logs (JSON and SSE), artifact lists and transfers,
 client audit submission and audit search, gateway spending limits, credential issuance and revocation, model chat (JSON and SSE), and instance and model usage reports.
 The handlers and document share route registrations. Git transport, health and
-metrics are described separately below. Error bodies vary by endpoint;
-check HTTP status and content type before decoding them.
+metrics are described separately below.
+
+### HTTP errors
+
+Jewel returns `application/json` and `Cache-Control: private, no-store` for
+4xx and 5xx responses under `/api/v1/`. For example, a missing session on a
+protected route returns HTTP 401 with `WWW-Authenticate: Bearer` and:
+
+```json
+{
+  "code": "authentication_required",
+  "message": "authentication required",
+  "details": { "http_status": 401 },
+  "error": "authentication required"
+}
+```
+
+Use the HTTP status and `code` for control flow. `message` is a diagnostic,
+and `error` retains the compatibility string used by older clients. Reject
+receipts whose `details.http_status` disagrees with the response. An unknown
+code can be handled by status. The OpenAPI `default` response uses the same
+`ApiError` schema as explicit error statuses. Request decoding failures use
+categories such as `invalid_fields` rather than echoing submitted values.
+Endpoint-specific fields stay at the top level: for example an authorized
+editing conflict may include `current_head` and `items`, and a merge conflict
+may include `paths`. Treat these snapshots as private repository data.
+
+Check the content type before decoding: an intermediary can generate its own
+error page. A timeout or missing write receipt does not prove the write failed;
+read back the resource before retrying. This format does not apply to errors
+inside an already opened SSE stream or the final inner receipt of an HTTP 202
+node transfer. HEAD responses have no body.
 
 After `cargo build --workspace --locked`, run `uv run --no-project --with
 openapi-spec-validator==0.8.5 python scripts/test-openapi.py` to validate the

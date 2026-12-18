@@ -48,11 +48,14 @@ class RemoteContract:
             if issue:
                 raise AssertionError((name, status, list(issue.path), list(issue.schema_path)))
 
-        if 'requestBody' in op:
-            validate(op['requestBody'], body)
-        response = op['responses'][str(status)]
-        if status in (200, 202):
-            validate(response, result)
+        if status >= 400:
+            # Invalid requests are intentional in denial and extractor tests.
+            validate(op['responses'].get(str(status), op['responses']['default']), result)
+            assert result['details']['http_status'] == status
+        elif status in (200, 202):
+            if 'requestBody' in op:
+                validate(op['requestBody'], body)
+            validate(op['responses'][str(status)], result)
             if status == 200 or name == 'adapt' or result['status'] == 200:
                 self.successes.add((name, status))
 

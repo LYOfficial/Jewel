@@ -84,11 +84,7 @@ pub(super) async fn issue(
         )
         .await
         .map_err(|e| match e {
-            StoreError::Conflict => (
-                StatusCode::CONFLICT,
-                Json(json!({"error":"git_token_conflict"})),
-            )
-                .into_response(),
+            StoreError::Conflict => api_error::response(StatusCode::CONFLICT, "git_token_conflict"),
             other => store_error(other),
         })?;
     Ok((
@@ -162,11 +158,7 @@ pub(super) async fn issue_agent(
         )
         .await
         .map_err(|e| match e {
-            StoreError::Conflict => (
-                StatusCode::CONFLICT,
-                Json(json!({"error":"agent_git_conflict"})),
-            )
-                .into_response(),
+            StoreError::Conflict => api_error::response(StatusCode::CONFLICT, "agent_git_conflict"),
             other => store_error(other),
         })?;
     Ok((

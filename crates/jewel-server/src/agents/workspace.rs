@@ -380,19 +380,14 @@ async fn commit_and_return(
 }
 
 fn invalid() -> Response {
-    (
+    api_error::response(
         StatusCode::UNPROCESSABLE_ENTITY,
-        Json(json!({"error":"workspace_file_unavailable"})),
+        "workspace_file_unavailable",
     )
-        .into_response()
 }
 
 fn changed() -> Response {
-    (
-        StatusCode::CONFLICT,
-        Json(json!({"error":"workspace_changed"})),
-    )
-        .into_response()
+    api_error::response(StatusCode::CONFLICT, "workspace_changed")
 }
 
 fn digest(content: &str) -> String {

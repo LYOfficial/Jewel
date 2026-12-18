@@ -48,7 +48,7 @@ pub(super) fn name(provider: ExternalProvider) -> &'static str {
     }
 }
 fn error(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({"error":message}))).into_response()
+    api_error::response(status, message)
 }
 
 fn callback(provider: &str) -> Result<String> {

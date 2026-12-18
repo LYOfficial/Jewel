@@ -44,7 +44,7 @@ pub(super) fn limited(wait: Duration, code: &str) -> Response {
             header::RETRY_AFTER,
             wait.as_millis().div_ceil(1000).max(1).to_string(),
         )],
-        Json(json!({"error":code})),
+        api_error::response(StatusCode::TOO_MANY_REQUESTS, code),
     )
         .into_response()
 }
@@ -66,13 +66,7 @@ pub(super) async fn sign_in(
     axum::Extension(attempts): axum::Extension<Attempts>,
     Json(request): Json<Credentials>,
 ) -> Response {
-    let invalid = || {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error":"invalid credentials"})),
-        )
-            .into_response()
-    };
+    let invalid = || api_error::response(StatusCode::UNAUTHORIZED, "invalid credentials");
     if request.username.is_empty() || request.username.len() > 100 {
         return invalid();
     }

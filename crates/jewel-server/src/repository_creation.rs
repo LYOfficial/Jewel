@@ -210,11 +210,10 @@ pub(super) async fn recover(store: &Store) -> Result<()> {
 }
 
 fn failure() -> Response {
-    (
+    api_error::response(
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({"error":"repository_publication_failed"})),
+        "repository_publication_failed",
     )
-        .into_response()
 }
 
 pub(super) async fn create(

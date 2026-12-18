@@ -49,11 +49,9 @@ pub(super) async fn set_policy(
         .await
         .map(receipt)
         .map_err(|err| match err {
-            StoreError::Conflict => (
-                StatusCode::CONFLICT,
-                Json(json!({"error":"path_policy_changed"})),
-            )
-                .into_response(),
+            StoreError::Conflict => {
+                api_error::response(StatusCode::CONFLICT, "path_policy_changed")
+            }
             other => store_error(other),
         })
 }
@@ -183,11 +181,11 @@ pub(super) async fn merge(
                 target_rules: String::new(),
                 merged_rules: String::new(),
             },
-            Err(e) => return Err(StoreError::InvalidTransition(e.to_string())),
+            Err(e) => return Err(StoreError::InvalidTransition(api_error::git(e))),
         };
         let prepared = match tree {
             Err(GitError::MergeConflict(paths)) => Err(StoreError::MergeConflict(paths)),
-            Err(other) => return Err(StoreError::InvalidTransition(other.to_string())),
+            Err(other) => return Err(StoreError::InvalidTransition(api_error::git(&other))),
             Ok(tree) if method == MergeMethod::Merge => {
                 merge_pool::prepare(&repo, &pr.title, &source, &target, &tree)
             }
@@ -209,7 +207,7 @@ pub(super) async fn merge(
                 GitError::StorageFull => StoreError::GitStorageFull,
                 GitError::MergeConflict(paths) => StoreError::MergeConflict(paths),
                 GitError::RebaseUnavailable => StoreError::RebaseUnavailable,
-                other => StoreError::InvalidTransition(other.to_string()),
+                other => StoreError::InvalidTransition(api_error::git(&other)),
             }),
         };
         Ok((pr, source, target, prepared, paths))

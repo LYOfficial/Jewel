@@ -41,7 +41,7 @@ fn directory() -> PathBuf {
     data_path().parent().unwrap().to_path_buf()
 }
 fn error(message: &str) -> Response {
-    (StatusCode::BAD_REQUEST, Json(json!({"error":message}))).into_response()
+    api_error::response(StatusCode::BAD_REQUEST, message)
 }
 fn reader(auth: &server_access::Session, headers: &HeaderMap) -> Result<ReplayReader, Response> {
     ReplayReader::capture(Some(server_access::member_session(auth, headers)?)).map_err(store_error)
@@ -390,15 +390,14 @@ pub(super) async fn submit(
     let _guard = input.access.acquire(&store, &reader).await?;
     let (account, plans, digest) = prepare(&store, &reader, &input).await?;
     if input.confirmation.as_ref() != Some(&digest) {
-        return Err((StatusCode::CONFLICT, Json(json!({"error":CHANGED}))).into_response());
+        return Err(api_error::response(StatusCode::CONFLICT, CHANGED));
     }
     let estimated_kib: u64 = plans.iter().filter(|p| !p.skip).map(|p| p.size_kib).sum();
     if require_space(estimated_kib * 1024).is_err() {
-        return Err((
+        return Err(api_error::response(
             StatusCode::INSUFFICIENT_STORAGE,
-            Json(json!({"error": STORAGE_ERROR})),
-        )
-            .into_response());
+            STORAGE_ERROR,
+        ));
     }
     let id = uuid::Uuid::now_v7().to_string();
     let (provider, secret) = match input.access {

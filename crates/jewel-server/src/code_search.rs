@@ -30,7 +30,7 @@ struct Hit<'a> {
 }
 
 fn failure(status: StatusCode, code: &str) -> Response {
-    (status, Json(json!({"error": code}))).into_response()
+    api_error::response(status, code)
 }
 
 #[derive(Serialize, utoipa::ToSchema)]

@@ -8,8 +8,8 @@ import type reference from "./zh-CN.json";
 const columns = { "zh-CN": 0, "zh-TW": 1, en: 2 };
 type Locale = keyof typeof columns;
 export type Message = Exclude<keyof typeof reference, "terms" | "errors">;
-function index({ keys, columns }: typeof catalog.messages) {
-  return Object.fromEntries(keys.map((key, i) => [key, columns.map((column) => column[i])]));
+function index({ keys, zh, en }: typeof catalog.messages) {
+  return Object.fromEntries(keys.map((key, i) => [key, [zh[2 * i], zh[2 * i + 1], en[i]]]));
 }
 const messages = index(catalog.messages);
 const terms = index(catalog.terms);
@@ -128,10 +128,34 @@ export function LanguagePicker() {
 }
 
 export class ApiError extends Error {
+  static fromResponse(status: number, body: unknown) {
+    if (!body || typeof body !== "object" || !("error" in body) || typeof body.error !== "string" || !body.error)
+      return new ApiError(undefined, status);
+    const snapshot = status === 409 ? body : undefined;
+    // A cached UI may talk to an older server during a rollback.
+    if (!("code" in body)) return new ApiError(body.error, status, snapshot);
+    if (
+      typeof body.code !== "string" ||
+      !/^[a-z][a-z0-9_]{0,95}$/.test(body.code) ||
+      !("message" in body) ||
+      typeof body.message !== "string" ||
+      !body.message ||
+      !("details" in body) ||
+      !body.details ||
+      typeof body.details !== "object" ||
+      !("http_status" in body.details) ||
+      body.details.http_status !== status
+    )
+      return new ApiError(undefined, status);
+    return new ApiError(body.error, status, snapshot, body.code);
+  }
+
   constructor(
+    // Legacy diagnostic and authorized conflict body are used by existing editors.
     readonly code: unknown,
     readonly status: number,
     readonly details?: unknown,
+    readonly identifier?: string,
   ) {
     super(typeof code === "string" ? code : `HTTP ${status}`);
   }
@@ -154,6 +178,9 @@ export function useErrorText() {
   return (failure: Error | Message | null | "" | undefined) => {
     if (!failure) return "";
     if (failure instanceof MessageError) return tr(failure.key);
+    if (failure instanceof ApiError && failure.identifier && !Object.hasOwn(errors, failure.message)) {
+      return diagnostic(Object.hasOwn(errors, failure.identifier) ? failure.identifier : "request_failed");
+    }
     return failure instanceof Error ? diagnostic(failure.message) : tr(failure);
   };
 }

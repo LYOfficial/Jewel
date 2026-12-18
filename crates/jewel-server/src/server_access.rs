@@ -33,14 +33,10 @@ pub(super) async fn edit_server(
         .await
         .map(Json)
         .map_err(|error| match error {
-            StoreError::Conflict => (
-                StatusCode::CONFLICT,
-                Json(json!({"error":"server_settings_changed"})),
-            )
-                .into_response(),
-            StoreError::InvalidTransition(code) => {
-                (StatusCode::CONFLICT, Json(json!({"error":code}))).into_response()
+            StoreError::Conflict => {
+                api_error::response(StatusCode::CONFLICT, "server_settings_changed")
             }
+            StoreError::InvalidTransition(code) => api_error::response(StatusCode::CONFLICT, &code),
             other => store_error(other),
         })
 }
@@ -109,11 +105,9 @@ pub(super) async fn revoke_personal_model(
         .revoke_personal_model(session, &model, &input.recipient_id)
         .await
         .map_err(|error| match error {
-            StoreError::Conflict => (
-                StatusCode::CONFLICT,
-                Json(json!({"error":"model_recipient_changed"})),
-            )
-                .into_response(),
+            StoreError::Conflict => {
+                api_error::response(StatusCode::CONFLICT, "model_recipient_changed")
+            }
             other => store_error(other),
         })?;
     Ok(StatusCode::NO_CONTENT)
@@ -152,11 +146,9 @@ pub(super) async fn set_gateway_budget(
         .await
         .map(Json)
         .map_err(|error| match error {
-            StoreError::Conflict => (
-                StatusCode::CONFLICT,
-                Json(json!({"error":"gateway_budget_changed"})),
-            )
-                .into_response(),
+            StoreError::Conflict => {
+                api_error::response(StatusCode::CONFLICT, "gateway_budget_changed")
+            }
             other => store_error(other),
         })
 }
@@ -191,11 +183,9 @@ pub(super) async fn set_role(
         .await
         .map(Json)
         .map_err(|e| match e {
-            StoreError::Conflict => (
-                StatusCode::CONFLICT,
-                Json(json!({"error":"organization_members_changed"})),
-            )
-                .into_response(),
+            StoreError::Conflict => {
+                api_error::response(StatusCode::CONFLICT, "organization_members_changed")
+            }
             other => store_error(other),
         })
 }
@@ -237,11 +227,9 @@ pub(super) async fn set_repository_visibility(
         .await
         .map(Json)
         .map_err(|e| match e {
-            StoreError::Conflict => (
-                StatusCode::CONFLICT,
-                Json(json!({"error":"repository_visibility_changed"})),
-            )
-                .into_response(),
+            StoreError::Conflict => {
+                api_error::response(StatusCode::CONFLICT, "repository_visibility_changed")
+            }
             other => store_error(other),
         })
 }
@@ -276,11 +264,9 @@ pub(super) async fn set_repository_role(
         .await
         .map(Json)
         .map_err(|e| match e {
-            StoreError::Conflict => (
-                StatusCode::CONFLICT,
-                Json(json!({"error":"repository_members_changed"})),
-            )
-                .into_response(),
+            StoreError::Conflict => {
+                api_error::response(StatusCode::CONFLICT, "repository_members_changed")
+            }
             other => store_error(other),
         })
 }
@@ -328,11 +314,7 @@ pub(super) async fn invite(
             }),
         )
             .into_response(),
-        Err(StoreError::Conflict) => (
-            StatusCode::CONFLICT,
-            Json(json!({"error":"namespace_taken"})),
-        )
-            .into_response(),
+        Err(StoreError::Conflict) => api_error::response(StatusCode::CONFLICT, "namespace_taken"),
         Err(e) => store_error(e),
     }
 }
@@ -401,9 +383,7 @@ pub(super) async fn update_grant(
         )
         .await
         .map_err(|e| match e {
-            StoreError::InvalidTransition(code) => {
-                (StatusCode::CONFLICT, Json(json!({"error":code}))).into_response()
-            }
+            StoreError::InvalidTransition(code) => api_error::response(StatusCode::CONFLICT, &code),
             other => store_error(other),
         })?;
     Ok(Json(change.grant))

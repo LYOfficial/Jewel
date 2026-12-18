@@ -103,7 +103,8 @@ while not (p.parent.parent / 'artifact-ready').exists():
             finally:
                 worker('(p.parent.parent / "hold-artifact").unlink()\n'
                        '(p.parent.parent / "artifact-ready").unlink(missing_ok=True)')
-            assert set(pending.result(timeout=20)) == {'error'}
+            rejected = pending.result(timeout=20)
+            assert set(rejected) == {'error', 'code', 'message', 'details'} and rejected['code'] == 'server_access_denied'
 
     worker('p.parent.mkdir(exist_ok=True)\nwith p.open("xb") as f: f.truncate(1 << 20)\n'
            'with (p.parent.parent / "artifact-quota-mib").open("x") as f: f.write("1\\n")')
@@ -160,7 +161,7 @@ shim.replace(node)
         api(expected=404, suffix='/' + revoked)
         logout(active)
         worker('(p.parent.parent / "corrupt-artifact").touch(exist_ok=False)')
-        assert api(expected=502, suffix='/' + digest) == {'error': 'artifact relay failed'}
+        assert api(expected=502, suffix='/' + digest)['code'] == 'artifact_relay_failed'
         worker('(p.parent.parent / "corrupt-artifact").unlink()')
         api(dict(upload, digest=lost, total_size=len(lost_data), data=base64.b64encode(lost_data).decode()), 502)
     finally:

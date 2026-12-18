@@ -6,7 +6,7 @@ use utoipa::openapi::{
     path::{ParameterBuilder, ParameterIn},
     schema::{AdditionalProperties, Schema},
     security::{ApiKey, ApiKeyValue, Http, HttpAuthScheme, SecurityRequirement, SecurityScheme},
-    OpenApi, RefOr, Required, Response as ResponseDoc,
+    AllOfBuilder, Content, OpenApi, Ref, RefOr, Required, Response as ResponseDoc,
 };
 use utoipa::{PartialSchema, ToSchema};
 use utoipa_axum::{
@@ -289,6 +289,12 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
     api.info = utoipa::openapi::Info::new("Jewel Forge", env!("CARGO_PKG_VERSION"));
     api.info.description = Some("Forge API subset. Use a human session after the initial password change. Git tokens do not authorize API requests. See docs/API.md for additional routes and authorization rules.".into());
     let components = api.components.get_or_insert_default();
+    components
+        .schemas
+        .insert("ApiError".into(), api_error::ApiError::schema());
+    components
+        .schemas
+        .insert("ErrorDetails".into(), api_error::ErrorDetails::schema());
     // utoipa 6 does not propagate deny_unknown_fields to tagged enum variants.
     // Externally tagged LinkTarget also accepts exactly one key in serde.
     for name in [
@@ -362,19 +368,6 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
                     body.required = Some(Required::False);
                 }
             }
-            for (status, response) in &mut operation.responses.responses {
-                if let RefOr::T(response) = response {
-                    // OpenAPI 3.1 requires a description even for empty responses.
-                    if response.description.is_empty() {
-                        response.description = status
-                            .parse::<StatusCode>()
-                            .ok()
-                            .and_then(|s| s.canonical_reason())
-                            .unwrap_or("Response")
-                            .into();
-                    }
-                }
-            }
             if !super::public_api(path) {
                 let responses = &mut operation.responses.responses;
                 for (status, description) in [
@@ -399,6 +392,39 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
                 ]);
             } else {
                 operation.security = Some(vec![]);
+            }
+            let responses = &mut operation.responses.responses;
+            responses.entry("default".into()).or_insert_with(|| {
+                ResponseDoc::new("Other HTTP errors, including request rejection").into()
+            });
+            for (status, response) in responses {
+                let RefOr::T(response) = response else {
+                    continue;
+                };
+                if response.description.is_empty() {
+                    response.description = status
+                        .parse::<StatusCode>()
+                        .ok()
+                        .and_then(|s| s.canonical_reason())
+                        .unwrap_or("Response")
+                        .into();
+                }
+                if status == "default" || status.starts_with(['4', '5']) {
+                    let base = Ref::from_schema_name("ApiError");
+                    let content = response
+                        .content
+                        .entry("application/json".into())
+                        .or_insert_with(|| Content::default().into());
+                    if let RefOr::T(content) = content {
+                        // A conflict snapshot or audit receipt extends the common error.
+                        content.schema = Some(match content.schema.take() {
+                            Some(extra) => RefOr::T(Schema::AllOf(
+                                AllOfBuilder::new().item(base).item(extra).build(),
+                            )),
+                            None => base.into(),
+                        });
+                    }
+                }
             }
         }
     }
@@ -575,7 +601,6 @@ pub(super) struct EditConflictItem {
 
 #[derive(Serialize, ToSchema)]
 pub(super) struct EditConflict {
-    pub error: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -584,7 +609,6 @@ pub(super) struct EditConflict {
 
 #[derive(Serialize, ToSchema)]
 pub(super) struct MergeConflict<'a> {
-    pub error: &'static str,
     /// Only present for a Git merge conflict.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paths: Option<&'a [String]>,

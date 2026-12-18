@@ -2833,7 +2833,12 @@ function Application() {
       const body = await response.json().catch(() => ({}));
       if (currentToken !== sessionToken()) throw new MessageError("sessionChanged");
       if (!response.ok) {
-        if (response.status === 401 && body.error === "authentication required") {
+        const failure = ApiError.fromResponse(response.status, body);
+        if (
+          failure.status === 401 &&
+          (failure.identifier === "authentication_required" ||
+            (!failure.identifier && failure.code === "authentication required"))
+        ) {
           setData(EMPTY_DATA);
           setModal(null);
           setDetail(null);
@@ -2842,7 +2847,7 @@ function Application() {
           if (currentToken) saveSession(null);
           window.location.hash = "/login";
         }
-        throw new ApiError(body.error, response.status, response.status === 409 ? body : undefined);
+        throw failure;
       }
       if (expectedStatus && response.status !== expectedStatus)
         throw new ApiError("unexpected_status", response.status);
@@ -3204,23 +3209,27 @@ function Application() {
           host_key_confirmed,
           login,
         } = payload;
-        const row = await api<Server>("/api/v1/servers", {
-          method: "POST",
-          signal: AbortSignal.timeout(120000),
-          body: JSON.stringify({
-            name,
-            host,
-            port,
-            user,
-            region,
-            role,
-            capacity,
-            labels,
-            host_key_fingerprint,
-            host_key_confirmed,
-            login,
-          }),
-        });
+        const row = await api<Server>(
+          "/api/v1/servers",
+          {
+            method: "POST",
+            signal: AbortSignal.timeout(120000),
+            body: JSON.stringify({
+              name,
+              host,
+              port,
+              user,
+              region,
+              role,
+              capacity,
+              labels,
+              host_key_fingerprint,
+              host_key_confirmed,
+              login,
+            }),
+          },
+          201,
+        );
         if (
           typeof row?.id !== "string" ||
           !row.id ||
@@ -3258,7 +3267,16 @@ function Application() {
         (!error.status ||
           error.code === "server_registration_unknown" ||
           error.code === "record already exists" ||
-          (error.status >= 500 && !error.code))
+          error.code === "unexpected_status" ||
+          error.status === 408 ||
+          (error.status >= 500 &&
+            ![
+              "ssh_key_master",
+              "ssh_connection_failed",
+              "ssh_login_failed",
+              "ssh_key_install_failed",
+              "ssh_key_verification_failed",
+            ].includes(error.identifier ?? "")))
       ) {
         setFormError(new ApiError("server_registration_unknown", error.status));
         void load();
@@ -3372,7 +3390,14 @@ function Application() {
         throw new ApiError(action === "probe" ? "node_invalid_capabilities" : "node_receipt_unknown", 502);
       return receipt;
     } catch (e) {
-      if (action !== "probe" && e instanceof ApiError && (!e.status || e.message === `HTTP ${e.status}`))
+      if (
+        action !== "probe" &&
+        e instanceof ApiError &&
+        (!e.status ||
+          !e.code ||
+          e.status === 408 ||
+          ["internal_server_error", "bad_gateway", "gateway_timeout", "request_failed"].includes(e.identifier ?? ""))
+      )
         throw new ApiError("node_receipt_unknown", 502);
       throw e;
     } finally {

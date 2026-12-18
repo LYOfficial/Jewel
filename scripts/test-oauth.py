@@ -177,7 +177,17 @@ def api(path, data=None, token=None, status=200, *, method=None):
             assert response.headers['Cache-Control'] == 'private, no-store'
         if path.startswith(('import-jobs', 'import-authorizations')) and status < 300:
             assert response.headers['Cache-Control'] == 'private, no-store'
-        return json.loads(raw) if raw and response.headers.get_content_type() == 'application/json' else None
+        value = json.loads(raw) if raw and response.headers.get_content_type() == 'application/json' else None
+        if status >= 400:
+            assert response.headers['Cache-Control'] == 'private, no-store'
+            assert isinstance(value, dict) and re.fullmatch('[a-z][a-z0-9_]{0,95}', value['code'])
+            assert all(isinstance(value[key], str) and value[key] for key in ('error', 'message'))
+            assert value['details'] == dict(http_status=status)
+            if value['code'] == 'authentication_required':
+                assert status == 401 and response.headers['WWW-Authenticate'] == 'Bearer'
+            if status == 405:
+                assert response.headers['Allow']
+        return value
 
 
 def begin(provider, session=None, **account):

@@ -58,7 +58,7 @@ enum ServerRevocationReceipt {
 }
 
 fn conflict(code: &str) -> Response {
-    (StatusCode::CONFLICT, Json(json!({"error":code}))).into_response()
+    api_error::response(StatusCode::CONFLICT, code)
 }
 
 fn db_error(e: StoreError) -> Response {
@@ -78,11 +78,7 @@ fn remote(e: SshClientError) -> Response {
         SshClientError::FingerprintMismatch { .. } => {
             conflict("服务器身份已变化，已中止登录，请重新核对。")
         }
-        _ => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error":"revoke_connection"})),
-        )
-            .into_response(),
+        _ => api_error::response(StatusCode::BAD_GATEWAY, "revoke_connection"),
     }
 }
 
@@ -118,13 +114,7 @@ async fn revoke(
     token: &str,
     action: Action,
 ) -> Result<Response, Response> {
-    let busy = || {
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({"error":"revoke_busy"})),
-        )
-            .into_response()
-    };
+    let busy = || api_error::response(StatusCode::TOO_MANY_REQUESTS, "revoke_busy");
     let _guard = probes::Guard::acquire(id).ok_or_else(busy)?;
     let row = store.server(id).await.map_err(db_error)?;
     if row.host_key_confirmed != 1 || row.host_key_fingerprint.is_empty() {

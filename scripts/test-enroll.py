@@ -275,8 +275,9 @@ fi
         assert exc.code == 422
         exc.close()
     compose(host, 'test', '!', '-e', node)
-    assert post('/' + result['id'] + '/probe', {}, 502) == dict(
-        error='remote node exited with status 127', status='pending')
+    missing = post('/' + result['id'] + '/probe', {}, 502)
+    assert missing['code'] == 'node_not_installed' and missing['status'] == 'pending'
+    assert missing['error'] == 'remote node exited with status 127'
     assert post('/' + result['id'] + '/node-update', dict(action='check'), 409)['error'] == 'node_not_installed'
     # The disposable workers have one network and no other active clients.
     # Verify actual wire bytes, including the capability probe, rather than

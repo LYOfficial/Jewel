@@ -52,6 +52,7 @@ use tower_http::cors::CorsLayer;
 
 mod adaptation;
 mod agents;
+mod api_error;
 mod backup;
 mod checkpoints;
 mod code_search;
@@ -372,11 +373,7 @@ async fn require_api_token(
                     "/api/v1/auth/change-password" | "/api/v1/auth/me" | "/api/v1/auth/logout"
                 )
             {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "error": "password change required" })),
-                )
-                    .into_response();
+                return api_error::response(StatusCode::FORBIDDEN, "password change required");
             }
             let gateway_token_valid = if request
                 .uri()
@@ -407,7 +404,11 @@ async fn require_api_token(
                             "Bearer"
                         },
                     )],
-                    Json(json!({ "error": "authentication required" })),
+                    if git {
+                        Json(json!({"error":"authentication required"})).into_response()
+                    } else {
+                        api_error::response(StatusCode::UNAUTHORIZED, "authentication required")
+                    },
                 )
                     .into_response();
             }
@@ -463,6 +464,7 @@ async fn require_api_token(
 
 async fn security_headers(request: Request<Body>, next: axum::middleware::Next) -> Response {
     let path = request.uri().path();
+    let api = path.starts_with("/api/v1/");
     let sensitive = path.starts_with("/api/") || path.starts_with("/git/");
     let mut response = if sensitive
         && !request.method().is_safe()
@@ -471,14 +473,21 @@ async fn security_headers(request: Request<Body>, next: axum::middleware::Next) 
             .get("sec-fetch-site")
             .is_some_and(|site| site != "same-origin")
     {
-        (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error":"cross_origin_write"})),
-        )
-            .into_response()
+        if api {
+            api_error::response(StatusCode::FORBIDDEN, "cross_origin_write")
+        } else {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error":"cross_origin_write"})),
+            )
+                .into_response()
+        }
     } else {
         next.run(request).await
     };
+    if api {
+        api_error::normalize(&mut response);
+    }
     let headers = response.headers_mut();
     if sensitive {
         headers
@@ -722,23 +731,11 @@ async fn auth_change_password(
 ) -> impl IntoResponse {
     let token = match bearer_token(&headers) {
         Some(token) => token,
-        None => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "session token required"})),
-            )
-                .into_response()
-        }
+        None => return api_error::response(StatusCode::UNAUTHORIZED, "session token required"),
     };
     let user = match store.session_user(token).await {
         Ok(Some(user)) => user,
-        Ok(None) => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "session expired"})),
-            )
-                .into_response()
-        }
+        Ok(None) => return api_error::response(StatusCode::UNAUTHORIZED, "session expired"),
         Err(error) => return store_error(error),
     };
     match store
@@ -753,11 +750,9 @@ async fn auth_change_password(
             }),
         )
             .into_response(),
-        Err(StoreError::Conflict) => (
-            StatusCode::CONFLICT,
-            Json(json!({"error": "username already exists"})),
-        )
-            .into_response(),
+        Err(StoreError::Conflict) => {
+            api_error::response(StatusCode::CONFLICT, "username already exists")
+        }
         Err(error) => store_error(error),
     }
 }
@@ -781,9 +776,10 @@ async fn audit(
     match store.submit_audit(session, body).await {
         Ok(()) => Ok((StatusCode::ACCEPTED, Json(AuditReceipt { accepted: true }))),
         Err(StoreError::Forbidden) => Err(store_error(StoreError::Forbidden)),
-        Err(_) => Ok((
+        Err(_) => Err(api_error::with(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(AuditReceipt { accepted: false }),
+            "audit_failed",
+            AuditReceipt { accepted: false },
         )),
     }
 }
@@ -1193,9 +1189,7 @@ async fn browse_code(
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
     let path = match browse_repository_path(&owner, &repo) {
         Ok(path) => path,
-        Err(status) => {
-            return (status, Json(json!({"error":"repository not found"}))).into_response()
-        }
+        Err(status) => return api_error::response(status, "repository not found"),
     };
     let Ok(slot) = SLOTS.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
@@ -1206,11 +1200,7 @@ async fn browse_code(
             Ok(value) => {
                 ([(header::CACHE_CONTROL, "private, no-store")], Json(value)).into_response()
             }
-            Err(error) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response(),
+            Err(error) => api_error::response(StatusCode::BAD_REQUEST, &api_error::git(&error)),
         }
     })
     .await
@@ -1392,9 +1382,7 @@ async fn repository_tag_edit(
     let author = actor.user.username.clone();
     let path = match browse_repository_path(&owner, &repo) {
         Ok(path) => path,
-        Err(status) => {
-            return (status, Json(json!({"error":"repository not found"}))).into_response()
-        }
+        Err(status) => return api_error::response(status, "repository not found"),
     };
     tokio::task::spawn_blocking(move || {
         use jewel_git::TagEdit;
@@ -1450,7 +1438,7 @@ async fn repository_tag_edit(
             )
                 .into_response(),
             Err(GitError::CasRejected | GitError::NotFound) => {
-                (StatusCode::CONFLICT, Json(json!({"error":"tag_changed"}))).into_response()
+                api_error::response(StatusCode::CONFLICT, "tag_changed")
             }
             Err(error) => git_edit_error(error),
         }
@@ -1530,9 +1518,7 @@ async fn repository_branch(
     };
     let path = match browse_repository_path(&owner, &repo) {
         Ok(path) => path,
-        Err(status) => {
-            return (status, Json(json!({"error":"repository not found"}))).into_response()
-        }
+        Err(status) => return api_error::response(status, "repository not found"),
     };
     let Ok(head) = git_ssh::default_ref(&path) else {
         return git_edit_error(GitError::ProtectedBranch);
@@ -1604,16 +1590,14 @@ async fn repository_new_file(
     .await
     {
         Ok(Ok(None)) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Ok(Some(head))) => (
+        Ok(Ok(Some(head))) => api_error::with(
             StatusCode::CONFLICT,
-            [(header::CACHE_CONTROL, "private, no-store")],
-            Json(openapi::EditConflict {
-                error: "branch changed while editing",
+            "branch changed while editing",
+            openapi::EditConflict {
                 current_head: Some(head),
                 items: None,
-            }),
-        )
-            .into_response(),
+            },
+        ),
         Ok(Err(error)) => git_edit_error(error),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -1647,9 +1631,7 @@ async fn repository_commit(
     };
     let path = match browse_repository_path(&owner, &repo) {
         Ok(path) => path,
-        Err(status) => {
-            return (status, Json(json!({"error":"repository not found"}))).into_response()
-        }
+        Err(status) => return api_error::response(status, "repository not found"),
     };
     tokio::task::spawn_blocking(move || commit_response(&path, request, &author, &email, &writer))
         .await
@@ -1677,11 +1659,7 @@ fn commit_response(
         return git_edit_error(GitError::ProtectedBranch);
     }
     if request.changes.len() > 100 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":"too many file changes"})),
-        )
-            .into_response();
+        return api_error::response(StatusCode::BAD_REQUEST, "too many file changes");
     }
     let create_only: Vec<_> = request
         .changes
@@ -1787,16 +1765,14 @@ fn commit_response(
             if let Err(error) = writer.recheck() {
                 return git_edit_error(error);
             }
-            (
+            api_error::with(
                 StatusCode::CONFLICT,
-                [(header::CACHE_CONTROL, "private, no-store")],
-                Json(openapi::EditConflict {
-                    error: "branch changed while editing",
+                "branch changed while editing",
+                openapi::EditConflict {
                     current_head: Some(current_head),
                     items: Some(items),
-                }),
+                },
             )
-                .into_response()
         }
         Err(error) => git_edit_error(error),
     }
@@ -1815,7 +1791,7 @@ fn git_edit_error(error: GitError) -> Response {
         GitError::ChangedPathLimit | GitError::WorkflowFileLimit => StatusCode::PAYLOAD_TOO_LARGE,
         _ => StatusCode::UNPROCESSABLE_ENTITY,
     };
-    (status, Json(json!({"error": error.to_string()}))).into_response()
+    api_error::response(status, &api_error::git(&error))
 }
 
 /// List accessible repositories with the caller's code and project permissions.
@@ -1946,9 +1922,7 @@ async fn update_issue(
 
 fn issue_error(error: StoreError) -> Response {
     match error {
-        StoreError::Conflict => {
-            (StatusCode::CONFLICT, Json(json!({"error":"issue_changed"}))).into_response()
-        }
+        StoreError::Conflict => api_error::response(StatusCode::CONFLICT, "issue_changed"),
         other => store_error(other),
     }
 }
@@ -2188,13 +2162,7 @@ async fn server_docker(
     };
     let method = match normalize_docker_method(&request.method) {
         Some(method) => method,
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "unsupported docker method"})),
-            )
-                .into_response()
-        }
+        None => return api_error::response(StatusCode::BAD_REQUEST, "unsupported docker method"),
     };
     let Some(_access) = server_revocation::access(&id) else {
         return store_error(StoreError::Conflict);
@@ -2208,11 +2176,7 @@ async fn server_docker(
         || server.host_key_confirmed == 0
         || server.host_key_fingerprint.trim().is_empty()
     {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({"error": "请先确认部署机指纹并探测至就绪状态"})),
-        )
-            .into_response();
+        return api_error::response(StatusCode::CONFLICT, "请先确认部署机指纹并探测至就绪状态");
     }
     let options = match enrollment::options(&store, &server).await {
         Ok(options) => options,
@@ -2220,13 +2184,13 @@ async fn server_docker(
     };
     let mut session = match NodeSession::connect(options).await {
         Ok(session) => session,
-        Err(error) => {
+        Err(_) => {
             let _ = store.update_server_status(&id, "offline").await;
-            return (
+            return api_error::with(
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error": error.to_string(), "status": "offline"})),
-            )
-                .into_response();
+                "probe_connection",
+                json!({"status":"offline"}),
+            );
         }
     };
     // Older nodes used caller-provided ownership. Never issue a Docker RPC to one.
@@ -2252,11 +2216,10 @@ async fn server_docker(
         });
     if !capable {
         let _ = session.close().await;
-        return (
+        return api_error::response(
             StatusCode::CONFLICT,
-            Json(json!({"error":"请升级部署机 jewel-node 并检查本地 Docker Engine 套接字权限"})),
-        )
-            .into_response();
+            "请升级部署机 jewel-node 并检查本地 Docker Engine 套接字权限",
+        );
     }
     let pins = if matches!(method, "docker.images.ls" | "docker.images.prune") {
         match store
@@ -2335,14 +2298,13 @@ async fn server_docker(
                     "部署机拒绝操作或 Docker Engine 请求失败，请刷新清单",
                 ),
             };
-            return (code, Json(json!({"error":msg}))).into_response();
+            return api_error::response(code, msg);
         }
         Err(_) => {
-            return (
+            return api_error::response(
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error":"部署机连接中断，请刷新确认实际状态"})),
+                "部署机连接中断，请刷新确认实际状态",
             )
-                .into_response()
         }
     };
     if method == "node.listeners" {
@@ -2487,11 +2449,9 @@ async fn set_repository_models(
         )
         .await
         .map_err(|error| match error {
-            StoreError::Conflict => (
-                StatusCode::CONFLICT,
-                Json(json!({"error":"model_bindings_changed"})),
-            )
-                .into_response(),
+            StoreError::Conflict => {
+                api_error::response(StatusCode::CONFLICT, "model_bindings_changed")
+            }
             other => store_error(other),
         })?;
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(saved)))
@@ -2660,11 +2620,9 @@ async fn create_model(
         .await
     {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
-        Err(StoreError::Conflict) => (
-            StatusCode::CONFLICT,
-            Json(json!({"error":"record already exists"})),
-        )
-            .into_response(),
+        Err(StoreError::Conflict) => {
+            api_error::response(StatusCode::CONFLICT, "record already exists")
+        }
         Err(error) => store_error(error),
     }
 }
@@ -2907,11 +2865,7 @@ async fn model_chat(
                 }
                 private_json(value)
             }
-            None => (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error": "invalid model provider response"})),
-            )
-                .into_response(),
+            None => api_error::response(StatusCode::BAD_GATEWAY, "invalid model provider response"),
         }
     }
 }
@@ -3040,11 +2994,9 @@ async fn create_task_run(
         .await
     {
         Ok(run) => (StatusCode::CREATED, Json(run)).into_response(),
-        Err(StoreError::Conflict) => (
-            StatusCode::CONFLICT,
-            Json(json!({"error":"task_preview_changed"})),
-        )
-            .into_response(),
+        Err(StoreError::Conflict) => {
+            api_error::response(StatusCode::CONFLICT, "task_preview_changed")
+        }
         Err(error) => store_error(error),
     }
 }
@@ -3168,11 +3120,7 @@ async fn get_pull_request(
 
 fn pr_change_error(error: StoreError) -> Response {
     match error {
-        StoreError::Conflict => (
-            StatusCode::CONFLICT,
-            Json(json!({"error":"pull_request_changed"})),
-        )
-            .into_response(),
+        StoreError::Conflict => api_error::response(StatusCode::CONFLICT, "pull_request_changed"),
         other => store_error(other),
     }
 }
@@ -3246,11 +3194,7 @@ async fn pull_request_diff(
         match store.merged_revisions(&id).await {
             Ok(Some(pair)) => Some(pair),
             Ok(None) => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({"error":"reviewed_revisions_unavailable"})),
-                )
-                    .into_response()
+                return api_error::response(StatusCode::NOT_FOUND, "reviewed_revisions_unavailable")
             }
             Err(error) => return store_error(error),
         }
@@ -3342,11 +3286,10 @@ async fn create_review(
         auth.as_ref(),
         server_access::member_session(&auth, &headers),
     ) else {
-        return (
+        return api_error::response(
             StatusCode::UNAUTHORIZED,
-            Json(json!({"error":"sign in and change the initial password before reviewing"})),
-        )
-            .into_response();
+            "sign in and change the initial password before reviewing",
+        );
     };
     let (pr, repo, source, target) = match pull_request_heads(&store, &id, Some(session)).await {
         Ok(heads) => heads,
@@ -3383,11 +3326,10 @@ async fn create_review(
         {
             Ok(Ok(true)) => (),
             Ok(Ok(false)) => {
-                return (
+                return api_error::response(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(json!({"error":"invalid_review_anchor"})),
+                    "invalid_review_anchor",
                 )
-                    .into_response()
             }
             Ok(Err(err)) => return git_edit_error(err),
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -3464,7 +3406,7 @@ struct MergeRequest {
 
 /// Merge a reviewed pull request. Squash and rebase require a human, both commit IDs and a local non-agent source.
 #[utoipa::path(post, path = "/api/v1/pull-requests/{id}/merge", tag = "Pull requests", request_body = MergeRequest,
-    responses((status = 200, body = jewel_store::PullRequestRecord), (status = 409, description = "Stale revision, conflict or missing approval. Imported pull requests return an empty body.", body = openapi::MergeConflict),
+    responses((status = 200, body = jewel_store::PullRequestRecord), (status = 409, description = "Stale revision, conflict, imported pull request or missing approval.", body = openapi::MergeConflict),
         (status = 507, description = "git_storage_full")))]
 async fn merge_pull_request(
     State(store): State<Store>,
@@ -3533,11 +3475,9 @@ async fn create_run(
         .await
     {
         Ok(run) => (StatusCode::CREATED, Json(run)).into_response(),
-        Err(StoreError::Conflict) => (
-            StatusCode::CONFLICT,
-            Json(json!({"error":"task_preview_changed"})),
-        )
-            .into_response(),
+        Err(StoreError::Conflict) => {
+            api_error::response(StatusCode::CONFLICT, "task_preview_changed")
+        }
         Err(error) => store_error(error),
     }
 }
@@ -3750,29 +3690,23 @@ async fn create_run_jobs(
     let workflow = match parse_workflow(&request.workflow) {
         Ok(workflow) => workflow,
         Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response()
+            return api_error::response(StatusCode::BAD_REQUEST, &api_error::workflow(error))
         }
     };
     if workflow.jobs.values().any(|j| !j.secrets.is_empty()) {
-        return (
+        return api_error::response(
             StatusCode::BAD_REQUEST,
-            Json(json!({"error":"submitted workflows cannot request secrets"})),
-        )
-            .into_response();
+            "submitted workflows cannot request secrets",
+        );
     }
     if !matches!(
         request.trust_level.as_str(),
         "presubmit" | "postsubmit" | "periodic"
     ) {
-        return (
+        return api_error::response(
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": "trust_level must be presubmit, postsubmit, or periodic"})),
-        )
-            .into_response();
+            "trust_level must be presubmit, postsubmit, or periodic",
+        );
     }
     let name = request
         .workflow_name
@@ -3781,9 +3715,7 @@ async fn create_run_jobs(
         .unwrap_or("workflow");
     let rows = match workflow_rows(&workflow, name, &request.labels, None) {
         Ok(rows) => rows,
-        Err(error) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response()
-        }
+        Err(error) => return api_error::response(StatusCode::BAD_REQUEST, &error),
     };
     WorkflowBatch {
         name,
@@ -3816,7 +3748,7 @@ fn workflow_rows(
     extra_labels: &[String],
     pin: Option<(&str, &str, &str)>,
 ) -> Result<Vec<WorkflowRow>, String> {
-    let mut plan = build_job_plan(workflow).map_err(|e| e.to_string())?;
+    let mut plan = build_job_plan(workflow).map_err(api_error::workflow)?;
     if let Some((batch, branch, revision)) = pin {
         workflow_checks::pin_plan(&mut plan, batch, branch, revision).map_err(|e| e.to_string())?;
     }
@@ -3939,11 +3871,9 @@ impl WorkflowBatch<'_> {
                 )
                     .into_response()
             }
-            Err(StoreError::Conflict) => (
-                StatusCode::CONFLICT,
-                Json(json!({"error":"workflow_job_conflict"})),
-            )
-                .into_response(),
+            Err(StoreError::Conflict) => {
+                api_error::response(StatusCode::CONFLICT, "workflow_job_conflict")
+            }
             Err(error) => store_error(error),
         }
     }
@@ -4138,13 +4068,7 @@ async fn upload_job_artifact(
     };
     let total_size = match i64::try_from(request.total_size) {
         Ok(size) => size,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "artifact is too large"})),
-            )
-                .into_response()
-        }
+        Err(_) => return api_error::response(StatusCode::BAD_REQUEST, "artifact is too large"),
     };
     let input = CreateArtifactInput {
         digest: &request.digest,
@@ -4177,13 +4101,7 @@ async fn upload_job_artifact(
     };
     let server_id = match job.runner_server_id.as_deref() {
         Some(server_id) => server_id,
-        None => {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({"error": "job has no runner server"})),
-            )
-                .into_response()
-        }
+        None => return api_error::response(StatusCode::CONFLICT, "job has no runner server"),
     };
     match store.artifact(&request.digest).await {
         Ok(record) if record.size != total_size => {
@@ -4207,11 +4125,7 @@ async fn upload_job_artifact(
             {
                 Ok(artifact) => artifact,
                 Err(StoreError::Conflict) => {
-                    return (
-                        StatusCode::CONFLICT,
-                        Json(json!({"error":"artifact_job_changed"})),
-                    )
-                        .into_response()
+                    return api_error::response(StatusCode::CONFLICT, "artifact_job_changed")
                 }
                 Err(error) => return store_error(error),
             };
@@ -4224,7 +4138,7 @@ async fn upload_job_artifact(
             )
                 .into_response()
         }
-        Err((status, error)) => (status, Json(json!({"error": error}))).into_response(),
+        Err((status, error)) => api_error::response(status, error),
     }
 }
 
@@ -4267,13 +4181,7 @@ async fn download_job_artifact(
     let mut node = node_session_for_server(&store, &original.server_id)
         .await
         .map_err(|_| artifact_relay_failed())?;
-    let changed = || {
-        (
-            StatusCode::CONFLICT,
-            Json(json!({"error":"artifact_source_changed"})),
-        )
-            .into_response()
-    };
+    let changed = || api_error::response(StatusCode::CONFLICT, "artifact_source_changed");
     if source().await.map_err(store_error)? != original {
         return Err(changed());
     }
@@ -4287,11 +4195,7 @@ async fn download_job_artifact(
 }
 
 fn artifact_relay_failed() -> Response {
-    (
-        StatusCode::BAD_GATEWAY,
-        Json(json!({"error":"artifact relay failed"})),
-    )
-        .into_response()
+    api_error::response(StatusCode::BAD_GATEWAY, "artifact relay failed")
 }
 
 async fn node_session_for_server(store: &Store, server_id: &str) -> Result<NodeSession, String> {
@@ -4675,11 +4579,10 @@ async fn execute_job(
     let reader = ReplayReader::capture(server_access::optional_session(&auth, &headers)?)
         .map_err(store_error)?;
     if request.allow_secrets {
-        return Err((
+        return Err(api_error::response(
             StatusCode::FORBIDDEN,
-            Json(json!({"error": "manual jobs cannot request secrets"})),
-        )
-            .into_response());
+            "manual jobs cannot request secrets",
+        ));
     }
     if request.argv.len() > 256
         || request
@@ -4696,11 +4599,10 @@ async fn execute_job(
         )));
     }
     if request.cwd.is_some() {
-        return Err((
+        return Err(api_error::response(
             StatusCode::BAD_REQUEST,
-            Json(json!({"error":"manual jobs use the attempt workspace"})),
-        )
-            .into_response());
+            "manual jobs use the attempt workspace",
+        ));
     }
     // Own the claim too: a disconnect during COMMIT must not abandon a running
     // attempt. Only the hashed session and the override command cross tasks.
@@ -4709,11 +4611,9 @@ async fn execute_job(
             .claim_manual_job(&id, request.expected_version, &reader)
             .await
             .map_err(|e| match e {
-                StoreError::Conflict => (
-                    StatusCode::CONFLICT,
-                    Json(json!({"error":"job_not_claimable"})),
-                )
-                    .into_response(),
+                StoreError::Conflict => {
+                    api_error::response(StatusCode::CONFLICT, "job_not_claimable")
+                }
                 other => store_error(other),
             })?;
         let attempt = job.attempts;
@@ -4727,11 +4627,7 @@ async fn execute_job(
         .await;
         let current = store.read_job(&id, &reader).await.map_err(store_error)?;
         let (job, result) = outcome.map_err(|_| {
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error":"job_execution_interrupted"})),
-            )
-                .into_response()
+            api_error::response(StatusCode::BAD_GATEWAY, "job_execution_interrupted")
         })?;
         if job.attempts != attempt
             || job.state == "cancelled"
@@ -5360,11 +5256,7 @@ async fn get_deployment(
 
 fn deployment_error(error: StoreError) -> Response {
     match error {
-        StoreError::Conflict => (
-            StatusCode::CONFLICT,
-            Json(json!({"error":"deployment_changed"})),
-        )
-            .into_response(),
+        StoreError::Conflict => api_error::response(StatusCode::CONFLICT, "deployment_changed"),
         StoreError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         other => store_error(other),
     }
@@ -5400,13 +5292,7 @@ async fn create_deployment(
 fn deployment_json<T>(
     body: Result<Json<T>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<T>, Response> {
-    body.map_err(|e| {
-        (
-            e.status(),
-            private_json(json!({"error":"invalid_deployment_request"})),
-        )
-            .into_response()
-    })
+    body.map_err(|e| api_error::response(e.status(), "invalid_deployment_request"))
 }
 
 // The original ID must also fit into a 4 KiB inspection, even with JSON escaping.
@@ -5448,18 +5334,16 @@ async fn deployment_node_session(
         .await
         .map_err(deployment_error)?;
     if server.role != "deploy" {
-        return Err((
+        return Err(api_error::response(
             StatusCode::CONFLICT,
-            Json(json!({"error": "deployment target server must have the deploy role"})),
-        )
-            .into_response());
+            "deployment target server must have the deploy role",
+        ));
     }
     if server.host_key_confirmed == 0 || server.host_key_fingerprint.trim().is_empty() {
-        return Err((
+        return Err(api_error::response(
             StatusCode::CONFLICT,
-            Json(json!({"error": "host key fingerprint must be confirmed before deployment"})),
-        )
-            .into_response());
+            "host key fingerprint must be confirmed before deployment",
+        ));
     }
     let options = enrollment::options(store, &server)
         .await
@@ -5467,11 +5351,11 @@ async fn deployment_node_session(
     let session = NodeSession::connect_deployment(options)
         .await
         .map_err(|_| {
-            (
+            api_error::with(
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error": "deployment_target_unavailable", "status": "offline"})),
+                "deployment_target_unavailable",
+                json!({"status":"offline"}),
             )
-                .into_response()
         })?;
     Ok((deployment, server, session, access))
 }
@@ -5832,13 +5716,7 @@ async fn deployment_journal(
 ) -> Result<(jewel_node::DeploymentJournal, Option<&'static str>), Response> {
     let reply = session.request_paced(request, deadline, None).await;
     let _ = timeout(Duration::from_secs(3), session.close()).await;
-    let bad = || {
-        (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error":"deployment_unconfirmed"})),
-        )
-            .into_response()
-    };
+    let bad = || api_error::response(StatusCode::BAD_GATEWAY, "deployment_unconfirmed");
     let node = reply
         .ok()
         .filter(|r| r.error.is_none())
@@ -6349,11 +6227,7 @@ struct ReleaseTakeoverRequest {
 
 fn takeover_error(error: StoreError) -> Response {
     if matches!(error, StoreError::Conflict) {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({"error":"takeover_changed"})),
-        )
-            .into_response();
+        return api_error::response(StatusCode::CONFLICT, "takeover_changed");
     }
     store_error(error)
 }
@@ -6526,25 +6400,25 @@ fn store_error(error: StoreError) -> Response {
         | StoreError::PathApprovalRequired
         | StoreError::PullRequestChanged => StatusCode::CONFLICT,
         StoreError::MergeConflict(paths) => {
-            return (
+            return api_error::with(
                 StatusCode::CONFLICT,
-                Json(openapi::MergeConflict {
-                    error: "merge conflict",
-                    paths: Some(paths),
-                }),
-            )
-                .into_response();
+                "merge conflict",
+                openapi::MergeConflict { paths: Some(paths) },
+            );
         }
         StoreError::Database(_) | StoreError::InvalidMasterKey | StoreError::Encryption => {
-            StatusCode::INTERNAL_SERVER_ERROR
+            return api_error::response(StatusCode::INTERNAL_SERVER_ERROR, "internal_server_error");
         }
     };
-    (status, Json(json!({"error": error.to_string()}))).into_response()
+    api_error::response(status, &error.to_string())
 }
 
 // Only the public, account-independent shell can be revalidated. OAuth
 // callbacks and other fallback URLs may carry sensitive query parameters.
 async fn index(uri: axum::http::Uri, headers: HeaderMap) -> Response {
+    if uri.path().starts_with("/api/v1/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let Some(file) = WebAssets::get("index.html") else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };

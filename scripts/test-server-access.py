@@ -2901,6 +2901,7 @@ def check_manual_workflow(directory, base, member, admin, user, manager, task, p
         page.set_viewport_size(dict(width=width, height=812))
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
         expect(panel.get_by_role('button', name=messages['runWorkflowJobs'].replace('{0}', '3'))).to_be_enabled()
+        expect(panel).to_contain_text(messages['errors'][broken['reason']])
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     start = panel.get_by_role('button', name=m['runWorkflowJobs'].replace('{0}', '3'))
     revision = advance()
@@ -4915,6 +4916,9 @@ def exercise(directory, admin, password, browser, extra_secrets):
                 route.fulfill(status=409, json=dict(error=refusal[1]))
             elif refusal[0] == 504:
                 route.fulfill(status=504, body='Gateway Timeout')
+            elif refusal[0] == 500:
+                route.fulfill(status=500, json=dict(code='internal_server_error', message='internal server error',
+                                                      error='internal_server_error', details=dict(http_status=500)))
             elif refusal[0] == 202:
                 route.fulfill(status=202, body='\n\n{"status":200,"body":')
             elif refusal[0] == 200:
@@ -4940,7 +4944,7 @@ def exercise(directory, admin, password, browser, extra_secrets):
     assert calls == [dict(action='check'), dict(action='apply', confirm=True, **hashes)]
     for refusal in ((507, 'node_storage_full'), (502, 'node_update_rolled_back'), (409, 'node_update_inspection'),
                     (502, 'node_transfer_interrupted'), (502, 'node_upload_incomplete'),
-                    (504, 'node_receipt_unknown'), (202, 'node_receipt_unknown'),
+                    (504, 'node_receipt_unknown'), (500, 'node_receipt_unknown'), (202, 'node_receipt_unknown'),
                     (200, 'node_receipt_unknown'), (403, 'node_receipt_denied')):
         card.get_by_role('button', name=m['checkNodeUpdate']).click()
         page.once('dialog', lambda dialog: dialog.accept())

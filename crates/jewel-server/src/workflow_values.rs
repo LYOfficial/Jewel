@@ -17,7 +17,7 @@ fn references(target: &Target, path: &str) -> Result<Vec<Reference>, String> {
     )?;
     let mut refs = Vec::new();
     for (name, job) in &workflow.jobs {
-        for (env, kind, key) in job.bindings(name, &workflow).map_err(|e| e.to_string())? {
+        for (env, kind, key) in job.bindings(name, &workflow).map_err(api_error::workflow)? {
             refs.push(Reference {
                 job: name.clone(),
                 env: env.into(),

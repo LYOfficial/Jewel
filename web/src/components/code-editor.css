@@ -112,12 +112,6 @@
   color: var(--brand);
   overflow-wrap: anywhere;
 }
-[data-theme="dark"] .j-repo-file {
-  --brand: #86aeff;
-}
-[data-theme="dark"] .j-repo-file .j-btn-primary {
-  --brand: #2f6bff;
-}
 .j-ed-grid .j-editor .cm-editor .cm-scroller {
   min-height: 360px;
   max-height: 430px;
@@ -305,9 +299,6 @@
   }
   .j-ed-heading .j-chip {
     width: fit-content;
-  }
-  #view:has(.j-ed-grid) + .j-new-task {
-    display: none;
   }
   .j-ed-grid .j-editor .cm-editor .cm-scroller {
     min-height: min(32dvh, 280px);

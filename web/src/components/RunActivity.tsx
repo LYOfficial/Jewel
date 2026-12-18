@@ -477,12 +477,14 @@ export default function RunActivity({
           <>
             <dt className="j-muted">{tr("branches")}</dt>
             <dd className="font-mono">agent/{run.id}</dd>
-            <a className="j-btn j-btn-sm col-span-full mt-2" href={`#/pr/${encodeURIComponent(pr)}`}>
-              {tr("viewPullRequest")}
-            </a>
           </>
         )}
       </dl>
+      {pr && (
+        <a className="j-btn j-btn-sm mx-4 mb-4 flex" href={`#/pr/${encodeURIComponent(pr)}`}>
+          {tr("viewPullRequest")}
+        </a>
+      )}
     </section>
   );
   return (

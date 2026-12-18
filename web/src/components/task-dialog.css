@@ -69,7 +69,7 @@
   background: var(--card);
 }
 .j-task-mode i:not(:empty) {
-  background: var(--brand);
+  background: var(--brand-fill);
   border-color: var(--brand);
   color: white;
 }

@@ -10,6 +10,7 @@ import {
   LanguageProvider,
   ApiError,
   MessageError,
+  type Message,
   parseDate,
 } from "../i18n";
 import {
@@ -27,7 +28,7 @@ import {
 import { Icon, type IconName } from "./Icon";
 import type { DiskSample } from "./NodeDisk";
 import { readServers, validProbe } from "./serverRead";
-import { validDashboard } from "./dashboardRead";
+import { phaseIndex, validDashboard } from "./dashboardRead";
 import type { ReplayState, RunEvent } from "./replay";
 import { finishOAuth, saveSession, sessionToken } from "./session";
 import { CardHead, Chip, Empty, Field, IconBox, PageHead, shortId, statusKind, StreamNotice } from "./RunShared";
@@ -364,6 +365,7 @@ export type DataState = {
   repositories: Repository[];
   tasks: Task[];
   runs: Run[];
+  omittedRuns?: number;
   servers: Server[];
   models: Model[];
   deployments: Deployment[];
@@ -412,33 +414,21 @@ function navigation(admin?: boolean) {
   return admin === false ? navItems.filter(([href]) => href !== "/admin") : navItems;
 }
 
-function phaseIndex(value: string) {
-  const map: Record<string, number> = {
-    Created: 0,
-    Queued: 1,
-    Planning: 2,
-    Working: 3,
-    Rework: 3,
-    PrCreated: 4,
-    Approved: 6,
-    Merging: 6,
-    Merged: 6,
-    MergeConflict: 6,
-    Verifying: 7,
-    VerifyFailed: 7,
-    DeployFailed: 7,
-    RollingBack: 7,
-    NeedsHuman: 3,
-    PR: 4,
-    Reviewing: 5,
-    Review: 5,
-    Merge: 6,
-    Deploying: 7,
-    Succeeded: 8,
-    RolledBack: 7,
-  };
-  return map[value] ?? 1;
+// Tab titles and screen-reader announcements must not expose private task
+// titles, repository names, account names or raw URL components.
+function pageLabel(path: string): Message {
+  if (path.startsWith("/run/")) return "runDetails";
+  if (path.startsWith("/pr/")) return "pullRequests";
+  if (path.startsWith("/r/")) return "repository";
+  if (path === "/imports" || path.startsWith("/imports/")) return "importRepositories";
+  if (path === "/login" || path === "/settings") return "personalSettings";
+  if (path === "/setup") return "initialSetup";
+  if (path === "/states") return "statusComponents";
+  if (path === "/servers/proxy") return "domainsAndCertificates";
+  if (/^\/servers\/[^/]+\/engine$/.test(path)) return "containersAndImages";
+  return navItems.find(([href]) => href === path || path.startsWith(`${href}/`))?.[2] ?? "pageNotFound";
 }
+
 function QuickSearch({
   data,
   actions,
@@ -490,7 +480,7 @@ function QuickSearch({
         if (!e.currentTarget.contains(e.relatedTarget)) close();
       }}
     >
-      <label className="flex h-[38px] max-[821px]:h-11 items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 text-[var(--faint)] focus-within:border-[var(--brand)]">
+      <label className="flex min-h-[38px] max-[821px]:min-h-[44px] items-center gap-[8px] rounded-xl border border-[var(--line)] bg-[var(--card)] px-[12px] text-[var(--faint)] focus-within:border-[var(--brand)]">
         <Icon name="search" size={17} />
         <input
           ref={input}
@@ -523,7 +513,7 @@ function QuickSearch({
             } else if (e.key === "ArrowDown" || e.key === "ArrowUp") setOpen(true);
           }}
         />
-        <kbd className="rounded-md bg-[var(--bg2)] px-1.5 py-0.5 text-[10px] max-[620px]:hidden">Ctrl K</kbd>
+        <kbd className="shrink-0 rounded-md bg-[var(--bg2)] px-1.5 py-0.5 text-[10px] max-[960px]:hidden">Ctrl K</kbd>
       </label>
       {open && (
         <>
@@ -539,7 +529,7 @@ function QuickSearch({
             <Icon name="x" size={18} />
           </button>
           <div
-            className="j-card absolute inset-x-0 top-12 shadow-xl max-[820px]:inset-x-3 max-[820px]:top-16"
+            className="j-card absolute inset-x-0 top-[calc(100%+8px)] shadow-xl"
             onMouseDown={(e) => {
               if ((e.target as Element).closest("[role=option]")) e.preventDefault();
             }}
@@ -586,7 +576,17 @@ function Layout({
   const { tr } = useLanguage();
   const [menu, setMenu] = useState(false);
   const menuButton = useRef<HTMLButtonElement>(null);
-  useEffect(() => setMenu(false), [path]);
+  const view = useRef<HTMLDivElement>(null);
+  const previousPath = useRef(path);
+  const label = tr(pageLabel(path));
+  useLayoutEffect(() => {
+    if (previousPath.current === path) return;
+    previousPath.current = path;
+    setMenu(false);
+    // Initial deep links should leave Tab on the skip button. Preserve an
+    // editor or dialog's own focus when it just mounted inside the view.
+    if (data.status && !view.current?.contains(document.activeElement)) view.current?.focus({ preventScroll: true });
+  }, [path, data.status]);
   const avatar = Array.from(username)[0]?.toUpperCase() || "J";
   const unread = data.inbox?.unread ?? 0;
   const showTask =
@@ -595,34 +595,37 @@ function Layout({
       (r) => r.project_access && `${r.owner}~${r.name}` === decodeURIComponent(path.split("/")[2]),
     );
   const active =
-    path.startsWith("/r/") || path.startsWith("/imports")
+    path.startsWith("/r/") || path === "/imports" || path.startsWith("/imports/") || path.startsWith("/pr/")
       ? "/repos"
-      : path.startsWith("/run")
+      : path.startsWith("/run/")
         ? "/runs"
-        : path.startsWith("/pr")
-          ? "/repos"
-          : path.startsWith("/deploys/")
-            ? "/deploys"
-            : path.startsWith("/servers/")
-              ? "/servers"
-              : path.startsWith("/admin/")
-                ? "/admin"
-                : path;
+        : `/${path.split("/")[1]}`;
+  const current = (href: string) => (href === path ? "page" : href === active ? "location" : undefined);
   return (
     <div className="grid min-h-screen grid-cols-[88px_minmax(0,1fr)] bg-[var(--bg)] max-[820px]:block">
+      <button
+        className="j-skip"
+        onClick={() => {
+          view.current?.focus({ preventScroll: true });
+          window.scrollTo(0, 0);
+        }}
+      >
+        {tr("skipNavigation")}
+      </button>
       <aside
         className="sticky top-0 z-20 flex h-screen flex-col items-center overflow-y-auto border-r bg-[var(--card)] py-3 max-[820px]:hidden"
         style={{ borderColor: "var(--line)" }}
       >
         <a href="#/" className="mb-4 flex w-[68px] flex-col items-center gap-1 font-extrabold tracking-wide">
-          <img src="/logo.svg" alt="Jewel" className="h-[38px] w-[38px] object-contain" />
+          <img src="/logo.svg" alt="" className="h-[38px] w-[38px] object-contain" />
           <span className="text-xs">Jewel</span>
         </a>
-        <nav className="flex w-full flex-col items-center gap-1">
+        <nav aria-label={tr("navigation")} className="flex w-full flex-col items-center gap-1">
           {navigation(data.identity?.is_superadmin).map(([href, icon, label]) => (
             <a
               key={href}
               href={`#${href}`}
+              aria-current={current(href)}
               className={`flex w-[68px] flex-col items-center gap-0.5 rounded-xl py-2 text-[11px] transition ${active === href ? "bg-[var(--brand-soft)] font-bold text-[var(--brand)]" : "text-[var(--muted)] hover:bg-[var(--bg2)] hover:text-[var(--text)]"}`}
             >
               <Icon name={icon} size={21} />
@@ -641,9 +644,10 @@ function Layout({
           </button>
           <a
             href="#/settings"
+            aria-current={current("/settings")}
             title={username}
             aria-label={tr("personalSettings")}
-            className="grid h-9 w-9 place-items-center rounded-full bg-linear-to-br from-orange-300 to-pink-400 font-bold text-white"
+            className="grid h-9 w-9 place-items-center rounded-full bg-linear-to-br from-orange-300 to-pink-400 font-bold text-slate-950"
           >
             {avatar}
           </a>
@@ -654,8 +658,8 @@ function Layout({
           className="sticky top-0 z-10 flex items-center gap-3 border-b px-7 py-3 backdrop-blur-xl max-[820px]:px-4 max-[420px]:gap-2 max-[420px]:px-3"
           style={{ borderColor: "var(--line2)", background: "color-mix(in srgb,var(--bg) 90%,transparent)" }}
         >
-          <a href="#/" className="hidden shrink-0 items-center gap-1.5 font-bold max-[820px]:flex">
-            <img src="/logo.svg" alt="" className="h-6 w-6 object-contain" /> Jewel
+          <a href="#/" aria-label="Jewel" className="hidden shrink-0 items-center gap-1.5 font-bold max-[820px]:flex">
+            <img src="/logo.svg" alt="" className="size-6 object-contain" /> <span>Jewel</span>
           </a>
           <QuickSearch
             key={path}
@@ -683,7 +687,7 @@ function Layout({
           >
             <button
               ref={menuButton}
-              className="relative grid size-11 place-items-center rounded-full bg-linear-to-br from-orange-300 to-pink-400 font-bold text-white"
+              className="relative grid size-11 place-items-center rounded-full bg-linear-to-br from-orange-300 to-pink-400 font-bold text-slate-950"
               onClick={() => setMenu(!menu)}
               aria-label={tr("moreNavigation")}
               aria-expanded={menu}
@@ -695,7 +699,7 @@ function Layout({
             </button>
             {menu && (
               <div
-                className="j-card absolute right-3 top-14 flex max-h-[calc(100dvh-8rem)] w-48 flex-col gap-1 overflow-y-auto p-2 text-sm shadow-xl [&_a]:min-h-11 [&_button]:min-h-11"
+                className="j-card absolute right-[12px] top-full flex max-h-[calc(100dvh-140px)] w-48 max-w-[calc(100%-24px)] flex-col gap-1 overflow-y-auto p-2 text-sm shadow-xl [&_a]:min-h-11 [&_button]:min-h-11"
                 onClick={() => setMenu(false)}
               >
                 <b className="truncate border-b border-[var(--line)] p-2">{username}</b>
@@ -711,14 +715,14 @@ function Layout({
                     {tr("newTask")}
                   </button>
                 )}
-                <a className="p-2" href="#/settings">
+                <a className="p-2" href="#/settings" aria-current={current("/settings")}>
                   {tr("personalSettings")}
                 </a>
-                <a className="p-2" href="#/deploys">
+                <a className="p-2" href="#/deploys" aria-current={current("/deploys")}>
                   {tr("deploymentsLabel")}
                 </a>
                 {data.identity?.is_superadmin !== false && (
-                  <a className="p-2" href="#/admin">
+                  <a className="p-2" href="#/admin" aria-current={current("/admin")}>
                     {tr("admin")}
                   </a>
                 )}
@@ -765,19 +769,23 @@ function Layout({
             </button>
           </div>
         </header>
-        <div id="view" className="mx-auto w-full max-w-[1520px] px-7 pb-16 pt-6 max-[820px]:px-4 max-[820px]:pb-36">
+        <div
+          id="view"
+          role="group"
+          aria-label={label}
+          ref={view}
+          tabIndex={-1}
+          className="mx-auto w-full max-w-[1520px] px-7 pb-16 pt-6 max-[820px]:px-4 max-[820px]:pb-[84px]"
+        >
+          {data.omittedRuns !== undefined && (path === "/" || path === "/runs" || path.endsWith("/runs")) && (
+            <p role="status" className="mb-4 rounded-xl bg-[var(--warn-soft)] p-3 text-sm text-[var(--warn)]">
+              {tr("omittedRuns", data.omittedRuns)}
+            </p>
+          )}
           {children}
         </div>
-        {showTask && active !== "/admin" && (
-          <button
-            className="j-new-task fixed bottom-[76px] right-4 z-20 hidden h-12 w-12 place-items-center rounded-full bg-gradient-to-br from-[var(--brand)] to-[var(--brand2)] text-white shadow-xl max-[820px]:grid"
-            onClick={onNewTask}
-            aria-label={tr("newTask")}
-          >
-            <Icon name="plus" size={23} />
-          </button>
-        )}
         <nav
+          aria-label={tr("navigation")}
           className="fixed bottom-0 left-0 right-0 z-20 hidden h-[60px] items-center justify-around border-t bg-[var(--card)]/95 backdrop-blur-xl max-[820px]:flex"
           style={{ borderColor: "var(--line)" }}
         >
@@ -785,12 +793,22 @@ function Layout({
             <a
               key={href}
               href={`#${href}`}
-              className={`flex min-w-[60px] flex-col items-center justify-center gap-0.5 text-[10px] ${active === href ? "font-bold text-[var(--brand)]" : "text-[var(--muted)]"}`}
+              aria-current={current(href)}
+              className={`flex min-h-[44px] min-w-[44px] flex-1 flex-col items-center justify-center gap-0.5 text-[10px] ${active === href ? "font-bold text-[var(--brand)]" : "text-[var(--muted)]"}`}
             >
               <Icon name={icon} size={17} />
               {tr(label)}
             </a>
           ))}
+          {showTask && active !== "/admin" && (
+            <button
+              className="j-new-task mx-[6px] grid size-[46px] shrink-0 place-items-center rounded-full bg-linear-to-br from-[var(--brand-fill)] to-[var(--teal-fill)] text-white shadow-md"
+              onClick={onNewTask}
+              aria-label={tr("newTask")}
+            >
+              <Icon name="plus" size={23} />
+            </button>
+          )}
         </nav>
       </main>
     </div>
@@ -947,7 +965,7 @@ function RunRow({ run, data }: { run: Run; data: DataState }) {
     >
       <b className="truncate text-[13px]">{task?.title ?? `${tr("runLabel")} ${shortId(run.id)}`}</b>
       <Chip value={run.state} pulse={!["Succeeded", "Cancelled", "RolledBack"].includes(run.state)} />
-      <span className="flex flex-wrap gap-3 text-xs text-[var(--muted)]">
+      <span className="col-span-full flex flex-wrap gap-x-3 gap-y-1 text-xs text-[var(--muted)] [overflow-wrap:anywhere]">
         <span className="font-mono">
           {tr("runIdPrefix")}
           {shortId(run.id)}
@@ -955,11 +973,10 @@ function RunRow({ run, data }: { run: Run; data: DataState }) {
         <span>{task ? `${task.repository_owner}/${task.repository_name}` : "—"}</span>
         <span>{time(run.updated_at)}</span>
       </span>
-      <span />
       <div className="col-span-full h-1.5 overflow-hidden rounded-full bg-[var(--bg2)]">
         <i
           className="block h-full rounded-full"
-          style={{ width: `${progress}%`, background: "linear-gradient(90deg,var(--brand),var(--brand2))" }}
+          style={{ width: `${progress}%`, background: "linear-gradient(90deg,var(--brand-accent),var(--brand2))" }}
         />
       </div>
     </a>
@@ -1037,14 +1054,14 @@ function RunsPage({
       />
       <div className="mb-3 flex flex-wrap items-center gap-2">
         <button
-          className={`rounded-full border px-3.5 py-1.5 text-xs font-semibold ${!filter ? "border-[var(--brand)] bg-[var(--brand)] text-white" : "bg-[var(--card)] text-[var(--muted)]"}`}
+          className={`rounded-full border px-3.5 py-1.5 text-xs font-semibold max-[820px]:min-h-[44px] ${!filter ? "border-[var(--brand-fill)] bg-[var(--brand-fill)] text-white" : "bg-[var(--card)] text-[var(--muted)]"}`}
           style={{ borderColor: filter ? "var(--line)" : undefined }}
           onClick={() => setFilter("")}
         >
           {tr("all")} {data.runs.length}
         </button>
         <input
-          className="j-input max-w-[310px] flex-1 text-sm"
+          className="j-input max-w-[310px] flex-1 text-sm max-[820px]:min-h-[44px] max-[820px]:text-base"
           aria-label={tr("filterRuns")}
           placeholder={tr("taskStatusOrRunId")}
           value={filter}
@@ -1310,10 +1327,12 @@ function RunDetailPage({
               <Chip value={run.state} pulse={!terminal && statusKind(run.state) === "run" && run.state !== "Created"} />
               {task && (
                 <a
-                  className="j-chip max-w-full truncate hover:text-[var(--brand)]"
+                  className="j-chip max-w-full hover:text-[var(--brand)] max-[820px]:min-h-[44px]"
                   href={`#/r/${task.repository_owner}~${task.repository_name}`}
                 >
-                  {task.repository_owner}/{task.repository_name}
+                  <span className="truncate">
+                    {task.repository_owner}/{task.repository_name}
+                  </span>
                 </a>
               )}
               {task && <span className="j-chip">{task.mode === "group" ? tr("group") : tr("singleAgent")}</span>}
@@ -1637,7 +1656,7 @@ function RunDetailPage({
           <p className="mt-3 text-sm text-[var(--muted)]">
             {tr("noCodingModelWasLinkedWhenThis")}
             <a
-              className="text-[var(--brand)]"
+              className="text-[var(--brand)] underline underline-offset-2 max-[820px]:inline-flex max-[820px]:min-h-[44px] max-[820px]:items-center"
               href={"#/r/" + task.repository_owner + "~" + task.repository_name + "/settings"}
             >
               {tr("repositorySettings")}
@@ -1655,7 +1674,10 @@ function RunDetailPage({
             <p className="mt-3 text-sm text-[var(--warn)]">
               {tr(task?.mode === "group" ? "groupsNeedAReadyWorkerWithAt" : "waitingForWorker")}{" "}
               {planner && `${tr("plannerWorkerHint")} `}
-              <a href="#/servers" className="underline">
+              <a
+                href="#/servers"
+                className="underline max-[820px]:inline-flex max-[820px]:min-h-[44px] max-[820px]:items-center"
+              >
                 {tr("openServers")}
               </a>
             </p>
@@ -1839,14 +1861,15 @@ function RepositoriesPage({ data, onNewRepo }: { data: DataState; onNewRepo: () 
                 <b className="block break-all text-sm">
                   {repo.owner} / {repo.name}
                 </b>
-                <small className="break-all text-xs text-[var(--muted)]">
+                <small className="text-xs text-[var(--muted)] [overflow-wrap:anywhere]">
                   {!repo.project_access && <>{tr(repo.can_push ? "gitTokenWrite" : "readOnly")} · </>}
                   {term(repo.visibility)} {tr("defaultBranch")} {repo.default_branch} {tr("created")}{" "}
                   {time(repo.created_at)}
                 </small>
               </span>
               <span className="flex items-center gap-1 text-xs text-[var(--brand)]">
-                {tr("viewRepositoryLabel")} <Icon name="chevron" size={14} />
+                <span className="max-[480px]:sr-only">{tr("viewRepositoryLabel")}</span>{" "}
+                <Icon name="chevron" size={14} />
               </span>
             </a>
           ))
@@ -1939,11 +1962,16 @@ function RepositoryPage({
           </span>
         </div>
       </div>
-      <nav className="mb-[18px] flex gap-1 overflow-auto border-b" style={{ borderColor: "var(--line)" }}>
+      <nav
+        aria-label={tr("repository")}
+        className="mb-[18px] flex gap-1 overflow-auto border-b"
+        style={{ borderColor: "var(--line)" }}
+      >
         {visibleTabs.map(([href, label]) => (
           <a
             href={`#/r/${encodeURIComponent(`${owner}~${name}`)}${href ? `/${href}` : ""}`}
             key={href}
+            aria-current={tab === href ? (section === href ? "page" : "location") : undefined}
             className={`whitespace-nowrap px-3.5 py-2.5 text-[13px] font-semibold ${tab === href ? "border-b-2 text-[var(--brand)]" : "text-[var(--muted)]"}`}
             style={tab === href ? { borderColor: "var(--brand)" } : undefined}
           >
@@ -2294,6 +2322,10 @@ function Application() {
   const prVersion = useRef(0);
   const [filter, setFilter] = useState("");
   const [mustChangePassword, setMustChangePassword] = useState(false);
+  useEffect(() => {
+    const page = loaded && !token ? "signInToJewel" : mustChangePassword ? "personalSettings" : pageLabel(path);
+    document.title = `${tr(page)} · Jewel`;
+  }, [loaded, token, mustChangePassword, path, tr]);
 
   const readRoute = useCallback((event?: HashChangeEvent) => {
     if (

@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { sessionToken } from "./session";
+import { validRecord } from "./dashboardRead";
 import type { Api, LeaseState, Run } from "./JewelApp";
-
-function validRecord(run: Run, id: string) {
-  return (
-    run?.id === id &&
-    [run.task_id, run.state, run.created_at, run.updated_at].every((value) => typeof value === "string" && value) &&
-    [run.state_version, run.rework_count].every((value) => Number.isSafeInteger(value) && value >= 0)
-  );
-}
 
 export function validRun(run: Run, id: string) {
   const preview = run?.takeover_preview;

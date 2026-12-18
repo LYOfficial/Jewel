@@ -535,7 +535,7 @@ export default function PullRequestPage({
                   </button>
                 ) : (
                   <button
-                    className="j-btn flex-1 bg-[var(--ok)] text-white hover:bg-[var(--ok)] hover:brightness-105"
+                    className="j-btn flex-1 bg-[var(--ok-fill)] text-white hover:bg-[var(--ok-fill)] hover:brightness-95"
                     disabled={!diff?.patch || busy || !!gate?.invalid || blocked || (signatureOnly && !canSign)}
                     onClick={() => void decide("approve")}
                   >

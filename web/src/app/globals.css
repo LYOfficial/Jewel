@@ -8,16 +8,21 @@
   --line: #e3e8f2;
   --line2: #edf1f7;
   --text: #18213a;
-  --muted: #687590;
-  --faint: #98a4bc;
-  --brand: #2f6bff;
+  /* Use different tones for small text and for fills carrying white labels. */
+  --muted: #5d6a84;
+  --faint: #606d87;
+  --brand: #275ce0;
+  --brand-fill: #265edf;
+  --teal-fill: #087891;
+  --ok-fill: #117944;
+  --brand-accent: #2f6bff;
   --brand2: #19b5c9;
   --brand-soft: #eaf0ff;
-  --ok: #16a36a;
+  --ok: #117944;
   --ok-soft: #e4f6ec;
-  --warn: #c77d07;
+  --warn: #935a06;
   --warn-soft: #fff2d9;
-  --bad: #e5484d;
+  --bad: #c0373f;
   --bad-soft: #fdebec;
   --run-soft: #eaf0ff;
   --code: #fbfcfe;
@@ -33,7 +38,11 @@
   --line2: #202a45;
   --text: #e9edf8;
   --muted: #9ca8c4;
-  --faint: #6e7b9e;
+  --faint: #94a2c0;
+  --brand: #86aeff;
+  --ok: #39c989;
+  --warn: #f2af3d;
+  --bad: #ff777c;
   --brand-soft: #1d2e5d;
   --ok-soft: #103421;
   --warn-soft: #3a2a0a;
@@ -54,6 +63,7 @@ body {
 }
 a { color: inherit; text-decoration: none; }
 button, input, select, textarea { font: inherit; }
+input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
 button { cursor: pointer; }
 button:disabled { cursor: not-allowed; opacity: .5; }
 button:focus-visible, a:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
@@ -68,13 +78,13 @@ h1, h2, h3, h4, p { margin: 0; }
   .j-card-head { @apply flex items-center justify-between gap-3 border-b px-[18px] py-[14px]; border-color: var(--line2); }
   .j-btn { @apply inline-flex h-9 items-center justify-center gap-1.5 rounded-[10px] border px-3.5 text-[13px] font-semibold transition; border-color: var(--line); background: var(--card); }
   .j-btn:not(.j-btn-primary):hover { background: var(--bg2); }
-  .j-btn { white-space: nowrap; }
+  .j-btn { white-space: nowrap; min-height: 1.5em; }
   .j-btn-danger { color: var(--bad); }
   .j-btn-warn { color: var(--warn); }
-  .j-btn-primary { @apply border-0 text-white shadow-lg; background: linear-gradient(135deg, var(--brand), var(--brand2)); box-shadow: 0 4px 14px rgba(47,107,255,.25); }
-  .j-btn-primary:hover { filter: brightness(1.07); }
+  .j-btn-primary { @apply border-0 text-white shadow-lg; background: linear-gradient(135deg, var(--brand-fill), var(--teal-fill)); box-shadow: 0 4px 14px rgba(47,107,255,.25); }
+  .j-btn-primary:hover { filter: brightness(.94); }
   .j-btn-sm { @apply h-[30px] rounded-lg px-2.5 text-xs; }
-  .j-chip { @apply inline-flex h-[22px] items-center gap-1 rounded-full px-2.5 text-xs font-semibold whitespace-nowrap; background: var(--bg2); color: var(--muted); }
+  .j-chip { @apply inline-flex min-h-[22px] items-center gap-1 rounded-full px-2.5 text-xs font-semibold whitespace-nowrap; background: var(--bg2); color: var(--muted); }
   .j-chip-run { background: var(--run-soft); color: var(--brand); }
   .j-chip-ok { background: var(--ok-soft); color: var(--ok); }
   .j-chip-warn { background: var(--warn-soft); color: var(--warn); }
@@ -88,12 +98,27 @@ h1, h2, h3, h4, p { margin: 0; }
 
 @keyframes jewel-pulse { 50% { opacity: .35; transform: scale(.7); } }
 .j-pulse { animation: jewel-pulse 1.4s infinite; }
+.j-skip {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  z-index: 50;
+  transform: translateY(calc(-100% - 16px));
+  background: var(--card);
+  color: var(--brand);
+  border-radius: 10px;
+  padding: 10px 16px;
+  font-weight: 600;
+}
+.j-skip:focus { transform: none; }
+#view:focus-visible { outline: 2px solid var(--brand); outline-offset: -3px; }
+:where(#view :focus-visible) { scroll-margin-block: 80px; }
 .j-scrollbar::-webkit-scrollbar { width: 8px; height: 8px; }
 .j-scrollbar::-webkit-scrollbar-thumb { border-radius: 99px; background: var(--line); }
 .j-relay-progress { appearance: none; border: 0; background: var(--line); }
 .j-relay-progress::-webkit-progress-bar { background: var(--line); }
-.j-relay-progress::-webkit-progress-value { background: linear-gradient(90deg, var(--brand), var(--brand2)); }
-.j-relay-progress::-moz-progress-bar { background: linear-gradient(90deg, var(--brand), var(--brand2)); }
+.j-relay-progress::-webkit-progress-value { background: linear-gradient(90deg, var(--brand-accent), var(--brand2)); }
+.j-relay-progress::-moz-progress-bar { background: linear-gradient(90deg, var(--brand-accent), var(--brand2)); }
 
 .j-review-actions .j-btn {
   min-width: 0;
@@ -106,18 +131,33 @@ h1, h2, h3, h4, p { margin: 0; }
 }
 
 @media (width < 820px) {
+  main > nav { height: calc(60px + env(safe-area-inset-bottom)); padding-bottom: env(safe-area-inset-bottom); }
+  #view { padding-bottom: calc(84px + env(safe-area-inset-bottom)); }
+  main > header { container-type: inline-size; gap: 8px; padding: 12px; }
+  main > header > a { min-width: 44px; min-height: 44px; justify-content: center; }
+  main > header > a img { width: 24px; height: 24px; }
+  main > header > div > button[aria-expanded] { width: 44px; height: 44px; line-height: 1; }
+  main > header select { min-height: 44px; padding-inline: 8px; height: auto; }
+  main > header .j-quick label { height: max(44px, 1.5rem); padding-inline: 10px; gap: 6px; }
+  main > header .j-quick label:has([aria-expanded=true]) { padding-right: 44px; }
+  .j-quick label:has([aria-expanded=true]) > svg { display: none; }
+  .j-quick input { height: 100%; }
+  .j-quick > button { width: 44px; height: max(44px, 1.5rem); top: 12px; right: 12px; }
+  .j-quick > .j-card { top: calc(100% - 4px); inset-inline: 12px; }
+  .j-card-head > :is(a,button) { min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; margin-block: -12px; }
+  .j-btn { min-height: 44px; max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
+  main:has(.j-quick [aria-expanded=true]) .j-new-task,
+  #view:has(.j-deployment-detail, .j-review-actions, .j-ed-grid, .j-inline textarea, .j-run-actions) + nav .j-new-task { display: none; }
   main > header:has(.j-quick [aria-expanded=true]) { z-index: 30; }
   main > header:has(.j-quick [aria-expanded=true]) > :not(.j-quick) { opacity: 0; pointer-events: none; }
   .j-quick:has([aria-expanded=true]) { position: static; }
-  .j-quick [aria-expanded=true] { padding-right: 32px; }
   .j-quick label:has([aria-expanded=true]) {
     position: absolute;
     inset: 12px 12px auto;
   }
-  #view:has(.j-deployment-detail) + .j-new-task { display: none; }
   .j-review-actions {
     position: fixed;
-    inset: auto 0 60px;
+    inset: auto 0 calc(60px + env(safe-area-inset-bottom));
     z-index: 21;
     padding: 10px 14px;
     background: color-mix(in srgb, var(--card) 92%, transparent);
@@ -125,6 +165,16 @@ h1, h2, h3, h4, p { margin: 0; }
     border-top: 1px solid var(--line);
   }
   .j-review-actions .j-btn { min-height: 46px; }
-  #view:has(.j-review-actions) { padding-bottom: 196px; }
-  #view:has(.j-review-actions) + .j-new-task { display: none; }
+  #view:has(.j-review-actions) { padding-bottom: calc(196px + env(safe-area-inset-bottom)); }
+}
+/* Keep the search box usable at larger default font sizes. The logo keeps
+   its accessible name even when only the mark fits. */
+@media (width < 820px) {
+  @container (width < 20rem) {
+    main > header > a span { display: none; }
+  }
+  @container (width < 15rem) {
+    main > header .j-quick label:not(:has([aria-expanded=true])) { justify-content: center; padding: 0; gap: 0; }
+    main > header .j-quick [aria-expanded=false] { position: absolute; inset: 0; width: 100%; opacity: 0; }
+  }
 }

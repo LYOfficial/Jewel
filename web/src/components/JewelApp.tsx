@@ -53,6 +53,7 @@ const TakeoverDialog = lazy(() => import("./TakeoverDialog"));
 const FormModal = lazy(() => import("./FormModal"));
 const TaskDialog = lazy(() => import("./TaskDialog"));
 const CloneModal = lazy(() => import("./CloneModal"));
+const TokenModal = lazy(() => import("./TokenModal"));
 const SettingsPage = lazy(() => import("./SettingsPage"));
 const AdminPage = lazy(() => import("./AdminPage"));
 const RepositoriesPage = lazy(() => import("./RepositoriesPage"));
@@ -1871,7 +1872,11 @@ function LoginPage({
       <img src="/logo.svg" alt="Jewel" className="mx-auto mb-3 h-12 w-12 object-contain" />
       <h1 className="text-center text-2xl font-bold">{tr("signInToJewel")}</h1>
       <p className="mt-1 text-center text-sm text-[var(--muted)]">{tr("useYourLocalAdministratorAccountChangeYour")}</p>
-      {error && <div className="mt-4 rounded-lg bg-[var(--bad-soft)] px-3 py-2 text-sm text-[var(--bad)]">{error}</div>}
+      {error && (
+        <div role="alert" className="mt-4 rounded-lg bg-[var(--bad-soft)] px-3 py-2 text-sm text-[var(--bad)]">
+          {error}
+        </div>
+      )}
       <div className="mt-5 space-y-3">
         <Field label={tr("username")}>
           <input
@@ -1904,58 +1909,6 @@ function LoginPage({
       </button>
       <p className="mt-4 text-center text-xs text-[var(--muted)]">{tr("tokenAccessIsIntendedForAutomationAnd")}</p>
     </form>
-  );
-}
-
-function TokenModal({
-  value,
-  setValue,
-  onClose,
-  onSave,
-}: {
-  value: string;
-  setValue: (value: string) => void;
-  onClose: () => void;
-  onSave: () => void;
-}) {
-  const { tr } = useLanguage();
-  return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/50 p-5 backdrop-blur-sm">
-      <div
-        role="dialog"
-        aria-label={tr("connectToJewelApi")}
-        className="j-card max-h-[90dvh] w-full max-w-[460px] overflow-auto"
-      >
-        <div
-          className="flex items-center justify-between border-b px-6 py-[18px]"
-          style={{ borderColor: "var(--line2)" }}
-        >
-          <h2 className="text-[17px] font-bold">{tr("connectToJewelApi")}</h2>
-          <button className="text-xl text-[var(--muted)]" onClick={onClose}>
-            ×
-          </button>
-        </div>
-        <div className="space-y-3 p-6">
-          <p className="text-sm text-[var(--muted)]">{tr("enterTheBearerTokenGeneratedDuringDeployment")}</p>
-          <input
-            className="j-input font-mono text-xs"
-            type="password"
-            value={value}
-            onChange={(event) => setValue(event.target.value)}
-            placeholder={tr("deploymentToken")}
-            autoFocus
-          />
-        </div>
-        <div className="flex justify-end gap-2 border-t px-6 py-3.5" style={{ borderColor: "var(--line2)" }}>
-          <button className="j-btn" onClick={onClose}>
-            {tr("cancel")}
-          </button>
-          <button className="j-btn j-btn-primary" onClick={onSave} disabled={!value.trim()}>
-            {tr("saveAndConnect")}
-          </button>
-        </div>
-      </div>
-    </div>
   );
 }
 
@@ -2051,7 +2004,6 @@ function Application() {
   const [prDetail, setPrDetail] = useState<PrDetailState>(null);
   const [apiError, setApiError] = useFeedback();
   const [token, setToken] = useState("");
-  const [tokenInput, setTokenInput] = useState("");
   const [modal, setModal] = useState<ModalName | null>(null);
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const [loaded, setLoaded] = useState(false);
@@ -2069,7 +2021,8 @@ function Application() {
   const [filter, setFilter] = useState("");
   const [mustChangePassword, setMustChangePassword] = useState(false);
   useEffect(() => {
-    const page = loaded && !token ? "signInToJewel" : mustChangePassword ? "personalSettings" : pageLabel(path);
+    if (!loaded) return;
+    const page = !token ? "signInToJewel" : mustChangePassword ? "personalSettings" : pageLabel(path);
     document.title = `${tr(page)} · Jewel`;
   }, [loaded, token, mustChangePassword, path, tr]);
 
@@ -2133,7 +2086,10 @@ function Application() {
           setDetail(null);
           setPrDetail(null);
           setToken("");
-          if (currentToken) saveSession(null);
+          if (currentToken) {
+            saveSession(null);
+            setApiError("signInWithAnAdministratorAccountOr");
+          }
           window.location.hash = "/login";
         }
         throw failure;
@@ -2408,11 +2364,11 @@ function Application() {
   useEffect(() => {
     if (!modal) {
       setFormError(null);
-      setTokenInput("");
       return;
     }
+    if (modal === "token") return;
     const dismiss = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !saving && (modal === "clone" || modal === "token")) setModal(null);
+      if (e.key === "Escape" && !saving && modal === "clone") setModal(null);
     };
     document.body.style.overflow = "hidden";
     window.addEventListener("keydown", dismiss);
@@ -2422,8 +2378,7 @@ function Application() {
     };
   }, [modal, saving]);
 
-  const saveToken = () => {
-    const next = tokenInput.trim();
+  const saveToken = (next: string) => {
     try {
       saveSession(next);
     } catch (e) {
@@ -2698,10 +2653,21 @@ function Application() {
     }
   };
 
+  // The static export is shared by anonymous visitors and signed-in deep links.
+  // Keep workspace controls out of the document until session startup finishes.
+  if (!loaded)
+    return (
+      <main data-session-loading className="flex min-h-[60dvh] flex-col items-center justify-center gap-4" role="status">
+        <img src="/logo.svg" alt="Jewel" width={48} height={48} />
+        <progress aria-label="Jewel" className="h-1 w-24 accent-[var(--brand)]" />
+      </main>
+    );
   const tokenDialog = modal === "token" && (
-    <TokenModal value={tokenInput} setValue={setTokenInput} onClose={() => setModal(null)} onSave={saveToken} />
+    <PageBoundary inline>
+      <TokenModal onClose={() => setModal(null)} onSave={saveToken} />
+    </PageBoundary>
   );
-  if (loaded && !token)
+  if (!token)
     return (
       <main className="px-4">
         <div className="flex justify-end pt-4">

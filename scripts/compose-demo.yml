@@ -93,13 +93,15 @@ services:
     network_mode: none
     extra_hosts: ["registry.jewel.test=127.0.0.1"]
     # An explicit empty list disables Moby's implicit insecure loopback CIDRs.
-    # This config belongs only to the disposable, socket-only inner daemon.
+    # Keep this inside the disposable engine, outside /tmp: dind mounts a
+    # new tmpfs there before executing docker-init and dockerd.
     entrypoint:
       - sh
       - -ec
       - |
-        echo '{"insecure-registries":[],"features":{"containerd-snapshotter":false}}' > /tmp/daemon.json
-        exec dind docker-init -- dockerd --config-file=/tmp/daemon.json --host=unix:///engine/docker.sock \
+        mkdir -p /etc/docker
+        echo '{"insecure-registries":[],"features":{"containerd-snapshotter":false}}' > /etc/docker/daemon.json
+        exec dind docker-init -- dockerd --config-file=/etc/docker/daemon.json --host=unix:///engine/docker.sock \
           --iptables=false --bridge=none --ip-forward=false --storage-driver=vfs
     environment:
       DOCKER_HOST: unix:///engine/docker.sock

@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from threading import Timer
 import time
 from urllib.request import Request, urlopen
 
@@ -54,6 +55,69 @@ RECOVERY_ERROR = re.compile(
     r'reason=(?:timeout|json|rollback_health|lease_expired|cancelled|deadline|health|port_exposed|interrupted|assertion|other)'
 )
 ID = r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
+ENGINE_EXITS = ('0', '1', '2', '125', '126', '127', '137', '139', '143')
+ENGINE_REASONS = {
+    'config_missing': (b'daemon.json: no such file or directory', b'daemon.json not found'),
+    'config': (b'unable to configure', b'unknown flag', b'invalid configuration', b'daemon.json'),
+    'entrypoint': (b'dind: not found', b'docker-init: not found', b'dockerd: not found', b'exec format error'),
+    'disk': (b'no space left on device', b'disk quota exceeded'),
+    'cgroup': (b'/sys/fs/cgroup', b'cgroup mountpoint', b'failed to create cgroup'),
+    'socket': (b'failed to load listeners', b'failed to create unix socket', b'address already in use'),
+    'storage': (b'graphdriver', b'storage driver', b'storage-driver'),
+    'network': (b'failed to create nat chain', b'network controller', b'bridge network', b'iptables failed'),
+    'permission': (b'permission denied', b'operation not permitted', b'read-only file system'),
+    'containerd': (b'failed to start containerd', b'failed to dial containerd'),
+    'daemon': (b'failed to start daemon',),
+}
+ENGINE_ERROR = re.compile(
+    'Demo engine diagnostic: exit=(?:' + '|'.join(ENGINE_EXITS) + '|other|unknown) '
+    'reason=(?:' + '|'.join(ENGINE_REASONS) + '|running|unknown|unavailable)'
+)
+
+
+def engine_logs(ident):
+    # dockerd writes to stderr. Bound even a single oversized line, without a log file.
+    with subprocess.Popen(['docker', 'logs', '--tail', '40', ident], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+        timer = Timer(5, proc.kill)
+        timer.start()
+        try:
+            data = proc.stdout.read(65536)
+            return data if len(data) == 65536 or proc.wait() == 0 else b''
+        finally:
+            timer.cancel()
+            proc.kill()
+
+
+def engine_reason(logs, default):
+    for line in reversed(logs.lower().splitlines()):
+        for reason, markers in ENGINE_REASONS.items():
+            if any(marker in line for marker in markers):
+                return reason
+    return default
+
+
+def engine_diagnostic():
+    project = os.environ.get('COMPOSE_PROJECT_NAME', '')
+    code, reason = 'unknown', 'unavailable'
+
+    def read(*args):
+        return subprocess.check_output(['docker', *args], stdin=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, timeout=5).decode('ascii').strip()
+
+    # Use the lease's exact Compose labels, then pin both reads to one full ID.
+    if re.fullmatch('jewel-e2e-[0-9a-f]{20}', project):
+        with suppress(OSError, subprocess.SubprocessError, ValueError):
+            ident = read('ps', '-aq', '--no-trunc', '--filter', 'label=com.docker.compose.project=' + project,
+                         '--filter', 'label=com.docker.compose.service=demo-engine')
+            if re.fullmatch('[0-9a-f]{64}', ident):
+                state = read('inspect', '--type', 'container', '--format', '{{.State.Status}} {{.State.ExitCode}}', ident)
+                if re.fullmatch(r'exited [0-9]{1,3}', state):
+                    value = state.split()[1]
+                    code = value if value in ENGINE_EXITS else 'other'
+                reason = 'running' if state == 'running 0' else 'unknown'
+                reason = engine_reason(engine_logs(ident), reason)
+    print(f'Demo engine diagnostic: exit={code} reason={reason}')
 
 
 def diagnostic(base, expected, actual, started):
@@ -136,7 +200,7 @@ def guest(image):
         elif line.startswith('qdisc netem ') and 'delay 200ms loss 2% rate 2Mbit' in line:
             line = 'qdisc netem delay 200ms loss 2% rate 2Mbit'
         elif (re.fullmatch(r'Registry diagnostic: module=(?:main|checks|seed|digest) line=[0-9]{1,5}', line)
-              or RECOVERY_ERROR.fullmatch(line) or re.fullmatch(PREFIX + pattern, line)):
+              or ENGINE_ERROR.fullmatch(line) or RECOVERY_ERROR.fullmatch(line) or re.fullmatch(PREFIX + pattern, line)):
             failed = True
         else:
             continue
@@ -148,5 +212,7 @@ def guest(image):
 if __name__ == '__main__':
     if sys.argv[1] == 'release':
         diagnostic(*sys.argv[2:])
+    elif sys.argv[1:] == ['engine']:
+        engine_diagnostic()
     else:
         guest(sys.argv[1])

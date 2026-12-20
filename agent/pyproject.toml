@@ -9,6 +9,7 @@ requires-python = ">=3.11"
 license = "GPL-3.0-or-later"
 [project.scripts]
 jewel-agent = "jewel_agent.cli:main"
+jewel-acp = "jewel_agent.acp:main"
 [tool.setuptools.package-data]
 jewel_agent = ["harness/*.toml", "harness/profiles/*.toml"]
 [tool.pytest.ini_options]

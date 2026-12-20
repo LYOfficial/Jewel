@@ -108,17 +108,32 @@ def exercise(page, directory, admin, password):
         expect(field).to_be_focused()
         expect(active).to_have_text(re.compile('^' + re.escape(target) + '$'))
         # Check column zero, including the spaces before the first token.
-        # After Tab, Chrome first puts the selection at the start of the editable
-        # surface. CodeMirror restores its selection on the next animation frame.
-        assert active.evaluate('''async row => {
-            await new Promise(requestAnimationFrame);
-            const sel = getSelection();
-            if (!sel.isCollapsed || !row.contains(sel.anchorNode)) return false;
-            const prefix = document.createRange();
-            prefix.selectNodeContents(row);
-            prefix.setEnd(sel.anchorNode, sel.anchorOffset);
-            return prefix.toString() === '';
-        }'''), target
+        # CodeMirror schedules its focus update on a timer. Chrome may still
+        # have a temporary selection in the first row on the next frame.
+        position = field.evaluate('''async (field, target) => {
+            const end = performance.now() + 1500;
+            let state;
+            do {
+                await new Promise(requestAnimationFrame);
+                const sel = getSelection(), node = sel.anchorNode;
+                const row = (node?.parentElement && node.nodeType === Node.TEXT_NODE
+                    ? node.parentElement : node)?.closest?.('.cm-line');
+                const lines = [...field.querySelectorAll('.cm-line')];
+                let column = null;
+                if (row && field.contains(row)) {
+                    const prefix = document.createRange();
+                    prefix.selectNodeContents(row);
+                    prefix.setEnd(node, sel.anchorOffset);
+                    column = prefix.toString().length;
+                }
+                state = {focused: document.activeElement === field, collapsed: sel.isCollapsed,
+                         renderedRow: lines.indexOf(row) + 1, column};
+                if (state.focused && state.collapsed && column === 0 &&
+                    row === field.querySelector('.cm-activeLine') && row.textContent === target) return null;
+            } while (performance.now() < end);
+            return state;
+        }''', target, timeout=3000)
+        assert position is None, (page.viewport_size['width'], picker.input_value(), target, position)
 
     def jump(number, target, enter=False):
         line.evaluate("el => el.scrollIntoView({block:'center'})")

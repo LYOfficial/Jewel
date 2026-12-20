@@ -16,7 +16,7 @@ import { validDeployment } from "./dashboardRead";
 import { count, oid, slot, text, unique, uuid } from "./workflowTriggers";
 import { useResource } from "./useResource";
 
-type Entry = { host: string; port: number; tls: boolean };
+type Entry = { host: string; port: number; tls: boolean; dns01?: true };
 type Route = {
   hostname: string;
   access: { allow: number; deny: number };
@@ -50,6 +50,8 @@ type Config =
       hsts_seconds: number | null;
     };
 const endpoint = "/api/v1/proxy";
+const dnsLabel = "ACME · DNS-01";
+const isAcme = (source: string) => source === "acme-http01" || source === "acme-dns01";
 const port = (value: number) => count(value) && value >= 1024 && value < 32768;
 const ruleCount = (value: number) => count(value) && value <= 64;
 const hasRules = (route: Route) => route.access.allow > 0 || route.access.deny > 0;
@@ -66,7 +68,13 @@ function validEntries(value: { items: Entry[] }) {
   return (
     Array.isArray(value?.items) &&
     value.items.length <= 32 &&
-    value.items.every((e) => hostname(e?.host) && port(e.port) && typeof e.tls === "boolean") &&
+    value.items.every(
+      (e) =>
+        hostname(e?.host) &&
+        port(e.port) &&
+        typeof e.tls === "boolean" &&
+        (e.dns01 === undefined || (e.tls && e.dns01 === true)),
+    ) &&
     unique(value.items.map((e) => e.host))
   );
 }
@@ -111,7 +119,7 @@ function validConfig(value: Config) {
         r.current !== targets.has(r.deployment_id) ||
         (r.current && targets.get(r.deployment_id) !== r.server_id) ||
         r.active !== (r.enabled && r.current && r.traffic !== null) ||
-        !["none", "custom", "acme-http01"].includes(r.source) ||
+        (r.source !== "none" && r.source !== "custom" && !isAcme(r.source)) ||
         !slot(r.expires) ||
         !count(r.retry_at) ||
         !slot(r.retry_at) ||
@@ -142,7 +150,7 @@ function status(r: Route, tr: Translator["tr"]) {
   if (r.active) return [r.last_error ? tr("renewalFailedStillServing") : tr("serving"), r.last_error ? "warn" : "ok"];
   if (r.last_error) return [tr("issuanceFailed"), "bad"];
   if (r.expires && r.expires * 1000 <= Date.now()) return [tr("expired"), "bad"];
-  return r.source === "acme-http01" && !r.expires ? [tr("awaitingCertificate"), "run"] : [tr("inactive"), "warn"];
+  return isAcme(r.source) && !r.expires ? [tr("awaitingCertificate"), "run"] : [tr("inactive"), "warn"];
 }
 
 export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; name: string }[] }) {
@@ -153,7 +161,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
   const [refresh, setRefresh] = useState(0);
   const [target, setTarget] = useState("");
   const [domain, setDomain] = useState("");
-  const [custom, setCustom] = useState(false);
+  const [certificate, setCertificate] = useState("acme");
   const [busy, setBusy] = useState(false);
   const writing = useRef(false);
   const [uncertain, setUncertain] = useState(false);
@@ -187,7 +195,8 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
         if (!validConfig(next)) throw new MessageError("couldNotLoadDataTryAgain");
         pending =
           next.enabled &&
-          next.items.some((r) => r.enabled && r.current && !r.expires && !r.last_error && r.source === "acme-http01");
+          next.items.some((r) => r.enabled && r.current && !r.expires && !r.last_error && isAcme(r.source));
+        if (!next.enabled || !next.acme) setCertificate("custom");
         setData(next);
         setLoadError("");
       } catch (e) {
@@ -206,17 +215,16 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
   function reload() {
     setData(undefined);
     setLoadError("");
-    setError("");
-    setNotice("");
+    choose(target);
     setUncertain(false);
     setRefresh((n) => n + 1);
   }
-  function choose(id: string) {
+  function choose(id: string, host = "") {
     setTarget(id);
-    setDomain("");
+    setDomain(host);
     setError("");
     setNotice("");
-    setCustom(false);
+    setCertificate(config?.acme ? "acme" : "custom");
   }
   async function post(path: string, body: object, message: Notice) {
     if (locked || writing.current) return;
@@ -236,7 +244,11 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
       setNotice(message);
       setData(undefined);
     } catch (e) {
-      if (e instanceof ApiError && [400, 413, 415, 422].includes(e.status)) setError(e);
+      if (e instanceof ApiError && path === endpoint && certificate === "acme-dns01" && [400, 403].includes(e.status)) {
+        choose(target);
+        setError("dns01Denied");
+        setRefresh((n) => n + 1);
+      } else if (e instanceof ApiError && [400, 413, 415, 422].includes(e.status)) setError(e);
       else {
         setUncertain(true);
         setAdding(false);
@@ -250,7 +262,15 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
   }
   const taken = config?.items.some((r) => r.hostname === domain);
   const allowCustom = typeof window !== "undefined" && window.isSecureContext;
-  const canAdd = deployment && selected && !taken && (!selected.tls || (custom ? allowCustom : config?.acme));
+  const dns01 = config?.acme && selected?.tls && selected.dns01 === true;
+  const canAdd =
+    deployment &&
+    selected &&
+    !taken &&
+    (!selected.tls ||
+      (certificate === "custom" && allowCustom) ||
+      (certificate === "acme" && config?.acme) ||
+      (certificate === "acme-dns01" && dns01));
   return (
     <div className="grid min-w-0 gap-4 text-sm">
       <div className="flex flex-wrap items-center gap-3">
@@ -291,12 +311,8 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
       {data && !data.enabled && (
         <section className="j-card grid gap-3 p-5">
           <h2 className="font-bold">{tr("reverseProxyDisabled")}</h2>
-          <p>
-            {tr("set")} <code>JEWEL_PROXY_ENABLED=1</code> {tr("andTheAllowedDomainSuffixes")}{" "}
-            <code>JEWEL_PROXY_SUFFIXES</code>
-            {tr("configureTheHttpAndHttpsListenersThen")}
-          </p>
-          <p className="text-[var(--muted)]">{tr("applicationsOnlyNeedToListenOnOn")}</p>
+          <p className="break-words">{tr("proxySetup", "JEWEL_PROXY_ENABLED=1", "JEWEL_PROXY_SUFFIXES")}</p>
+          <p className="text-[var(--muted)]">{tr("proxyForward")}</p>
         </section>
       )}
       {config && (
@@ -324,7 +340,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
           {config.items.some(hasRules) && (
             <p className="rounded-xl bg-[var(--bg2)] p-3">{tr("proxyAccessHint")}</p>
           )}
-          {!config.targets.length && <p>{tr("noTargetsAvailableCompleteAManagedRelease")}</p>}
+          {!config.targets.length && <p>{tr("proxyNoTargets")}</p>}
           {adding && (
             <form
               className="j-card grid min-w-0 gap-4 p-5"
@@ -333,7 +349,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                 if (!canAdd || !selected || locked || writing.current) return;
                 const fields = new FormData(e.currentTarget);
                 for (const field of e.currentTarget.querySelectorAll("textarea")) field.value = "";
-                const source = selected.tls ? (custom ? "custom" : "acme-http01") : "none";
+                const source = !selected.tls ? "none" : certificate === "acme" ? "acme-http01" : certificate;
                 void post(
                   endpoint,
                   {
@@ -343,7 +359,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                     source,
                     ...(source === "custom" ? { chain: fields.get("chain"), private_key: fields.get("key") } : {}),
                   },
-                  (tr) => tr("approvedDomain", domain, source === "acme-http01" ? tr("requestingCertificate") : ""),
+                  (tr) => tr("approvedDomain", domain, isAcme(source) ? tr("requestingCertificate") : ""),
                 );
               }}
             >
@@ -371,11 +387,7 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                     className="j-input min-w-0"
                     value={domain}
                     disabled={busy || !entries?.length || !deployment}
-                    onChange={(e) => {
-                      setDomain(e.target.value);
-                      setCustom(!config.acme);
-                      setError("");
-                    }}
+                    onChange={(e) => choose(target, e.target.value)}
                   >
                     <option value="">
                       {deployment && !entries && !manifest.error ? tr("readingManifest") : tr("selectDomain")}
@@ -394,32 +406,32 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                   {manifest.error}
                 </p>
               )}
-              {deployment && entries?.length === 0 && <p>{tr("noDomainsMatchThePolicyCheckDeploy")}</p>}
+              {deployment && entries?.length === 0 && <p>{tr("proxyNoDomains")}</p>}
               {taken && <p className="text-[var(--warn)]">{tr("thisDomainIsAlreadyListed")}</p>}
               {deployment && selected && !taken && (
                 <div key={domain} className="grid min-w-0 gap-3">
                   <p className="break-all">
-                    {tr("pointThe")} {domain} {tr("aAaaaRecordsToJewel")}
-                    {selected.tls ? tr("httpWillRedirectToHttpsOnceThe") : tr("thisServiceDeclaresPlainHttp")}
+                    {tr("proxyDns", domain)} {selected.tls ? tr("proxyRedirect") : tr("thisServiceDeclaresPlainHttp")}
                   </p>
                   {selected.tls && (
-                    <label>
+                    <label className="min-w-0">
                       {tr("certificateSource")}
                       <select
                         className="j-input mt-2"
                         disabled={busy}
-                        value={custom ? "custom" : "acme"}
-                        onChange={(e) => setCustom(e.target.value === "custom")}
+                        value={certificate}
+                        onChange={(e) => setCertificate(e.target.value)}
                       >
                         <option value="acme" disabled={!config.acme}>
                           {tr("acmeHttpRequiresPublicPort")}
                         </option>
+                        {dns01 && <option value="acme-dns01">{dnsLabel}</option>}
                         <option value="custom">{tr("customCertificate")}</option>
                       </select>
                     </label>
                   )}
                   {selected.tls &&
-                    custom &&
+                    certificate === "custom" &&
                     (allowCustom ? (
                       <>
                         <label>
@@ -525,7 +537,9 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                     ? tr("customCertificate")
                     : r.source === "none"
                       ? tr("httpTlsDisabled")
-                      : "ACME · HTTP-01"}
+                      : r.source === "acme-dns01"
+                        ? dnsLabel
+                        : "ACME · HTTP-01"}
                   {r.expires ? tr("expiresAt", date(r.expires)) : ""}
                 </p>
                 {r.last_error && (

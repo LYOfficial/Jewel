@@ -1140,6 +1140,11 @@ Compose does not need this service.
 
 Step 14 requires OpenSSL and the pinned Registry 3 image from ECR Public.
 The Registry listens only on loopback inside that Engine's network namespace.
+The inner daemon reads `/etc/docker/daemon.json` inside the disposable
+container. Its `dind` launcher mounts a fresh `/tmp` before starting Docker.
+If startup fails, the demo reports only a categorized exit code and reason
+from the matching project container. `config_missing` indicates that the
+daemon could not find its config file. Leave the host daemon unchanged.
 The demo disables insecure loopback exceptions on the inner daemon, proves an
 unknown CA fails, then trusts a one-run CA for `registry.jewel.test` only.
 It uploads a random scratch image, checks anonymous and bad-password denial,
@@ -1449,7 +1454,7 @@ confirmation returns 409. Monitor `jewel_servers_key_rotations_pending` and
 inspect `server.rotate_key` transitions and `server.key_edit` authorizations
 in the audit log. No automatic retry runs after an interruption.
 
-The browser waits up to 15 seconds for a key preview, 150 seconds for rotation
+The browser waits up to 15 seconds for a key preview or local disable, 150 seconds for rotation
 and 60 seconds for removal. A preview with invalid fingerprints, an inconsistent
 phase or an invalid archive count cannot be confirmed. If the write times out
 or the returned fingerprints do not match, refresh the server pool and request
@@ -1461,19 +1466,36 @@ phase is retained. A 403 alone cannot tell you whether an earlier remote edit
 succeeded. For node updates, check both digests; for Docker operations, refresh
 the resource inventory before considering another action.
 
-**Details → Check before removing server** is available to a signed-in human
+**Details → Check before disabling or removing** is available to a signed-in human
 superadmin for a pinned server with a dedicated key. Finish any key rotation,
 revoke member grants, drain work and artifact uploads/copies, and resolve
-deployment bindings first. A cancelled run with no deployment retains its
+deployment bindings first. If `revoke_pull` appears, check the outstanding image
+pull in Administration while the target can still answer SSH status requests.
+A cancelled run with no deployment retains its
 historical binding. Delete all domain bindings, including disabled ones, and
 let active proxy streams close. Check the host and key fingerprints and the
 number of archive receipts, then type the exact server name to confirm.
 
 `POST /api/v1/servers/{id}/revoke` with `{"action":"check"}` returns
-`host_key`, `key`, `pending` and `archives`. Send the complete response as
-`expected` with `action: "apply"` and `confirm: true`. The initial login must
-succeed. Before editing the exact dedicated public key line Jewel durably
-pauses the registration (`revoking`). Only explicit rejection of the key by a
+`host_key`, `key`, `pending` and `archives`. Choose one of two actions:
+
+- **Disable locally** if the host is unreachable. This starts removal without
+  an SSH connection. Send `action: "disable"`, `confirm: true`, the exact
+  server `name` and the complete non-pending check as `expected`. The receipt
+  `phase: "disabled_local"` means Jewel has stopped scheduling and probing
+  this registration. The name stays reserved and Jewel keeps the encrypted
+  private key. **The remote public key may still grant access.** If there is
+  a security incident, follow your host isolation procedure independently.
+  This action has no local undo. Restore connectivity to finish removal.
+- **Remove or resume removal** to contact the host now. Send the complete
+  current check as `expected` with `action: "apply"` and `confirm: true`.
+  Starting removal directly requires a successful login. Jewel pauses the
+  registration before editing the exact dedicated public key line.
+
+Both paths use the same blockers above. If the reply is lost, refresh the
+server pool and check the original registration ID before doing anything
+else. A `revoking` registration requires a fresh check with `pending: true`.
+Only explicit rejection of the key by a
 new SSH connection to the pinned host permits deletion of its encrypted key.
 If interrupted, restore connectivity, check alternate key sources and file
 permissions as for rotation, then **Resume server removal** with a fresh
@@ -1873,7 +1895,20 @@ Replace the example suffix and address. Use comma-separated lists. A bare suffix
 
 Add `expose: [{host: api.apps.example.org, port: 8080, tls: true}]` under `deploy` in `.jewel/jewel.yml`. Start the application on `127.0.0.1:8080` on the target. Ports must be 1024–32767 and cannot overlap SSH, 2222, the proxy or forge ports. Complete a managed release, then approve the declaration in **服务器池 → 域名与证书**. The same repository and identical deployment config digest can advance on a successful release. Delete approvals before switching repositories, changing the config or executing a manual plan on that node. Disabling preserves the reservation.
 
-Use a matching PEM chain and private key over HTTPS, or enable HTTP-01 after accepting the CA terms (`JEWEL_ACME_AGREE_TOS=1`). The default `JEWEL_ACME_DIRECTORY` is Let's Encrypt **staging**; those certificates are not publicly trusted. Set the production directory explicitly for production issuance. Forward external TCP 80 and 443 to the ingress; only the demo uses Pebble and `JEWEL_ACME_ROOT`. Check DNS, port 80 and CA connectivity on failure. Renewals start 30 days before expiry, with backoff from five minutes to one day on failure. A still-valid certificate remains in use. Back up the database and master key separately.
+Use a matching PEM chain and private key over HTTPS, or enable ACME after accepting the CA terms (`JEWEL_ACME_AGREE_TOS=1`). The default `JEWEL_ACME_DIRECTORY` is Let's Encrypt **staging**; those certificates are not publicly trusted. Set the production directory explicitly for production issuance. Forward external TCP 443 to the ingress. HTTP-01 also requires public TCP 80. Only the demo uses Pebble and `JEWEL_ACME_ROOT`. Check DNS, the challenge method and CA connectivity on failure. Renewals start 30 days before expiry, with backoff from five minutes to one day on failure. A still-valid certificate remains in use. Back up the database and master key separately.
+
+**Cloudflare DNS-01 (optional).** Create a DNS edit token restricted to the intended zone. Keep its single ASCII line in a private regular file outside the data directory, in a directory controlled by the administrator. Use mode 0600 or 0400 on Unix and restrict ACLs on Windows. Mount it read-only for containers. Configure up to 128 exact lowercase hosts under `proxy.suffixes` and restart:
+
+```toml
+[[acme.dns01]]
+hostname = "api.apps.example.org"
+zone_id = "0123456789abcdef0123456789abcdef"
+token_file = "/etc/jewel/zone.token"
+```
+
+Select **ACME · DNS-01** on that TLS declaration. A/AAAA ingress checks still apply; ensure the host resolves directly to Jewel. Wildcards and delegated challenge names are unsupported. Jewel reads the file for each operation, connects directly to `https://api.cloudflare.com/client/v4` and adds a 60-second TXT at `_acme-challenge.<host>` with a unique `jewel:<UUID>` comment. It reads back the record and waits 60 seconds before CA validation. DNS caching may take longer. Allow 270 seconds for an order plus up to 60 seconds per cleanup attempt. The CA can reuse an existing authorization without a new TXT.
+
+Jewel stores one pending operation, zone ID, host and public TXT value in SQLite before sending a single create. It verifies the exact type, name, comment and value before deleting by ID, then checks absence. Keep other writers away from Jewel records during this operation. On a timeout or restart, reconciliation waits until at least 60 seconds after reservation. Ambiguous ownership, unavailable credentials or unreadable provider state suspend further DNS orders; HTTP-01 remains eligible. Check for `DNS-01 cleanup pending` in the service log and paired `dns_begin` / `dns_finish` events. Restore the same target and working token, inspect the zone for conflicting or delayed writes and leave unrelated records intact. Cleanup requires the proxy listener to be running; it continues with `agree_tos=false` and after route deletion. Disable routes and confirm cleanup before withdrawing local authorization or downgrading. Older versions cannot renew DNS-01. Remove the `[[acme.dns01]]` sections before downgrade. Portable configuration excludes these targets and files. Restoring SQLite preserves the intent, so authorize only one instance to reconcile it.
 
 For later managed releases, upgrade the deployment node before enabling routes. Use a loopback HTTP health check with the same port as every enabled declaration and an expected 2xx status. After the local check, Jewel sends a GET with the reviewed path to each approved virtual host through the actual proxy listener and SSH backend. This checks Host, SNI and the application certificate, independently of public DNS and any external load balancer. Redirects are rejected. For a private issuer set `proxy.health_root` (`JEWEL_PROXY_HEALTH_ROOT`) to a PEM root certificate readable by Jewel. This trust setting is separate from `acme.root` for the ACME directory.
 

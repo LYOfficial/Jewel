@@ -5294,8 +5294,9 @@ fn default_health() -> String {
 }
 
 /// Visible deployment history. Providing any query parameter selects cursor pagination.
+/// Filters narrow both the cursor window and counts to matching visible records.
 #[utoipa::path(get, path = "/api/v1/deployments", tag = "Deployments", params(jewel_store::DeploymentQuery),
-    responses((status = 200, body = openapi::DeploymentList), (status = 400, description = "Invalid limit or cursor")))]
+    responses((status = 200, body = openapi::DeploymentList), (status = 400, description = "Invalid limit, cursor or filter")))]
 async fn list_deployments(
     State(store): State<Store>,
     auth: server_access::Session,
@@ -5303,7 +5304,12 @@ async fn list_deployments(
     Query(query): Query<jewel_store::DeploymentQuery>,
 ) -> Result<Response, Response> {
     let mut view = dashboard(&store, &auth, &headers).await?;
-    let result = if query.limit.is_some() || query.before.is_some() || query.after.is_some() {
+    let result = if query.limit.is_some()
+        || query.before.is_some()
+        || query.after.is_some()
+        || query.outcome.is_some()
+        || query.prefix.is_some()
+    {
         openapi::DeploymentList::Page(view.deployment_history(&query).await.map_err(store_error)?)
     } else {
         openapi::DeploymentList::Full(openapi::FullDeployments {

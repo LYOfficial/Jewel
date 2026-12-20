@@ -377,7 +377,23 @@ def inspect_in_browser(base, deployment, revision=None, *, task=None, rollback=N
             page.locator('[autocomplete=current-password]').fill(account['password'])
             page.get_by_role('button', name=messages['signIn'], exact=True).click()
             page.locator('aside nav').wait_for(state='attached')
-            page.goto(base + '/#/deploys/' + deployment)
+            if rollback:
+                page.goto(base + '/#/deploys')
+                page.locator('[data-deploy-outcome]').select_option('rolled_back')
+                prefix = rollback[:12].upper()
+                page.locator('[data-deploy-prefix]').fill(prefix)
+                history = base + '/api/v1/deployments?limit=25&outcome=rolled_back&prefix=' + prefix
+                with page.expect_response(history) as results:
+                    page.locator('[data-deploy-search]').click()
+                assert results.value.status == 200
+                row, = [r for r in results.value.json()['items'] if r['id'] == deployment]
+                assert row['state'] == 'rolled_back' and row['rollback_revision'] == rollback
+                card = page.locator('#view .j-card[aria-busy=false]')
+                expect(card.locator('.j-card-head bdi')).to_have_text(prefix)
+                card.locator(f'a[href="#/deploys/{deployment}"]').click()
+                print('Chromium: found the rolled-back deployment by rollback revision in history')
+            else:
+                page.goto(base + '/#/deploys/' + deployment)
             detail = page.locator('.j-deployment-detail')
             expect(detail.get_by_text(messages['gitTransport'])).to_be_visible()
             if rollback:

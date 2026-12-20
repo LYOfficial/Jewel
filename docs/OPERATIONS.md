@@ -1330,8 +1330,11 @@ filter requires the private registry result before accepting step 16.
 1. Check the live service and target journal. A recorded rollback means the
    previous version passed the rollback check at that time. If rollback failed
    or the target is uncertain, verify the host and restore service first.
-2. Sign in as a human superadmin. In deployment history, open the failed or
-   rolled-back deployment and expand the investigation. Compare the target,
+2. Sign in as a human superadmin. In deployment history, select failed or
+   rolled back. Enter the start of a deployment ID, visible Run ID, failed
+   revision or rollback revision and submit the search. Matching records can
+   span multiple pages. Clear the filters to include pending releases again.
+   Open the deployment and expand the investigation. Compare the target,
    failed revision and rollback revision with the incident. Check the repository
    and task ID before confirming.
 3. Open the linked Run. If none exists, confirm creation once. The new Run

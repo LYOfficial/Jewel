@@ -2753,7 +2753,10 @@ def check_deployment_history(call, directory, admin, member, actor, task):
             item = call('deployments/b', token=token)
             assert item['run_id'] == full[0]['run_id'] and item['transfer']['confirmed'] == 50
             assert item['port_audit'] == dict(block=True, complete=True, exposed=0)
-        for query in ('limit=0', 'limit=101', 'before=b&after=a', 'after=', 'unknown=1'):
+        for query in ('limit=0', 'limit=101', 'before=b&after=a', 'after=', 'unknown=1',
+                      'outcome=', 'outcome=deploying', 'outcome=failed&outcome=succeeded',
+                      'prefix=', 'prefix=a&prefix=b', 'prefix=+a', 'prefix=a+', 'prefix=a%00b',
+                      'prefix=' + '%E7%95%8C' * 43):
             call('deployments?' + query, status=400)
         for key, action, fields, state in [('a', 'decision', dict(decision='reject'), 'rejected'),
                                            ('b', 'inspection', dict(reason='verified target'), 'failed')]:
@@ -2780,6 +2783,24 @@ def check_deployment_history(call, directory, admin, member, actor, task):
             assert receipt == call(path) and receipt['state'] == state and receipt['release_phase'] == 'finished'
             call(endpoint, body, 409)
         assert call('runs/run-b')['state'] == 'NeedsHuman'
+        empty = dict(items=[], counts=dict(total=0, finished=0, succeeded=0), older=False, newer=False, missing=False)
+        call('deployments?outcome=failed', token=None, status=401)
+        for query in ('prefix=%25', 'prefix=_', 'prefix=' + '%E7%95%8C' * 42 + 'ab',
+                      'outcome=rolled_back', 'outcome=succeeded', 'prefix=aa&outcome=failed'):
+            assert call('deployments?' + query) == empty
+        for token in (admin, member, static):
+            rows = call('deployments', token=token)['items']
+            failed = dict(empty, items=rows[:1], counts=dict(total=1, finished=1, succeeded=0))
+            assert failed['items'][0]['id'] == 'b'
+            assert call('deployments?outcome=failed', token=token) == failed
+            assert call('deployments?prefix=BB&outcome=failed', token=token) == failed
+            assert call('deployments?prefix=RUN-B', token=token) == (empty if token == member else failed)
+            # A cursor outside the matching set has the same semantics as an unknown one.
+            for cursor in ('a', 'gone'):
+                assert call('deployments?outcome=failed&before=' + cursor, token=token) == dict(failed, missing=True)
+            assert call('bootstrap', token=token)['deploymentCounts'] == dict(total=2, finished=1, succeeded=0)
+        assert call('deployments?prefix=run-&before=b', token=member) == dict(empty, missing=True)
+        assert call('deployments?prefix=run-&before=b')['items'] == call('deployments?prefix=aa')['items']
         # Use the actual task created by the inspection transaction. The
         # deployment history grant above must not authorize an investigation.
         endpoint = 'deployments/b/follow-up'
@@ -2824,8 +2845,9 @@ def check_deployment_history(call, directory, admin, member, actor, task):
         with db:
             db.execute("DELETE FROM server_grants WHERE server_id='target'")
         call('deployments/a', token=member, status=404)
+        assert call('deployments?outcome=failed&after=b', token=member) == dict(empty, missing=True)
         assert not call('bootstrap', token=member)['deployments']
-    print('Deployment history: cursors, hidden run links, revocation, audited rejection and inspection OK')
+    print('Deployment history: scoped filters, cursors, hidden run links, revocation, audited rejection and inspection OK')
 
 
 def check_release(call, directory, spec, admin, member, model):
@@ -3345,6 +3367,9 @@ def exercise(spec, directory, admin, extra_secrets, password):
                 security = [{'gateway': []}]
             assert op.get('security', spec['security']) == security
             assert public or {'401', '403'} <= op['responses'].keys()
+            if path == '/api/v1/deployments' and method == 'get':
+                assert {p['name'] for p in op['parameters'] if p['in'] == 'query' and not p.get('required')} == {
+                    'limit', 'before', 'after', 'outcome', 'prefix'}
             assert 'default' in op['responses']
             for status, response in op['responses'].items():
                 if status == 'default' or status.startswith(('4', '5')):
@@ -3871,7 +3896,8 @@ def exercise(spec, directory, admin, extra_secrets, password):
     check_checkpoints(call, directory, run['id'], admin, fresh, alice)
     call('tasks/' + task['id'], token=fresh, status=403)
     for endpoint in ('bootstrap', 'notifications', 'tasks', 'tasks/'+task['id'], 'runs', children,
-                     'users', 'organizations', 'servers', 'repositories', 'deployments', 'deployments?limit=4'):
+                     'users', 'organizations', 'servers', 'repositories', 'deployments', 'deployments?limit=4',
+                     'deployments?outcome=failed&prefix=abc'):
         req = Request(api.__globals__['base'] + '/api/v1/' + endpoint, headers={'Authorization': 'Bearer ' + admin})
         with urlopen(req, timeout=10) as response:
             assert response.headers['Cache-Control'] == 'private, no-store', endpoint

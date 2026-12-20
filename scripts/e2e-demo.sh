@@ -1136,9 +1136,22 @@ with urlopen(Request(sys.argv[1] + '/stream', headers=headers), timeout=5) as st
             fields[key] = value.strip()
         assert int(fields[b'id']) == row['sequence'] and json.loads(fields[b'data']) == row
 PY
+# Only the browser scenario opens an investigation after rollback. Account
+# for it by task, so an unrelated or duplicate Run cannot satisfy the total.
+expected_runs=$(api_curl -fsS "$BASE_URL/api/v1/runs" | python3 -c 'import json,sys
+browser,task,*regular=sys.argv[1:]
+listing=json.load(sys.stdin)
+rows=listing["items"]
+assert not listing.get("omitted") and len({r["id"] for r in rows})==len(rows)
+assert len(set(regular))==5 and sorted(r["id"] for r in rows if r["task_id"]!=task)==sorted(regular)
+extra=[r for r in rows if r["task_id"]==task]
+assert len(extra)==int(browser=="1")
+if extra: assert extra[0]["state"]=="Created" and extra[0]["rework_count"]==0
+print(len(rows))' "${JEWEL_E2E_BROWSER:-0}" "$follow_up" "$run_id" "$docs_run" "$conflict_run_id" "$failure_run_id" "$group_run_id")
 api_curl -fsS "$BASE_URL/metrics" | python3 -c 'import sys
 values=dict(s.split() for s in sys.stdin if not s.startswith("#"))
-assert values["jewel_up"]=="1" and values["jewel_runs_total"]=="5", values
+assert values["jewel_up"]=="1" and values["jewel_runs_total"]==sys.argv[1], values
+assert values["jewel_runs_queued"]==values["jewel_runs_unreadable"]=="0", values
 assert values["jewel_jobs_total"]=="27" and values["jewel_deployments_total"]=="2", values
 assert values["jewel_deployments_finished"]=="2" and values["jewel_deployment_success_ratio"]=="0.5", values
 assert values["jewel_releases_retrying"]==values["jewel_releases_stalled"]=="0",values
@@ -1148,7 +1161,7 @@ assert values["jewel_data_disk_unknown"]==values["jewel_data_disk_below_reserve"
 assert values["jewel_data_disk_low"] in ("0","1"), values
 assert 0 <= int(values["jewel_servers_disk_critical"]) <= int(values["jewel_servers_disk_low"]) <= 3, values
 assert int(values["jewel_gateway_requests_total"])>0 and int(values["jewel_gateway_input_tokens"])>0, values
-print("Persisted activity totals:",values)'
+print("Persisted activity totals:",values)' "$expected_runs"
 api_curl --fail --silent "$BASE_URL/api/v1/repositories" | grep -q 'e2e-api'
 api_curl --fail --silent "$BASE_URL/api/v1/deployments" | grep -q "$deployment_id"
 echo 'Check that conflicts and missing child patches never publish a partial group result'

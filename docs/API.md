@@ -603,7 +603,11 @@ missing result is inconclusive. These flags do not grant scheduling eligibility.
 
 `GET /api/v1/deployments?limit=25` returns `{items,counts,older,newer,missing}` ordered by `(created_at,id)` descending. Pass the last ID as `before` for older results or the first ID as `after` for newer ones. Cursors are exclusive and mutually exclusive. `limit` defaults to 25 when a cursor is supplied and accepts 1–100. Empty or oversized cursors (over 128 bytes), invalid limits and unknown parameters return 400. Missing and inaccessible IDs both return the latest page with `missing:true`. Without any query parameters the legacy response is still `{items}` containing all visible deployments.
 
-`counts` and bootstrap `deploymentCounts` are `{total,finished,succeeded}` across all visible records, independent of the page. Only `succeeded`, `failed` and `rolled_back` count as finished. The dashboard displays `—` when none have finished. Each page, its cursor lookup and its counts use a single read snapshot. Responses are `private, no-store`.
+Use `outcome=failed`, `outcome=rolled_back` or `outcome=succeeded` for an exact deployment state. Omit `outcome` to include every state. `prefix` matches the start of a deployment ID, visible Run ID, revision or rollback revision. The comparison ignores ASCII case and treats `%` and `_` literally. Supply 1–128 UTF-8 bytes without control characters or leading or trailing whitespace. Invalid filters return 400. Either filter alone enables pagination with a default limit of 25.
+
+For example, `GET /api/v1/deployments?outcome=rolled_back&prefix=abc123&limit=25` returns only matching rollbacks. Repeat both filters with `before` or `after`. A cursor outside the matching set has the same effect as a missing cursor. Hidden Run IDs never participate in matching.
+
+`counts` is `{total,finished,succeeded}` for all visible matches, independent of the page. Bootstrap `deploymentCounts` always covers all visible deployments. Only `succeeded`, `failed` and `rolled_back` count as finished. The dashboard displays `—` when none have finished. Each page, its cursor lookup and its counts use a single read snapshot. Responses are `private, no-store`.
 
 ### Manual deployment recovery
 

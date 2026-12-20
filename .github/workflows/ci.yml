@@ -56,9 +56,17 @@ jobs:
         timeout-minutes: 3
       - run: python -m pip install playwright==1.65.2 openapi-spec-validator==0.8.5 paramiko==5.1.0
       - run: python scripts/test-openapi.py
+      - run: python scripts/test-workflow-parallelism.py
+        timeout-minutes: 3
+      - run: python scripts/test-workflow-artifacts.py
+        timeout-minutes: 3
+      - run: python scripts/test-workflow-usage-web.py
+        timeout-minutes: 4
       - run: python scripts/test-proxy-access.py
         timeout-minutes: 3
       - run: python scripts/test-web-feedback.py
+      - run: python scripts/test-login-entry.py
+        timeout-minutes: 3
       - run: python scripts/test-proxy-access-web.py
         timeout-minutes: 3
       - run: python scripts/test-proxy-dns-web.py

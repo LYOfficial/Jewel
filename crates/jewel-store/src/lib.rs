@@ -119,7 +119,11 @@ pub use teams::{TeamChange, TeamGrant, TeamRoster};
 mod usage;
 pub use usage::UsageReport;
 pub mod webhooks;
+#[cfg(test)]
+mod workflow_artifact_tests;
 mod workflow_checks;
+#[cfg(test)]
+mod workflow_parallelism_tests;
 pub mod workflow_values;
 pub use reviewer::ReviewClaim;
 pub use schedules::{WorkflowPin, WorkflowSchedule};
@@ -136,6 +140,8 @@ pub enum StoreError {
     GatewayBudgetExceeded,
     #[error("git_storage_full")]
     GitStorageFull,
+    #[error("workflow_artifact_quota_exceeded")]
+    WorkflowArtifactQuotaExceeded,
     #[error("password_service_busy")]
     PasswordBusy,
     #[error("server_access_denied")]
@@ -619,6 +625,26 @@ pub struct ArtifactRecord {
     pub created_at: String,
 }
 
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct JobArtifactPage {
+    pub items: Vec<ArtifactRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_usage: Option<WorkflowUsage>,
+}
+
+/// Each enabled limit is reported with its current usage to human administrators.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct WorkflowUsage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallel_limit: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_bytes: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_limit_bytes: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct ExternalIdentityRecord {
     pub id: String,
@@ -850,6 +876,8 @@ pub struct CreateImportItemInput<'a> {
 pub struct Store {
     pool: SqlitePool,
     password_workers: std::sync::Arc<tokio::sync::Semaphore>,
+    max_parallel_per_workflow: u16,
+    workflow_artifact_bytes: i64,
 }
 
 // Scope attribution to the authenticated request future. The connection pool
@@ -1238,8 +1266,25 @@ impl Store {
         Ok(Self {
             pool,
             password_workers: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            max_parallel_per_workflow: 0,
+            workflow_artifact_bytes: 0,
         })
     }
+
+    /// Limit running jobs per workflow graph across all workers. Zero disables the limit.
+    #[must_use]
+    pub fn with_workflow_parallelism(mut self, limit: u16) -> Self {
+        self.max_parallel_per_workflow = limit;
+        self
+    }
+
+    /// Limit artifact bytes per workflow batch. Zero disables admission checks.
+    #[must_use]
+    pub fn with_workflow_artifact_bytes(mut self, limit: i64) -> Self {
+        self.workflow_artifact_bytes = limit;
+        self
+    }
+
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
@@ -3540,11 +3585,40 @@ impl Store {
 
     // Filter before LIMIT: an unavailable label or blocked dependency must not stall other jobs.
     pub async fn queued_jobs(&self, limit: i64) -> Result<Vec<JobRecord>, StoreError> {
+        let limit = limit.clamp(1, 100);
+        if self.max_parallel_per_workflow != 0 {
+            // Scan unfinished_job_deadlines once, including running jobs awaiting timeout cleanup.
+            // Check capacity before dispatch, rank only eligible jobs, and load payloads last.
+            return Ok(sqlx::query_as(
+                "WITH unfinished AS MATERIALIZED (
+                    SELECT rowid AS seq,id,created_at,state,workflow_deadline,nullif(graph_id,'') AS graph_id
+                    FROM jobs WHERE state IN ('queued','running')
+                 ), running AS (
+                    SELECT graph_id,count(*) AS used FROM unfinished
+                    WHERE state='running' AND graph_id IS NOT NULL GROUP BY graph_id
+                 ), ranked AS (
+                    SELECT u.seq,u.created_at,u.graph_id,?1-coalesce(r.used,0) AS slots,
+                        row_number() OVER (PARTITION BY u.graph_id ORDER BY u.created_at,u.seq) AS position
+                    FROM unfinished u LEFT JOIN running r ON r.graph_id=u.graph_id
+                    CROSS JOIN job_dispatch_v10 d ON d.id=u.id
+                    WHERE u.state='queued' AND u.workflow_deadline>unixepoch()
+                      AND coalesce(r.used,0)<?1 AND NOT d.blocked AND d.worker IS NOT NULL
+                 ), selected AS (
+                    SELECT seq,created_at FROM ranked WHERE graph_id IS NULL OR position<=slots
+                    ORDER BY created_at,seq LIMIT ?2
+                 )
+                 SELECT j.* FROM selected s JOIN jobs j ON j.rowid=s.seq ORDER BY s.created_at,s.seq",
+            )
+            .bind(i64::from(self.max_parallel_per_workflow))
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?);
+        }
         Ok(sqlx::query_as(
             "SELECT j.* FROM jobs j JOIN job_dispatch_v10 d ON d.id=j.id
              WHERE j.workflow_deadline>unixepoch() AND NOT d.blocked AND d.worker IS NOT NULL ORDER BY j.created_at,j.rowid LIMIT ?",
         )
-        .bind(limit.clamp(1, 100))
+        .bind(limit)
         .fetch_all(&self.pool)
         .await?)
     }
@@ -4153,15 +4227,32 @@ impl Store {
         job_id: &str,
         reader: &ReplayReader,
     ) -> Result<Vec<ArtifactRecord>, StoreError> {
+        Ok(self.job_artifact_page(job_id, reader).await?.items)
+    }
+
+    pub async fn job_artifact_page(
+        &self,
+        job_id: &str,
+        reader: &ReplayReader,
+    ) -> Result<JobArtifactPage, StoreError> {
         let mut tx = self.pool.begin().await?;
-        reader.check_job(&mut tx, job_id).await?;
+        let operator = reader.check_job(&mut tx, job_id).await?;
         // Multiple names may refer to the same content. This view exposes only digests.
         let items = sqlx::query_as("SELECT a.digest, a.size, a.media_type, a.retention_until, a.created_at FROM artifacts a JOIN job_artifacts ja ON ja.digest = a.digest WHERE ja.job_id = ? GROUP BY a.digest ORDER BY MIN(ja.created_at), a.digest")
             .bind(job_id)
             .fetch_all(&mut *tx)
             .await?;
+        // Graph totals may include jobs the reader cannot see individually.
+        let workflow_usage = if matches!(operator, job_control::Operator::Admin) {
+            self.workflow_usage(&mut tx, job_id).await?
+        } else {
+            None
+        };
         tx.commit().await?;
-        Ok(items)
+        Ok(JobArtifactPage {
+            items,
+            workflow_usage,
+        })
     }
 
     pub async fn acquire_scheduler_lease(

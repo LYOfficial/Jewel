@@ -282,6 +282,29 @@ Keep `JEWEL_MASTER_KEY`, `JEWEL_API_TOKEN` and the legacy `JEWEL_SSH_PRIVATE_KEY
 path in the service environment. Do not put secrets in ordinary settings, URLs
 or paths. The Git SSH host key setting is a file path, not the key itself.
 
+### Parallel jobs per workflow
+
+To keep a large matrix from occupying all available workers, set
+`max_parallel_per_workflow = 2` under `[jobs]` or set
+`JEWEL_JOBS_MAX_PARALLEL_PER_WORKFLOW=2` in the Compose environment.
+Restart Jewel with the updated settings. The range is 1–256. Omit the key
+or use 0 to disable this limit. A nonzero setting is included in backups;
+before downgrading, remove the key from the active configuration and unset
+the environment override. Older servers cannot read snapshots with this key.
+
+With a limit of two, the first two eligible jobs of one workflow batch can
+run on separate workers. A third waits for a slot in that batch. Another
+invocation of the same workflow has its own allowance. Worker capacity,
+trust, permissions and dependencies still apply. Queue time counts toward
+the workflow deadline. Check running and queued jobs in the run's job list
+before reducing the limit. Already running jobs keep their slots until
+they leave the running state. Legacy jobs without a batch ID remain independent.
+
+Manual execution also checks the limit. On HTTP 409 `job_not_claimable`,
+refresh the job and check its batch and worker availability. A rejected
+claim consumes no attempt. This setting limits concurrent jobs; disk space,
+CPU time and total jobs across batches need separate controls.
+
 ### Job log retention
 
 By default Jewel keeps job logs indefinitely (`jobs.log_retention_days = 0`).
@@ -300,6 +323,51 @@ scheduler ticks. Committed purges resume even if the setting returns to zero.
 Job status, attempts, Run events and artifacts have separate lifecycles.
 SQLite can reuse freed pages; file size need not shrink. This is not secure
 erasure: pending rows, WAL and prior backups may still contain earlier output.
+
+### Artifact quota per workflow
+
+Set `artifact_mib_per_workflow = 512` under `[jobs]` or supply
+`JEWEL_JOBS_ARTIFACT_MIB_PER_WORKFLOW=512` to Compose, then restart Jewel.
+Each workflow invocation has a separate allowance of 1–1048576 MiB. Omitting
+the setting or using 0 disables the limit. Jobs without a batch ID have
+individual allowances. The [parallel job limit](#parallel-jobs-per-workflow)
+can be enabled independently.
+
+As a human superadmin, open the run, select a job and choose **Refresh**
+in **Artifacts**. The panel shows current usage and the configured limit
+for each enabled policy. Counts cover the whole workflow invocation, even
+when the selected job has no downloadable files. A full parallel limit
+keeps queued jobs waiting. A full artifact limit blocks additional bytes;
+an already reserved transfer can still finish. Refresh again after cancelling
+a job or collecting a copy to check the new totals.
+
+Jewel reserves the declared `total_size` before sending the first chunk.
+Within one batch a digest counts once per worker, including pending uploads
+and partial copies. For example, two jobs using the same 300 MiB artifact on
+one worker consume 300 MiB. Uploading it on a second worker would require
+600 MiB and exceed a 512 MiB allowance. Another batch using the same bytes
+on the same worker uses its own allowance. This accounting covers job
+uploads only. Keep separate worker disk limits and free-space checks for
+workspaces, deployment archives and other workloads.
+
+HTTP 507 `workflow_artifact_quota_exceeded` means Jewel refused additional
+bytes for this batch. Smaller chunks do not reduce the reservation. Reduce
+the artifact size, wait for collection, or review the configured limit.
+Lowering the limit preserves existing copies. A definite refusal by the
+worker releases the new reservation. If a reply is lost, check the job's
+artifact list before retrying. Pending receipts remain charged until resolved
+or collected; expiry alone does not free space. Check
+`jewel_artifact_uploads_pending` and `jewel_artifact_uploads_overdue` when
+diagnosing delayed collection.
+
+The database tracks new copies even with the limit disabled. Existing job
+bindings count on upgrade. Old unresolved uploads with no declared size
+reserve the 4 GiB single-artifact maximum. Earlier partial copies with no
+record of the originating job cannot be attributed to a workflow. Backups
+preserve the accounting records and include a nonzero setting; preserve the
+worker files separately. Before downgrading, stop uploads, resolve pending
+receipts and remove the setting and its environment override. Older servers
+cannot enforce this policy or read a settings snapshot containing the key.
 
 ### Job artifact retention
 
@@ -327,9 +395,10 @@ also checks the published bytes before removal. Do not remove `.lock` files:
 they carry the receipt that prevents a delayed request deleting a new copy.
 Offline workers defer collection. The controller records the intended receipt
 before sending each chunk, then rechecks job version, assignment and access
-when accepting the reply. Retry an upload after a lost response: recovery
-never publishes an unacknowledged file. After 24 hours the same collector
-can reclaim an unacknowledged copy if no active retention covers the digest.
+when accepting the reply. After a lost response, read back the job's artifact
+list before retrying. Recovery never publishes an unacknowledged file. After
+24 hours the same collector can reclaim an unacknowledged copy if no active
+retention covers the digest.
 It leaves a different valid receipt alone and retries on a damaged marker.
 The age check uses the controller's clock. No expiry is inferred from a
 worker file's modification time for a completed upload.

@@ -1219,6 +1219,8 @@ For both Agent and Job claims, binding a release **before** the claim gives elig
 
 Both scheduled and explicit execution claim a ready, host-key-confirmed worker with all required labels and available capacity. An explicit `runner_server_id` restricts the candidate set. All instances of each dependency in the workflow must succeed. Each attempt owns one SSH channel and a fresh node directory. Heartbeats, log writes, checkout grants and completion require that exact running attempt. Checkout uses a repository-scoped read grant, revoked at clone completion or when leaving `running`. Workflow `env` values are stored configuration, not a secret store.
 
+When a [workflow batch reaches its parallel job limit](OPERATIONS.md#parallel-jobs-per-workflow), eligible siblings stay queued. `POST /api/v1/jobs/{id}/execute` returns 409 `job_not_claimable` without incrementing attempts or the state version. Other scheduling conflicts can return the same response. Refresh the job before deciding whether to retry.
+
 All Job trust levels require `last_probe.node.job_sandbox: 1` and `last_probe.node.job_deadline: 1`. Without both, jobs remain queued until workflow expiry and manual claims return 409. The node repeats the check at attempt start. One `actions/checkout` may run as the first active step. The node clones without checkout, then materializes files offline after revocation. Commands run in `/work` or `/work/<checkout path>` (default `/work/repo`), with a fresh `/tmp` per command and `JEWEL_JOB_ATTEMPT` set by the node. `POST /api/v1/jobs/{id}/execute` rejects `allow_secrets:true` (403) and explicit non-null `cwd` (400), and discards caller environment overrides. Declaring `postsubmit` does not authorize access to credentials.
 
 `timeout-minutes` takes an integer from 1 through 360 at either level:
@@ -1294,9 +1296,17 @@ For a PR from `agent/<run_id>` into the same repository's default branch, a `req
 
 ### Job artifact transfers
 
+GET `/api/v1/jobs/{id}/artifacts` returns `items` for this job. A signed-in human superadmin also receives `workflow_usage` when at least one limit applies. Each enabled limit adds a pair of integers to the same SQLite snapshot. `running` and `parallel_limit` count concurrent jobs across the batch; `artifact_bytes` and `artifact_limit_bytes` include pending reservations in batch usage. Jobs without a batch ID have only individual artifact accounting. Usage can exceed a reduced limit. Members and API tokens receive only `items`, subject to their existing job access. Responses are `private, no-store`.
+
+```json
+{"items":[],"workflow_usage":{"running":2,"parallel_limit":2,"artifact_bytes":524289,"artifact_limit_bytes":1048576}}
+```
+
 POST one JSON chunk at a time to `/api/v1/jobs/{id}/artifacts`. The outer request limit is 2 MiB **including** Base64 and JSON. `encoding` is `identity` (default) or `zstd` before Base64. Each decoded chunk must contain 1–4194304 bytes within `total_size` (1–4294967296 bytes). `offset` starts at zero. `name` is a nonblank basename of at most 255 UTF-8 bytes. `media_type` defaults to `application/octet-stream` and `retention_days` to 30 (1–3650). Send `complete:true` to request verification and publication; the default is false. A 200 returns `{artifact,transfer:{digest,received,complete}}`. `received` is the staged file length, not proof that all earlier ranges were received. Only final verification publishes a binding.
 
 The server rechecks the original session, delegation, runner and Job version when recording the upload intent and when accepting the reply. A rejected or missing receipt cannot grant download access. On `409 artifact_job_changed`, reread the Job and its artifact list before deciding whether to upload again. A lost reply may leave a file on the worker until cleanup.
+
+HTTP 507 `workflow_artifact_quota_exceeded` indicates the [workflow batch quota](OPERATIONS.md#artifact-quota-per-workflow) would be exceeded. The controller reserves `total_size` per digest and worker, including unfinished copies. The rejected chunk is never sent to the worker and does not extend retention. Changing the chunk size does not change the reservation. HTTP 507 `artifact_storage_full` indicates a separate worker storage refusal.
 
 GET `/api/v1/jobs/{id}/artifacts/{digest}?offset=0&length=262144` returns `{digest,offset,total_size,data,complete}`. `length` defaults to 4194304 bytes (range 1–4194304). At EOF the response has empty Base64 `data` and `complete:true`. The controller rechecks access to the original worker before and after the read and rejects changed bindings (`409 artifact_source_changed`) and invalid replies (502). Successful transfers use `Cache-Control: private, no-store`.
 

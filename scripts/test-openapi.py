@@ -3351,7 +3351,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
             call(artifacts, token=None, status=401)
             call(artifacts, token=member, status=403)
             call('jobs/missing/artifacts', status=404)
-            assert call(artifacts)['items'] == []
+            assert call(artifacts) == dict(items=[])
             digest = 'a'*64
             with db:
                 db.executemany(insert, [(job, 0, 'first'), (job, 1, 'second\n续传')])

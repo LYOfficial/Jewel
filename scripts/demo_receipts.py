@@ -40,6 +40,7 @@ FIELDS = {
     **{k: '[0-9]{1,10}' for k in ('manifests', 'confirmed', 'total', 'resumed_at', 'wait_ms')},
 }
 PREFIX = 'Release diagnostic: '
+ARTIFACT_QUOTA_OK = 'Workflow artifact quota: full size reserved, HTTP 507 and no worker files OK'
 REGISTRY_OK = ('Private registry: untrusted CA, anonymous and bad login rejected; '
                'SSH digest pull, Engine ID, audit, revocation, redaction and cleanup OK')
 DIGEST_OK = ('Offline Compose: missing cache and identity mismatch blocked; '
@@ -169,6 +170,7 @@ print(json.dumps(dict(journal=j.get('state'), failure=j.get('failure_phase'),
 def guest(image):
     steps = re.findall(r'^echo "(\[[0-9]+/16\] [^"]+)"$', Path(__file__).with_name('e2e-demo.sh').read_text(), re.M)
     step = probes = 0
+    artifact_quota = False
     verified = passed = resumed = recovered = replayed = pulled = switched = proxied = failed = False
     pattern = ' '.join(f'{k}=(?:{v}|unknown)' for k, v in FIELDS.items())
     for raw in sys.stdin.buffer:
@@ -177,6 +179,8 @@ def guest(image):
             step += 1
         elif line == 'Verified controller image: ' + image:
             verified = True
+        elif line == ARTIFACT_QUOTA_OK:
+            artifact_quota = step == 7
         elif line == 'Deployment target: SSH, Git build and link OK' and step == 10:
             probes += 1
         elif re.fullmatch(r'Git bundle resumed at 524288; bytes, estimated ms, observed ms: [0-9]+ [0-9]+ [0-9]+', line):
@@ -205,7 +209,7 @@ def guest(image):
         else:
             continue
         print(line, flush=True)
-    if failed or not (step == len(steps) == 16 and verified and recovered and passed):
+    if failed or not (step == len(steps) == 16 and verified and artifact_quota and recovered and passed):
         raise SystemExit('Incomplete guest demo receipts')
 
 

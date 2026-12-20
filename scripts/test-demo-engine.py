@@ -63,24 +63,25 @@ def check_guest():
     script = Path(__file__).with_name('e2e-demo.sh').read_text()
     steps = re.findall(r'^echo "(\[[0-9]+/16\] [^"]+)"$', script, re.M)
     image = 'sha256:' + 'c' * 64
-    lines = [*steps[:10], 'Verified controller image: ' + image,
+    lines = [*steps[:7], receipts.ARTIFACT_QUOTA_OK, *steps[7:10], 'Verified controller image: ' + image,
              *['Deployment target: SSH, Git build and link OK'] * 2,
              'Git bundle resumed at 524288; bytes, estimated ms, observed ms: 1 2 3',
              'HTTP 503 triggered rollback to ' + 'a' * 40 + '; follow-up task 00000000-0000-0000-0000-000000000000',
              *steps[10:13], receipts.RECOVERY_OK, steps[13], receipts.REGISTRY_OK, receipts.DIGEST_OK,
              *steps[14:], receipts.PROXY_OK, 'E2E demo passed (16/16)']
-    for extra in ['', MISSING]:
-        data = '\n'.join([*lines, MISSING + ' secret', MISSING.replace('config_missing', 'secret'),
+    for extra, omit_quota in [('', False), (MISSING, False), ('', True)]:
+        visible = [line for line in lines if not omit_quota or line != receipts.ARTIFACT_QUOTA_OK]
+        data = '\n'.join([*visible, MISSING + ' secret', MISSING.replace('config_missing', 'secret'),
                           MISSING.replace('exit=1', 'exit=42'), extra])
         output = io.StringIO()
         with patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(data.encode()))), redirect_stdout(output):
             try:
                 receipts.guest(image)
             except SystemExit as exc:
-                assert extra and exc.code == 'Incomplete guest demo receipts'
+                assert (extra or omit_quota) and exc.code == 'Incomplete guest demo receipts'
             else:
-                assert not extra
-        assert output.getvalue().splitlines() == lines + ([extra] if extra else [])
+                assert not extra and not omit_quota
+        assert output.getvalue().splitlines() == visible + ([extra] if extra else [])
 
 
 if __name__ == '__main__':

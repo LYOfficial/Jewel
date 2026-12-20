@@ -53,6 +53,7 @@ def exercise(root):
                JEWEL_IMPORT_TOTAL_MIB='64', JEWEL__IMPORT__TOTAL_MIB='128',
                JEWEL_JOBS_LOG_RETENTION_DAYS='10', JEWEL__JOBS__LOG_RETENTION_DAYS='3650',
                JEWEL_JOBS_MAX_PARALLEL_PER_WORKFLOW='1', JEWEL__JOBS__MAX_PARALLEL_PER_WORKFLOW='3',
+               JEWEL_JOBS_ARTIFACT_MIB_PER_WORKFLOW='64', JEWEL__JOBS__ARTIFACT_MIB_PER_WORKFLOW='512',
                JEWEL_PROXY_GLOBAL_RPS='300', JEWEL__PROXY__DOMAIN_RPS='40', JEWEL__PROXY__HSTS_SECONDS='0')
     model_secret = secrets.token_hex(32)
     workflow_secret = secrets.token_hex(32)
@@ -101,6 +102,7 @@ def exercise(root):
     doctor(master_check, JEWEL_MASTER_KEY='malformed-secret')
     for invalid in [dict(JEWEL__HTTP__PORT='invalid'), dict(JEWEL__HTTP__PORT='0'),
                     dict(JEWEL__JOBS__MAX_PARALLEL_PER_WORKFLOW='257'),
+                    dict(JEWEL__JOBS__ARTIFACT_MIB_PER_WORKFLOW='1048577'),
                     dict(JEWEL_CONFIG=str(root / 'missing')), dict(JEWEL__UNKNOWN__FIELD=key)]:
         result = subprocess.run([jewel, 'doctor'], env=dict(env, **invalid), capture_output=True,
                                 encoding='utf8', timeout=30)
@@ -340,6 +342,7 @@ def exercise(root):
     assert settings['import']['parallelism'] == 3
     assert settings['jobs']['log_retention_days'] == 3650
     assert settings['jobs']['max_parallel_per_workflow'] == 3
+    assert settings['jobs']['artifact_mib_per_workflow'] == 512
     assert settings['import']['total_mib'] == 128
     assert 'oauth' not in settings
     assert 'dns01' not in settings['acme'] and 'dns-credential' not in str(settings)

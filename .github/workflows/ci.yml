@@ -58,6 +58,8 @@ jobs:
       - run: python scripts/test-openapi.py
       - run: python scripts/test-workflow-parallelism.py
         timeout-minutes: 3
+      - run: python scripts/test-workflow-artifacts.py
+        timeout-minutes: 3
       - run: python scripts/test-proxy-access.py
         timeout-minutes: 3
       - run: python scripts/test-web-feedback.py

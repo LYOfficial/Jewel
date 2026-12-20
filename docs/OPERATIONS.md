@@ -324,6 +324,43 @@ Job status, attempts, Run events and artifacts have separate lifecycles.
 SQLite can reuse freed pages; file size need not shrink. This is not secure
 erasure: pending rows, WAL and prior backups may still contain earlier output.
 
+### Artifact quota per workflow
+
+Set `artifact_mib_per_workflow = 512` under `[jobs]` or supply
+`JEWEL_JOBS_ARTIFACT_MIB_PER_WORKFLOW=512` to Compose, then restart Jewel.
+Each workflow invocation has a separate allowance of 1–1048576 MiB. Omitting
+the setting or using 0 disables the limit. Jobs without a batch ID have
+individual allowances. The [parallel job limit](#parallel-jobs-per-workflow)
+can be enabled independently.
+
+Jewel reserves the declared `total_size` before sending the first chunk.
+Within one batch a digest counts once per worker, including pending uploads
+and partial copies. For example, two jobs using the same 300 MiB artifact on
+one worker consume 300 MiB. Uploading it on a second worker would require
+600 MiB and exceed a 512 MiB allowance. Another batch using the same bytes
+on the same worker uses its own allowance. This accounting covers job
+uploads only. Keep separate worker disk limits and free-space checks for
+workspaces, deployment archives and other workloads.
+
+HTTP 507 `workflow_artifact_quota_exceeded` means Jewel refused additional
+bytes for this batch. Smaller chunks do not reduce the reservation. Reduce
+the artifact size, wait for collection, or review the configured limit.
+Lowering the limit preserves existing copies. A definite refusal by the
+worker releases the new reservation. If a reply is lost, check the job's
+artifact list before retrying. Pending receipts remain charged until resolved
+or collected; expiry alone does not free space. Check
+`jewel_artifact_uploads_pending` and `jewel_artifact_uploads_overdue` when
+diagnosing delayed collection.
+
+The database tracks new copies even with the limit disabled. Existing job
+bindings count on upgrade. Old unresolved uploads with no declared size
+reserve the 4 GiB single-artifact maximum. Earlier partial copies with no
+record of the originating job cannot be attributed to a workflow. Backups
+preserve the accounting records and include a nonzero setting; preserve the
+worker files separately. Before downgrading, stop uploads, resolve pending
+receipts and remove the setting and its environment override. Older servers
+cannot enforce this policy or read a settings snapshot containing the key.
+
 ### Job artifact retention
 
 Successful upload receipts extend retention by the requested 1–3650 days
@@ -350,9 +387,10 @@ also checks the published bytes before removal. Do not remove `.lock` files:
 they carry the receipt that prevents a delayed request deleting a new copy.
 Offline workers defer collection. The controller records the intended receipt
 before sending each chunk, then rechecks job version, assignment and access
-when accepting the reply. Retry an upload after a lost response: recovery
-never publishes an unacknowledged file. After 24 hours the same collector
-can reclaim an unacknowledged copy if no active retention covers the digest.
+when accepting the reply. After a lost response, read back the job's artifact
+list before retrying. Recovery never publishes an unacknowledged file. After
+24 hours the same collector can reclaim an unacknowledged copy if no active
+retention covers the digest.
 It leaves a different valid receipt alone and retries on a damaged marker.
 The age check uses the controller's clock. No expiry is inferred from a
 worker file's modification time for a completed upload.

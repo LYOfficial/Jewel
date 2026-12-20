@@ -13,6 +13,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from demo_lease import helper
+from demo_receipts import ARTIFACT_QUOTA_OK
 from remote_contract import ARTIFACTS, RemoteContract
 
 
@@ -116,6 +117,16 @@ while not (p.parent.parent / 'artifact-ready').exists():
         worker('(p.parent.parent / "artifact-quota-mib").unlink()\np.unlink()')
     first = api(dict(upload, complete=False, data=base64.b64encode(data[:4]).decode()))
     assert first['transfer']['received'] == 4 and not api()['items']
+    # The first four bytes reserve the entire report. A second upload that
+    # would fit with only four bytes charged must never reach the worker.
+    oversized = bytes((1 << 20) - 4)
+    denied = hashlib.sha256(oversized).hexdigest()
+    rejected = api(dict(upload, digest=denied, total_size=len(oversized), complete=False,
+                        data=base64.b64encode(oversized[:4]).decode()), 507)
+    assert rejected['code'] == 'workflow_artifact_quota_exceeded' and not api()['items']
+    worker(f'assert not any(p.parent.glob("job-{denied}*"))')
+    metrics(1, 0)
+    print(ARTIFACT_QUOTA_OK)
     active = login()
     result = api(dict(upload, offset=4, data=base64.b64encode(data[4:]).decode()), token=active)
     assert result['transfer']['complete']

@@ -8,6 +8,7 @@ use super::{
 use sqlx::SqlitePool;
 
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::raw_sql(
         "CREATE TABLE IF NOT EXISTS artifact_copies (
         digest TEXT NOT NULL REFERENCES artifacts(digest) ON DELETE CASCADE,
@@ -17,16 +18,77 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         job_id TEXT NOT NULL REFERENCES jobs(id), digest TEXT NOT NULL, server_id TEXT NOT NULL,
         PRIMARY KEY(job_id,digest), FOREIGN KEY(digest,server_id)
         REFERENCES artifact_copies(digest,server_id) ON DELETE CASCADE);
+        CREATE INDEX IF NOT EXISTS artifact_source_by_copy ON artifact_sources(digest,server_id);
+        CREATE TABLE IF NOT EXISTS workflow_artifact_copies (
+        job_id TEXT NOT NULL REFERENCES jobs(id), digest TEXT NOT NULL, server_id TEXT NOT NULL,
+        PRIMARY KEY(job_id,digest,server_id), FOREIGN KEY(digest,server_id)
+        REFERENCES artifact_copies(digest,server_id) ON DELETE CASCADE);
+        CREATE INDEX IF NOT EXISTS workflow_artifact_by_copy ON workflow_artifact_copies(digest,server_id);
         CREATE TABLE IF NOT EXISTS artifact_uploads (
         receipt TEXT PRIMARY KEY, digest TEXT NOT NULL, server_id TEXT NOT NULL REFERENCES servers(id),
         job_id TEXT NOT NULL, job_version INTEGER NOT NULL, actor TEXT, admin INTEGER NOT NULL,
-        due INTEGER NOT NULL DEFAULT (unixepoch()+86400), touched INTEGER NOT NULL DEFAULT 0);
+        due INTEGER NOT NULL DEFAULT (unixepoch()+86400), touched INTEGER NOT NULL DEFAULT 0, size_bytes INTEGER);
         CREATE INDEX IF NOT EXISTS artifact_upload_due ON artifact_uploads(due);
+        CREATE INDEX IF NOT EXISTS artifact_upload_by_job ON artifact_uploads(job_id);
         CREATE INDEX IF NOT EXISTS artifact_expiry ON artifacts(retention_until,digest);
         CREATE INDEX IF NOT EXISTS artifact_by_digest ON job_artifacts(digest);",
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('artifact_uploads') WHERE name='size_bytes')",
+    )
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        sqlx::query("ALTER TABLE artifact_uploads ADD COLUMN size_bytes INTEGER")
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Account for each physical copy once per graph, including overdue receipts
+/// until cleanup confirms deletion. Pre-upgrade intents reserve the 4 GiB maximum.
+async fn check_workflow_quota(
+    db: &mut sqlx::SqliteConnection,
+    job: &str,
+    receipt: &str,
+    limit: i64,
+) -> Result<(), StoreError> {
+    // Drive each lookup from the indexed graph members, even on a large history.
+    let (before, after): (i64, i64) = sqlx::query_as(
+        "WITH members AS MATERIALIZED (
+            SELECT id,runner_server_id FROM jobs WHERE graph_id=(SELECT nullif(graph_id,'') FROM jobs WHERE id=?1)
+            UNION ALL
+            SELECT id,runner_server_id FROM jobs WHERE id=?1 AND nullif(graph_id,'') IS NULL
+        ), claims(digest,server_id,bytes,is_new) AS (
+            SELECT u.digest,u.server_id,coalesce(u.size_bytes,4294967296),u.receipt=?2
+            FROM members j CROSS JOIN artifact_uploads u ON u.job_id=j.id
+            UNION ALL
+            SELECT c.digest,c.server_id,a.size,0
+            FROM members j CROSS JOIN workflow_artifact_copies c ON c.job_id=j.id
+            CROSS JOIN artifacts a ON a.digest=c.digest
+            UNION ALL
+            SELECT b.digest,coalesce(s.server_id,j.runner_server_id),a.size,0
+            FROM members j CROSS JOIN job_artifacts b ON b.job_id=j.id
+            CROSS JOIN artifacts a ON a.digest=b.digest
+            LEFT JOIN artifact_sources s ON s.job_id=b.job_id AND s.digest=b.digest
+        ), copies AS (
+            SELECT max(CASE WHEN is_new THEN 0 ELSE bytes END) AS prior_bytes,max(bytes) AS reserved_bytes
+            FROM claims GROUP BY digest,server_id
+        )
+        SELECT sum(prior_bytes),sum(reserved_bytes) FROM copies",
+    )
+    .bind(job)
+    .bind(receipt)
+    .fetch_one(db)
+    .await?;
+    // A lowered limit must still allow another chunk of a reserved copy.
+    if after > limit && after > before {
+        return Err(StoreError::WorkflowArtifactQuotaExceeded);
+    }
     Ok(())
 }
 
@@ -79,12 +141,13 @@ impl Store {
         operator.check(&mut tx, &job.id).await?;
         let receipt = uuid::Uuid::now_v7().simple().to_string();
         let written = sqlx::query(
-            "INSERT INTO artifact_uploads(receipt,digest,job_id,job_version,actor,admin,server_id)
-             SELECT ?,?,j.id,j.state_version,?,?,s.id FROM servers s JOIN jobs j ON j.runner_server_id=s.id
+            "INSERT INTO artifact_uploads(receipt,digest,size_bytes,job_id,job_version,actor,admin,server_id)
+             SELECT ?,?,?,j.id,j.state_version,?,?,s.id FROM servers s JOIN jobs j ON j.runner_server_id=s.id
              WHERE j.id=? AND j.state_version=? AND s.id=? AND s.role='worker' AND s.host_key_confirmed=1 AND s.status='ready'",
         )
         .bind(&receipt)
         .bind(input.digest.to_ascii_lowercase())
+        .bind(input.size)
         .bind(session.map(|_| audit_actor()))
         .bind(matches!(operator, Operator::Admin))
         .bind(&job.id)
@@ -94,6 +157,9 @@ impl Store {
         .await?;
         if written.rows_affected() != 1 {
             return Err(StoreError::Conflict);
+        }
+        if self.workflow_artifact_bytes > 0 {
+            check_workflow_quota(&mut tx, &job.id, &receipt, self.workflow_artifact_bytes).await?;
         }
         tx.commit().await?;
         Ok(ArtifactUpload { receipt, reader })
@@ -146,12 +212,13 @@ impl Store {
         if !permitted {
             return Err(StoreError::Forbidden);
         }
-        if sqlx::query("DELETE FROM artifact_uploads WHERE digest=? AND server_id=? AND receipt=? AND job_id=? AND due>unixepoch()
+        if sqlx::query("DELETE FROM artifact_uploads WHERE digest=? AND server_id=? AND receipt=? AND job_id=? AND size_bytes=? AND due>unixepoch()
              AND EXISTS(SELECT 1 FROM jobs j WHERE j.id=artifact_uploads.job_id AND j.runner_server_id=artifact_uploads.server_id AND j.state_version=artifact_uploads.job_version)")
             .bind(&digest)
             .bind(worker)
             .bind(receipt)
             .bind(job)
+            .bind(input.size)
             .execute(&mut *tx)
             .await?
             .rows_affected()
@@ -188,6 +255,20 @@ impl Store {
         {
             return Err(StoreError::Conflict);
         }
+        // Keep partial copies and any legacy source a retry may replace. Only
+        // the download binding below follows the latest completed upload.
+        sqlx::query(
+            "INSERT INTO workflow_artifact_copies(job_id,digest,server_id)
+             SELECT ?1,?2,?3 UNION ALL
+             SELECT job_id,digest,server_id FROM artifact_sources
+             WHERE job_id=?1 AND digest=?2 AND server_id<>?3
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(job)
+        .bind(&digest)
+        .bind(worker)
+        .execute(&mut *tx)
+        .await?;
         if let Some(name) = completed_name {
             sqlx::query("INSERT INTO job_artifacts(job_id,digest,name) VALUES(?,?,?) ON CONFLICT DO NOTHING")
                 .bind(job).bind(&digest).bind(name).execute(&mut *tx).await?;

@@ -179,7 +179,8 @@ async fn serve() -> Result<()> {
     let store = Store::connect(data_path())
         .await
         .context("connect database")?
-        .with_workflow_parallelism(config::get().jobs.max_parallel_per_workflow);
+        .with_workflow_parallelism(config::get().jobs.max_parallel_per_workflow)
+        .with_workflow_artifact_bytes(config::get().jobs.workflow_artifact_bytes());
     repository_trash::recover(&store)
         .await
         .context("secure recycled repositories")?;
@@ -4125,7 +4126,8 @@ fn artifact_gate(digest: &str) -> &'static tokio::sync::Mutex<()> {
 #[utoipa::path(post, path = "/api/v1/jobs/{id}/artifacts", tag = "Jobs", request_body = UploadJobArtifactRequest,
     responses((status = 200, body = ArtifactTransfer), (status = 400), (status = 404),
         (status = 409, description = "Missing or changed runner, changed job or incompatible node"),
-        (status = 413, description = "JSON body exceeds 2 MiB"), (status = 422), (status = 502), (status = 507)))]
+        (status = 413, description = "JSON body exceeds 2 MiB"), (status = 422), (status = 502),
+        (status = 507, description = "Workflow artifact quota exceeded or insufficient worker storage")))]
 async fn upload_job_artifact(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -4329,6 +4331,10 @@ async fn relay_artifact_chunk(
         .map_err(|error| match error {
             StoreError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
             StoreError::Conflict => (StatusCode::CONFLICT, "artifact_job_changed"),
+            StoreError::WorkflowArtifactQuotaExceeded => (
+                StatusCode::INSUFFICIENT_STORAGE,
+                "workflow_artifact_quota_exceeded",
+            ),
             _ => (StatusCode::INTERNAL_SERVER_ERROR, "artifact intent failed"),
         })?;
     params["receipt"] = json!(receipt.receipt());
@@ -6481,7 +6487,9 @@ async fn run_workflow(
 fn store_error(error: StoreError) -> Response {
     let status = match &error {
         StoreError::GatewayBudgetExceeded => StatusCode::TOO_MANY_REQUESTS,
-        StoreError::GitStorageFull => StatusCode::INSUFFICIENT_STORAGE,
+        StoreError::GitStorageFull | StoreError::WorkflowArtifactQuotaExceeded => {
+            StatusCode::INSUFFICIENT_STORAGE
+        }
         StoreError::JobVersionRequired => StatusCode::PRECONDITION_REQUIRED,
         StoreError::PasswordBusy => {
             return login::limited(Duration::from_secs(1), "password_service_busy")

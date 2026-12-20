@@ -119,6 +119,8 @@ pub use teams::{TeamChange, TeamGrant, TeamRoster};
 mod usage;
 pub use usage::UsageReport;
 pub mod webhooks;
+#[cfg(test)]
+mod workflow_artifact_tests;
 mod workflow_checks;
 #[cfg(test)]
 mod workflow_parallelism_tests;
@@ -138,6 +140,8 @@ pub enum StoreError {
     GatewayBudgetExceeded,
     #[error("git_storage_full")]
     GitStorageFull,
+    #[error("workflow_artifact_quota_exceeded")]
+    WorkflowArtifactQuotaExceeded,
     #[error("password_service_busy")]
     PasswordBusy,
     #[error("server_access_denied")]
@@ -853,6 +857,7 @@ pub struct Store {
     pool: SqlitePool,
     password_workers: std::sync::Arc<tokio::sync::Semaphore>,
     max_parallel_per_workflow: u16,
+    workflow_artifact_bytes: i64,
 }
 
 // Scope attribution to the authenticated request future. The connection pool
@@ -1242,6 +1247,7 @@ impl Store {
             pool,
             password_workers: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
             max_parallel_per_workflow: 0,
+            workflow_artifact_bytes: 0,
         })
     }
 
@@ -1249,6 +1255,13 @@ impl Store {
     #[must_use]
     pub fn with_workflow_parallelism(mut self, limit: u16) -> Self {
         self.max_parallel_per_workflow = limit;
+        self
+    }
+
+    /// Limit artifact bytes per workflow batch. Zero disables admission checks.
+    #[must_use]
+    pub fn with_workflow_artifact_bytes(mut self, limit: i64) -> Self {
+        self.workflow_artifact_bytes = limit;
         self
     }
 

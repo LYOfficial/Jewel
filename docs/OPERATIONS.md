@@ -617,8 +617,29 @@ files on narrow screens. Enter a line number starting at 1 and press Enter or
 use **Go** to place the cursor at the start of the line. Indent or outdent the
 current line or a selection. Each open file has its own undo and redo history.
 Switch to the diff to review your changes before committing. Check the full
-list of changed files: the commit includes edits in other tabs too. Commit to
-a branch before reloading; the editor keeps uncommitted text only in memory.
+list of changed files: the commit includes edits in other tabs too.
+
+### Saving one file for later
+
+Open one existing text file, edit it and choose **Save draft**. Wait for the
+save confirmation before leaving. This saves up to 256 KiB of UTF-8 file text
+in encrypted browser session storage. It leaves Git untouched. Use **Replace
+draft** to update the saved copy. Further edits, undo history, the commit form,
+new files, renames, deletions and multi-file changes are not saved automatically.
+
+Within 24 hours, use the same browser tab and login, select the same source
+branch, open the file and choose **Edit → Restore draft** before typing. Jewel
+checks the current write permission, repository and branch tip before inserting
+the saved text. If the branch moved, restoration is blocked. **Discard draft**
+removes the saved copy. Closing the tab, changing login or clearing site data
+can make drafts unavailable. Use HTTPS or localhost and allow session storage.
+
+After you save or restore a draft, committing that file clears its saved copy
+on a confirmed response. Starting a separate edit without restoring the draft
+leaves that copy alone. If the response is lost, Jewel checks the target
+branch and blocks resubmission from
+that draft. Compare the branch history and file contents before discarding the
+pending record. A matching branch name alone cannot confirm a commit.
 
 ## Moving and deleting files in the browser
 

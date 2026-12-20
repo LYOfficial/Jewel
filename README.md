@@ -35,6 +35,7 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 - **仓库访问**：登录后可浏览本人及获授权的组织仓库，搜索公开和内部仓库的代码。网页按 Git 权限提供只读视图或分支编辑
 - **首次提交**：建仓时可指定默认分支，在空仓库[直接新建文件并提交](docs/OPERATIONS.md#first-commit-in-the-browser)，支持一次创建多个文件；首次提交后默认分支受保护
 - **在线编辑**：可在一次提交中[改名、移动和删除文本文件](docs/OPERATIONS.md#moving-and-deleting-files-in-the-browser)。提交前可撤销；分支更新后，删除须重新核对最新内容
+- **手机续写**：编辑一个已有文本文件时可[保存草稿](docs/OPERATIONS.md#saving-one-file-for-later)。同一标签页和登录会话内，24 小时内回到原分支和文件，复核权限与版本后恢复
 - **分支与标签**：可按名称筛选分支、[查找、创建和删除轻量或附注标签](docs/OPERATIONS.md#branches-and-tags)，复制对象编号，按文件或目录分页查看固定版本的提交历史
 - **议题**：可按标题和状态查找议题，评论、关联同仓库拉取请求和任务，或[从议题创建任务](docs/OPERATIONS.md#issues-and-linked-work)。任务指令由你单独填写
 - **普通拉取请求**：个人仓库所有者和超级管理员可[编辑、关闭或重开](docs/OPERATIONS.md#ordinary-pull-request-changes)。修改后须重新审批，旧审校记录仍可查看

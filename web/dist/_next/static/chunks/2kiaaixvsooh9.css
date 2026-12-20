@@ -1,0 +1,1 @@
+.j-code-draft{background:var(--brand-soft);overflow-wrap:anywhere;border-radius:12px;flex-wrap:wrap;align-items:center;gap:8px 12px;margin-bottom:12px;padding:8px 12px;font-size:13px;display:flex}.j-code-draft[data-warning=true]{background:var(--warn-soft)}.j-code-draft>p{flex:18rem;min-width:0}.j-code-draft .j-btn{padding-inline:10px}

@@ -55,6 +55,13 @@ services:
     build:
       context: .
       dockerfile: scripts/Dockerfile.demo-node
+  # Explicitly started in step 16. The image generates host keys at startup.
+  sshd-secondary:
+    <<: *ssh
+    profiles: [demo]
+    security_opt: *worker_security
+    pids_limit: 512
+    mem_limit: 2g
   sshd-trusted:
     <<: *ssh
     environment:

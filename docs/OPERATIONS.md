@@ -145,8 +145,18 @@ JEWEL_DEMO_WORKER_PROFILE=jewel-demo-worker sh scripts/e2e-demo.sh
 sudo apparmor_parser -R scripts/demo-worker.apparmor
 ```
 
-The profile applies only to the two fixture workers. Remove it after the
-test containers have exited, including on failure.
+The profile applies to two ordinary workers and one dedicated trusted worker.
+Remove it after the test containers have exited, including on failure.
+
+Step 16 starts the second ordinary SSH worker after the proxy checks. A single
+workflow uses the `linux` and `secondary` labels to check out the same private
+`main` commit on different runners. Compare the runner IDs with the trusted
+report from step 9: that report must still refer to its original merge and the
+workflow authorization on its first parent. The `Worker proof:` receipt also
+requires four distinct SSH host keys (including the deployment target), empty
+job and lease directories, and the final credential scan. These containers
+share one host kernel. Production acceptance still requires separate hosts.
+
 The suite uses a random project name and a private `docker-container` builder.
 The build uses BuildKit's bundled frontend. Docker Official Images for the
 build and the demo overlay come from ECR Public by digest. GitHub-hosted

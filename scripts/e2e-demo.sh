@@ -722,6 +722,9 @@ print(json.dumps(dict(items=sorted(rows,key=lambda j:bool(json.loads(j["needs"])
 for index in 0 1 2; do
   if [ "$index" = 2 ]; then
     wait_job "$index" "$trusted_id"
+    trusted_report=$job_id
+    trusted_merge=$revision
+    trusted_base=$base
     test "$(printf '%s' "$job" | json_field '["attempts"]')" = 2
     api_curl -fsS "$job_api/logs" | python3 -c 'import json,os,sys
 out="".join(x["content"] for x in json.load(sys.stdin)["items"])
@@ -1502,8 +1505,16 @@ test "${after%% *}" = "$delivery" && test "${after#* }" != "${before#* }" || fai
 docker compose exec -T jewel curl -fsS --retry 3 --retry-delay 1 --cacert /data/demo-root.pem \
   --connect-to app.test:443:127.0.0.1:8443 https://app.test/healthz | python3 -c 'import json,sys; assert json.load(sys.stdin)==dict(status="ok",version=1)'
 echo 'Proxy verification: forwarded-only 503 rolled back; HTTPS passed and lost verdict reconciled without a second switch OK'
+# Keep earlier agent placement and deliberate single-worker outages deterministic.
+# The second ordinary worker joins after the single-worker checks.
+docker compose up -d --no-deps --no-build --pull never --wait sshd-secondary >/dev/null
+DEMO_SECONDARY_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+export DEMO_SECONDARY_PASSWORD
+secondary_id=$(printf '%s\n' "$session" | python3 scripts/demo_worker_enroll.py "$BASE_URL")
+python3 scripts/demo_worker_jobs.py "$BASE_URL" "$run_id" "$worker_id" "$secondary_id" "$trusted_id" "$revision"
 docker compose exec -T jewel jewel doctor
-printf '%s\n' "$session" | python3 scripts/test-demo-secrets.py "$BASE_URL"
+printf '%s\n' "$session" | python3 scripts/test-demo-secrets.py "$BASE_URL" "$run_id" "$trusted_report" "$trusted_merge" "$trusted_base" \
+  "$worker_id" "$secondary_id" "$trusted_id" "$deploy_id"
 echo "E2E demo passed (16/16)"
 if [ -z "${JEWEL_E2E_RUNTIME_ID:-}" ] && [ -n "${JEWEL_E2E_IMAGE:-}" ]; then
   if docker image inspect "$JEWEL_E2E_IMAGE" >/dev/null 2>&1; then

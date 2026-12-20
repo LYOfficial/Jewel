@@ -68,23 +68,45 @@ def check_guest():
              'Git bundle resumed at 524288; bytes, estimated ms, observed ms: 1 2 3',
              'HTTP 503 triggered rollback to ' + 'a' * 40 + '; follow-up task 00000000-0000-0000-0000-000000000000',
              *steps[10:13], receipts.RECOVERY_OK, steps[13], receipts.REGISTRY_OK, receipts.DIGEST_OK,
-             *steps[14:], receipts.PROXY_OK, 'E2E demo passed (16/16)']
-    for extra, omit_quota in [('', False), (MISSING, False), ('', True)]:
-        visible = [line for line in lines if not omit_quota or line != receipts.ARTIFACT_QUOTA_OK]
+             *steps[14:], receipts.PROXY_OK, receipts.WORKERS_OK, 'E2E demo passed (16/16)']
+
+    def check(visible, *, accepted=False):
         data = '\n'.join([*visible, MISSING + ' secret', MISSING.replace('config_missing', 'secret'),
-                          MISSING.replace('exit=1', 'exit=42'), extra])
+                          MISSING.replace('exit=1', 'exit=42'), receipts.ARTIFACT_QUOTA_OK + ' secret',
+                          receipts.WORKERS_OK + ' secret'])
         output = io.StringIO()
-        with patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(data.encode()))), redirect_stdout(output):
+        with patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(data.encode()))), \
+                redirect_stdout(output), redirect_stderr(output):
             try:
                 receipts.guest(image)
             except SystemExit as exc:
-                assert (extra or omit_quota) and exc.code == 'Incomplete guest demo receipts'
+                assert not accepted and exc.code == 'Incomplete guest demo receipts'
             else:
-                assert not extra and not omit_quota
-        assert output.getvalue().splitlines() == visible + ([extra] if extra else [])
+                assert accepted, visible
+        assert output.getvalue().splitlines() == visible
+
+    check(lines, accepted=True)
+    check([*lines, MISSING])
+    check([line for line in lines if line != receipts.PROXY_OK])
+    check(lines[:-1])
+    check([*lines[:-2], lines[-1], *lines[-2:]])  # A premature pass cannot be repaired.
+    check([*lines[:-1], receipts.PROXY_OK, lines[-1]])
+    check([*lines[:-2], receipts.PROXY_OK, *lines[-2:]])
+    check([*lines, lines[-1]])
+    for marker in (receipts.ARTIFACT_QUOTA_OK, receipts.WORKERS_OK):
+        missing = lines.copy()
+        position = missing.index(marker)
+        missing.pop(position)
+        check(missing)
+        # Move or duplicate each receipt at every boundary, including after the final pass.
+        for i in range(len(missing) + 1):
+            if i != position:
+                check([*missing[:i], marker, *missing[i:]])
+        for i in range(len(lines) + 1):
+            check([*lines[:i], marker, *lines[i:]])
 
 
 if __name__ == '__main__':
     check_engine()
     check_guest()
-    print('Demo engine: scoped reads, bounded logs, redaction and guest failure OK')
+    print('Demo engine: scoped reads, bounded logs, redaction, guest failure and quota/worker receipt order OK')

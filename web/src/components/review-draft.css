@@ -1,0 +1,30 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+.j-review-draft {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.j-review-draft-bar {
+  padding: 10px 12px;
+  background: var(--warn-soft);
+  border-bottom: 1px solid var(--line2);
+}
+.j-review-draft-bar[data-ready="true"] {
+  background: var(--brand-soft);
+}
+.j-review-draft-copy {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+.j-review-draft .j-btn {
+  min-width: 44px;
+  min-height: 44px;
+  height: auto;
+  padding-inline: 10px;
+  white-space: normal;
+}

@@ -603,6 +603,16 @@ and the repository volume, including hard links. Compare the corresponding
 recreate links or delete a repository based on its name. Restore a known
 consistent snapshot if ownership cannot be established.
 
+## Editing files on a phone
+
+Choose **Edit** on a writable text file. Open **Repository file tree** to switch
+files on narrow screens. Enter a line number starting at 1 and press Enter or
+use **Go** to place the cursor at the start of the line. Indent or outdent the
+current line or a selection. Each open file has its own undo and redo history.
+Switch to the diff to review your changes before committing. Check the full
+list of changed files: the commit includes edits in other tabs too. Commit to
+a branch before reloading; the editor keeps uncommitted text only in memory.
+
 ## Moving and deleting files in the browser
 
 Open an editable text file and choose **Edit**. **Rename file** takes a path
@@ -1800,6 +1810,26 @@ before increasing it (maximum 63,072,000 seconds). Before retiring HTTPS,
 set it to 0 and continue serving valid TLS so returning clients can clear
 their cached policy. Jewel never adds `includeSubDomains` or `preload`.
 
+## Preview an HTML file during a Run
+
+Open the Run's live view, choose a role if needed, then open an `.html` or
+`.htm` file in the file tree. On a phone, open the tree using **Files**.
+Select **HTML preview** to pause following the agent and read the document.
+Return to code to inspect the exact source. Resume following explicitly to
+jump to the latest tool. Refreshing the page returns to the code view.
+
+The file comes from the recorded checkout or a complete edit snapshot for
+the selected attempt, role and event. The browser needs Web Crypto to check
+the edit digest. Use HTTPS or localhost. Tool fragments and write arguments
+are code only. Check the source label before reviewing the content.
+
+Preview shows text and basic structure using Jewel's own styles. It omits
+repository styles, scripts, images, form controls and link destinations.
+There is no build, application server or public URL. Documents over 128 KiB,
+deeply nested input and pages without displayable text can still be reviewed
+as source within the usual file limits. If a request fails, retry the read;
+if the preview module is unavailable after an upgrade, reload the page.
+
 ## Interrupted Agent publications
 
 Before publishing a native Agent attempt, Jewel reserves its PR ID, base,
@@ -1871,6 +1901,27 @@ Open **Issues** as the personal repository owner or a superadmin. Search by titl
 **Create task for issue** shows the selected issue and its revision. Write the task instructions yourself. Changing repositories clears the selection. Creating a task also creates its first Run; dispatch is separate. After a lost response, use **Retry** in the same dialog to retrieve the existing Run.
 
 An edit, close, reopen or link change invalidates older previews. Compare the latest version and copy any draft text you need before cancelling an edit. Drafts do not survive reload. Comments do not invalidate edits. The audit events `issue.created`, `issue.updated`, `issue.commented`, `issue.linked` and `issue.unlinked` record the actor and revision without copying discussion text.
+
+## Resume an inline review
+
+On an open pull request, use the plus button on an added or removed line.
+Type a comment, optionally select a severity and enter a suggestion, then
+choose **Save draft**. This closes the editor without posting a review.
+Each pull request has one slot in the current tab. **Replace draft** overwrites
+that slot. The overall review, approval and merge controls are separate.
+
+Return in the same tab and login within 24 hours of saving. **Resume** above
+the changed files checks the request and both commits again, then opens the
+original line, including on later pages of a large diff. **Cancel** leaves the
+last saved copy intact. Choose **Discard draft** to remove it. A changed
+revision, a missing line or an unreadable draft prevents resuming. A network
+error during verification leaves the draft available for another check.
+
+Use **Send** to publish. If a resumed draft has an uncertain outcome, check
+the review history for your comment on the correct version and line before
+discarding the local record. Jewel cannot resend a pending draft. Storage
+requires HTTPS or localhost and browser session storage. Closing the tab,
+changing login or clearing site data can make drafts unavailable.
 
 ## Ordinary pull request changes
 

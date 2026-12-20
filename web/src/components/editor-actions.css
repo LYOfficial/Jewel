@@ -1,0 +1,55 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+.j-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 4px 0;
+  background: var(--card);
+  border-bottom: 1px solid var(--line2);
+  color: var(--text);
+  font-size: 13px;
+}
+.j-editor-actions button {
+  display: grid;
+  place-items: center;
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 8px;
+  outline-offset: -3px;
+}
+.j-editor-actions button:enabled:is(:hover, :active) {
+  background: var(--brand-soft);
+  color: var(--brand);
+}
+.j-editor-jump {
+  display: flex;
+  flex: 1;
+  min-width: 88px;
+  max-width: 150px;
+  margin-left: auto;
+}
+.j-editor-jump input {
+  min-width: 44px;
+  height: 44px;
+  padding-inline: 3px;
+  text-align: center;
+  font-size: 16px;
+}
+.j-editor-jump input::placeholder {
+  font-size: 13px;
+}
+.j-editor-jump button {
+  color: var(--brand);
+  font-weight: 600;
+}
+.j-editor-jump input[aria-invalid="true"] {
+  border-color: var(--bad);
+}
+.j-editor-actions [role="alert"] {
+  flex-basis: 100%;
+  padding: 4px 10px;
+  overflow-wrap: anywhere;
+  color: var(--bad);
+  text-align: right;
+}

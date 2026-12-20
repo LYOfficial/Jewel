@@ -218,6 +218,22 @@ packages in the runtime image; Rust and Web dependencies require separate checks
   and uses a read-only root filesystem.
 * API and Git requests can require a bearer token, request bodies are bounded,
   and responses receive baseline browser security headers.
+* Run HTML previews reuse the existing authorized blob or edit response.
+  The browser parses a bounded string with parse5, rebuilds selected HTML
+  elements from fixed names and escaped text, and discards all supplied
+  attributes. Only that result enters a sandboxed `srcdoc` frame with no
+  permissions, no referrer and a restrictive document policy. It does not
+  receive a session, a repository URL or a network endpoint. Treat its text
+  as untrusted repository content, including any instructions it displays.
+* Explicitly saved inline reviews use `sessionStorage`. Web Crypto derives
+  separate slot and AES-GCM keys from the login token and request ID using
+  HKDF-SHA-256. The encrypted record includes its timestamp, exact revision,
+  both commits, location, comment and submission state. The browser checks
+  the 24-hour limit on read. Expiry does not erase stored bytes. A copied
+  tab may inherit the original tab's initial storage. Same-origin scripts or
+  someone with access to the logged-in browser can still read sensitive data.
+  Do not put secrets in review comments. Resuming requires fresh authorized
+  reads. The server still checks version, changed line and session on send.
 
 ## Threat model for a private installation
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useLayoutEffect, useRef } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Compartment, EditorState, Text } from "@codemirror/state";
 import { Decoration, EditorView, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view";
 import { bracketMatching, HighlightStyle, indentOnInput, syntaxHighlighting } from "@codemirror/language";
@@ -9,6 +9,8 @@ import { Chunk, unifiedMergeView } from "@codemirror/merge";
 import { tags } from "@lezer/highlight";
 import { useLanguage, type Translator } from "../i18n";
 import { Icon } from "./Icon";
+import { EditorActions } from "./EditorActions";
+import { editCommand, editorHistory, goToEditorLine } from "./editorCommands";
 import "./code-editor.css";
 
 const syntax = syntaxHighlighting(
@@ -124,6 +126,7 @@ type Props = {
   onChange?: (value: string) => void;
   compact?: boolean;
   preview?: boolean;
+  actions?: boolean;
   location?: import("./CodeSearch").Location;
   onStats?: (stats: { added: number; removed: number; precise: boolean }) => void;
 };
@@ -138,6 +141,7 @@ export function CodeEditor({
   onChange,
   compact,
   preview,
+  actions,
   onStats,
   location,
 }: Props) {
@@ -151,6 +155,7 @@ export function CodeEditor({
   const syncing = useRef(false);
   const ending = useRef<ReturnType<typeof lineEnding>>("LF");
   const editable = !!onChange;
+  const [available, setAvailable] = useState({ canUndo: false, canRedo: false });
   useLayoutEffect(() => {
     update.current = onChange;
     stats.current = onStats;
@@ -172,12 +177,18 @@ export function CodeEditor({
         keymap.of([...searchKeymap, ...defaultKeymap]),
         editable ? [history(), keymap.of(historyKeymap), indentOnInput(), highlightActiveLine()] : [],
         EditorView.updateListener.of(({ docChanged, state }) => {
-          if (docChanged && !syncing.current)
+          if (!docChanged) return;
+          if (editable) {
+            const next = editorHistory(state);
+            setAvailable((prev) => (prev.canUndo === next.canUndo && prev.canRedo === next.canRedo ? prev : next));
+          }
+          if (!syncing.current)
             update.current?.(state.doc.toString().replace(/\n/g, ending.current === "CRLF" ? "\r\n" : "\n"));
         }),
       ],
     });
     editor.current = view;
+    if (editable) setAvailable(editorHistory(view.state));
     if (autoFocus && editable) view.focus();
     void language(path)
       ?.then((extension) => {
@@ -262,8 +273,22 @@ export function CodeEditor({
     });
     view.focus();
   }, [location, path, editable]);
+  const showActions = actions && editable && !compact && !preview;
+  const lines = text.split(/\r\n?|\n/).length;
   return (
     <div className="j-editor" data-compact={compact}>
+      {showActions && (
+        <EditorActions
+          key={path}
+          busy={!!busy}
+          lines={lines}
+          {...available}
+          command={(command) => {
+            if (!busy && editor.current) editCommand(editor.current, command);
+          }}
+          go={(raw) => !busy && !!editor.current && goToEditorLine(editor.current, raw)}
+        />
+      )}
       <div ref={container} />
       {!compact && (
         <div className="j-editor-footer">
@@ -273,7 +298,7 @@ export function CodeEditor({
           </button>
           <span>UTF-8</span>
           <span>{lineEnding(text) === "mixed" ? tr("mixedLines") : lineEnding(text)}</span>
-          <span>{tr("editorLines", text.split(/\r\n?|\n/).length)}</span>
+          <span>{tr("editorLines", lines)}</span>
         </div>
       )}
     </div>

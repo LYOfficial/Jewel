@@ -1029,6 +1029,10 @@ follow_up=$(printf '%s' "$failure" | json_field '["follow_up_task_id"]')
 api_curl -fsS "$BASE_URL/api/v1/tasks/$follow_up" | python3 -c 'import json,sys; d=json.loads(json.load(sys.stdin)["description"]); assert d["rollback_revision"]==sys.argv[1] and "503" in d["reason"] and d["result"]=="RolledBack", d' "$revision"
 check_service
 echo "HTTP 503 triggered rollback to $revision; follow-up task $follow_up"
+if [ "${JEWEL_E2E_BROWSER:-0}" = 1 ]; then
+  printf '%s\n' "$account" | python3 scripts/test-deploy-recovery.py investigate "$BASE_URL" "$failed_deployment" "$follow_up" "$revision"
+  check_service
+fi
 check_metric 'jewel_release_archive_receipts 2'
 python3 scripts/test-release-archives.py "$deployment_id" "$failed_deployment"
 

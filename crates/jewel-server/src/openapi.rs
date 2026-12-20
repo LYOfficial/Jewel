@@ -130,6 +130,13 @@ fn deployment_routes(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
             routes!(list_deployments, create_deployment).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .routes(routes!(get_deployment))
+        .routes(
+            routes!(
+                deployment_follow_up::deployment_investigation,
+                deployment_follow_up::start_investigation
+            )
+            .layer(DefaultBodyLimit::max(4096)),
+        )
         .routes(routes!(generate_deployment_plan).layer(DefaultBodyLimit::max(512 * 1024)))
         .routes(routes!(execute_deployment).layer(DefaultBodyLimit::max(1024 * 1024)))
         .routes(routes!(update_deployment_state).layer(DefaultBodyLimit::max(4096)))

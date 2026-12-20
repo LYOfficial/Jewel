@@ -1325,6 +1325,23 @@ credential, restores the controller configuration and removes the CA and helpers
 No Docker login or host daemon configuration is required. The guest receipt
 filter requires the private registry result before accepting step 16.
 
+### Investigate a failed managed deployment
+
+1. Check the live service and target journal. A recorded rollback means the
+   previous version passed the rollback check at that time. If rollback failed
+   or the target is uncertain, verify the host and restore service first.
+2. Sign in as a human superadmin. In deployment history, open the failed or
+   rolled-back deployment and expand the investigation. Compare the target,
+   failed revision and rollback revision with the incident. Check the repository
+   and task ID before confirming.
+3. Open the linked Run. If none exists, confirm creation once. The new Run
+   stays in `Created`; no agent starts and the target stays untouched. If the
+   response is lost, reopen the panel to recover the first Run for this task.
+   Keep the deployment ID and investigation Run ID with the incident report.
+4. Review the task and current repository state before any separate dispatch.
+   This task requires human approval. The original deployment and original
+   Run retain their outcomes.
+
 ### Deployment deadline and health stability
 
 Upgrade deployment nodes before sending generated plans. The controller requires `deployment_policy: 1` in `node.info`, even for the default 1800-second budget. Reconciliation of already dispatched plans does not require an upgrade.

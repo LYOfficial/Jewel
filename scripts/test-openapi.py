@@ -2780,6 +2780,47 @@ def check_deployment_history(call, directory, admin, member, actor, task):
             assert receipt == call(path) and receipt['state'] == state and receipt['release_phase'] == 'finished'
             call(endpoint, body, 409)
         assert call('runs/run-b')['state'] == 'NeedsHuman'
+        # Use the actual task created by the inspection transaction. The
+        # deployment history grant above must not authorize an investigation.
+        endpoint = 'deployments/b/follow-up'
+        call('deployments/a/follow-up', status=404)
+        call('deployments/missing/follow-up', status=404)
+        preview = call(endpoint)
+        follow_up = call('runs/run-b/release')['follow_up_task_id']
+        linked = call('tasks/'+follow_up)
+        assert preview == dict(deployment_id='b', run_id='run-b', server_id='target', revision='b'*40,
+                               task_id=follow_up, repository_owner=linked['repository_owner'],
+                               repository_name=linked['repository_name'], result='Failed',
+                               rollback_revision=None, investigation_run_id=None)
+        pin = {key: preview[key] for key in ('run_id', 'server_id', 'revision', 'task_id')}
+        confirm = dict(pin, confirm=True)
+        for token, status in [(None, 401), (member, 403), (static, 403)]:
+            call(endpoint, token=token, status=status)
+            call(endpoint, confirm, status, token=token)
+        api(endpoint, dict(confirm, padding='x'*4096), admin, 413)
+        api(endpoint, dict(confirm, actor='admin'), admin, 422)
+        api(endpoint, pin, admin, 422)
+        call(endpoint, dict(pin, confirm=False), 400)
+        for key in pin:
+            call(endpoint, {**confirm, key: 'stale'}, 409)
+        db.executescript("""CREATE TRIGGER reject_investigation BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.event' = 'release.investigation_created'
+            BEGIN SELECT RAISE(ABORT,'fixture'); END;""")
+        api(endpoint, confirm, admin, 500)
+        db.executescript('DROP TRIGGER reject_investigation;')
+        assert call(endpoint) == preview
+        before = call('deployments/b')
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, other = pool.map(lambda _: api(endpoint, confirm, admin, 200), range(2))
+        investigation = first['investigation_run_id']
+        assert investigation and first == other == dict(preview, investigation_run_id=investigation)
+        assert call(endpoint, confirm) == call(endpoint) == first
+        assert call('deployments/b') == before and call('runs/run-b')['state'] == 'NeedsHuman'
+        assert db.execute('SELECT id,state FROM runs WHERE task_id=?', (follow_up,)).fetchall() == [(investigation, 'Created')]
+        assert db.execute("SELECT count(*) FROM audit_log WHERE event->>'$.event'='release.investigation_created' "
+                          "AND event->>'$.investigation_run_id'=?", (investigation,)).fetchone() == (1,)
+        assert not db.execute('SELECT 1 FROM agent_dispatch WHERE run_id=?', (investigation,)).fetchall()
+        print('Deployment follow-up: human admin, exact pins, atomic audit and concurrent first Run recovery OK')
         with db:
             db.execute("DELETE FROM server_grants WHERE server_id='target'")
         call('deployments/a', token=member, status=404)

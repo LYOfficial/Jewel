@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState, type ComponentType } from "react";
 import { ApiError, MessageError, asError, parseDate, useErrorText, useLanguage } from "../i18n";
 import type { Api, Deployment } from "./JewelApp";
+import DeploymentFollowUp from "./DeploymentFollowUp";
 import { validDeployment } from "./dashboardRead";
 import { count } from "./serverRead";
 
@@ -454,6 +455,25 @@ export default function DeploymentDetail({
                 item={item}
               />
             )}
+            {admin &&
+              !locked &&
+              item.run_id &&
+              item.release_phase === "finished" &&
+              item.health === "failed" &&
+              (item.state === "rolled_back" || item.state === "failed") && (
+                <DeploymentFollowUp
+                  key={JSON.stringify([
+                    item.id,
+                    item.run_id,
+                    item.server_id,
+                    item.revision,
+                    item.rollback_revision,
+                    item.state,
+                  ])}
+                  api={api}
+                  item={item}
+                />
+              )}
             {item.retry && <RetryNotice retry={item.retry} executing={item.release_phase === "executing"} />}
             {item.port_audit && (!item.port_audit.complete || item.port_audit.exposed > 0) && (
               <aside role="status" className="mx-4 mt-4 space-y-1 rounded-xl bg-[var(--warn-soft)] p-4 text-sm">

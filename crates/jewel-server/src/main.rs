@@ -59,6 +59,7 @@ mod code_search;
 mod config;
 mod data_disk;
 mod default_branch;
+mod deployment_follow_up;
 mod doctor;
 mod enrollment;
 mod git_http;

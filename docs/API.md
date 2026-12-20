@@ -78,7 +78,7 @@ node transfer. HEAD responses have no body.
 
 After `cargo build --workspace --locked`, run `uv run --no-project --with
 openapi-spec-validator==0.8.5 --with paramiko==5.1.0 python scripts/test-openapi.py` to validate the
-document, exercise the local operations and check denial paths for 21 remote
+document, exercise the local operations and check denial paths for 22 remote
 operations. For the latter's successful requests and responses, install
 `jsonschema==4.26.0` for Python 3 and run `JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`
 on a Linux Compose host. CI runs both suites. The Compose checks use the live
@@ -533,6 +533,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/api/v1/deployments/{id}/follow-up` | Human superadmin only. Read the linked investigation task and its first Run after a managed deployment failure or rollback. |
 | POST | `/api/v1/deployments/{id}/follow-up` | Human superadmin only. Find or create the first investigation Run after confirming the original deployment and task. JSON limit: 4 KiB. |
 | GET | `/api/v1/deployments/{id}/expose` | Read permitted `{host, port, tls}` entries from the current healthy managed release |
+| GET | `/api/v1/deployments/{id}/sites` | Check approved HTTPS applications loaded for the current managed release |
 | GET/POST | `/api/v1/proxy` | List targets and domain status or approve one deployment declaration |
 | POST | `/api/v1/proxy/{host}` | Enable, disable or delete an approved hostname by generation |
 | GET | `/git/{owner}/{repo}[.git]/info/refs?service=git-upload-pack` | Git Smart HTTP advertisement |
@@ -697,7 +698,11 @@ The ordinary API request limit remains 2 MiB.
 
 ### Domains and certificates
 
-All four operations require a human superadmin session after password rotation. Successful replies use `Cache-Control: private, no-store`. `GET /api/v1/proxy` returns `{"enabled":false}` when disabled (other operations return 503). When enabled, it includes `suffixes`, `directory`, `acme`, `targets` and `items`. Routes and eligible targets share one authorized database snapshot. `current` refers to the deployment; `active` requires the current enabled generation to be loaded by the proxy, not a successful upstream request. `expires` and `retry_at` are Unix seconds. Private keys and encrypted blobs are omitted.
+All five operations require a human superadmin session after password rotation. Successful replies use `Cache-Control: private, no-store`. `GET /api/v1/proxy` returns `{"enabled":false}` when disabled (approval, route changes and `expose` return 503). When enabled, it includes `suffixes`, `directory`, `acme`, `targets` and `items`. Routes and eligible targets share one authorized database snapshot. `current` refers to the deployment; `active` requires the current enabled generation to be loaded by the proxy, not a successful upstream request. `expires` and `retry_at` are Unix seconds. Private keys and encrypted blobs are omitted.
+
+`GET /api/v1/deployments/{id}/sites` returns `{"deployment_id":"…","run_id":"…","server_id":"…","revision":"…","items":[{"hostname":"api.apps.example.org","expires":1829000000}]}`. Compare all four identifiers with the deployment detail before offering `https://<hostname>/`. Only enabled approvals matching the loaded TLS generation, server, upstream port and current domain policy qualify. `expires` is the earlier of the stored and loaded leaf expiry (Unix seconds). A disabled proxy or no eligible routes yields an empty list for a qualifying deployment.
+
+Missing, stale or ambiguous targets return 404. The deployment must be a finished healthy success on a ready, pinned deploy node with the same successful Run. Execution on that node or a later failure blocks the lookup. A later verified rollback to this revision can preserve the result. Anonymous requests receive 401; members and static credentials receive 403. Reading sites does not contact DNS, SSH or the application. A route may change immediately after this snapshot.
 
 `GET /api/v1/deployments/{id}/expose` checks the approved configuration digest at the release revision and returns `{"items":[{"host":"api.apps.example.org","port":8080,"tls":true}]}` filtered by ingress policy. It rechecks the original session after reading Git. A stale target or unavailable manifest returns 409.
 

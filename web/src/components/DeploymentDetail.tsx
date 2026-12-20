@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ComponentType } from "react";
 import { ApiError, MessageError, asError, parseDate, useErrorText, useLanguage } from "../i18n";
 import type { Api, Deployment } from "./JewelApp";
 import DeploymentFollowUp from "./DeploymentFollowUp";
+import DeploymentSites from "./DeploymentSites";
 import { validDeployment } from "./dashboardRead";
 import { count } from "./serverRead";
 
@@ -470,6 +471,19 @@ export default function DeploymentDetail({
                     item.rollback_revision,
                     item.state,
                   ])}
+                  api={api}
+                  item={item}
+                />
+              )}
+            {admin &&
+              !locked &&
+              item.id === id &&
+              item.run_id?.trim() &&
+              item.release_phase === "finished" &&
+              item.state === "succeeded" &&
+              item.health === "healthy" && (
+                <DeploymentSites
+                  key={JSON.stringify([item.id, item.run_id, item.server_id, item.revision])}
                   api={api}
                   item={item}
                 />

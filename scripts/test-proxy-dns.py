@@ -135,6 +135,10 @@ class Peer(BaseHTTPRequestHandler):
             state.record = dict(item, id=OWN, content='"' + value + '"')
             state.posted = time.monotonic()
             state.creates += 1
+            if state.mode == 'interrupt':
+                # Hold the provider response until the controller is stopped.
+                # Otherwise cleanup can finish during the route and site reads.
+                assert state.interrupted.wait(20)
             return  # Lost POST acknowledgement.
         if self.command == 'DELETE':
             assert self.path == RECORDS + '/' + OWN and state.record and state.intent()
@@ -338,6 +342,10 @@ class Scenario:
         post = dict(hostname=HOST, port=8080, deployment_id='deployment', source='acme-dns01')
         with self.serve():
             self.admin, member = fixture['sessions'](self.data, self.port)
+            sites = 'deployments/deployment/sites'
+            server, revision = self.query('SELECT server_id, revision FROM deployments')[0]
+            empty = dict(deployment_id='deployment', run_id='run', server_id=server, revision=revision, items=[])
+            assert self.call(sites) == empty
             for actor in (member, self.static):
                 self.call(path, code=403, actor=actor)
                 self.call('proxy', post, 403, actor)
@@ -350,6 +358,8 @@ class Scenario:
             assert not self.creates and self.call('proxy', post) == {'ok': True}
             self.until(lambda: self.route()['active'])
             assert self.route()['expires'] and not self.intent() and self.creates == self.deletes == self.validations == 1
+            receipt = dict(empty, items=[dict(hostname=HOST, expires=self.route()['expires'])])
+            assert self.call(sites) == receipt
             self.check_tls()
         print('DNS-01: exact TLS declarations from Git, roles, TXT digest, lost receipts, CA CSR and live SNI OK')
         for mode in ('failed', 'wildcard', 'timeout'):
@@ -360,14 +370,20 @@ class Scenario:
                 self.until(lambda: self.route()['last_error'] == 'acme_dns_failed')
                 assert self.route()['active'] and self.route()['retry_at'] > time.time() and not self.intent()
                 assert self.deletes == self.creates == prev + int(mode != 'wildcard')
+                assert self.call(sites) == receipt
                 self.check_tls()
         self.block.set()
         print('Renewal: CA denial, wildcard refusal and timeout retain original certificate and clean records OK')
         self.mode = 'interrupt'
+        self.interrupted = threading.Event()
         self.query('UPDATE proxy_hosts SET retry_at=0,last_error=NULL')
-        with self.serve():
-            self.until(lambda: self.record is not None)
-            self.call('proxy/' + HOST, dict(generation=self.route()['generation'], action='delete'))
+        try:
+            with self.serve():
+                self.until(lambda: self.record is not None)
+                self.call('proxy/' + HOST, dict(generation=self.route()['generation'], action='delete'))
+                assert self.call(sites) == empty
+        finally:
+            self.interrupted.set()
         assert self.intent() and self.record
         prev = self.creates
         reads = self.lookups
@@ -388,6 +404,7 @@ class Scenario:
             self.until(lambda: not self.intent())
             assert not self.record and self.creates == self.deletes == prev
             assert not self.route()['active'] and 'dns01' not in self.call(path)['items'][0]
+            assert self.call(sites) == empty
             self.call('proxy', post, 400)
         events = self.query("SELECT event FROM audit_log WHERE event->>'$.kind'='proxy' ORDER BY id")
         actions = [json.loads(event)['action'] for event, in events]

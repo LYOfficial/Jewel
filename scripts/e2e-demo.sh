@@ -1496,6 +1496,7 @@ print(item["deployment_id"],item["generation"],item["traffic"]["errors_5xx"])'
 before=$(proxy_route)
 test "${before##* }" = 0
 proxy_release failure RolledBack
+rolled_deployment=$delivery
 test "$(proxy_route)" = "${before% *} 1"
 check_service
 inject_lost_replies
@@ -1514,6 +1515,7 @@ test "${after%% *}" = "$delivery" && test "${after#* }" != "${before#* }" || fai
 docker compose exec -T jewel curl -fsS --retry 3 --retry-delay 1 --cacert /data/demo-root.pem \
   --connect-to app.test:443:127.0.0.1:8443 https://app.test/healthz | python3 -c 'import json,sys; assert json.load(sys.stdin)==dict(status="ok",version=1)'
 echo 'Proxy verification: forwarded-only 503 rolled back; HTTPS passed and lost verdict reconciled without a second switch OK'
+printf '%s\n' "$session" "$account" | python3 scripts/test-proxy.py sites "$BASE_URL" "$deployment_id" "$rolled_deployment" "$delivery" "$candidate" "$deploy_id" "$revision"
 # Keep earlier agent placement and deliberate single-worker outages deterministic.
 # The second ordinary worker joins after the single-worker checks.
 docker compose up -d --no-deps --no-build --pull never --wait sshd-secondary >/dev/null

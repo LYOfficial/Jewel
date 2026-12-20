@@ -2699,6 +2699,11 @@ def check_proxy(call, spec, admin, member):
     assert source.is_valid('acme-dns01') and not source.is_valid('dns01')
     settings = Draft202012Validator(spec).evolve(schema=schemas['ProxySettings'])
     assert not settings.is_valid({'enabled': True})
+    sites = Draft202012Validator(spec).evolve(schema=schemas['DeploymentSites'])
+    pins = dict(deployment_id='deployment', run_id='run', server_id='target', revision='a'*40)
+    assert sites.is_valid(dict(pins, items=[dict(hostname='app.test', expires=2000000000)]))
+    assert not sites.is_valid(dict(pins, items=[dict(hostname='app.test', expires=0)]))
+    assert not sites.is_valid(dict(pins, items=[dict(hostname='app.test')]))
     assert call('proxy') == {'enabled': False}
     approval = dict(hostname='app.test', deployment_id='missing', port=8080, source='none')
     change = dict(generation='original', action='disable')
@@ -2708,6 +2713,7 @@ def check_proxy(call, spec, admin, member):
         call('proxy', approval, code, token=token)
         call('proxy/app.test', change, code, token=token)
         call('deployments/missing/expose', token=token, status=code)
+        call('deployments/missing/sites', token=token, status=404 if token == admin else code)
     api('proxy', dict(approval, chain='x' * 262144), admin, 413)
     api('proxy/app.test', dict(change, generation='x' * 4096), admin, 413)
     api('proxy/app.test', dict(change, extra=True), admin, 422)
@@ -2805,6 +2811,8 @@ def check_deployment_history(call, directory, admin, member, actor, task):
         # deployment history grant above must not authorize an investigation.
         endpoint = 'deployments/b/follow-up'
         call('deployments/a/follow-up', status=404)
+        call('deployments/b/sites', status=404)
+        call('deployments/b/sites', token=member, status=403)
         call('deployments/missing/follow-up', status=404)
         preview = call(endpoint)
         follow_up = call('runs/run-b/release')['follow_up_task_id']

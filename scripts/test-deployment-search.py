@@ -252,6 +252,13 @@ def exercise(page, db, admin, password, credentials):
 
         check(lambda: page.goto(history), visible, {})
         expect(form).to_have_accessible_name(m['deploymentHistory'])
+        # Short labels in the runner's fallback fonts can leave a sub-44px target.
+        # Force narrow glyph metrics even when the local font is wider.
+        narrow = page.add_style_tag(content='[data-deploy-search], [data-deploy-clear] { font-size: 6px !important }')
+        for node in (search, clear):
+            box = node.bounding_box()
+            assert box and min(box['width'], box['height']) >= 44, ('narrow labels', box)
+        narrow.evaluate('node => node.remove()')
         for node, key in ((outcome, 'statusLabel'), (prefix, 'deployPrefix'), (search, 'search'), (clear, 'clear')):
             expect(node).to_have_accessible_name(m[key])
             box = node.bounding_box()

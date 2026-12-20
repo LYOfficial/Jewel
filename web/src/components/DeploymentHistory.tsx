@@ -153,13 +153,18 @@ export default function DeploymentHistory({ servers, api }: { servers: Server[];
           />
         </Field>
         <div className="flex gap-2">
-          <button data-deploy-search type="submit" className="j-btn j-btn-primary min-h-11 flex-1" disabled={invalid}>
+          <button
+            data-deploy-search
+            type="submit"
+            className="j-btn j-btn-primary min-h-11 min-w-11 flex-1"
+            disabled={invalid}
+          >
             {tr("search")}
           </button>
           <button
             data-deploy-clear
             type="button"
-            className="j-btn min-h-11 flex-1"
+            className="j-btn min-h-11 min-w-11 flex-1"
             onClick={() => {
               setDraft(emptyFilters);
               go({ filters: emptyFilters });
@@ -209,7 +214,7 @@ export default function DeploymentHistory({ servers, api }: { servers: Server[];
           <Empty
             title={tr("couldNotLoadDataTryAgain")}
             action={
-              <button className="j-btn min-h-11" onClick={() => go({ ...query })}>
+              <button className="j-btn min-h-11 min-w-11" onClick={() => go({ ...query })}>
                 {tr("retry")}
               </button>
             }

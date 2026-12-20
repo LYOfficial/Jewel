@@ -48,6 +48,7 @@ DIGEST_OK = ('Offline Compose: missing cache and identity mismatch blocked; '
 RECOVERY_OK = ('Recovery OK: SSH dropped during verification, expiry, cancellation, renewal past original lease, '
                'replay and no late actions')
 PROXY_OK = 'Proxy verification: forwarded-only 503 rolled back; HTTPS passed and lost verdict reconciled without a second switch OK'
+SITES_OK = 'Deployment sites: previous and rolled-back versions withheld, verified HTTPS release matched Git and Run OK'
 WORKERS_OK = 'Worker proof: two ordinary SSH sandboxes, dedicated trusted report, distinct pins and cleanup OK'
 FIXTURE_SOURCE = re.compile(
     r'Fixture source: (?:(?:mock-llm|demo-engine|registry) (?:public\.ecr\.aws|mirror\.gcr\.io|docker\.io)|pebble ghcr\.io)'
@@ -175,7 +176,7 @@ def guest(image):
     steps = re.findall(r'^echo "(\[[0-9]+/16\] [^"]+)"$', Path(__file__).with_name('e2e-demo.sh').read_text(), re.M)
     step = probes = 0
     sources = set()
-    artifact_quota = workers = False
+    artifact_quota = sites = workers = False
     verified = passed = resumed = recovered = replayed = pulled = switched = proxied = failed = False
     pattern = ' '.join(f'{k}=(?:{v}|unknown)' for k, v in FIELDS.items())
     for raw in sys.stdin.buffer:
@@ -209,8 +210,12 @@ def guest(image):
             if proxied or workers:
                 failed = True
             proxied = step == 16 and switched
+        elif line == SITES_OK:
+            if sites or step != 16 or not proxied or workers:
+                failed = True
+            sites = True
         elif line == WORKERS_OK:
-            if workers or step != 16 or not proxied:
+            if workers or step != 16 or not sites:
                 failed = True
             workers = True
         elif line == 'E2E demo passed (16/16)':

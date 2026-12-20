@@ -70,7 +70,7 @@ def check_guest():
              'Git bundle resumed at 524288; bytes, estimated ms, observed ms: 1 2 3',
              'HTTP 503 triggered rollback to ' + 'a' * 40 + '; follow-up task 00000000-0000-0000-0000-000000000000',
              *steps[10:13], receipts.RECOVERY_OK, steps[13], receipts.REGISTRY_OK, receipts.DIGEST_OK,
-             *steps[14:], receipts.PROXY_OK, receipts.WORKERS_OK, 'E2E demo passed (16/16)']
+             *steps[14:], receipts.PROXY_OK, receipts.SITES_OK, receipts.WORKERS_OK, 'E2E demo passed (16/16)']
 
     def check(visible, *, accepted=False):
         data = '\n'.join([*visible, MISSING + ' secret', MISSING.replace('config_missing', 'secret'),
@@ -101,7 +101,7 @@ def check_guest():
     check([*lines[:-1], receipts.PROXY_OK, lines[-1]])
     check([*lines[:-2], receipts.PROXY_OK, *lines[-2:]])
     check([*lines, lines[-1]])
-    for marker in (receipts.ARTIFACT_QUOTA_OK, receipts.WORKERS_OK):
+    for marker in (receipts.ARTIFACT_QUOTA_OK, receipts.SITES_OK, receipts.WORKERS_OK):
         missing = lines.copy()
         position = missing.index(marker)
         missing.pop(position)

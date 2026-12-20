@@ -10,7 +10,8 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from demo_endpoint import verify
-from remote_contract import PROXY, RemoteContract
+from demo_receipts import SITES_OK
+from remote_contract import PROXY, SITES, RemoteContract
 
 
 def compose(*args, data=None):
@@ -19,6 +20,95 @@ def compose(*args, data=None):
 
 def jewel(*args, data=None):
     return compose('exec', '-T', 'jewel', *args, data=data)
+
+
+def check_sites(base, previous, rollback, current, run, target, revision):
+    # The earlier release was followed by interrupted manual execution and
+    # inspection. Only a new verified release removes that ambiguity.
+    verify()
+    assert base == 'http://' + os.environ['JEWEL_HTTP_BIND']
+    token = sys.stdin.readline().strip()
+    contract = RemoteContract(base, token)
+
+    def read(deployment, expected, actor=token):
+        path = base + '/api/v1/deployments/' + deployment + '/sites'
+        try:
+            response = urlopen(Request(path, headers={'Authorization': 'Bearer ' + actor}), timeout=10)
+        except HTTPError as exc:
+            response = exc
+        with response:
+            assert response.status == expected and response.headers['Cache-Control'] == 'private, no-store'
+            data = json.load(response)
+            contract.check('sites', None, response.status, data)
+            if expected != 200:
+                assert 'items' not in data and 'app.test' not in json.dumps(data)
+            return data
+
+    assert len({previous, rollback, current}) == 3
+    read(previous, 404)
+    read(rollback, 404)
+    read(current, 403, os.environ['JEWEL_API_TOKEN'])
+    receipt = read(current, 200)
+    site, = receipt['items']
+    assert type(site['expires']) is int and site['expires'] > time.time()
+    assert receipt == dict(deployment_id=current, run_id=run, server_id=target, revision=revision,
+                           items=[dict(hostname='app.test', expires=site['expires'])])
+    contract.require(SITES)
+    print(SITES_OK)
+    if os.getenv('JEWEL_E2E_BROWSER') == '1':
+        open_site(base, receipt, json.loads(sys.stdin.readline()))
+
+
+def open_site(base, receipt, account):
+    from playwright.sync_api import expect, sync_playwright
+
+    # app.test and its private CA are local to the Compose network. Bridge
+    # only that one navigation, without forwarding browser credentials.
+    opened, refused = [], []
+
+    def bridge(route):
+        req = route.request
+        if req.url.startswith(base + '/'):
+            return route.continue_()
+        if (req.url != 'https://app.test/' or req.method != 'GET' or not req.is_navigation_request()
+                or {'authorization', 'referer', 'cookie'} & req.all_headers().keys()):
+            refused.append(True)
+            return route.abort()
+        # The proxy limit remains one request per second after the previous health check.
+        content = jewel('curl', '-fsS', '--max-time', '8', '--retry', '1', '--retry-delay', '1', '--cacert', '/data/demo-root.pem',
+                        '--connect-to', 'app.test:443:127.0.0.1:8443', req.url)
+        assert json.loads(content) == dict(status='ok', version=1)
+        opened.append(req.url)
+        route.fulfill(status=200, content_type='text/plain', body=content)
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel=os.getenv('JEWEL_E2E_BROWSER_CHANNEL'))
+        try:
+            page = browser.new_page(viewport=dict(width=390, height=844), has_touch=True, service_workers='block')
+            page.context.route('**/*', bridge)
+            page.goto(base)
+            page.locator('[autocomplete=username]').fill(account['username'])
+            page.locator('[autocomplete=current-password]').fill(account['password'])
+            page.locator('[autocomplete=current-password]').press('Enter')
+            page.locator('aside nav').wait_for(state='attached')
+            deployment = receipt['deployment_id']
+            page.goto(base + '/#/deploys/' + deployment)
+            with page.expect_response(base + '/api/v1/deployments/' + deployment + '/sites') as result:
+                page.locator('[data-sites-toggle]').tap()
+            assert result.value.status == 200 and result.value.json() == receipt
+            link = page.locator('a[data-site-link]')
+            expect(link).to_have_attribute('href', 'https://app.test/')
+            assert not opened and not refused
+            with page.expect_popup() as event:
+                link.tap()
+            popup = event.value
+            popup.wait_for_load_state()
+            assert popup.evaluate('!opener && !document.referrer && !localStorage.getItem("jewel_token")')
+            assert json.loads(popup.locator('body').inner_text()) == dict(status='ok', version=1)
+            assert opened == ['https://app.test/'] and not refused
+            print('Chromium: opened the verified release from deployment detail through the private HTTPS bridge OK')
+        finally:
+            browser.close()
 
 
 def main(base, deployment):
@@ -32,6 +122,8 @@ def main(base, deployment):
             operation = 'proxy-settings' if body is None else 'approve-proxy'
         elif path.endswith('/probe'):
             operation = 'probe'
+        elif path.endswith('/sites'):
+            operation = 'sites'
         else:
             operation = 'expose' if path.endswith('/expose') else 'change-proxy'
         try:
@@ -110,6 +202,8 @@ def main(base, deployment):
                  'https://app.test:8443/healthz', data=b'x' * 2097153) == '413'
     api(body={**post, 'hostname': 'plain.app.test', 'source': 'none'})
     assert json.loads(http('plain.app.test')[:-3]) == health
+    # Active forwarding alone cannot attest to the version after inspection.
+    api('/deployments/' + deployment + '/sites', expected=404)
     # Keep TLS requests in flight while a second hostname changes on the same backend.
     root = jewel('cat', '/data/demo-root.pem')
     load = '''
@@ -248,4 +342,7 @@ print(i + 3)
 
 
 if __name__ == '__main__':
-    main(*sys.argv[1:])
+    if sys.argv[1] == 'sites':
+        check_sites(*sys.argv[2:])
+    else:
+        main(*sys.argv[1:])

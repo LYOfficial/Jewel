@@ -87,6 +87,8 @@ jobs:
         timeout-minutes: 4
       - run: python scripts/test-deployment-search.py
         timeout-minutes: 4
+      - run: python scripts/test-deployment-sites.py
+        timeout-minutes: 4
       - run: python scripts/test-review-draft.py
         timeout-minutes: 3
       - run: python scripts/test-mobile-editor.py

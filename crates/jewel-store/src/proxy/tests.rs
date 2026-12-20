@@ -34,6 +34,164 @@ async fn fixture(path: &Path) -> Result<(Store, String), StoreError> {
 }
 
 #[tokio::test]
+async fn deployment_sites_filters_tls_routes_by_deployment() -> Result<(), StoreError> {
+    let path = std::env::temp_dir().join(format!("proxy-{}.db", uuid::Uuid::now_v7()));
+    let (store, session) = fixture(&path).await?;
+    let sites = || with_request_actor("a".into(), store.deployment_sites(&session, "d"));
+    let (deployment, empty) = sites().await?;
+    assert_eq!(deployment, store.deployment("d").await?);
+    assert!(empty.is_empty());
+
+    sqlx::raw_sql(
+        "INSERT INTO servers(id,name,host,port,user,role,region,status,host_key_confirmed)
+             VALUES('s2','other','localhost',23,'user','deploy','local','ready',1);
+         INSERT INTO runs(id,task_id,state) VALUES('run2','task','Succeeded');
+         INSERT INTO deployments(id,run_id,server_id,revision,state,health) VALUES
+             ('d2','run2','s2','b','succeeded','healthy'),('busy','run2','s2','c','deploying','pending');
+         INSERT INTO run_releases(run_id,server_id,deployment_id,config_digest,phase)
+             VALUES('run2','s2','d2','digest','finished');
+         UPDATE proxy_hosts SET certificate=x'01',expires=unixepoch()+3600 WHERE hostname='app.test';
+         INSERT INTO proxy_hosts(hostname,deployment_id,port,source,generation,enabled,certificate,expires) VALUES
+             ('z.test','d',8080,'custom','z',1,x'02',unixepoch()+3600),
+             ('a.test','d',8080,'acme-http01','a',1,x'03',unixepoch()+3600),
+             ('off.test','d',8080,'custom','off',0,x'04',unixepoch()+3600),
+             ('http.test','d',8080,'none','http',1,x'05',unixepoch()+3600),
+             ('empty.test','d',8080,'custom','empty',1,x'',unixepoch()+3600),
+             ('pending.test','d',8080,'acme-http01','pending',1,NULL,unixepoch()+3600),
+             ('old.test','d',8080,'custom','old',1,x'06',unixepoch()),
+             ('unknown.test','d',8080,'custom','unknown',1,x'07',NULL),
+             ('foreign.test','d2',8080,'custom','foreign',1,x'08',unixepoch()+3600);",
+    )
+    .execute(store.pool())
+    .await?;
+    let (_, routes) = sites().await?;
+    assert_eq!(
+        routes
+            .iter()
+            .map(|r| r.hostname.as_str())
+            .collect::<Vec<_>>(),
+        ["a.test", "app.test", "z.test"]
+    );
+    assert!(routes
+        .iter()
+        .all(|r| r.current && r.deployment_id == "d" && r.server_id == "s"));
+    assert_eq!(routes[0].generation, "a");
+    store.pool.close().await;
+    crate::remove_fixture_files(path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deployment_sites_rechecks_admin_and_current_release_binding() -> Result<(), StoreError> {
+    let path = std::env::temp_dir().join(format!("proxy-{}.db", uuid::Uuid::now_v7()));
+    let (store, session) = fixture(&path).await?;
+    let sites = || with_request_actor("a".into(), store.deployment_sites(&session, "d"));
+    assert!(matches!(
+        with_request_actor("a".into(), store.deployment_sites(&session, "missing")).await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        with_request_actor("other".into(), store.deployment_sites(&session, "d")).await,
+        Err(StoreError::Forbidden)
+    ));
+    for change in [
+        "INSERT INTO runs(id,task_id,state) VALUES('other','task','Succeeded'); UPDATE run_releases SET run_id='other'",
+        "INSERT INTO servers(id,name,host,port,user,role,region,status,host_key_confirmed)
+             VALUES('s2','other','localhost',23,'user','deploy','local','ready',1);
+         UPDATE run_releases SET run_id='run',server_id='s2'",
+        "UPDATE run_releases SET server_id='s'; UPDATE runs SET state='NeedsHuman' WHERE id='run'",
+        "UPDATE runs SET state='Succeeded'; UPDATE servers SET status='degraded'",
+        "UPDATE servers SET status='ready'; UPDATE deployments SET health='failed'",
+        "UPDATE deployments SET health='healthy'; UPDATE run_releases SET phase='inspection'",
+        "UPDATE run_releases SET phase='finished'; DELETE FROM run_releases",
+    ] {
+        sqlx::raw_sql(change).execute(store.pool()).await?;
+        assert!(matches!(sites().await, Err(StoreError::NotFound)), "{change}");
+    }
+    sqlx::query("UPDATE users SET is_superadmin=0")
+        .execute(store.pool())
+        .await?;
+    assert!(matches!(sites().await, Err(StoreError::Forbidden)));
+    sqlx::raw_sql("UPDATE users SET is_superadmin=1; DELETE FROM auth_sessions;")
+        .execute(store.pool())
+        .await?;
+    assert!(matches!(sites().await, Err(StoreError::Forbidden)));
+    store.pool.close().await;
+    crate::remove_fixture_files(path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deployment_sites_checks_target_history_and_rollback() -> Result<(), StoreError> {
+    let path = std::env::temp_dir().join(format!("proxy-{}.db", uuid::Uuid::now_v7()));
+    let (store, session) = fixture(&path).await?;
+    let sites = || with_request_actor("a".into(), store.deployment_sites(&session, "d"));
+    sqlx::raw_sql(
+        "UPDATE proxy_hosts SET certificate=x'01',expires=unixepoch()+3600;
+         INSERT INTO deployments(rowid,id,run_id,server_id,revision,state,health)
+             VALUES(0,'older','run','s','old','deploying','pending');
+         INSERT INTO runs(id,task_id,state) VALUES('next','task','Deploying');
+         INSERT INTO deployments(id,run_id,server_id,revision,state,health,rollback_revision)
+             VALUES('new','next','s','b','queued','pending',NULL);
+         INSERT INTO deployments(id,run_id,server_id,revision,state,health)
+             VALUES('later','run','s','c','awaiting_approval','pending');",
+    )
+    .execute(store.pool())
+    .await?;
+    assert!(matches!(sites().await, Err(StoreError::NotFound)));
+    sqlx::query("UPDATE deployments SET state='failed' WHERE id='older'")
+        .execute(store.pool())
+        .await?;
+    assert_eq!(sites().await?.1.len(), 2);
+    sqlx::query("UPDATE deployments SET state='rejected' WHERE id='later'")
+        .execute(store.pool())
+        .await?;
+    assert_eq!(sites().await?.1.len(), 2);
+    for state in [
+        "deploying",
+        "verifying",
+        "failed",
+        "rollback_failed",
+        "unknown",
+        "succeeded",
+        "rolled_back",
+    ] {
+        sqlx::query("UPDATE deployments SET state=? WHERE id='new'")
+            .bind(state)
+            .execute(store.pool())
+            .await?;
+        assert!(
+            matches!(sites().await, Err(StoreError::NotFound)),
+            "{state}"
+        );
+    }
+    sqlx::raw_sql(
+        "UPDATE deployments SET state='deploying',rollback_revision='a' WHERE id='new';
+         INSERT INTO run_releases(run_id,server_id,deployment_id,config_digest,phase)
+             VALUES('next','s','new','digest','executing');",
+    )
+    .execute(store.pool())
+    .await?;
+    store
+        .finish_release("new", crate::ReleaseOutcome::RolledBack, "test")
+        .await?;
+    assert_eq!(sites().await?.1.len(), 2);
+    sqlx::query("UPDATE deployments SET state='failed' WHERE id='new'")
+        .execute(store.pool())
+        .await?;
+    assert!(matches!(sites().await, Err(StoreError::NotFound)));
+    sqlx::query(
+        "UPDATE deployments SET state='rolled_back',rollback_revision='other' WHERE id='new'",
+    )
+    .execute(store.pool())
+    .await?;
+    assert!(matches!(sites().await, Err(StoreError::NotFound)));
+    store.pool.close().await;
+    crate::remove_fixture_files(path);
+    Ok(())
+}
+
+#[tokio::test]
 async fn dns_intent_is_global_and_survives_replacement_and_restart() -> Result<(), StoreError> {
     let path = std::env::temp_dir().join(format!("proxy-{}.db", uuid::Uuid::now_v7()));
     let (store, session) = fixture(&path).await?;

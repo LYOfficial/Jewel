@@ -2066,6 +2066,10 @@ without a login still need the `JEWEL_SSH_PRIVATE_KEY` file on the forge.
 
 ## Application domains
 
+To check a published application, sign in as a human superadmin, open its successful managed deployment and expand **Published apps**. Compare the revision and full hostname before opening a new tab. Configure public HTTPS on port 443, DNS and a certificate chain trusted by the browser. The listing checks the loaded route without testing public reachability. The application can still require its own sign-in or reject the client's address. Keep application and console cookies host-only.
+
+Refresh the list after a release or certificate change. Links expire within 60 seconds, or sooner at certificate expiry. If the list is empty, check proxy enablement, domain approval, TLS and the loaded generation. If the deployment is unavailable, check the active release and any interrupted execution on that server. Resolve uncertain state through the deployment journal and verify a new managed release before relying on a link.
+
 The application proxy is off by default. It has its own listeners, separate from the forge. Set `JEWEL_PUBLIC_BASE_URL` to the forge URL, provide a stable `JEWEL_MASTER_KEY`, and allow SSH forwarding to the intended loopback port on the pinned deployment node. Example Compose override for the Jewel service:
 
 ```yaml

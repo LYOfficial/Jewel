@@ -756,6 +756,33 @@ Server notifications use `title` for the server name, `context` for the role and
 
 Only a superadmin may appoint or edit managers. Managers cannot change their own rights. `manage` allows permissions and node installation, `operate` permits Docker operations, either allows probes. `can_use` selects workers; `deploy` permits managed release binding to a deployment host. No right implies another. Members cannot delegate execution for organization repositories. Enrollment and manual deployment plans require a superadmin session. Automation tokens cannot administer hosts or receive grants.
 
+### Registry pull credentials
+
+`GET /api/v1/admin/registries` requires a human superadmin session. The result is
+`{revision,last_operation,items:[{repository,updated_at,version}]}` in repository
+order. `updated_at` is UTC. `revision` is specific to that session. `last_operation`
+is the most recent committed operation ID or `null` before the first change.
+Neither username nor secret is returned.
+
+`POST` to the same path accepts a JSON object up to 16384 bytes. For `save` send
+`{action,repository,expected_revision,operation_id,username,secret}`. For `remove`
+omit both credential fields. Use the exact catalog revision and a fresh canonical
+lowercase UUIDv4 per operation. A save at an existing path replaces both values.
+The username (1–128 bytes, no colon) and secret (1–4096 bytes) must consist of
+visible ASCII characters without spaces. Up to 32 repositories may be configured.
+
+Use a lowercase DNS name with multiple labels and a path of at least two
+components, e.g. `ghcr.io/acme/site`. Separate runs of lowercase letters or digits
+inside components with a single `.`, `_` or `-`. The entire name is at most 255
+bytes. Do not supply a URL, IP address, port, tag or digest.
+
+Success returns the updated catalog (200, `private, no-store`). Invalid values
+return 400; unknown removal targets 404; stale revisions, duplicate operations or
+a full catalog 409 `registry_changed`; unexpected fields 422. After a missing or
+uncertain response, GET the catalog. Check the operation ID, revision and the
+exact entry's changed version or absence. A later operation can supersede that
+receipt. Do not replay a POST. See [operational guidance](OPERATIONS.md#registry-pull-credentials).
+
 ### Container operations
 
 `POST /api/v1/servers/{id}/docker` accepts `{"method":"ps"}` on a ready, pinned `deploy` host. `info`, `df`, `ps`, `images.ls`, `volumes.ls` and `networks.ls` read the deployment Engine. Specifying a caller-controlled `managed` flag or `pins` is invalid.

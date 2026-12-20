@@ -71,6 +71,14 @@ packages in the runtime image; Rust and Web dependencies require separate checks
   headers. Enforce per-client limits at the trusted reverse proxy as well.
 * Model credentials, OAuth client secrets, ACME accounts and proxy certificate material are encrypted
   with the store master key. The API omits secrets from read responses.
+* [Registry pull credentials](API.md#registry-pull-credentials) use one encrypted
+  envelope for username and token, authenticated against the exact repository,
+  internal ID and credential version. The catalog is human-superadmin only.
+  Writes authenticate existing registry envelopes and check the same credential
+  samples as `doctor` before mutation. Listing metadata does not validate the
+  key or contact the provider. The path and operation ID are audit metadata;
+  never put secrets in either. Removing an entry cannot revoke a provider token
+  or erase earlier backups.
 * [Repository webhooks](API.md#repository-webhooks) are an outbound data channel
   controlled by human superadmins. The URL and signing key are encrypted with
   the repository ID, hook ID and hostname as associated data. The host and event

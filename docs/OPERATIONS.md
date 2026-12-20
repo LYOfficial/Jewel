@@ -1086,6 +1086,28 @@ plan execution. Restoring the grant does not revive those releases. An executing
 release continues through journal reconciliation. Revocation does not undo
 effects of already executed commands.
 
+## Registry pull credentials
+
+Open `#/servers/registries` from Servers over HTTPS as a human superadmin.
+Use a dedicated pull-only token for one fully qualified repository such as
+`ghcr.io/acme/site`. Check the exact path before confirming. Saving records a
+credential locally; it does not log in, test permissions, pull an image or
+change a deployment. Re-enter both username and token to rotate a credential.
+Removing it deletes the current local entry. Revoke the token separately at
+the registry, including after rotation or a suspected leak.
+
+Only the path, update time and version are shown for each entry. After a lost
+response, check the latest operation and the affected entry before making
+another change. If another change intervened, reconcile with the other admin
+and inspect `registry.created`, `registry.rotated` or `registry.removed` in the
+audit log. Avoid recording request bodies at the proxy.
+
+Back up `JEWEL_MASTER_KEY` separately. The encrypted credentials are included in
+offline snapshots. Run `doctor` with the matching key after recovery. Restoring
+an older snapshot can bring back a removed or superseded entry: reconcile the
+catalog with the provider before using it. For rollback use a pre-upgrade
+snapshot and review credentials again when re-enabling this feature.
+
 ## Enroll an SSH server
 
 As a super administrator, open Servers over HTTPS or through a local SSH tunnel.

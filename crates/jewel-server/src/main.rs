@@ -77,6 +77,7 @@ mod path_approvals;
 mod probes;
 mod proxy;
 mod pushes;
+mod registries;
 mod relay;
 mod releases;
 mod repository_creation;

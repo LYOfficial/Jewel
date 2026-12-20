@@ -8,7 +8,8 @@ import type reference from "./zh-CN.json";
 const columns = { "zh-CN": 0, "zh-TW": 1, en: 2 };
 type Locale = keyof typeof columns;
 export type Message = Exclude<keyof typeof reference, "terms" | "errors">;
-function index({ keys, zh, en }: typeof catalog.messages) {
+function index(data: typeof catalog.messages) {
+  const [keys, zh, en] = [data.keys, data.zh, data.en].map((column) => column.split(data.separator));
   return Object.fromEntries(keys.map((key, i) => [key, [zh[2 * i], zh[2 * i + 1], en[i]]]));
 }
 const messages = index(catalog.messages);

@@ -2,8 +2,10 @@
 """Validate the exported contract against the actual server and disposable Git repositories."""
 import hashlib
 import json
+from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
+from datetime import datetime, timezone
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -859,6 +861,230 @@ def check_repository_trash(call, spec, admin, alice, password, extra_secrets, or
     print('Repository trash: original session, strict forms, association fences, ABA, Git revocation, restart and audit OK')
 
 
+def check_registries(call, spec, admin, alice, password, extra_secrets, directory):
+    path = 'admin/registries'
+    route = '/api/v1/' + path
+    server = urlsplit(api.__globals__['base'])
+    repository = 'ghcr.io/acme/site'
+    op = spec['paths'][route]['post']
+    assert op['requestBody']['required']
+    schema = Draft202012Validator(spec).evolve(schema=op['requestBody']['content']['application/json']['schema'])
+    markers = []
+    variants = spec['components']['schemas']['RegistryChange']['oneOf']
+    inputs, = [item['properties'] for item in variants if 'username' in item['properties']]
+    assert all(inputs[key]['writeOnly'] for key in ('username', 'secret'))
+
+    def credentials(maximum=False):
+        user, secret = secrets.token_hex(16), secrets.token_hex(24)
+        username, value = user + '!~', secret + ':!~'
+        if maximum:
+            username, value = username.ljust(128, 'U'), value.ljust(4096, 'S')
+        markers.extend([user, secret, b64encode(f'{username}:{value}'.encode()).decode()[:64]])
+        return dict(username=username, secret=value)
+
+    first, second = credentials(), credentials(maximum=True)
+    extra_secrets.extend(markers)
+
+    def redacted(value):
+        data = value if isinstance(value, bytes) else json.dumps(value).encode()
+        assert not any(marker.encode() in data for marker in markers), 'registry credential leaked'
+        return value
+
+    def storage():
+        # Check the live WAL before a restart can checkpoint and discard it.
+        for name in ('jewel.db', 'jewel.db-wal', 'server.log'):
+            redacted((directory / name).read_bytes())
+
+    def request(body=None, status=200, token=admin):
+        result = redacted(call(path, body, status, token=token))
+        if status == 409:
+            assert result['code'] == 'registry_changed'
+        return result
+
+    started = datetime.now(timezone.utc).replace(microsecond=0)
+    digest = re.compile('[0-9a-f]{64}')
+    current = request()
+    assert current == dict(revision=current['revision'], last_operation=None, items=[])
+    assert digest.fullmatch(current['revision'])
+    revisions, versions = {current['revision']}, set()
+
+    def form(name=repository, auth=None):
+        body = dict(action='remove' if auth is None else 'save', repository=name,
+                    expected_revision=current['revision'], operation_id=str(uuid4()))
+        return {**body, **(auth or {})}
+
+    def commit(body, receipt=None):
+        nonlocal current
+        result = request(body) if receipt is None else receipt
+        assert result.keys() == {'revision', 'last_operation', 'items'}
+        assert digest.fullmatch(result['revision']) and result['revision'] not in revisions
+        revisions.add(result['revision'])
+        assert result['last_operation'] == body['operation_id']
+        rows = {row['repository']: row for row in current['items']}
+        name = body['repository']
+        if body['action'] == 'remove':
+            del rows[name]
+        else:
+            row, = [item for item in result['items'] if item['repository'] == name]
+            assert row.keys() == {'repository', 'updated_at', 'version'}
+            assert digest.fullmatch(row['version']) and (name, row['version']) not in versions
+            versions.add((name, row['version']))
+            stamp = datetime.strptime(row['updated_at'], '%Y-%m-%d %H:%M:%S')
+            assert stamp.isoformat(' ') == row['updated_at']
+            assert started <= stamp.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc)
+            rows[name] = row
+        assert result['items'] == [rows[key] for key in sorted(rows)]
+        assert request() == result
+        current = result
+
+    def guard(body):
+        other = call('auth/login', dict(username='admin', password=password), token=None)['token']
+        extra_secrets.append(other)
+        revision = request(token=other)['revision']
+        assert digest.fullmatch(revision) and revision != current['revision']
+        request(body, 409, other)
+        own = dict(body, expected_revision=revision, operation_id=str(uuid4()))
+        request(own, 409)
+        if current['last_operation']:
+            request(dict(own, operation_id=current['last_operation']), 409, other)
+        # Hold a valid form after authentication. The original admin is still
+        # logged in, but cannot stand in for the session that sent the headers.
+        data = json.dumps(dict(own, operation_id=str(uuid4()))).encode()
+        with socket.create_connection((server.hostname, server.port), timeout=10) as sock, sock.makefile('rb') as stream:
+            sock.sendall((f'POST {route} HTTP/1.1\r\nHost: {server.netloc}\r\n'
+                          f'Authorization: Bearer {other}\r\nContent-Length: {len(data)}\r\n'
+                          'Content-Type: application/json\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n').encode())
+            assert stream.readline().startswith(b'HTTP/1.1 100 ')
+            while stream.readline().strip():
+                pass
+            call('auth/logout', method='POST', token=other, status=204)
+            sock.sendall(data)
+            assert stream.readline().startswith(b'HTTP/1.1 403 ')
+            redacted(stream.read())
+        for token, status in [(None, 401), (other, 401), (alice, 403), (fixture['STATIC'], 403)]:
+            request(status=status, token=token)
+            request(body, status, token)
+        assert request() == current
+
+    guard(form(auth=first))
+    save, remove = form(auth=first), form()
+    for valid in (save, remove):
+        assert schema.is_valid(valid)
+        missing = [{k: v for k, v in valid.items() if k != field} for field in valid]
+        wrong = [dict(valid, **{field: None}) for field in valid]
+        for bad in [dict(valid, unexpected=True), list(valid.values()), *missing, *wrong]:
+            assert not schema.is_valid(bad)
+            redacted(api(path, bad, admin, 422))
+    assert not schema.is_valid(dict(save, action='rotate'))
+    for bad in [dict(remove, username=first['username']), dict(remove, secret=first['secret']), dict(remove, **first)]:
+        assert not schema.is_valid(bad)
+        redacted(api(path, bad, admin, 422))
+
+    prefix = 'pull-1.example.org/a.b_c-d/0/'
+    longest = prefix.ljust(255, 'z')
+    for name in ['', 'localhost/a/b', '127.0.0.1/a/b', '[::1]/a/b', 'ghcr.io:443/a/b', 'a..b/c/d',
+                 '-a.io/a/b', 'a-.io/a/b', 'a_b.io/a/b', 'a'*64 + '.io/a/b', 'ghcr.io./a/b',
+                 'GHCR.io/a/b', 'ghcr.io/Acme/site', '界.io/a/b', 'ghcr.io/a/界', 'https://' + repository,
+                 'user@' + repository, 'ghcr.io', 'ghcr.io/acme', 'ghcr.io//site', 'ghcr.io/a/../site',
+                 'ghcr.io/_a/b', 'ghcr.io/a-/b', 'ghcr.io/a/b..c', 'ghcr.io/a/b__c', 'ghcr.io/a/b--c',
+                 'ghcr.io/a/b._c', 'ghcr.io/a/b%2fc', 'ghcr.io/a/b\\c', ' ' + repository, repository + ' ',
+                 repository + '/', repository + ':latest', repository + '@sha256:' + 'a'*64, longest + 'z']:
+        redacted(api(path, form(name, first), admin, 400))
+    for field in first:
+        invalid = ['', ' leading', 'trailing ', 'a b', 'a\tb', 'a\nb', 'a\0b', 'a\x7fb', 'é', second[field] + 'x']
+        if field == 'username':
+            invalid.append('name:password')
+        for value in invalid:
+            redacted(api(path, form(auth={**first, field: value}), admin, 400))
+    op_id = 'abcdef01-2345-4678-89ab-cdef01234567'
+    for field, invalid in [('operation_id', ['', op_id.upper(), op_id.replace('-', ''), '{' + op_id + '}',
+                                            op_id.replace('-4', '-1'), op_id.replace('-8', '-7')]),
+                           ('expected_revision', ['', 'a'*63, 'a'*65, 'A'*64, 'g'*64]),
+                           ('repository', [repository + ':tag', repository + '/'])]:
+        for value in invalid:
+            for auth in (first, None):
+                redacted(api(path, dict(form(auth=auth), **{field: value}), admin, 400))
+    request(form(), 404)
+    assert request() == current
+
+    save, stale = form(auth=first), form(auth=second)
+    commit(save)
+    storage()
+    guard(form(auth=second))
+    guard(form())
+    request(save, 409)
+    request(dict(form(auth=second), operation_id=save['operation_id']), 409)
+    headers = {'Authorization': 'Bearer ' + admin, 'Content-Type': 'application/json'}
+    encoded = json.dumps(stale).encode()
+    for payload, status in [(encoded[:-1], 400), (b'{"secret":"duplicate",' + encoded[1:], 422)]:
+        with closing(HTTPConnection(server.hostname, server.port, timeout=10)) as http:
+            http.request('POST', route, payload, headers)
+            with http.getresponse() as response:
+                assert response.status == status
+                redacted(response.read())
+    for size, status in [(16384, 409), (16385, 413)]:
+        with closing(HTTPConnection(server.hostname, server.port, timeout=10)) as http:
+            http.request('POST', route, json.dumps(stale).encode().ljust(size), headers)
+            with http.getresponse() as response:
+                assert response.status == status
+                error = redacted(json.load(response))
+                assert error['details'] == dict(http_status=status)
+                if status == 409:
+                    assert error['code'] == 'registry_changed'
+
+    old_remove = form()
+    commit(form(auth=second))
+    request(old_remove, 409)
+    storage()
+    Forge.restart()
+    assert request() == current
+    request(dict(form(), operation_id=save['operation_id']), 409)
+    removed = form()
+    commit(removed)
+    # Empty -> populated -> empty, then recreate with the original credentials.
+    request(dict(stale, operation_id=str(uuid4())), 409)
+    request(form(), 404)
+    commit(form(auth=first))
+    request(dict(old_remove, operation_id=str(uuid4())), 409)
+    request(dict(form(), operation_id=removed['operation_id']), 409)
+    request(dict(form('ghcr.io/acme/other', second), operation_id=save['operation_id']), 409)
+    assert request() == current
+
+    # Different paths still contend for the same directory revision.
+    barrier = threading.Barrier(2, timeout=10)
+
+    def race(body):
+        with closing(HTTPConnection(server.hostname, server.port, timeout=10)) as http:
+            barrier.wait()
+            http.request('POST', route, json.dumps(body).encode(), headers)
+            with http.getresponse() as response:
+                return response.status, body, redacted(json.load(response))
+
+    contenders = [form(repository + suffix, second) for suffix in ('-web', '/web')]
+    with ThreadPoolExecutor(2) as pool:
+        winner, loser = sorted(pool.map(race, contenders), key=lambda result: result[0])
+    assert (winner[0], loser[0]) == (200, 409) and loser[2]['code'] == 'registry_changed'
+    commit(winner[1], winner[2])
+    actor = call('auth/me')['identity']['user']['id']
+    for event, count in [('registry.created', 3), ('registry.rotated', 1), ('registry.removed', 1)]:
+        audit = redacted(call('admin/audit/search', dict(q=event)))
+        assert [(item['event'], item['actor']) for item in audit['items']] == [(event, actor)] * count
+
+    commit(form(longest, dict(username='!', secret=':')))
+    for index in reversed(range(32 - len(current['items']))):
+        commit(form(f'ghcr.io/acme/app-{index:02}', first))
+    assert len(current['items']) == 32
+    request(form('ghcr.io/acme/overflow', first), 409)
+    assert request() == current
+    commit(form(auth=second))
+    commit(form())
+    commit(form('ghcr.io/acme/overflow', first))
+    storage()
+    Forge.restart()
+    assert request() == current
+    print('Registry credentials: session fencing, strict forms, CAS, replay, ABA, capacity, audit, redaction and restart OK')
+
+
 def check_creation(directory, admin, alice, actor):
     database = directory / 'jewel.db'
     parent = directory / 'repos' / 'alice'
@@ -1619,6 +1845,8 @@ def check_server_settings(call, directory, admin, alice, spec):
         db.commit()
         assert call(path, request, 409, method='PUT')['error'] == 'server_settings_changed'
         db.execute('DELETE FROM server_rotations WHERE server_id=?', (row['id'],))
+        # Do not leave a synthetic, undecryptable credential for later key checks.
+        db.execute('DELETE FROM server_keys WHERE server_id=?', (row['id'],))
         for status in ('revoking', 'revoked', 'pending'):
             db.execute('UPDATE servers SET status=? WHERE id=?', (status, row['id']))
             db.commit()
@@ -3360,6 +3588,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     check_team_approvals(call, spec, admin, fresh, extra_secrets)
     check_rename(call, spec, admin, fresh, password, extra_secrets)
     check_repository_trash(call, spec, admin, fresh, password, extra_secrets, org['id'])
+    check_registries(call, spec, admin, fresh, password, extra_secrets, directory)
     call('audit', {}, 403, token=fresh)
     # Creation recovery deliberately revokes all of Alice's sessions.
     check_creation(directory, admin, fresh, invite['user']['id'])

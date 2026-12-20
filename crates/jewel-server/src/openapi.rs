@@ -53,6 +53,9 @@ fn accounts_and_servers(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
                 .layer(DefaultBodyLimit::max(128 * 1024)),
         )
         .routes(routes!(enrollment::remove_key))
+        .routes(
+            routes!(registries::list, registries::change).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .routes(routes!(list_servers, create_server).layer(DefaultBodyLimit::max(128 * 1024)))
         .routes(routes!(enrollment::identity).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(probes::history))
@@ -322,6 +325,7 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         "EnrollmentLogin",
         "KeyRotationRequest",
         "ServerRevocationRequest",
+        "RegistryChange",
         "UpdateNode",
     ] {
         if let Some(RefOr::T(Schema::OneOf(variants))) = components.schemas.get_mut(name) {

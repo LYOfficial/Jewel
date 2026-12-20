@@ -83,6 +83,8 @@ mod proxy;
 pub mod pushes;
 pub use models::{CodingOption, ModelBindings, ModelSelection, RepositoryModels};
 pub use proxy::ProxyRoute;
+pub mod registries;
+mod registry_path;
 mod release_archives;
 pub use release_archives::ReleaseArchive;
 mod releases;
@@ -1228,6 +1230,7 @@ impl Store {
         tx.commit().await?;
         repository_trash::migrate(&pool).await?;
         git_access::migrate_access(&pool).await?;
+        registries::migrate(&pool).await?;
         Ok(Self {
             pool,
             password_workers: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
@@ -1245,8 +1248,8 @@ impl Store {
         Ok(())
     }
 
-    /// Probe a running or stopped instance without migrating it. Sample one
-    /// envelope per credential family, including on older schemas. Only the
+    /// Probe a running or stopped instance without migrating it. Check every
+    /// registry entry and sample other credential families on old and new schemas. Only the
     /// authentication result leaves the store, never a credential or row ID.
     pub async fn diagnose_database(
         path: &Path,
@@ -1260,8 +1263,19 @@ impl Store {
             .fetch_optional(&mut *tx)
             .await?;
         let Some(key) = key else { return Ok(false) };
-        if !workflow_values::diagnose(&mut tx, key).await?
-            || !imports::diagnose(&mut tx, key).await?
+        let matches = Self::volume_key_matches(&mut tx, key).await?;
+        tx.commit().await?;
+        db.close().await?;
+        Ok(matches)
+    }
+
+    async fn volume_key_matches(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        key: &MasterKey,
+    ) -> Result<bool, StoreError> {
+        if !workflow_values::diagnose(tx, key).await?
+            || !imports::diagnose(tx, key).await?
+            || !registries::diagnose(tx, key).await?
         {
             return Ok(false);
         }
@@ -1277,11 +1291,11 @@ impl Store {
             ("model_profiles", "api_key_ciphertext", "SELECT 'model-profile-api-key', CAST(api_key_ciphertext AS BLOB) FROM model_profiles WHERE api_key_ciphertext<>'' LIMIT 1"),
         ] {
             if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)")
-                .bind(table).bind(column).fetch_one(&mut *tx).await? {
+                .bind(table).bind(column).fetch_one(&mut **tx).await? {
                 continue;
             }
             if let Some((aad, mut blob)) = sqlx::query_as::<_, (String, Vec<u8>)>(query)
-                .fetch_optional(&mut *tx).await? {
+                .fetch_optional(&mut **tx).await? {
                 if table == "model_profiles" {
                     let Ok(decoded) = URL_SAFE_NO_PAD.decode(blob) else { return Ok(false) };
                     blob = decoded;
@@ -1291,8 +1305,6 @@ impl Store {
                 }
             }
         }
-        tx.commit().await?;
-        db.close().await?;
         Ok(true)
     }
 
@@ -4846,6 +4858,19 @@ fn verify_password(password_hash: &str, password: &str) -> Result<(), StoreError
     Argon2::default()
         .verify_password(password.as_bytes(), &parsed)
         .map_err(|_| StoreError::InvalidValue("invalid credentials".into()))
+}
+
+// Check within the same write transaction, including the first registry save
+// on an older volume where only another subsystem can attest to the key.
+async fn check_volume_key(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    key: &MasterKey,
+) -> Result<(), StoreError> {
+    if Store::volume_key_matches(tx, key).await? {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidMasterKey)
+    }
 }
 
 async fn admin_session(

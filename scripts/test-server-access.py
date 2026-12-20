@@ -12,6 +12,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -1177,6 +1178,179 @@ def check_code_refs(bare, git, path, user, head):
     run('symbolic-ref', '--delete', 'refs/tags/alias')
     run('symbolic-ref', '--delete', 'refs/heads/alias')
     print('Code reads: direct refs, exact commits, hidden checkpoints, aliases and replace refs OK')
+
+
+def check_registries(browser, admin, extra_secrets):
+    base = api.__globals__['base']
+    path = 'admin/registries'
+    endpoint = base + '/api/v1/' + path
+    repository = 'ghcr.io/acme/' + 'site' * 32
+    link = 'a[href="#/servers/registries"]'
+    errors, writes, reads = [], [], []
+    markers = [secrets.token_hex(19) for _ in range(4)]
+    extra_secrets.extend(markers)
+    initial = api('admin/members', dict(username='registry-reader'), admin, 201)['initial_password']
+    reader = api('auth/login', dict(username='registry-reader', password=initial))['token']
+    api('auth/change-password', dict(username='registry-reader', password=secrets.token_hex(18)), reader)
+
+    def visit(token):
+        storage = dict(cookies=[], origins=[dict(origin=base, localStorage=[dict(name='jewel_token', value=token)])])
+        page = browser.new_context(storage_state=storage, viewport=dict(width=390, height=844)).new_page()
+        page.on('pageerror', lambda e: errors.append(type(e).__name__))
+        page.on('request', lambda req: (writes if req.method == 'POST' else reads).append(req.method)
+                if req.url == endpoint else None)
+        page.goto(base + '/#/servers')
+        expect(page.get_by_text(m['connectOverSshToUseAServer'], exact=True)).to_be_visible()
+        return page
+
+    for actor in (fixture['STATIC'], reader):
+        denied = visit(actor)
+        expect(denied.locator(link)).to_have_count(0)
+        denied.goto(base + '/#/servers/registries')
+        expect(denied.get_by_text(m['superAdministratorAccessRequired'], exact=True)).to_be_visible()
+        denied.context.close()
+    assert not reads and not writes
+    page = visit(admin)
+    page.locator(link).press('Enter')
+    dialog = page.locator('dialog[open]')
+    address = dialog.get_by_placeholder('ghcr.io/acme/site')
+    submit = dialog.locator('button[type=submit]')
+    fields = dialog.locator('input[type=password]')
+    card = page.locator(f'section[aria-label="{repository}"]')
+
+    def button(key, words=m):
+        return page.get_by_role('button', name=words[key], exact=True)
+
+    def fill(index):
+        expect(fields).to_have_count(2)
+        for i in range(2):
+            field = fields.nth(i)
+            assert field.input_value() == '' and field.get_attribute('autocomplete') == 'new-password'
+            field.fill(markers[index+i])
+
+    def clean():
+        expect(dialog).to_have_count(0)
+        snapshot = page.evaluate('JSON.stringify([localStorage,sessionStorage,location.href,document.body.innerHTML,'
+                                 'Array.from(document.querySelectorAll("input"), el => el.value)])')
+        assert not any(marker in snapshot for marker in markers)
+
+    for locale, width in [('en', 360), ('zh-TW', 1440), ('zh-CN', 390)]:
+        words = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=900 if width > 820 else 844))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        expect(page.get_by_text(words['registryScope'], exact=True)).to_be_visible()
+        add = button('registryAdd', words)
+        add.press('Enter')
+        expect(address).to_be_focused()
+        address.fill(repository + ':latest')
+        expect(submit).to_be_disabled()
+        address.fill(repository)
+        address.press('Enter')
+        expect(dialog.locator('code')).to_have_text(repository)
+        expect(fields.first).to_be_focused()
+        fill(0)
+        assert dialog.evaluate('el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= innerWidth')
+        if width < 820:
+            assert min(fields.first.bounding_box()['height'], submit.bounding_box()['height']) >= 44
+        page.keyboard.press('Escape')
+        clean()
+    assert not writes
+    add.click()
+    address.fill(repository)
+    submit.click()
+    fill(0)
+    fields.first.fill('bad:user')
+    submit.click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['registryRules'])
+    fill(0)
+    assert not writes
+
+    def lose(route):
+        assert route.request.method == 'POST'
+        reply = route.fetch()
+        assert reply.status == 200
+        route.abort()
+
+    page.route(endpoint, lose, times=1)
+    submit.click()
+    saved = page.get_by_text(m['registrySaved'].format(repository), exact=True)
+    expect(saved).to_be_visible()
+    clean()
+    page.reload()
+    expect(card).to_be_visible()
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    add.click()
+    address.fill(repository)
+    expect(dialog.get_by_text(m['registryDuplicate'])).to_be_visible()
+    expect(submit).to_be_disabled()
+    page.keyboard.press('Escape')
+    button('registryRotate').click()
+    fill(2)
+
+    def rotate():
+        return api(path, dict(action='save', repository=repository, username=markers[0], secret=markers[1],
+                              expected_revision=api(path, token=admin)['revision'], operation_id=str(uuid4())), admin)
+
+    rotate()
+    with page.expect_response(endpoint) as response:
+        submit.click()
+    assert response.value.status == 409
+    expect(page.get_by_text(m['registryChanged'], exact=True)).to_be_visible()
+    clean()
+    page.locator('main').get_by_role('button', name=m['refresh'], exact=True).click()
+    button('registryRotate').click()
+    fill(2)
+
+    def superseded(route):
+        # A second real write wins before GET. The path and version changed,
+        # but neither proves that the original request succeeded.
+        assert route.fetch().status == 200
+        rotate()
+        route.abort()
+
+    page.route(endpoint, superseded, times=1)
+    submit.click()
+    unknown = page.get_by_text(m['registryUnknown'].format(repository), exact=True)
+    expect(unknown).to_be_visible()
+    clean()
+    with page.expect_request(endpoint) as request:
+        button('registryCheck').press('Enter')
+    assert request.value.method == 'GET'
+    expect(button('registryCheck')).to_be_enabled()
+    expect(button('registryRotate')).to_be_disabled()
+    expect(unknown).to_be_visible()
+    expect(saved).to_have_count(0)
+    assert len(writes) == 3
+    page.reload()
+    before = api(path, token=admin)
+    button('registryRotate').click()
+    fill(2)
+    submit.click()
+    expect(saved).to_be_visible()
+    assert api(path, token=admin)['items'][0]['version'] != before['items'][0]['version']
+    clean()
+    button('registryRemove').click()
+    expect(dialog.get_by_text(m['registryRemoveHint'])).to_be_visible()
+    expect(fields).to_have_count(0)
+    dialog.get_by_role('button', name=m['cancel'], exact=True).click()
+    button('registryRemove').click()
+    page.route(endpoint, lose, times=1)
+    submit.press('Enter')
+    expect(page.get_by_text(m['registryRemoved'].format(repository), exact=True)).to_be_visible()
+    page.reload()
+    expect(page.get_by_text(m['registryEmpty'], exact=True)).to_be_visible()
+    add.click()
+    address.fill(repository)
+    submit.click()
+    fill(0)
+    other = page.context.new_page()
+    other.goto(base + '/readyz')
+    other.evaluate('token => localStorage.setItem("jewel_token", token)', reader)
+    expect(page.get_by_text(m['superAdministratorAccessRequired'], exact=True)).to_be_visible()
+    clean()
+    assert len(writes) == 5 and not errors and not api(path, token=admin)['items']
+    page.context.close()
+    print('Registry: permissions, keyboard, three locales, 409, rotation, lost/overwritten receipts, session and redaction OK')
 
 
 def check_repository_trash(browser, admin):
@@ -5675,6 +5849,7 @@ def exercise(directory, admin, password, browser, extra_secrets):
     check_default_branch(page, base, admin, directory)
     check_repository_rename(browser, admin)
     check_repository_trash(browser, admin)
+    check_registries(browser, admin, extra_secrets)
     check_model_revoke(page, member, base, admin, user, alice)
     check_account_change(member, base, password)
     assert not errors, errors
@@ -5689,6 +5864,8 @@ if __name__ == '__main__':
                 check_repository_rename(chrome, instance[1])
             elif sys.argv[1:] == ['--repository-trash']:
                 check_repository_trash(chrome, instance[1])
+            elif sys.argv[1:] == ['--registries']:
+                check_registries(chrome, instance[1], extra_secrets)
             else:
                 exercise(*instance, chrome, extra_secrets)
         finally:

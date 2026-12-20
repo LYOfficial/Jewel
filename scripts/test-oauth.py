@@ -153,7 +153,7 @@ def api(path, data=None, token=None, status=200, *, method=None):
     with response:
         raw = response.read()
         assert response.status == status, (path, response.status, status)
-        if status == 200 and (path in ('git-keys', 'git-tokens', 'admin/agent-git-tokens', 'proxy') or
+        if status == 200 and (path in ('git-keys', 'git-tokens', 'admin/agent-git-tokens', 'admin/registries', 'proxy') or
                               re.fullmatch(r'servers/[^/]+/probe-history', path) or
                               re.fullmatch(r'runs/[^/]+/release(?:/preview)?', path) or
                               re.fullmatch(r'models/[^/]+/(usage|adaptation-reports|adapt|harness)|runs/[^/]+/(edits|children/diff)/\d+', path)):

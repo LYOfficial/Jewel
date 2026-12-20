@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import time
 import tomllib
+import uuid
 from contextlib import closing
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -43,11 +44,12 @@ def exercise(root):
                JEWEL_PROXY_GLOBAL_RPS='300', JEWEL__PROXY__DOMAIN_RPS='40', JEWEL__PROXY__HSTS_SECONDS='0')
     model_secret = secrets.token_hex(32)
     workflow_secret = secrets.token_hex(32)
+    registry_user, registry_secret = secrets.token_hex(16), secrets.token_hex(32)
 
     def doctor(failed=None, **overrides):
         result = subprocess.run([jewel, 'doctor'], env=dict(env, **overrides), capture_output=True,
                                 encoding='utf8', timeout=30)
-        for value in (token, key, model_secret, overrides.get('JEWEL_MASTER_KEY')):
+        for value in (token, key, model_secret, registry_user, registry_secret, overrides.get('JEWEL_MASTER_KEY')):
             if value:
                 assert value not in result.stdout + result.stderr
         assert bool(result.returncode) == bool(failed), (result.stdout, result.stderr)
@@ -145,6 +147,12 @@ def exercise(root):
         credentials = dict(line.split('=', 1) for line in (data / 'bootstrap-admin.txt').read_text().splitlines())
         admin = api('auth/login', credentials)['token']
         api('auth/change-password', dict(username='admin', password=secrets.token_hex(24)), admin)
+        registries = 'admin/registries'
+        request = dict(action='save', repository='registry.example.org/demo/backup',
+                       operation_id=str(uuid.uuid4()), expected_revision=api(registries, token=admin)['revision'],
+                       username=registry_user, secret=registry_secret)
+        catalog = api(registries, request, admin)
+        assert catalog['last_operation'] == request['operation_id']
         # Fail only the journal cleanup, after the published directory has
         # lost its marker. Neither path can be opened until reconciliation.
         with closing(sqlite3.connect(data/'jewel.db')) as db:
@@ -199,6 +207,11 @@ def exercise(root):
         assert set(metadata) == {'kind', 'scope', 'name', 'revision', 'updated_at'}
         doctor()
         with closing(sqlite3.connect(data / 'jewel.db')) as db:
+            with db:
+                db.execute("UPDATE registry_credentials SET repository='registry.example.org/demo/other'")
+            doctor(master_check)
+            with db:
+                db.execute('UPDATE registry_credentials SET repository=?', (request['repository'],))
             with db:
                 db.execute("UPDATE webhooks SET host='wrong.invalid'")
             doctor(master_check)
@@ -319,7 +332,9 @@ def exercise(root):
     assert not (backup / 'bootstrap-admin.txt').exists()
     for file in backup.rglob('*'):
         if file.is_file():
-            assert all(v.encode() not in file.read_bytes() for v in (token, key, model_secret, workflow_secret))
+            payload = file.read_bytes()
+            assert all(v.encode() not in payload for v in (token, key, model_secret, workflow_secret,
+                                                          registry_user, registry_secret))
     if os.name == 'nt':
         for file in (repo / 'objects').rglob('*'):
             if file.is_file():
@@ -461,6 +476,10 @@ def exercise(root):
     env.update(JEWEL_DATA_DIR=str(data))
     server = serve()
     try:
+        assert api(registries, token=admin) == catalog
+        rotated = api(registries, dict(request, expected_revision=catalog['revision'], operation_id=str(uuid.uuid4()),
+                                       secret=secrets.token_hex(32)), admin)
+        assert rotated['items'][0]['version'] != catalog['items'][0]['version']
         path = 'admin/repository-trash/' + empty_id
         repo_path = 'repositories/admin/moved/'
         change = dict(branch='main', initialize=True, expected_head='', message='offline',
@@ -496,6 +515,10 @@ def exercise(root):
     server = serve()
     try:
         assert api(path, token=admin) == receipt
+        assert api(registries, token=admin) == rotated
+        assert not api(registries, dict(action='remove', repository=request['repository'],
+                                        expected_revision=rotated['revision'], operation_id=str(uuid.uuid4())), admin)['items']
+        print('Registry: encrypted snapshot, v3 restore and rotation, v4 restore and removal OK')
         api(repo_path + 'tree', token=token, status=404)
         assert all(r['id'] != empty_id for r in api('bootstrap', token=admin)['repositories'])
         assert api(path + '/restore', dict(form, revision=receipt['revision']), admin)['deleted_at'] is None

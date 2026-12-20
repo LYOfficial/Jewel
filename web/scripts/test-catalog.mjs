@@ -12,7 +12,8 @@ for (const [column, locale] of ["zh-CN", "zh-TW", "en"].entries()) {
     assert.deepEqual(Object.fromEntries(values), expected, `${locale}: ${name}`);
   }
 }
-assert.deepEqual(unpack({ keys: "key", zh: "🌍a字|^b^", en: "word", separator: "|", repeat: "^" }), {
+assert.deepEqual(unpack({ keys: "key|next", zh: "🌍a字|二", tw: "^b^|^三", en: "word|more", separator: "|", repeat: "^" }), {
   key: ["🌍a字", "🌍b字", "word"],
+  next: ["二", "二三", "more"],
 });
 console.log("All generated messages, terms and errors match the three source catalogs");

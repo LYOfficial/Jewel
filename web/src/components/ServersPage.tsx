@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 "use client";
 
-import { lazy, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ApiError, asError, useErrorText, useFeedback, useLanguage } from "../i18n";
 import { agentWorker, CreateDialog, jobWorker } from "./JewelApp";
@@ -15,6 +15,7 @@ const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default:
 const KeyRotation = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.KeyRotation })));
 const OffboardServer = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.OffboardServer })));
 const ServerAccess = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ServerAccess })));
+const WorkerReadiness = lazy(() => import("./WorkerReadiness"));
 
 export default function ServersPage({
   api,
@@ -90,6 +91,9 @@ export default function ServersPage({
           )
         }
       />
+      {data.identity?.is_superadmin === true && data.identity.user.kind === "human" && (
+        <WorkerCapacity key={data.identity.user.id} api={api} />
+      )}
       {failed && (
         <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-sm text-[var(--bad)]">
           {tr("serverRefreshFailed")}
@@ -142,6 +146,36 @@ export default function ServersPage({
     </>
   );
 }
+
+function WorkerCapacity({ api }: { api: Api }) {
+  const { tr } = useLanguage();
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="mb-3">
+      <button
+        type="button"
+        className="j-btn min-h-11 min-w-11"
+        data-worker-readiness-toggle
+        aria-expanded={open}
+        aria-controls={open ? "worker-readiness" : undefined}
+        onClick={() => setOpen(!open)}
+      >
+        <Icon name="chevron" size={15} className={open ? "rotate-90" : ""} />
+        {tr("workerCapacity")}
+      </button>
+      {open && (
+        <div id="worker-readiness" data-worker-readiness className="j-card mt-2 p-4 text-sm">
+          <PageBoundary inline>
+            <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
+              <WorkerReadiness api={api} />
+            </Suspense>
+          </PageBoundary>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function WorkerChecks({ server, expanded }: { server: Server; expanded: boolean }) {
   const { tr } = useLanguage();
   const node = server.last_probe?.node;

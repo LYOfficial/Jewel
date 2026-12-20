@@ -66,6 +66,7 @@ fn accounts_and_servers(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
             routes!(registries::list, registries::change).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .routes(routes!(list_servers, create_server).layer(DefaultBodyLimit::max(128 * 1024)))
+        .routes(routes!(server_access::worker_readiness))
         .routes(routes!(enrollment::identity).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(probes::history))
         .routes(routes!(probes::manual))

@@ -106,6 +106,26 @@ status and the proxy separately. The SSH recovery test cuts the client during
 verification, then checks expiry, cancellation and renewal through independent
 channels. A successful install or an earlier rollback alone is insufficient.
 
+### Check worker capacity before a workflow
+
+As a human superadmin, open the server pool (`#/servers`) and expand worker
+capacity. The panel counts ordinary workers and trusted workers with at least one
+free slot. For the multi-host exercise, aim for **two ordinary workers and one
+trusted worker**. Expand the affected server's diagnostics, resolve the reported
+issue, probe it again if its capabilities changed, then refresh the panel.
+
+`GET /api/v1/servers/worker-readiness` reads the last probes and current slot
+usage in one SQLite snapshot. It excludes revoked servers and flags all workers
+sharing a pinned fingerprint with another enrolled server, including a deployment
+target. A worker also needs a confirmed identity, a stored SSH key, job sandbox
+and deadline support. A trusted worker additionally needs the environment pipe
+and matching trusted enrollment. Running jobs, agents and active evaluation
+reservations consume slots. The check does not connect to SSH or reserve slots.
+
+Confirm physical separation and run real jobs before signing off. Freshness of
+the stored probe, key usability, labels, permissions, workflow quotas and the
+exact merge grant still matter at dispatch. The panel leaves scheduling unchanged.
+
 ### Workflow settings
 
 In **管理 → 工作流密钥与变量**, a signed-in human superadmin can select one repository, organization or the whole instance. Each save uses a fresh data key wrapped by `JEWEL_MASTER_KEY`. Both XChaCha20-Poly1305 envelopes authenticate the scope, type, name and revision. Names, timestamps and revision IDs are visible to administrators. Values cannot be displayed or exported. Keep originals in a separate password manager. If a save or deletion loses its response, refresh and check the revision before submitting again.
@@ -145,8 +165,18 @@ JEWEL_DEMO_WORKER_PROFILE=jewel-demo-worker sh scripts/e2e-demo.sh
 sudo apparmor_parser -R scripts/demo-worker.apparmor
 ```
 
-The profile applies only to the two fixture workers. Remove it after the
-test containers have exited, including on failure.
+The profile applies to two ordinary workers and one dedicated trusted worker.
+Remove it after the test containers have exited, including on failure.
+
+Step 16 starts the second ordinary SSH worker after the proxy checks. A single
+workflow uses the `linux` and `secondary` labels to check out the same private
+`main` commit on different runners. Compare the runner IDs with the trusted
+report from step 9: that report must still refer to its original merge and the
+workflow authorization on its first parent. The `Worker proof:` receipt also
+requires four distinct SSH host keys (including the deployment target), empty
+job and lease directories, and the final credential scan. These containers
+share one host kernel. Production acceptance still requires separate hosts.
+
 The suite uses a random project name and a private `docker-container` builder.
 The build uses BuildKit's bundled frontend. Docker Official Images for the
 build and the demo overlay come from ECR Public by digest. GitHub-hosted
@@ -155,11 +185,18 @@ back to the same digest on Docker Hub. For the five pinned Dockerfile bases
 on these runners only, the private builder uses Google's cache, ECR Public's
 `docker` namespace and Docker Hub in order. The lease holds temporary build
 definitions with the same image digests; host daemon settings are untouched.
-Pebble comes from GHCR. Python helpers reuse
+On hosted runners and their clean guests, each demo service and the Registry
+helper reuse a cached repository digest first. For missing Docker Official
+Images, they try ECR Public, Google's cache and Docker Hub in order, always
+with the original repository and SHA-256 digest. Pebble uses GHCR only.
+The private Compose overlay in the lease contains just service names and
+selected image references. Local runs use only the configured original sources.
+Python helpers reuse
 the running model fixture's image ID; only the isolated nested Engine tags it
 as `python:3.11-slim`.
 Before building, it pulls missing external service images (including nginx only
-for the optional comparison), retrying after 10, 30 and 60 seconds. Compose
+for the optional comparison), retrying unresolved images after 10, 30 and
+60 seconds within a seven-minute preparation deadline. Compose
 starts the services with `--pull never`; the nested Engine starts in step 14.
 It removes the builder and its cache after loading the two temporary images.
 It runs a privileged nested demo Engine and checks for fixture key leakage.
@@ -1228,7 +1265,7 @@ service. Its named socket volume is shared only with the simulated deployment
 node. Run the demo on a Linux Docker host supporting nested cgroups. Production
 Compose does not need this service.
 
-Step 14 requires OpenSSL and the pinned Registry 3 image from ECR Public.
+Step 14 requires OpenSSL and the pinned Registry 3 image selected before the build.
 The Registry listens only on loopback inside that Engine's network namespace.
 The inner daemon reads `/etc/docker/daemon.json` inside the disposable
 container. Its `dind` launcher mounts a fresh `/tmp` before starting Docker.

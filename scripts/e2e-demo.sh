@@ -48,7 +48,8 @@ exec 9<"$lease"
 flock -n 9
 run_key=${lease##*-}
 export COMPOSE_PROJECT_NAME="jewel-e2e-$run_key"
-export COMPOSE_FILE="docker-compose.yml:scripts/compose-demo.yml"
+base_files=docker-compose.yml:scripts/compose-demo.yml
+export COMPOSE_FILE="$base_files"
 export JEWEL_IMAGE="${JEWEL_E2E_RUNTIME_ID:-jewel:e2e-$run_key}"
 export JEWEL_DEMO_NODE="jewel:node-$run_key"
 export JEWEL_RELAY_BYTES_PER_SECOND=131072
@@ -96,6 +97,8 @@ cleanup() {
   trap '' HUP INT TERM
   set +e
   failed=0
+  # The image-only overlay is removed with the private work directory.
+  export COMPOSE_FILE="$base_files"
   python3 scripts/demo_lease.py helpers "$COMPOSE_PROJECT_NAME" || failed=1
   rm -rf -- "$demo_dir" || failed=1
   if [ -n "$builder" ]; then
@@ -124,20 +127,9 @@ echo "[1/16] start Jewel and wait for readiness"
 echo "Disposable Compose project: $COMPOSE_PROJECT_NAME"
 # Resolve external service images before paying for a release build. Pulling
 # the CLI in Buildx does not populate the host Engine's image store for dind.
-prepare_fixtures() {
-  set -- mock-llm demo-engine pebble
-  registry=$(python3 scripts/demo_registry.py image)
-  if [ "${JEWEL_E2E_BENCH_PROXY:-0}" = 1 ]; then set -- "$@" bench-nginx; fi
-  for delay in 10 30 60; do
-    if docker compose --profile demo pull --policy missing "$@" &&
-       { docker image inspect "$registry" >/dev/null 2>&1 || docker pull "$registry"; }; then return 0; fi
-    echo "Fixture pull failed; retrying missing images in ${delay}s" >&2
-    sleep "$delay"
-  done
-  docker compose --profile demo pull --policy missing "$@"
-  docker image inspect "$registry" >/dev/null 2>&1 || docker pull "$registry"
-}
-prepare_fixtures
+registry=$(python3 scripts/demo_registry.py image)
+registry_pin=$(timeout -k 10s 7m python3 scripts/demo_fixtures.py "$demo_dir/fixtures.json" "$registry")
+export COMPOSE_FILE="$base_files:$demo_dir/fixtures.json"
 # Keep all layers and cache mounts out of the host's shared builder. Remove
 # the dedicated builder immediately after loading the demo images.
 # BuildKit v0.35.2 is not a library image. Google's cache may miss; only
@@ -722,6 +714,9 @@ print(json.dumps(dict(items=sorted(rows,key=lambda j:bool(json.loads(j["needs"])
 for index in 0 1 2; do
   if [ "$index" = 2 ]; then
     wait_job "$index" "$trusted_id"
+    trusted_report=$job_id
+    trusted_merge=$revision
+    trusted_base=$base
     test "$(printf '%s' "$job" | json_field '["attempts"]')" = 2
     api_curl -fsS "$job_api/logs" | python3 -c 'import json,os,sys
 out="".join(x["content"] for x in json.load(sys.stdin)["items"])
@@ -1423,7 +1418,7 @@ docker save "$JEWEL_DEMO_PYTHON" | docker compose exec -T demo-engine docker loa
 docker compose exec -T demo-engine docker tag "$JEWEL_DEMO_PYTHON" python:3.11-slim
 printf '%s\n' "$session" | python3 scripts/test-containers.py "$BASE_URL" "$deploy_id" "$worker_id" "$revision"
 python3 scripts/test-deploy-recovery.py compose "$revision"
-printf '%s\n' "$session" | timeout -k 10s 5m python3 scripts/demo_registry.py "$BASE_URL" "$deploy_id" "$revision"
+printf '%s\n' "$session" | timeout -k 10s 5m python3 scripts/demo_registry.py "$BASE_URL" "$deploy_id" "$revision" "$registry_pin"
 verify_runtime
 python3 scripts/demo_endpoint.py verify
 check_metric 'jewel_registry_pulls_pending 0'
@@ -1502,8 +1497,16 @@ test "${after%% *}" = "$delivery" && test "${after#* }" != "${before#* }" || fai
 docker compose exec -T jewel curl -fsS --retry 3 --retry-delay 1 --cacert /data/demo-root.pem \
   --connect-to app.test:443:127.0.0.1:8443 https://app.test/healthz | python3 -c 'import json,sys; assert json.load(sys.stdin)==dict(status="ok",version=1)'
 echo 'Proxy verification: forwarded-only 503 rolled back; HTTPS passed and lost verdict reconciled without a second switch OK'
+# Keep earlier agent placement and deliberate single-worker outages deterministic.
+# The second ordinary worker joins after the single-worker checks.
+docker compose up -d --no-deps --no-build --pull never --wait sshd-secondary >/dev/null
+DEMO_SECONDARY_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+export DEMO_SECONDARY_PASSWORD
+secondary_id=$(printf '%s\n' "$session" | python3 scripts/demo_worker_enroll.py "$BASE_URL")
+python3 scripts/demo_worker_jobs.py "$BASE_URL" "$run_id" "$worker_id" "$secondary_id" "$trusted_id" "$revision"
 docker compose exec -T jewel jewel doctor
-printf '%s\n' "$session" | python3 scripts/test-demo-secrets.py "$BASE_URL"
+printf '%s\n' "$session" | python3 scripts/test-demo-secrets.py "$BASE_URL" "$run_id" "$trusted_report" "$trusted_merge" "$trusted_base" \
+  "$worker_id" "$secondary_id" "$trusted_id" "$deploy_id"
 echo "E2E demo passed (16/16)"
 if [ -z "${JEWEL_E2E_RUNTIME_ID:-}" ] && [ -n "${JEWEL_E2E_IMAGE:-}" ]; then
   if docker image inspect "$JEWEL_E2E_IMAGE" >/dev/null 2>&1; then

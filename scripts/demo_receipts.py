@@ -48,6 +48,7 @@ DIGEST_OK = ('Offline Compose: missing cache and identity mismatch blocked; '
 RECOVERY_OK = ('Recovery OK: SSH dropped during verification, expiry, cancellation, renewal past original lease, '
                'replay and no late actions')
 PROXY_OK = 'Proxy verification: forwarded-only 503 rolled back; HTTPS passed and lost verdict reconciled without a second switch OK'
+WORKERS_OK = 'Worker proof: two ordinary SSH sandboxes, dedicated trusted report, distinct pins and cleanup OK'
 RECOVERY_ERROR = re.compile(
     r'Recovery diagnostic: case=(?:setup|command|disconnect|cancel|renew|rollback_health|interrupted|unstable|deadline|'
     r'ports-incomplete|ports-local|ports-warn|ports-block|unknown) line=[0-9]{1,6} '
@@ -170,7 +171,7 @@ print(json.dumps(dict(journal=j.get('state'), failure=j.get('failure_phase'),
 def guest(image):
     steps = re.findall(r'^echo "(\[[0-9]+/16\] [^"]+)"$', Path(__file__).with_name('e2e-demo.sh').read_text(), re.M)
     step = probes = 0
-    artifact_quota = False
+    artifact_quota = workers = False
     verified = passed = resumed = recovered = replayed = pulled = switched = proxied = failed = False
     pattern = ' '.join(f'{k}=(?:{v}|unknown)' for k, v in FIELDS.items())
     for raw in sys.stdin.buffer:
@@ -180,7 +181,9 @@ def guest(image):
         elif line == 'Verified controller image: ' + image:
             verified = True
         elif line == ARTIFACT_QUOTA_OK:
-            artifact_quota = step == 7
+            if artifact_quota or step != 7:
+                failed = True
+            artifact_quota = True
         elif line == 'Deployment target: SSH, Git build and link OK' and step == 10:
             probes += 1
         elif re.fullmatch(r'Git bundle resumed at 524288; bytes, estimated ms, observed ms: [0-9]+ [0-9]+ [0-9]+', line):
@@ -194,9 +197,17 @@ def guest(image):
         elif line == DIGEST_OK:
             switched = step == 14 and pulled
         elif line == PROXY_OK:
+            if proxied or workers:
+                failed = True
             proxied = step == 16 and switched
+        elif line == WORKERS_OK:
+            if workers or step != 16 or not proxied:
+                failed = True
+            workers = True
         elif line == 'E2E demo passed (16/16)':
-            passed = step == 16 and proxied
+            if passed or step != 16 or not proxied or not workers:
+                failed = True
+            passed = True
         elif re.fullmatch(r'::error file=scripts/e2e-demo\.sh,line=[0-9]+::Compose acceptance (assertion failed|exited with status [0-9]+)', line):
             failed = True
         elif re.fullmatch(r'No plaintext demo keys: [0-9]+ API responses, [0-9]+ log rows, [0-9]+ checkpoints, service logs, SQLite/WAL and worker/trusted/deploy state OK', line):

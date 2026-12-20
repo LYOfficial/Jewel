@@ -11,6 +11,7 @@ const warnings = {
 } as const;
 
 export function CodeDraftControls({
+  path,
   status,
   busy,
   dirty,
@@ -18,6 +19,7 @@ export function CodeDraftControls({
   restore,
   discard,
 }: {
+  path?: string;
   status: "none" | "ready" | keyof typeof warnings;
   busy: boolean;
   dirty: boolean;
@@ -34,7 +36,8 @@ export function CodeDraftControls({
   return (
     <div className="j-code-draft" data-warning={!!warning}>
       <p id={description} role="status">
-        {warning ? <strong>{warning}</strong> : tr("codeDraftHint")}
+        {path && <code dir="ltr">{path}</code>}
+        {warning ? <strong>{warning}</strong> : tr(path ? "codeDraftMultiHint" : "codeDraftHint")}
       </p>
       {status !== "unavailable" && (
         <div className="flex flex-wrap gap-2">

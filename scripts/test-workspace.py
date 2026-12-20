@@ -234,6 +234,29 @@ def browser_handoff(browser, account):
     page.goto(url + '/#/run/' + shipped)
     warning = messages['crossRegionWorkers'].format('worker-a · west', 'deploy-b · east')
     expect(page.get_by_text(warning)).to_be_visible()
+    # Check the actual SSH rework and reviewer records on the shipped Run,
+    # after main has advanced. No fixtures or request interception here.
+    reviews = []
+    for event in api(f'runs/{shipped}/events')['items']:
+        if event['message'].startswith('{'):
+            info = json.loads(event['message'])
+            if info.get('kind') == 'review.completed':
+                reviews.append((event['sequence'], info))
+    assert [r['verdict'] for _, r in reviews] == ['request_changes', 'approve']
+    page.locator('.j-run-tabs').get_by_role('button', name=messages['changes'], exact=True).click()
+    page.locator('[data-review-rounds-toggle]').click()
+    rounds = page.locator('[data-review-round]')
+    expect(rounds).to_have_count(2)
+    for i, (_, record) in enumerate(reviews):
+        expect(rounds.nth(i)).to_have_attribute('data-current', 'true' if i else 'false')
+        expect(rounds.nth(i).locator('summary')).to_contain_text(record['source_oid'][:8])
+    expect(rounds.first).to_contain_text('Missing test coverage')
+    expect(rounds.first).to_contain_text('add a version test')
+    rounds.first.locator('[data-review-replay]').click()
+    logs = page.locator('.j-run-body').get_by_role('region', name=messages['logs'], exact=True)
+    expect(logs).to_be_focused()
+    expect(logs.locator(f'[data-sequence="{reviews[0][0]}"]')).to_contain_text(reviews[0][1]['review_id'])
+    print('Chromium: shipped Run, first review findings, rework approval and matching log OK')
     page.locator(f'a[href="#/deploys/{deployment}"]').click()
     progress = page.get_by_role('progressbar', name=messages['relayConfirmed'])
     expect(progress).to_be_visible()

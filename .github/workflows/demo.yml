@@ -54,6 +54,7 @@ jobs:
           python-version: '3.11'
       - run: python3 scripts/test-demo-engine.py
       - run: python3 scripts/test-demo-fixtures.py
+      - run: python3 scripts/test-demo-worker-cluster.py
       - run: python3 -m pip install playwright==1.65.2 jsonschema==4.26.0
       - name: Run all 16 scenarios, browser handoff and fixture key checks
         env:
@@ -129,7 +130,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        guest: [jammy, noble, bookworm]
+        guest: [jammy, noble, bookworm, workers]
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     steps:
@@ -151,5 +152,10 @@ jobs:
             sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           fi
       - name: Check fresh install, private push, cross-volume restore and all 16 scenarios
+        if: matrix.guest != 'workers'
         timeout-minutes: 55
         run: bash scripts/boot-install-vm.sh "${{ matrix.guest }}" "$RUNNER_TEMP/verified"
+      - name: Run post-merge jobs on three separate Debian VMs
+        if: matrix.guest == 'workers'
+        timeout-minutes: 26
+        run: timeout -k 30s 25m bash scripts/boot-install-vm.sh workers "$RUNNER_TEMP/verified"

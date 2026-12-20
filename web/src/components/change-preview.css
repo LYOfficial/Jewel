@@ -1,0 +1,50 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+.j-change-preview {
+  min-width: 0;
+  border-bottom: 1px solid var(--line2);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.j-change-preview-bar,
+.j-change-preview-sides {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.j-change-preview-bar {
+  padding: 9px 14px;
+}
+.j-change-preview-bar p {
+  width: 100%;
+}
+.j-change-preview :is(button, select) {
+  min-width: 44px;
+  min-height: 44px;
+  max-width: 100%;
+  height: auto;
+  white-space: normal;
+}
+.j-change-preview select {
+  flex: 1 1 160px;
+  text-overflow: ellipsis;
+}
+.j-change-preview-sides {
+  max-width: 100%;
+}
+.j-change-preview [aria-pressed="true"] {
+  border-color: var(--brand);
+  color: var(--brand);
+  background: var(--brand-soft);
+}
+.j-change-preview iframe {
+  display: block;
+  width: 100%;
+  height: clamp(240px, 45vh, 480px);
+  border: 0;
+  color-scheme: light;
+  background: white;
+}
+[data-theme="dark"] .j-change-preview iframe {
+  filter: invert(0.92);
+}

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiError, asError, MessageError, useFeedback, useLanguage } from "../i18n";
 import { CodeDraftControls } from "./CodeDraftControls";
 import { UnconfirmedDraft, useCodeDraft } from "./useCodeDraft";
@@ -283,10 +283,6 @@ function Workspace({ file, branch, repository, author, url, protectedRef, api, t
   const [create, setCreate] = useState(protectedRef && !initial);
   const [review, setReview] = useState(false);
   const [posting, setBusy] = useState(false);
-  const draftEnabled = writable && !initial && !file.added && editable(file);
-  const draft = useCodeDraft(api, repository, url, branch, file, draftEnabled);
-  const busy = posting || draft.working;
-  const preventCommit = draftEnabled && (!draft.status || draft.status === "uncertain");
   const [opening, setOpening] = useState("");
   const [adding, setAdding] = useState<"new" | "rename">();
   const [collision, setCollision] = useState<{ path: string; head: string }>();
@@ -295,7 +291,13 @@ function Workspace({ file, branch, repository, author, url, protectedRef, api, t
   const [tabs, setTabs] = useState<Draft[]>([{ ...file, draft: file.content }]);
   const [selected, select] = useState(file.path);
   const current = tabs.find((t) => t.path === selected)!;
-  const single = tabs.length === 1 && current.path === file.path && !current.destination && !current.deleting && !current.added;
+  const draftFiles = useMemo(
+    () => writable && !initial ? tabs.filter((t) => !t.added && editable(t)) : [],
+    [tabs, writable, initial],
+  );
+  const draft = useCodeDraft(api, repository, url, branch, draftFiles, current);
+  const busy = posting || draft.working;
+  const preventCommit = draft.blocked;
   const workspace = useRef<HTMLDivElement>(null);
   const restored = useRef(false);
   useLayoutEffect(() => {
@@ -389,7 +391,6 @@ function Workspace({ file, branch, repository, author, url, protectedRef, api, t
       return;
     }
     if (dirty.has(tab.path) && !window.confirm(tr("discardUncommittedChanges"))) return;
-    if (tab.path === file.path) draft.detach();
     if (tab.path === collision?.path) setCollision(undefined);
     if (tab.path === selected) activate(tabs[index + 1]?.path ?? tabs[index - 1].path);
     setTabs((prev) => prev.filter((t) => t.path !== tab.path));
@@ -436,8 +437,7 @@ function Workspace({ file, branch, repository, author, url, protectedRef, api, t
     }
     setBusy(true);
     try {
-      const includesFile = edits.some((t) => t.path === file.path);
-      const result = await draft.commit(includesFile, target, async () => {
+      const result = await draft.commit(edits.map((t) => t.path), target, async () => {
         const receipt = await api<{ branch: string; commit_id: string; previous_head: string }>(
           url + "/commit",
           { method: "POST", body, signal: AbortSignal.timeout(60000) },
@@ -542,12 +542,14 @@ function Workspace({ file, branch, repository, author, url, protectedRef, api, t
       <p className="mb-3 rounded-xl bg-[var(--warn-soft)] px-4 py-2 text-xs min-[820px]:hidden">
         {tr("mobileEditNote")}
       </p>
-      {draftEnabled && draft.status && (single || draft.status === "uncertain") && (
+      {writable && draft.status && (draft.status === "uncertain" ||
+        (draftFiles.includes(current) && !current.destination && !current.deleting)) && (
         <>
           <CodeDraftControls
+            path={tabs.length > 1 || current.destination ? draft.path : undefined}
             status={draft.status}
             busy={busy || !!opening || !!adding || !!collision || !!conflict}
-            dirty={dirty.has(file.path)}
+            dirty={dirty.has(draft.path)}
             save={() => void draft.edit(current.draft)}
             restore={() => void draft.edit(current.draft, (text) => {
               restored.current = true;

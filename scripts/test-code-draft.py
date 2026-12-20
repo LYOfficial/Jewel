@@ -249,7 +249,7 @@ def exercise(page, directory, admin, password):
     open_file()
     slot = save_new()
     reopen()
-    # Editing the original blocks restore; opening a second tab also hides replacement.
+    # Editing blocks restore. Replacement remains scoped to the selected path.
     field.press('Control+End')
     page.keyboard.insert_text('# unsaved')
     expect(save).to_have_accessible_name(m['codeDraftReplace'])
@@ -257,9 +257,12 @@ def exercise(page, directory, admin, password):
     activate(button('editTree'))
     card.locator('.j-edit-tree').get_by_title(editor['OTHER'], exact=True).tap()
     expect(panel).to_have_accessible_name(editor['OTHER'])
+    expect(bar).to_have_count(0)
     activate(card.get_by_role('tab', name=FILE, exact=True))
     expect(field).to_contain_text('# unsaved')
-    expect(bar).to_have_count(0)
+    expect(bar.locator('code')).to_have_text(FILE)
+    expect(save).to_have_accessible_name(m['codeDraftReplace'])
+    expect(restore).to_have_count(0)
     # A separate edit of this path must not consume the draft we declined to restore.
     branch = 'drafts/separate'
     prepare(branch)

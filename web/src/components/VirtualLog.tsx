@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
 import { measureElement, useVirtualizer } from "@tanstack/react-virtual";
 import { useLanguage } from "../i18n";
 
 export function VirtualLog<T extends { sequence: number }>({
+  ref,
   rows,
   height,
   follow,
@@ -11,6 +12,7 @@ export function VirtualLog<T extends { sequence: number }>({
   jump,
   render,
 }: {
+  ref?: RefObject<HTMLDivElement | null>;
   rows: T[];
   height: string;
   follow?: boolean;
@@ -19,7 +21,8 @@ export function VirtualLog<T extends { sequence: number }>({
   render: (row: T) => ReactNode;
 }) {
   const { tr, locale } = useLanguage();
-  const view = useRef<HTMLDivElement>(null);
+  const internal = useRef<HTMLDivElement>(null);
+  const view = ref ?? internal;
   const list = useVirtualizer({
     count: rows.length,
     getScrollElement: () => view.current,

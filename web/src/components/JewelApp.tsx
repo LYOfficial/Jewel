@@ -33,6 +33,7 @@ import type { ReplayState, RunEvent } from "./replay";
 import { finishOAuth, saveSession, sessionToken } from "./session";
 import { CardHead, Chip, Empty, Field, IconBox, PageHead, shortId, statusKind, StreamNotice } from "./RunShared";
 import { useResource } from "./useResource";
+import { useOffline } from "./useOffline";
 import type { RunModels } from "./modelBindings";
 import "./run-panels.css";
 import type { GroupEventData } from "./GroupHistory";
@@ -1863,8 +1864,10 @@ function LoginPage({
   const { tr } = useLanguage();
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
+  const offline = useOffline();
   const submit = (event: FormEvent) => {
     event.preventDefault();
+    if (offline || navigator.onLine === false) return;
     onLogin(username, password);
   };
   return (
@@ -1898,13 +1901,18 @@ function LoginPage({
           />
         </Field>
       </div>
-      <button className="j-btn j-btn-primary mt-5 w-full" type="submit">
+      {offline && (
+        <p role="status" data-login-offline className="mt-4 rounded-lg bg-[var(--bg2)] px-3 py-2 text-sm">
+          {tr("loginOffline")}
+        </p>
+      )}
+      <button className="j-btn j-btn-primary mt-5 w-full" type="submit" disabled={offline}>
         {tr("signIn")}
       </button>
       <PageBoundary inline>
-        <OAuthButtons api={api} />
+        <OAuthButtons api={api} offline={offline} />
       </PageBoundary>
-      <button className="j-btn mt-2 w-full" type="button" onClick={onToken}>
+      <button className="j-btn mt-2 w-full" type="button" disabled={offline} onClick={onToken}>
         {tr("useADeploymentToken")}
       </button>
       <p className="mt-4 text-center text-xs text-[var(--muted)]">{tr("tokenAccessIsIntendedForAutomationAnd")}</p>

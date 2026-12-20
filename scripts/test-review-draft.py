@@ -203,7 +203,9 @@ def exercise(page, directory, admin, password):
         send = editor.get_by_role('button', name=m['send'], exact=True)
         url = endpoint + '/reviews'
         page.route(url, lambda r: r.fulfill(status=422, json={}), times=1)
-        activate(send)
+        with page.expect_response(lambda r: r.url == url and r.request.method == 'POST') as rejected:
+            activate(send)
+        assert rejected.value.status == 422
         expect(editor.get_by_role('alert')).to_be_visible()
         expect(send).to_be_enabled()
         expect(body).to_have_value('Check the last row')
@@ -213,16 +215,42 @@ def exercise(page, directory, admin, password):
         expect(restore).to_be_enabled()
         page.reload()
         activate(restore)
+        expect(body).to_be_focused()
         expect(body).to_have_value('Updated after rejection')
+        expect(files).to_have_value('7')
+        expect(diff.locator('[data-focus=true]')).to_contain_text('row 250')
+
+        # Keep interception in place across both requests. A one-shot handler
+        # would remove the last route as the page starts its read-back.
+        calls, receipts = [], []
+
+        def posting(request):
+            return request.url == url and request.method == 'POST'
 
         def drop_receipt(route):
-            assert route.request.method == 'POST' and route.fetch(timeout=10000).status == 201
-            route.abort('failed')
+            calls.append(route.request.method)
+            if route.request.method == 'GET':
+                return route.continue_()
+            try:
+                if calls == ['POST']:
+                    result = route.fetch(timeout=10000, max_redirects=0, max_retries=0)
+                    receipts.append((result.status, result.json()))
+            finally:
+                route.abort('failed')
 
-        page.route(url, drop_receipt, times=1)
-        with page.expect_response(lambda r: r.url == url and r.request.method == 'GET') as readback:
-            activate(send)
-        item, = readback.value.json()['items']
+        page.route(url, drop_receipt)
+        try:
+            with page.expect_response(lambda r: r.url == url and r.request.method == 'GET') as readback:
+                with (page.expect_event('requestfailed', predicate=posting, timeout=15000) as lost,
+                      page.expect_request(posting, timeout=5000)):
+                    activate(send)
+                assert lost.value.failure and len(receipts) == 1 and receipts[0][0] == 201
+            assert calls == ['POST', 'GET'] and readback.value.status == 200
+            item, = readback.value.json()['items']
+            assert item == receipts[0][1]
+        finally:
+            print('Interrupted review:', calls, 'server statuses:', [status for status, _ in receipts])
+            page.unroute(url, drop_receipt)
         assert item['anchor'] == dict(path='z6.txt', side='source', line=250)
         assert item['body'] == 'Updated after rejection'
         expect(editor.get_by_role('alert')).to_contain_text(m['reviewDraftUnconfirmed'])

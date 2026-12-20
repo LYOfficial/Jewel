@@ -99,6 +99,32 @@ and interrupted lease recovery. Check each guest's cleanup and the host's VM
 teardown before counting it as passed. Run the VM scripts only on disposable
 KVM runners; the guest setup installs packages as root.
 
+### Verify post-merge placement on separate kernels
+
+The `workers` matrix entry uses its own disposable KVM runner. It checks the
+release tag, config digest and layer hashes before reading the static controller
+and node from the scanned archive. The controller listens on loopback. Three
+Debian 12 guests use separate disks, boot IDs, pinned SSH identities and
+unprivileged accounts. Each guest reaches the host checkout endpoint through
+QEMU's `10.0.2.2` alias. No production host or model credential is needed.
+
+If guest preparation fails, check `Worker setup failed` for the last stage.
+At `sudo-policy`, the pinned Debian image must report explicitly that the
+worker has no sudo rights. A successful privilege listing alone is ambiguous.
+When updating the guest image, verify the C-locale denial text and the exit
+status before changing this check. Keep the seed, SSH keys and raw cloud-init
+logs private.
+
+Check the three `Worker enrollment` receipts, the private repository's merge
+commit and the `Worker cluster` result. The two ordinary jobs must run on
+different workers. Only the authorized report can use the trusted worker and
+its disposable secret. The test checks job logs, free slots, empty workspaces
+and leases before tearing down all three guests. Require clean VM teardown
+and the same archive and image digests as the three installation tests.
+This exercise has its own timer. It uses a scripted model and an automated
+administrator session. Separate physical hosts, an external model and
+independent human review still require their own acceptance evidence.
+
 For a failed demo, check `Release diagnostic` and `Recovery diagnostic` in
 the guest log. `stop` and `listen` identify a failed service switch. Listening
 only confirms the new process bound its socket; the node still checks HTTP
@@ -191,6 +217,10 @@ Images, they try ECR Public, Google's cache and Docker Hub in order, always
 with the original repository and SHA-256 digest. Pebble uses GHCR only.
 The private Compose overlay in the lease contains just service names and
 selected image references. Local runs use only the configured original sources.
+In step 1, check the four `Fixture source:` receipts for `mock-llm`,
+`demo-engine`, `registry` and `pebble`. Each clean-install guest requires
+one allowed registry hostname per service before step 2. Its log filter
+does not publish registry responses or expanded service configuration.
 Python helpers reuse
 the running model fixture's image ID; only the isolated nested Engine tags it
 as `python:3.11-slim`.
@@ -550,6 +580,13 @@ comes online. The worker stores no repository data, API responses or
 application bundles in Cache Storage. It does not queue edits or handle
 OAuth callbacks, query URLs, or server-generated error responses.
 
+If the sign-in page is already open when the browser reports going offline,
+keep it open to retain your input. Password sign-in, connecting with a deployment
+token, and third-party sign-in and registration are disabled until the browser
+reports a connection. You can still cancel an open token dialog to clear its
+input. Continue manually once the notice disappears. Reconnecting does not
+submit credentials or establish that the server is reachable.
+
 ## Administration reports
 
 Sign in as a human superadmin and open **Admin → Audit log** (`/#/admin`).
@@ -725,27 +762,32 @@ current line or a selection. Each open file has its own undo and redo history.
 Switch to the diff to review your changes before committing. Check the full
 list of changed files: the commit includes edits in other tabs too.
 
-### Saving one file for later
+### Saving drafts while editing several files
 
-Open one existing text file, edit it and choose **Save draft**. Wait for the
-save confirmation before leaving. This saves up to 256 KiB of UTF-8 file text
-in encrypted browser session storage. It leaves Git untouched. Use **Replace
-draft** to update the saved copy. Further edits, undo history, the commit form,
-new files, renames, deletions and multi-file changes are not saved automatically.
+Open an existing text file, edit it and choose **Save draft**. For each other
+file you want to keep, select its editor tab, check the path in the draft bar
+and save separately. Wait for confirmation each time. Jewel encrypts up to
+256 KiB of UTF-8 text per file in browser session storage. Browser quota also
+applies. Git stays unchanged. Use **Replace draft** to update one saved copy.
+The list of open tabs, later edits, undo history, commit form, new files,
+renames and deletions are not saved.
 
 Within 24 hours, use the same browser tab and login, select the same source
-branch, open the file and choose **Edit → Restore draft** before typing. Jewel
+branch, open a file and choose **Edit → Restore draft** before typing. Use
+the editor file tree to reopen the others and restore each one you need. Jewel
 checks the current write permission, repository and branch tip before inserting
 the saved text. If the branch moved, restoration is blocked. **Discard draft**
 removes the saved copy. Closing the tab, changing login or clearing site data
 can make drafts unavailable. Use HTTPS or localhost and allow session storage.
 
-After you save or restore a draft, committing that file clears its saved copy
-on a confirmed response. Starting a separate edit without restoring the draft
-leaves that copy alone. If the response is lost, Jewel checks the target
-branch and blocks resubmission from
-that draft. Compare the branch history and file contents before discarding the
-pending record. A matching branch name alone cannot confirm a commit.
+Review all changed files before submitting. One commit includes the edits in
+all open tabs. A confirmed response clears the saved copies for changed files
+you saved or restored during this edit. Closing a file and editing it again
+without restoring its draft leaves that copy alone. If a response is lost,
+Jewel checks the target branch and blocks resubmission while an open file has
+an unconfirmed draft. Compare the branch history and contents of each file
+before discarding its pending record. The warning shows the affected path
+when several files are open. A matching branch name alone cannot confirm a commit.
 
 ## Moving and deleting files in the browser
 
@@ -2128,6 +2170,39 @@ There is no build, application server or public URL. Documents over 128 KiB,
 deeply nested input and pages without displayable text can still be reviewed
 as source within the usual file limits. If a request fails, retry the read;
 if the preview module is unavailable after an upgrade, reload the page.
+
+### Compare published HTML in a Run
+
+Open **Changes** and choose **Combined** if there are separate role patches.
+Select **HTML preview**, then choose a changed file. Use **Target** and
+**Published by agent** to compare the two commits shown on the buttons.
+Added files have only the published version; deleted files have only the
+target version. The target is the one in the displayed diff. It may differ
+from the original checkout. The code diff stays below the preview.
+
+Jewel offers this control when the PR and source commit match the Run's
+latest publication and the diff identifies an eligible regular HTML file.
+Opening a file reads its complete contents at that commit. If access changes
+or a commit is no longer reachable from a branch or tag, check the PR and
+your repository access. Retrying reads the same commit. Reload the page to
+obtain a fresh diff. The same static preview limits apply as in the live view.
+
+### Trace a request for changes through a Run
+
+In **Changes**, select **Combined** if the Run has role patches. Expand
+**Agent review history** to see the findings, suggested fixes and verdicts
+in event order. Expand a pair of short commit IDs to read the full target
+and source IDs. **Current diff** means both commits match the displayed
+diff. A target branch update can make a review historical even if the agent
+has made no more edits. Check the pull request for human approvals, required
+checks and merge eligibility.
+
+Choose **View logs** for a round to focus its completion event. This stops
+automatic following and clears the role filter. Reopen **Changes** to read
+the diff again. The history is available for a published agent version with
+a recorded review. If the review records cannot be matched to this Run and
+its pull request, retry the read or reload the Run. Neither action submits
+a review or dispatches the agent.
 
 ## Interrupted Agent publications
 

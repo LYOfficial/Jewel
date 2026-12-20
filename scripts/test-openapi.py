@@ -523,6 +523,128 @@ def check_default_branch(call, directory, admin, alice, repo, original, oid):
     print('Default branch: packed refs, permissions, CAS, ABA, audit, deferred COMMIT, recovery, isolation and retry fences OK')
 
 
+def check_rename(call, spec, admin, alice, password, extra_secrets):
+    old, new = 'rename-source', 'rename-result'
+    before, after = (f'repositories/admin/{name}/' for name in (old, new))
+    endpoint = before + 'rename'
+    draft = dict(owner='admin', name=old, default_branch='next/start')
+    repo = call('repositories', draft, 201)['repository']
+    other = call('repositories', dict(draft, name='rename-taken'), 201)['repository']
+    rid = repo['id']
+    pin = dict(repository_id=rid, new_name=new)
+    op = spec['paths']['/api/v1/repositories/{owner}/{repo}/rename']['post']
+    assert op['requestBody']['required']
+    schema = Draft202012Validator(spec).evolve(schema=op['requestBody']['content']['application/json']['schema'])
+    assert schema.is_valid(pin)
+    assert op['responses']['200']['content']['application/json']['schema']['$ref'] == '#/components/schemas/RepositoryRecord'
+
+    change = dict(branch=draft['default_branch'], initialize=True, expected_head='', message='Before rename',
+                  changes=[dict(path='proof.txt', content='preserved\n', create_only=True)])
+    oid = call(before + 'commit', change, 201)['commit_id']
+    issue = 'issues/' + call(before + 'issues', dict(title='Before rename'), 201)['id']
+    note = call(issue + '/comments', dict(body='Keep this discussion'), 201)
+    history = call(issue)
+    assert history['repository_id'] == rid and history['comment_count'] == 1
+
+    # Even a delegated repository admin cannot rename. Keep the same scoped
+    # read credential across the move to exercise Git authorization by ID.
+    members = f'repositories/{rid}/members'
+    grant = dict(username='alice', role='admin', expected_revision=call(members)['revision'])
+    roster = call(members, grant)['items']
+    visible, = [r for r in call('repositories', token=alice)['items'] if r['id'] == rid]
+    assert visible['can_manage_members'] and not visible['project_access']
+    receipt = call('git-tokens', dict(title='rename', repository_id=rid, writable=False, days=1), 201, token=alice)
+    reader = receipt['token']
+    extra_secrets.append(reader)
+    base = api.__globals__['base']
+
+    def git(*args, denied=False):
+        env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.extraHeader',
+                   GIT_CONFIG_VALUE_0='Authorization: Bearer ' + reader)
+        proc = subprocess.run(['git', '-c', 'credential.helper=', '-c', 'http.followRedirects=false', *args],
+                              cwd=client, env=env, capture_output=True, timeout=30)
+        assert bool(proc.returncode) == denied, (args, proc.returncode)
+        return proc.stdout
+
+    def conflict(path, body):
+        assert call(path, body, 409)['code'] == 'repository_rename_conflict'
+
+    revoked = call('auth/login', dict(username='admin', password=password), token=None)['token']
+    extra_secrets.append(revoked)
+    call('auth/logout', method='POST', token=revoked, status=204)
+    for token, status in [(None, 401), (revoked, 401), (reader, 401), (alice, 403), (fixture['STATIC'], 403)]:
+        call(endpoint, pin, status, token=token)
+    # The same destination in another namespace is neither a collision nor
+    # permission for that namespace's owner to rename their own repository.
+    sibling = call('repositories', dict(owner='alice', name=new), 201, token=alice)['repository']
+    call(f'repositories/alice/{new}/rename', dict(repository_id=sibling['id'], new_name=old), 403, token=alice)
+    for bad in [dict(pin, owner='alice'), dict(repository_id=rid), dict(new_name=new),
+                dict(pin, repository_id=1), dict(pin, new_name=None), [rid, new]]:
+        assert not schema.is_valid(bad)
+        api(endpoint, bad, admin, 422)
+    for name in ['', '.', '..', 'bad..name', 'a/b', 'a\\b', 'a b', 'x'*101, old, old.upper(), 'bad.git', 'bad.GiT']:
+        api(endpoint, dict(pin, new_name=name), admin, 400)
+    stale = dict(pin, repository_id=other['id'])
+    conflict(endpoint, stale)
+    for name in (other['name'], other['name'].upper()):
+        conflict(endpoint, dict(pin, new_name=name))
+    # A padded, otherwise valid stale request distinguishes the exact limit
+    # from both JSON extraction errors and semantic name length validation.
+    server = urlsplit(base)
+    headers = {'Authorization': 'Bearer ' + admin, 'Content-Type': 'application/json'}
+    for size, status in [(4096, 409), (4097, 413)]:
+        with closing(HTTPConnection(server.hostname, server.port, timeout=10)) as http:
+            http.request('POST', '/api/v1/' + endpoint, json.dumps(stale).encode().ljust(size), headers)
+            with http.getresponse() as response:
+                assert response.status == status and json.load(response)['details'] == dict(http_status=status)
+
+    original, renamed = (base + '/git/admin/' + name + '.git' for name in (old, new))
+    with tempfile.TemporaryDirectory() as client:
+        assert git('ls-remote', original, 'HEAD').split() == [oid.encode(), b'HEAD']
+        call(after + 'tree', status=404)
+        result = call(endpoint, pin)
+        assert result.keys() == {'id', 'owner', 'name', 'default_branch', 'visibility', 'created_at'}
+        assert result == dict(repo, name=new)
+        call(before + 'tree', status=404)
+        assert call(after + 'commits', token=alice)['head'] == oid
+        git('ls-remote', original, denied=True)
+        git('clone', '-q', '--bare', '--template=', renamed, 'copy.git')
+        assert git('-C', 'copy.git', 'symbolic-ref', 'HEAD').strip() == b'refs/heads/next/start'
+        assert git('-C', 'copy.git', 'rev-parse', 'HEAD').strip() == oid.encode()
+        assert git('-C', 'copy.git', 'show', 'HEAD:proof.txt') == b'preserved\n'
+
+    Forge.restart()
+    for name in (old, old.upper()):
+        call('repositories', dict(draft, name=name), 400)
+        conflict(after + 'rename', dict(pin, new_name=name))
+    conflict(f"repositories/admin/{other['name']}/rename", dict(stale, new_name=old))
+    assert call(f'repositories/alice/{new}/tree', token=alice)['empty_repository']
+    call('repositories', dict(owner='alice', name=old), 201, token=alice)
+    call(before + 'tree', status=404)
+    assert call(after + 'blob?path=proof.txt', token=alice)['content'] == 'preserved\n'
+    assert call(f"repositories/admin/{other['name']}/tree")['empty_repository']
+    # Automation bypasses user-level Git grants. Reject both old URL forms
+    # at the repository boundary itself, including redirects to the new URL.
+    for url in (original, original.removesuffix('.git')):
+        with closing(HTTPConnection(server.hostname, server.port, timeout=10)) as http:
+            http.request('GET', urlsplit(url).path + '/info/refs?service=git-upload-pack',
+                         headers={'Authorization': 'Bearer ' + fixture['STATIC']})
+            with http.getresponse() as response:
+                assert response.status == 404
+    assert call(issue) == dict(history, repository_name=new)
+    assert call(after + 'issues')['items'] == [dict(history, repository_name=new)]
+    assert call(issue + '/comments')['items'] == [note]
+    call(after + 'issues', token=alice, status=403)
+    assert call(members, token=alice)['items'] == roster
+    assert [r for r in call('repositories', token=alice)['items'] if r['id'] == rid] == [dict(visible, name=new)]
+    assert dict(receipt['item'], name=new) in call('git-tokens', token=alice)['items']
+    call('git-tokens/' + receipt['item']['id'] + '/revoke', method='POST', status=204, token=alice)
+    event, = call('admin/audit/search', dict(q='repository.renamed'))['items']
+    assert event['event'] == 'repository.renamed' and event['resource_id'] == rid
+    assert event['actor'] == call('auth/me')['identity']['user']['id']
+    print('Repository rename: original admin, strict JSON, conflicts, Git clone, grants, issues, audit and restart OK')
+
+
 def check_creation(directory, admin, alice, actor):
     database = directory / 'jewel.db'
     parent = directory / 'repos' / 'alice'
@@ -3022,6 +3144,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     check_deployment_history(call, directory, admin, fresh, invite['user']['id'], task['id'])
     check_release(call, directory, spec, admin, fresh, model)
     check_team_approvals(call, spec, admin, fresh, extra_secrets)
+    check_rename(call, spec, admin, fresh, password, extra_secrets)
     call('audit', {}, 403, token=fresh)
     # Creation recovery deliberately revokes all of Alice's sessions.
     check_creation(directory, admin, fresh, invite['user']['id'])

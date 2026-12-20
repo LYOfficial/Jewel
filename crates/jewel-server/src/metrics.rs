@@ -131,6 +131,11 @@ pub(super) async fn scrape(
             "gauge",
             s.unresolved_import_installs,
         ),
+        (
+            "repository_renames_pending",
+            "gauge",
+            s.pending_repository_renames,
+        ),
         ("deployments_total", "counter", s.deployments),
         ("deployments_finished", "gauge", s.finished),
         ("deployments_succeeded", "gauge", s.succeeded),

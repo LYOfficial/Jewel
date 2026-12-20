@@ -128,7 +128,7 @@ def exercise(root):
         wrong = base64.b64encode(secrets.token_bytes(32)).decode()
         doctor(master_check, JEWEL_MASTER_KEY=wrong)
         repo_id = api('repositories', dict(owner='admin', name='demo'), token, 201)['repository']['id']
-        api('repositories', dict(owner='admin', name='empty'), token, 201)
+        empty_id = api('repositories', dict(owner='admin', name='empty'), token, 201)['repository']['id']
         work = root / 'work'
         work.mkdir()
         git('init', '-qb', 'main', cwd=work)
@@ -142,10 +142,52 @@ def exercise(root):
         history = api(f'runs/{run}/events', token=token)
         assert history['items'][-1]['message'] == '待恢复'
 
-        # Force SQLite to roll back after the real Git CAS, with no test hook in Jewel.
         credentials = dict(line.split('=', 1) for line in (data / 'bootstrap-admin.txt').read_text().splitlines())
         admin = api('auth/login', credentials)['token']
         api('auth/change-password', dict(username='admin', password=secrets.token_hex(24)), admin)
+        # Fail only the journal cleanup, after the published directory has
+        # lost its marker. Neither path can be opened until reconciliation.
+        with closing(sqlite3.connect(data/'jewel.db')) as db:
+            db.execute('''CREATE TRIGGER hold_rename BEFORE DELETE ON repository_rename_intents
+                        BEGIN SELECT RAISE(ABORT, 'preserve receipt'); END''')
+            pin = dict(repository_id=empty_id, new_name='moved')
+            assert api('repositories/admin/empty/rename', pin, admin, 500)['code'] == 'repository_rename_unconfirmed'
+            assert db.execute('SELECT name FROM repositories WHERE id=?', (empty_id,)).fetchone() == ('moved',)
+            for name in ('empty', 'moved'):
+                api(f'repositories/admin/{name}/tree', token=token, status=409)
+            with urlopen(base + '/metrics', timeout=5) as response:
+                assert 'jewel_repository_renames_pending 1' in response.read().decode().splitlines()
+            db.execute('DROP TRIGGER hold_rename')
+        server.kill()
+        server.wait(timeout=10)
+        cli('backup', '--output', backup, error='pending repository rename')
+        assert not backup.exists()
+        server = serve()
+        assert api('repositories/admin/moved/tree', token=admin)['empty_repository']
+        api('repositories/admin/empty/tree', token=token, status=404)
+        server.kill()
+        server.wait(timeout=10)
+        # A copied marker must not authorize rollback of an uncommitted move.
+        moved, stray = repo.parent/'moved.git', repo.parent/'stray.git'
+        nonce = secrets.token_hex(32)
+        witness = repo.parent/('.jewel-rename-' + nonce)
+        os.link(moved/'HEAD', witness)
+        cli('backup', '--output', backup, error='pending repository rename')
+        assert not backup.exists() and witness.samefile(moved/'HEAD')
+        with closing(sqlite3.connect(data/'jewel.db')) as db, db:
+            db.execute('''INSERT INTO repository_rename_intents VALUES(?, 'admin', 'moved', 'stray', ?,
+                       'fixture', 'fixture', 0)''', (empty_id, nonce))
+        moved.rename(stray)
+        proof = stray/'jewel-import-id'
+        proof.write_bytes(witness.read_bytes())
+        cli('serve', error='reconcile repository renames')
+        assert not moved.exists() and witness.exists() and proof.exists()
+        proof.unlink()
+        os.link(witness, proof)
+        server = serve()
+        assert api('repositories/admin/moved/tree', token=admin)['empty_repository']
+        assert not stray.exists() and not witness.exists() and not (moved/'jewel-import-id').exists()
+        print('Rename: closed paths after cleanup failure, backup fences, copied proof and both restart decisions OK')
         registration = dict(name='reuse', host='test.invalid', user='runner', role='deploy', region='east')
         replacement = api('servers', registration, admin, 201)['id']
         assert replacement != 'retired'
@@ -203,6 +245,7 @@ def exercise(root):
         api(replay + '/reviews', dict(pins, decision='approve'), admin, 201)
         with closing(sqlite3.connect(data / 'jewel.db')) as db:
             actor = db.execute("SELECT id FROM users WHERE username='admin'").fetchone()[0]
+            # Force SQLite to roll back after the real Git CAS, with no test hook in Jewel.
             db.execute("CREATE TRIGGER fail_merge BEFORE INSERT ON merge_revisions BEGIN SELECT RAISE(ABORT,'fail merge'); END")
             db.commit()
             api(path + '/merge', {}, admin, 500)
@@ -363,6 +406,8 @@ def exercise(root):
                 assert not api(hooks, token=admin)['items'][0]['paused']
             assert api(f'runs/{run}', token=token)['state'] == 'Paused'
             assert len(api('repositories', token=token)['items']) == 2
+            assert api('repositories/admin/moved/tree', token=admin)['empty_repository']
+            api('repositories', dict(owner='admin', name='EMPTY'), token, 400)
             assert api(path, token=admin)['state'] == 'merged'
             replayed = api(replay + '/diff', token=admin)
             assert replayed['merge_method'] == 'rebase' and replayed['merge_oid'] == tip

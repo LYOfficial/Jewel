@@ -508,6 +508,35 @@ If another user starts a push or initializes the repository, copy any drafts
 before refreshing. Check the new branch before trying again. You can also
 initialize the default branch by pushing with Git.
 
+## Rename a repository
+
+As a human superadmin, open **Repository settings → Rename repository**.
+Review both addresses before confirming. The old address stops working and
+cannot be reused, even by the same repository. There is no redirect. In each
+clone run `git remote set-url origin <new-clone-url>` and check `git ls-remote
+origin HEAD`. For SSH use the new SSH clone URL. Update external integrations
+that store the old path. Repository ID, refs, issues, access grants and PRs stay
+with the repository. Exact `repository:owner/name` model scopes move with it;
+choose another name if a model already targets the destination.
+
+Let Git transfers and editor operations finish. Apply the same Run and
+workflow precautions as for [a default branch switch](#switch-the-default-branch).
+After an uncertain receipt, check the repository list by ID and verify the
+remote before making any further change. A second rename cannot restore a
+retired address.
+
+The data volume must support hard links and atomic, no-replace directory
+renames. Startup and periodic maintenance reconcile `repository_rename_intents`
+against the SQLite commit decision. A moved but uncommitted directory returns
+to its old path only with matching hard links to its original `HEAD`. The
+`jewel-import-id` barrier blocks Git access during the move. Backup and restore
+reject outstanding intents or leftover witnesses. If startup fails or
+`jewel_repository_renames_pending` persists, stop Jewel and preserve the entire
+volume, including WAL, both paths, `.jewel-rename-*` and hard links. Do not
+delete markers or move directories manually. Restore a verified paired
+snapshot on a fresh volume when ownership cannot be established. For a
+downgrade, use the matching pre-upgrade database and Git snapshot together.
+
 ## Switch the default branch
 
 In **Repository settings**, select **Switch default branch**, choose an

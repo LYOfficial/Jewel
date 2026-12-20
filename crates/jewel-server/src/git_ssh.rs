@@ -186,6 +186,8 @@ pub async fn pack(
         "transfer.hideRefs=refs/replace/",
         "-c",
         "receive.fsckObjects=true",
+        "-c",
+        "receive.autogc=false",
     ]);
     if command == "receive-pack" {
         if let Some((budget, grant)) = receive {
@@ -270,7 +272,7 @@ pub async fn start(store: Store) -> Result<Option<Endpoint>> {
                 store: store.clone(),
                 identity: None,
                 channel: None,
-                task: None,
+                cancel: None,
                 v2: false,
             };
             let config = config.clone();
@@ -294,7 +296,7 @@ struct Client {
     store: Store,
     identity: Option<Identity>,
     channel: Option<Channel<Msg>>,
-    task: Option<AbortOnDrop>,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
     v2: bool,
 }
 
@@ -393,7 +395,7 @@ impl server::Handler for Client {
         reply: server::ChannelOpenHandle,
         _: &mut Session,
     ) -> Result<(), Self::Error> {
-        if self.identity.is_some() && self.channel.is_none() && self.task.is_none() {
+        if self.identity.is_some() && self.channel.is_none() && self.cancel.is_none() {
             self.channel = Some(channel);
             reply.accept().await;
         }
@@ -471,11 +473,17 @@ impl server::Handler for Client {
         let v2 = self.v2;
         let identity = identity.clone();
         let store = self.store.clone();
-        self.task = Some(AbortOnDrop(tokio::spawn(async move {
+        let (cancel, disconnected) = tokio::sync::oneshot::channel();
+        self.cancel = Some(cancel);
+        tokio::spawn(async move {
             let (mut rx, tx) = channel.split();
+            // Dropping the client cancels the transfer, not the reaper. Keep
+            // both the path and first-push reservation until Git has exited.
+            let path = repo.clone();
+            let mut running = None;
             let work = async {
                 let policy = receive.as_ref().map(|(budget, hook)| (*budget, Some(hook)));
-                let (mut process, _guard) = pack(&repo, cmd, policy).await?;
+                let (mut process, guard) = pack(&repo, cmd, policy).await?;
                 if cmd == "receive-pack" {
                     process.env("JEWEL_RECEIVE_TOKEN_PIN", serde_json::to_string(&grant)?);
                 }
@@ -484,11 +492,12 @@ impl server::Handler for Client {
                 }
                 process
                     .arg("--")
-                    .arg(&repo)
+                    .arg(&*repo)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null());
-                let (mut child, _group) = jewel_node::CommandGroup::spawn(&mut process)?;
+                let (child, group) = jewel_node::CommandGroup::spawn(&mut process)?;
+                let (child, _, _) = running.insert((child, group, guard));
                 let mut stdin = child.stdin.take().unwrap();
                 let mut stdout = child.stdout.take().unwrap();
                 let mut writer = tx.make_writer();
@@ -521,11 +530,23 @@ impl server::Handler for Client {
                     work.await
                 }
             };
-            let success = matches!(timeout(Duration::from_secs(600), run).await, Ok(Ok(true)));
+            let success = tokio::select! {
+                biased;
+                _ = disconnected => false,
+                result = timeout(Duration::from_secs(600), run) => matches!(result, Ok(Ok(true))),
+            };
+            if let Some((mut child, group, _guard)) = running {
+                drop(group);
+                if child.id().is_some() {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                }
+            }
+            drop(path);
             let _ = tx.eof().await;
             let _ = tx.exit_status(u32::from(!success)).await;
             let _ = tx.close().await;
-        })));
+        });
         Ok(())
     }
 }

@@ -242,9 +242,24 @@ repository and branch list again before taking any further action. Never retry
 the PUT automatically. Success records `repository.default_branch` in the audit
 log; neither branch tip nor existing PR targets are rewritten.
 
+`POST /api/v1/repositories/{owner}/{repo}/rename` requires the original
+human superadmin session. Send exactly `{"repository_id":"<id>","new_name":"site-v2"}`
+(4096 bytes maximum). The owner cannot change. Use 1–100 ASCII letters,
+digits, `_`, `-` or `.`, starting with a letter, digit or `_`. Device names,
+consecutive dots, a trailing dot, a `.git` suffix and case-only changes are
+invalid (400). Unknown fields or a positional array return 422. A stale ID
+or path, an occupied or retired name, a destination model scope, or concurrent
+work returns `409 repository_rename_conflict`. Low disk space returns 507.
+
+Success returns the updated `RepositoryRecord` directly (200, `private, no-store`)
+and records `repository.renamed`. The old address is retired permanently.
+After a timeout, a malformed receipt or `500 repository_rename_unconfirmed`,
+read `GET /api/v1/repositories` and match the immutable ID, owner and name.
+Never replay an uncertain POST. See [rename recovery](OPERATIONS.md#rename-a-repository).
+
 `POST /api/v1/repositories` reserves the owner and name together, ignoring
 ASCII case for collisions with existing repositories and pending creations
-or imports (400). The server rechecks the original session, password-change
+or imports, renames and retired names (400). The server rechecks the original session, password-change
 requirement and namespace permission before publication (403). The static
 API token is also supported. The repository row and `repository.created`
 audit event commit together. If the response is lost or you receive 500
@@ -361,6 +376,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/api/v1/repositories` | `{items}` contains the same readable repositories and capability flags as `bootstrap.repositories`. Responses are `private, no-store`. |
 | POST | `/api/v1/repositories` | `{owner,name,default_branch?,visibility?}` creates an empty bare repository. Defaults: `main`, `private`. |
 | GET, PUT | `/api/v1/repositories/{id}/default-branch` | Preview with `?target=...`, then confirm both branch tips and the default revision. |
+| POST | `/api/v1/repositories/{owner}/{repo}/rename` | Human superadmin only. Pin the current repository ID and specify a new name under the same owner. |
 | GET | `/api/v1/repositories/{owner}/{repo}/tree?ref_name=main&path=` | List a committed tree directory |
 | GET | `/api/v1/repositories/{owner}/{repo}/blob?ref_name=main&path=README.md` | Read a UTF-8 blob without NUL, up to 1 MiB. Use the full commit ID for a stable view. |
 | POST | `/api/v1/repositories/{owner}/{repo}/search` | Read permission. JSON `{branch,expected_head,query,directory?}` (8 KiB body). Exact branch head required, otherwise 409 `search_stale`. Case-sensitive literal, 1–128 characters, nonblank, single line. Directory is repository-relative, recursive and literal. Returns `{head,items:[{path,mode,line,before,after}],scanned,skipped,truncated}` with one snippet per matching line (1-based; insert the query between `before` and `after`). Use `head` for subsequent blob reads. |

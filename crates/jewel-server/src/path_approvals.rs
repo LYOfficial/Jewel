@@ -223,7 +223,7 @@ pub(super) enum Preview {
 pub(super) async fn preview(
     store: &Store,
     id: &str,
-    repo: PathBuf,
+    repo: RepositoryPath,
     diff: &jewel_git::DiffSummary,
 ) -> Result<Preview, StoreError> {
     // merge-tree --write-tree creates objects even for a read-only diff request.
@@ -273,7 +273,7 @@ pub(super) async fn preview(
 pub(super) async fn merge(
     store: &Store,
     pr: jewel_store::PullRequestRecord,
-    repo: PathBuf,
+    repo: RepositoryPath,
     source: String,
     target: String,
     session: Option<&str>,

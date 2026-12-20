@@ -9,6 +9,7 @@ import { CardHead, Empty, Field } from "./RunShared";
 import Webhooks from "./Webhooks";
 import { useResource } from "./useResource";
 import { validBranches } from "./repositoryRead";
+import RepositoryRename from "./RepositoryRename";
 import { policyReviewer } from "./pathApprovals";
 
 type Policy = { revision: number; rules: string };
@@ -402,11 +403,13 @@ export default function RepoSettings({
   data,
   api,
   refresh,
+  onRenamed,
 }: {
   repo: Repository;
   data: Pick<DataState, "identity" | "organizations">;
   api: Api;
   refresh: () => Promise<void>;
+  onRenamed: (next: Repository) => void;
 }) {
   const { tr } = useLanguage();
   const endpoint = `/api/v1/repositories/${repo.owner}/${repo.name}/models`;
@@ -416,11 +419,12 @@ export default function RepoSettings({
   const [receipt, setReceipt] = useState<Bindings>();
   const [attempt, retry] = useState(0);
   const admin = !!data.identity?.is_superadmin;
+  const canRename = data.identity?.is_superadmin === true && data.identity.user.kind === "human";
   const [error, setError] = useFeedback();
   const validate = useCallback((value: Bindings) => validBindings(value, repo.id), [repo.id]);
   const snapshot = useResource(api, endpoint, attempt, 15000, validate);
   // Refresh candidates too: a Harness can change independently of a binding.
-  const catalog = useResource(api, "/api/v1/models", attempt, 15000, validCatalog);
+  const catalog = useResource(api, "/api/v1/models", `${endpoint}:${attempt}`, 15000, validCatalog);
   const current = receipt ?? snapshot.value;
   const coder = draft?.coder ?? current?.items[0]?.model_id ?? "";
   const reviewer = draft?.reviewer ?? current?.items[1]?.model_id ?? "";
@@ -520,6 +524,7 @@ export default function RepoSettings({
   }
   const sections = [
     ["repo-general", tr("repositorySettings")],
+    ...(canRename ? [["repo-rename", tr("renameRepository")]] : []),
     ["repo-models", tr("agentModels")],
     ...(admin
       ? [
@@ -566,6 +571,7 @@ export default function RepoSettings({
             </div>
           </div>
         </div>
+        {canRename && <RepositoryRename repo={repo} api={api} onRenamed={onRenamed} />}
         <form
           id="repo-models"
           tabIndex={-1}

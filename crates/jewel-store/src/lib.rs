@@ -92,6 +92,7 @@ pub use releases::{
 mod repository_creation;
 pub use repository_creation::RepositoryCreation;
 mod repository_members;
+pub mod repository_rename;
 pub use repository_members::{RepositoryRoleChange, RepositoryRoster, VisibilityChange};
 mod reviewer;
 mod run_control;
@@ -479,6 +480,7 @@ pub struct ActivityCounts {
     pub release_archive_receipts: i64,
     pub unresolved_import_installs: i64,
     pub pending_repository_creations: i64,
+    pub pending_repository_renames: i64,
     pub pending_default_branches: i64,
     pub pending_pushes: i64,
     pub unconfirmed_pushes: i64,
@@ -1114,6 +1116,7 @@ impl Store {
         repository_creation::migrate(&pool).await?;
         repository_members::migrate(&pool).await?;
         default_branch::migrate(&pool).await?;
+        repository_rename::migrate(&pool).await?;
         git_tokens::migrate(&pool).await?;
         ssh_keys::migrate(&pool).await?;
         server_access::migrate(&pool).await?;
@@ -1306,6 +1309,7 @@ impl Store {
                          count(*) FILTER (WHERE due<=unixepoch()) overdue_artifact_uploads FROM artifact_uploads)
              CROSS JOIN (SELECT count(receipt) release_archive_receipts FROM release_archives)
              CROSS JOIN (SELECT count(*) pending_repository_creations FROM repository_creations)
+             CROSS JOIN (SELECT count(*) pending_repository_renames FROM repository_rename_intents)
              CROSS JOIN (SELECT count(*) pending_default_branches FROM default_branch_intents)
              CROSS JOIN (SELECT count(*) unresolved_import_installs FROM import_installs p
                          JOIN import_items i ON p.item_id=i.id LEFT JOIN import_queue q ON i.job_id=q.job_id
@@ -1385,6 +1389,21 @@ impl Store {
         {
             return Err(StoreError::InvalidValue(
                 "pending default branch change; recover before backup or restore".into(),
+            ));
+        }
+        if sqlx::query(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='repository_rename_intents'",
+        )
+        .fetch_optional(&mut db)
+        .await?
+        .is_some()
+            && sqlx::query("SELECT 1 FROM repository_rename_intents LIMIT 1")
+                .fetch_optional(&mut db)
+                .await?
+                .is_some()
+        {
+            return Err(StoreError::InvalidValue(
+                "pending repository rename; recover before backup or restore".into(),
             ));
         }
         let repos = sqlx::query_as("SELECT owner,name FROM repositories ORDER BY owner,name")
@@ -2413,7 +2432,7 @@ impl Store {
             return Err(StoreError::PullRequestChanged);
         }
         if state != "open" || sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM merge_intents m JOIN pull_requests p ON p.repository_id=m.repository_id AND p.target_branch=m.target_branch WHERE p.id=?1)
-            OR EXISTS(SELECT 1 FROM default_branch_intents d JOIN pull_requests p USING(repository_id) WHERE p.id=?1)")
+            OR EXISTS(SELECT 1 FROM switching_repositories d JOIN pull_requests p USING(repository_id) WHERE p.id=?1)")
             .bind(id).fetch_one(&mut *transaction).await? {
             return Err(StoreError::Conflict);
         }

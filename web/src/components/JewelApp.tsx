@@ -1901,8 +1901,10 @@ function RepositoriesPage({ data, onNewRepo }: { data: DataState; onNewRepo: () 
 
 function RepositoryPage({
   slug,
+  repo,
   data,
   refresh,
+  onRenamed,
   onVisibility,
   onCreated,
   onNewTask,
@@ -1910,8 +1912,10 @@ function RepositoryPage({
   api,
 }: {
   slug: string;
+  repo?: Repository;
   data: DataState;
   refresh: () => Promise<void>;
+  onRenamed: (next: Repository) => void;
   onVisibility: (id: string, visibility: string) => void;
   onCreated: (pr: PullRequest) => void;
   onNewTask: () => void;
@@ -1919,14 +1923,13 @@ function RepositoryPage({
   api: <T>(path: string, init?: RequestInit) => Promise<T>;
 }) {
   const { tr, term } = useLanguage();
-  const [repoSlug, section = "", issueId] = slug.split("/");
+  const [, section = "", issueId] = slug.split("/");
   const tab = section === "issue" ? "issues" : section;
-  const [owner, name] = decodeURIComponent(repoSlug).split("~");
   const [filter, setFilter] = useState("");
   const [proposed, setProposed] = useState<PullDraft>();
-  const repo = data.repositories.find((item) => item.owner === owner && item.name === name);
   if (!repo)
     return <Empty title={tr("repositoryNotFound")} action={<a href="#/repos">{tr("backToRepositoriesLabel")}</a>} />;
+  const { owner, name } = repo;
   const tasks = data.tasks.filter((t) => t.repository_id === repo.id);
   const runs = data.runs.filter((r) => tasks.some((t) => t.id === r.task_id));
   const prCount = data.pullRequests.filter((p) => p.repository_id === repo.id).length;
@@ -2006,7 +2009,7 @@ function RepositoryPage({
         <div className="grid min-w-0 gap-4 min-[960px]:grid-cols-[200px_minmax(0,1fr)]">
           {repo.project_access && (
             <PageBoundary inline>
-              <RepoSettings key={repo.id} repo={repo} data={data} api={api} refresh={refresh} />
+              <RepoSettings key={repo.id} repo={repo} data={data} api={api} refresh={refresh} onRenamed={onRenamed} />
             </PageBoundary>
           )}
           {repo.can_manage_members && (
@@ -3060,10 +3063,24 @@ function Application() {
   else if (path === "/repos") content = <RepositoriesPage data={data} onNewRepo={() => setModal("repo")} />;
   else if (path === "/imports" || path.startsWith("/imports/"))
     content = <ImportPage key={path} api={api} id={path.split("/")[2]} user={data.identity?.user.id} refresh={load} />;
-  else if (path.startsWith("/r/"))
+  else if (path.startsWith("/r/")) {
+    const slug = decodeURIComponent(path.split("/")[2]);
+    const repo = data.repositories.find((item) => `${item.owner}~${item.name}` === slug);
     content = (
       <RepositoryPage
-        key={path.split("/")[2]}
+        key={repo?.id ?? slug}
+        repo={repo}
+        onRenamed={(next) => {
+          // Keep the settings editors mounted while replacing the retired address.
+          const destination = `/r/${encodeURIComponent(`${next.owner}~${next.name}`)}/settings`;
+          history.replaceState(history.state, "", `#${destination}`);
+          setPath(destination);
+          setData((current) => ({
+            ...current,
+            repositories: current.repositories.map((r) => (r.id === next.id ? next : r)),
+          }));
+          void load();
+        }}
         refresh={load}
         onVisibility={updateVisibility}
         onCreated={(pr) => {
@@ -3077,7 +3094,7 @@ function Application() {
         api={api}
       />
     );
-  else if (teamApprovalRoute.test(path))
+  } else if (teamApprovalRoute.test(path))
     content = <TeamApprovalPage key={`${data.identity?.user.id}:${path}`} api={api} id={path.split("/")[2]} />;
   else if (path.startsWith("/pr/"))
     content =

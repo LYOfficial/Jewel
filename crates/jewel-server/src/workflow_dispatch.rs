@@ -49,7 +49,7 @@ pub(super) struct RunTarget {
 }
 
 pub(super) struct Target {
-    pub repo: PathBuf,
+    pub repo: RepositoryPath,
     pub branch: String,
     pub revision: String,
     pub files: Vec<String>,

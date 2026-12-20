@@ -101,6 +101,15 @@ export function validDeployments(items: Deployment[], counts: DataState["deploym
   );
 }
 
+export function validRepositories(items: DataState["repositories"]) {
+  return rows(
+    items,
+    (r) =>
+      [r.name, r.owner, r.default_branch, r.visibility, r.created_at].every(text) &&
+      [r.can_push, r.can_manage_members, r.project_access].every((v) => typeof v === "boolean"),
+  );
+}
+
 // Fail the whole bootstrap before publishing any navigation, grants or search entries.
 export function validDashboard(data: DataState) {
   if (!data?.status) return false;
@@ -129,12 +138,7 @@ export function validDashboard(data: DataState) {
             servers.every(
               (s) => s.permissions?.user_id === identity.user.id && s.role !== "trusted" && s.status !== "revoked",
             )))) &&
-    rows(
-      data.repositories,
-      (r) =>
-        [r.name, r.owner, r.default_branch, r.visibility, r.created_at].every(text) &&
-        [r.can_push, r.can_manage_members, r.project_access].every((v) => typeof v === "boolean"),
-    ) &&
+    validRepositories(data.repositories) &&
     rows(
       data.tasks,
       (t) =>

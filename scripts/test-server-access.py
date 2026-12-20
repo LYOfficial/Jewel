@@ -7,6 +7,7 @@ import runpy
 import secrets
 import sqlite3
 import subprocess
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
@@ -1176,6 +1177,152 @@ def check_code_refs(bare, git, path, user, head):
     run('symbolic-ref', '--delete', 'refs/tags/alias')
     run('symbolic-ref', '--delete', 'refs/heads/alias')
     print('Code reads: direct refs, exact commits, hidden checkpoints, aliases and replace refs OK')
+
+
+def check_repository_rename(browser, admin):
+    base = api.__globals__['base']
+    listing = base + '/api/v1/repositories'
+    owner, old, taken = 'rename-team', 'original', 'occupied'
+    api('organizations', dict(name='Rename team', slug=owner), admin, 201)
+    repo = api('repositories', dict(owner=owner, name=old), admin, 201)['repository']
+    api('repositories', dict(owner=owner, name=taken), admin, 201)
+    writes, errors = [], []
+
+    def url(name):
+        return f'{base}/#/r/{owner}~{name}/settings'
+
+    def open_settings(token):
+        state = dict(cookies=[], origins=[dict(origin=base, localStorage=[dict(name='jewel_token', value=token)])])
+        page = browser.new_page(storage_state=state, viewport=dict(width=375, height=812))
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        page.goto(url(old))
+        expect(page.locator('#repo-general')).to_be_visible()
+        return page
+
+    automated = open_settings(fixture['STATIC'])
+    expect(automated.locator('#repo-rename')).to_have_count(0)
+    automated.close()
+    page = open_settings(admin)
+    page.on('request', lambda r: writes.append((r.url, r.post_data_json)) if r.url.endswith('/rename') else None)
+    card = page.locator('#repo-rename')
+    field = card.get_by_role('textbox')
+    submit = card.locator('[type=submit]')
+    retry = card.get_by_role('button', name=m['renameCheck'], exact=True)
+    endpoint = f'{listing}/{owner}/{old}/rename'
+    policy = page.locator('#repo-policy textarea')
+    policy.fill('src/ @admin')
+    for bad in (old, old.upper(), 'project.GiT', 'a/b', 'a..b', 'a' * 101, 'con.txt', '-bad', 'bad.'):
+        field.fill(bad)
+        expect(submit).to_be_disabled()
+    field.fill('r' * 100)
+    for locale, width in [('en', 360), ('zh-TW', 1280), ('zh-CN', 375)]:
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        words = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        nav = page.get_by_role('navigation', name=words['repositorySettings'], exact=True)
+        nav.get_by_role('button', name=words['renameRepository'], exact=True).press('Enter')
+        expect(card).to_be_focused()
+        page.keyboard.press('Tab')
+        expect(card.get_by_label(words['newRepositoryName'], exact=True)).to_be_focused()
+        expect(card).to_contain_text(words['renameImpact'])
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if width < 820:
+            assert min(field.bounding_box()['height'], submit.bounding_box()['height']) >= 44
+        prompts = []
+        page.once('dialog', lambda d, log=prompts: (log.append(d.message), d.dismiss()))
+        field.press('Enter')
+        prompt = words['renameConfirm'].format(f'{owner}/{old}', f'{owner}/' + 'r' * 100)
+        assert prompts == [prompt + '\n' + words['renameImpact']]
+    assert not writes
+
+    # Matching a name alone would switch to the other repository after this 409.
+    field.fill(taken)
+    page.once('dialog', lambda d: d.accept())
+    with page.expect_response(endpoint) as conflict, page.expect_response(listing):
+        submit.click()
+    assert conflict.value.status == 409 and conflict.value.json()['code'] == 'repository_rename_conflict'
+    expect(card.get_by_role('alert')).to_contain_text(m['errors']['repository_rename_conflict'])
+    expect(field).to_have_value(taken)
+    expect(page).to_have_url(url(old))
+    expect(submit).to_have_count(0)
+    retry.click()
+    expect(field).to_be_editable()
+    assert writes == [(endpoint, dict(repository_id=repo['id'], new_name=taken))]
+
+    def check_saved(name):
+        expect(page).to_have_url(url(name))
+        expect(page.locator('#view h1')).to_have_text(f'{owner}/{name}')
+        expect(card.get_by_role('status')).to_contain_text(m['renameSaved'].format(f'{owner}/{name}'))
+        expect(card.locator('code')).to_have_text(f'git remote set-url origin {base}/git/{owner}/{name}.git')
+        expect(field).to_have_value('')
+        expect(policy).to_have_value('src/ @admin')
+        expect(policy).to_be_editable()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+    field.fill('renamed')
+    page.once('dialog', lambda d: d.accept())
+    with page.expect_response(endpoint) as saved, page.expect_response(base + '/api/v1/bootstrap'):
+        field.press('Enter')
+    assert saved.value.status == 200 and saved.value.json() == dict(repo, name='renamed')
+    check_saved('renamed')
+
+    def lose_receipt(route):
+        response = route.fetch()
+        assert response.status == 200 and response.json() == dict(repo, name='recovered')
+        route.abort()
+
+    # A failed read-back must leave only the GET available, never another POST.
+    second = f'{listing}/{owner}/renamed/rename'
+    page.route(second, lose_receipt, times=1)
+    page.route(listing, lambda r: r.fulfill(status=200, json=dict(items=[])), times=1)
+    field.fill('recovered')
+    page.once('dialog', lambda d: d.accept())
+    with page.expect_response(listing):
+        submit.click()
+    expect(card.get_by_role('alert')).to_have_text(m['renameUnconfirmed'])
+    expect(field).to_have_value('recovered')
+    expect(field).not_to_be_editable()
+    expect(submit).to_have_count(0)
+    expect(page).to_have_url(url('renamed'))
+    with page.expect_response(listing):
+        retry.press('Enter')
+    check_saved('recovered')
+
+    # A plausible id/name pair is not a complete 200 receipt. Even when the list
+    # still shows the old name, repeated checks cannot replay the original request.
+    third = f'{listing}/{owner}/recovered/rename'
+    partial = dict(id=repo['id'], owner=owner, name='incomplete')
+    page.route(third, lambda r: r.fulfill(status=200, json=partial), times=1)
+    field.fill('incomplete')
+    page.once('dialog', lambda d: d.accept())
+    with page.expect_response(listing):
+        submit.click()
+    expect(card.get_by_role('alert')).to_contain_text(m['renameUnconfirmed'])
+    with page.expect_response(listing):
+        retry.click()
+    expect(card.get_by_role('alert')).to_contain_text(m['renameCurrent'].format(f'{owner}/recovered'))
+    expect(field).to_have_value('incomplete')
+    expect(submit).to_have_count(0)
+    expect(page).to_have_url(url('recovered'))
+    expected = [(endpoint, taken), (endpoint, 'renamed'), (second, 'recovered'), (third, 'incomplete')]
+    assert writes == [(path, dict(repository_id=repo['id'], new_name=name)) for path, name in expected]
+
+    # Simulate a changed session while this document still holds the draft.
+    reads = []
+    page.on('request', lambda r: reads.append(r.method) if r.url == listing else None)
+    page.evaluate('value => localStorage.setItem("jewel_token", value)', fixture['STATIC'])
+    retry.click()
+    expect(card.get_by_role('alert')).to_have_text(m['sessionChanged'])
+    expect(field).to_have_value('incomplete')
+    assert not reads and len(writes) == len(expected)
+    page.once('dialog', lambda d: d.accept())
+    page.goto(base + '/#/repos')
+    expect(page.locator(f'a[href="#/r/{owner}~recovered"]')).to_be_visible()
+    for name in (old, 'renamed'):
+        expect(page.locator(f'a[href="#/r/{owner}~{name}"]')).to_have_count(0)
+    page.close()
+    assert not errors, errors
+    print('Repository rename: admin, keyboard, three locales, conflict, drafts, real rename and lost receipt OK')
 
 
 def check_default_branch(page, base, admin, directory):
@@ -5397,6 +5544,7 @@ def exercise(directory, admin, password, browser, extra_secrets):
     check_repository_visibility(directory, base, member, admin, user, alice, page)
     check_team_signatures(base, page, member, admin, user, alice)
     check_default_branch(page, base, admin, directory)
+    check_repository_rename(browser, admin)
     check_model_revoke(page, member, base, admin, user, alice)
     check_account_change(member, base, password)
     assert not errors, errors
@@ -5407,6 +5555,9 @@ if __name__ == '__main__':
     with fixture['instance'](extra_secrets=extra_secrets) as instance, sync_playwright() as playwright:
         chrome = playwright.chromium.launch(channel='chrome')
         try:
-            exercise(*instance, chrome, extra_secrets)
+            if sys.argv[1:] == ['--repository-rename']:
+                check_repository_rename(chrome, instance[1])
+            else:
+                exercise(*instance, chrome, extra_secrets)
         finally:
             chrome.close()

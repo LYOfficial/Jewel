@@ -175,7 +175,7 @@ fn release_error(error: StoreError) -> Response {
 }
 
 struct Source {
-    repo: PathBuf,
+    repo: RepositoryPath,
     pin: ReleasePin,
     plan: jewel_actions::GeneratedDeploymentPlan,
 }
@@ -261,7 +261,7 @@ async fn preview_costs(
     slot: tokio::sync::SemaphorePermit<'static>,
 ) -> Result<(usize, Transport, Option<ReleaseEstimate>)> {
     let revision = &source.pin.revision;
-    let mut archive = archive(source.repo.clone(), revision).await?;
+    let mut archive = archive(&source.repo, revision).await?;
     let size = archive.len();
     let forced = preference == Preference::GitBuild;
     let compare = preference == Preference::Auto && git_capable && link.is_some();
@@ -494,7 +494,7 @@ impl std::fmt::Display for ArchiveTooLarge {
 
 impl std::error::Error for ArchiveTooLarge {}
 
-async fn archive(path: PathBuf, revision: &str) -> Result<Vec<u8>> {
+async fn archive(path: &FsPath, revision: &str) -> Result<Vec<u8>> {
     let mut child = TokioCommand::new("git")
         .args(["--no-replace-objects", "archive", "--format=tar", revision])
         .current_dir(path)
@@ -576,7 +576,7 @@ async fn transfer(
     let retention = capabilities["archive_retention"] == 1;
     let data = timeout(
         Duration::from_secs(30),
-        archive(repo.clone(), &deployment.revision),
+        archive(&repo, &deployment.revision),
     )
     .await??;
     let hash = digest(&data);

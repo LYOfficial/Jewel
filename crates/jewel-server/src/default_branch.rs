@@ -153,6 +153,9 @@ async fn resolve(store: &Store, repo: &FsPath, nonce: &str) -> Result<(), StoreE
 
 fn recover_one(store: &Store, i: &Intent) -> Result<()> {
     let repo = path(&i.owner, &i.name)?;
+    let Some(_lease) = RepositoryPath::open(repo.clone()) else {
+        return Ok(());
+    };
     // The data root has a single owner. Never race an active publisher, even
     // between the reservation and the creation of the first witness.
     let Ok(_guard) = git_ssh::Seed::reserve(&repo) else {
@@ -251,7 +254,8 @@ pub(super) async fn preview(
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS.into_response())?;
     let result = tokio::task::spawn_blocking(move || -> Result<_> {
         let _slot = slot;
-        let repo = path(&before.owner, &before.name)?;
+        let repo =
+            RepositoryPath::open(path(&before.owner, &before.name)?).context("repository busy")?;
         ensure!(
             visible(&repo) && contents(&repo.join("HEAD"))? == reference(&before.default_branch)
         );
@@ -291,6 +295,7 @@ fn publish(
     pin: &DefaultBranchChange,
 ) -> Result<Snapshot, StoreError> {
     let repo = path(&snapshot.owner, &snapshot.name).map_err(|_| StoreError::Conflict)?;
+    let _lease = RepositoryPath::open(repo.clone()).ok_or(StoreError::Conflict)?;
     let _guard = git_ssh::Seed::reserve(&repo).map_err(|_| StoreError::Conflict)?;
     data_disk::journal(&repo)?;
     let runtime = tokio::runtime::Handle::current();

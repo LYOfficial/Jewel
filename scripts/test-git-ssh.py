@@ -934,11 +934,24 @@ jobs:
         sha = git('rev-parse', 'HEAD').strip()
         bare = data / 'repos/admin/demo.git'
         git('-C', bare, 'update-ref', 'refs/jewel/runs/hidden', sha.decode())
+        rename = dict(repository_id=repository['id'], new_name='renamed')
+
+        def reject_busy_rename():
+            result = api('repositories/admin/demo/rename', rename, admin, 409)
+            assert result['code'] == 'repository_rename_conflict'
+            assert bare.is_dir() and not (bare.parent / 'renamed.git').exists()
+
         temporary = api('auth/login', dict(username='admin', password=password))['token']
-        revoke_upload(http, temporary, lambda: api('auth/logout', {}, temporary, 204))
+
+        def revoke_after_staging():
+            reject_busy_rename()
+            api('auth/logout', {}, temporary, 204)
+
+        revoke_upload(http, temporary, revoke_after_staging)
         locked = max(data.glob('.receive-*'), key=lambda p: p.stat().st_mtime_ns) / 'capacity-only/reference-transaction'
         target = 'refs/heads/key-replaced'
         with revoke_ssh_fetch(env, remote), locked_push(locked, root, bare, env, remote, 'HEAD:' + target):
+            reject_busy_rename()
             api(f"git-keys/{item['id']}/remove", {}, admin, 204)
             api('git-keys', body, admin, 201)
             replacement, = api('git-keys', token=admin)['items']
@@ -978,10 +991,15 @@ jobs:
         switch = 'repositories/' + repository['id'] + '/default-branch'
         pin = api(switch+'?target=key-replaced', token=admin)
         late = api('auth/login', dict(username='admin', password=password))['token']
-        locked_web_write(bare, switch, pin, late, lambda: api('auth/logout', {}, late, 204))
+        def revoke_locked_editor():
+            reject_busy_rename()
+            api('auth/logout', {}, late, 204)
+
+        locked_web_write(bare, switch, pin, late, revoke_locked_editor)
         for url in [http, remote]:
             connection = env if url == remote else dict(env, GIT_CONFIG_VALUE_0='Authorization: Bearer '+fixture['STATIC'])
             with locked_push(locked, root, bare, connection, url, 'HEAD:refs/heads/stale-receive'):
+                reject_busy_rename()
                 assert api(switch, pin, admin, method='PUT')['change'] == pin
             git('-C', bare, 'show-ref', '--verify', '--quiet', 'refs/heads/stale-receive', fail=True)
             assert b'ref: '+target.encode()+b'\tHEAD' in git('ls-remote', '--symref', url, 'HEAD')
@@ -991,6 +1009,20 @@ jobs:
             api(switch, pin, admin, 409, method='PUT')
             pin = api(switch+'?target=key-replaced', token=admin)
         print('Default branch: locked logout, stale HTTP/SSH pushes, remote HEAD and protection OK')
+        print('Repository rename rejected during HTTP staging, SSH and HTTP ref transactions and locked default change OK')
+        sample = api('repositories', dict(owner='admin', name='transfer', default_branch='trunk'), admin, 201)['repository']
+        old_url = remote.replace('/demo.git', '/transfer.git')
+        new_url = remote.replace('/demo.git', '/transfer-new.git')
+        git('push', old_url, 'trunk')
+        git('clone', '-q', '--bare', old_url, 'transfer.git')
+        move = dict(repository_id=sample['id'], new_name='transfer-new')
+        assert api('repositories/admin/transfer/rename', move, admin)['id'] == sample['id']
+        git('-C', 'transfer.git', 'ls-remote', 'origin', fail=True)
+        git('-C', 'transfer.git', 'remote', 'set-url', 'origin', new_url)
+        assert git('-C', 'transfer.git', 'ls-remote', 'origin', 'HEAD').split() == [sha, b'HEAD']
+        git('-C', 'transfer.git', 'push', 'origin', 'HEAD:refs/heads/renamed')
+        assert git('ls-remote', http.replace('/demo.git', '/transfer-new.git'), 'refs/heads/renamed').split()[0] == sha
+        print('SSH clone and remote set-url: old URL denied, HEAD preserved, pushed branch verified by HTTP OK')
         git('push', remote, ':' + target)
         print('Live Git access: mid-upload sign-out and same-key re-registration after ref lock rejected OK')
         organization_push(data, admin, root, env, http, remote, git)

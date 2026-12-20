@@ -111,7 +111,7 @@ async fn request_file(headers: &HeaderMap, body: Body, limit: u64) -> Result<Inp
 }
 
 pub(super) async fn rpc(
-    path: PathBuf,
+    path: RepositoryPath,
     command: &str,
     headers: HeaderMap,
     body: Body,
@@ -183,7 +183,7 @@ pub(super) async fn rpc(
     };
     process
         .args(["--stateless-rpc", "--"])
-        .arg(&path)
+        .arg(&*path)
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let Ok((mut child, group)) = jewel_node::CommandGroup::spawn(&mut process) else {
@@ -198,10 +198,11 @@ pub(super) async fn rpc(
     tokio::spawn(async move {
         // Keep the first-push reservation until the child has exited. A closed
         // HTTP response must also cancel a child blocked before its first byte.
-        let _resources = (slot, guard, group);
+        let _resources = (slot, guard, group, path.clone());
         // A stalled client cannot keep a timed-out child or its slot alive
         // waiting for space to report a truncated response.
         let Ok(failure) = sender.reserve().await else {
+            let _ = child.kill().await;
             return;
         };
         let stdin = child.stdin.take();

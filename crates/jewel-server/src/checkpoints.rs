@@ -21,7 +21,7 @@ pub(super) struct Append {
     expected_commit: Option<String>,
 }
 
-fn repository(task: &TaskRecord) -> Result<PathBuf, Response> {
+fn repository(task: &TaskRecord) -> Result<RepositoryPath, Response> {
     browse_repository_path(&task.repository_owner, &task.repository_name)
         .map_err(IntoResponse::into_response)
 }

@@ -205,6 +205,23 @@ def check_locale(page, db, base, lang, m):
         expect(empty).to_have_count(0)
         if not index:
             layout('error')
+    if width == 390:
+        # Exercise narrow glyphs independently of the host fonts. activate() rechecks the restored button before tapping.
+        box = retry.bounding_box()
+        assert min(box['width'], box['height']) >= 44, (lang, width, 'retry original', box)
+        narrow = retry.evaluate('''el => {
+            const style = el.getAttribute('style');
+            try {
+                el.style.fontSize = '2px';
+                const {width, height} = el.getBoundingClientRect();
+                return {width, height, fontSize: getComputedStyle(el).fontSize};
+            } finally {
+                if (style === null) el.removeAttribute('style');
+                else el.setAttribute('style', style);
+            }
+        }''')
+        assert narrow['fontSize'] == '2px' and min(narrow['width'], narrow['height']) >= 44, (
+            lang, width, 'retry narrow glyphs', box, narrow)
     real(retry, PARTIAL, 'recovered')
     simulate(refresh, {}, status=503)
     expect(panel.get_by_role('alert')).to_be_visible()

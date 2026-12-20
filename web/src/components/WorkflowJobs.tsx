@@ -100,7 +100,7 @@ function JobArtifacts({ api, job, admin }: { api: Api; job: Job; admin: boolean 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <b className="text-[var(--muted)]">{tr("artifacts")}</b>
         <button
-          className="j-btn j-btn-sm max-[820px]:min-h-11"
+          className="j-btn j-btn-sm max-[820px]:min-h-11 max-[820px]:min-w-11"
           disabled={!value && !error}
           onClick={() => reload((n) => n + 1)}
         >

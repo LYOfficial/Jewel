@@ -111,10 +111,11 @@ export default function ServersPage({
               server={server}
               refresh={refresh}
               admin={!!data.identity?.is_superadmin}
+              canOffboard={data.identity?.is_superadmin === true && data.identity.user.kind === "human"}
               onProbe={(action) => onProbe(server.id, action)}
               onOffboard={(done) => {
-                if (done) setRemoved(server.name);
-                void refresh();
+                setRemoved(done ? server.name : "");
+                return refresh();
               }}
               key={`${server.id}:${!!data.identity?.is_superadmin}:${!!server.permissions?.manage}:${!!server.permissions?.operate}`}
             />
@@ -215,13 +216,15 @@ function ServerCard({
   server,
   onProbe,
   onOffboard,
+  canOffboard,
   admin,
 }: {
   api: Api;
   refresh: () => Promise<void>;
   server: Server;
   onProbe: (action: ProbeAction) => Promise<Probe>;
-  onOffboard: (done: boolean) => void;
+  onOffboard: (done: boolean) => Promise<void>;
+  canOffboard: boolean;
   admin: boolean;
 }) {
   const { tr, term, time, locale } = useLanguage();
@@ -470,7 +473,7 @@ function ServerCard({
               <ProbeHistory api={api} server={server} />
             </PageBoundary>
           )}
-          {admin && !!server.host_key_confirmed && (
+          {canOffboard && !!server.host_key_confirmed && (
             <PageBoundary inline>
               <OffboardServer
                 api={api}

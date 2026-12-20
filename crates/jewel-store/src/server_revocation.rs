@@ -110,6 +110,7 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
 pub enum Revocation {
     Check,
     Start { archives: i64 },
+    Disable { archives: i64 },
     Retry,
     Finish,
 }
@@ -138,15 +139,20 @@ impl Store {
             || fingerprint.is_empty()
             || match action {
                 Revocation::Check => status != server.status,
-                Revocation::Start { .. } => pending || status != server.status,
+                Revocation::Start { .. } | Revocation::Disable { .. } => {
+                    pending || status != server.status
+                }
                 Revocation::Retry | Revocation::Finish => !pending,
             }
         {
             return Err(StoreError::Conflict);
         }
+        // A lost pull receipt must still be reconciled through this ready host.
+        // Registrations already revoking before upgrade can only finish removal.
         let blocked: Option<String> = sqlx::query_scalar("SELECT CASE
             WHEN EXISTS(SELECT 1 FROM server_rotations WHERE server_id=?1) THEN 'revoke_rotation'
             WHEN EXISTS(SELECT 1 FROM server_grants WHERE server_id=?1) THEN 'revoke_grants'
+            WHEN NOT ?2 AND EXISTS(SELECT 1 FROM registry_pulls WHERE server_id=?1 AND state='pending') THEN 'revoke_pull'
             WHEN EXISTS(SELECT 1 FROM worker_slots WHERE worker=?1)
               OR EXISTS(SELECT 1 FROM live_workspaces WHERE worker=?1)
               OR EXISTS(SELECT 1 FROM jobs WHERE runner_server_id=?1 AND (state='running' OR (state='queued' AND NOT auto_assign))) THEN 'revoke_jobs'
@@ -161,7 +167,7 @@ impl Store {
               OR EXISTS(SELECT 1 FROM job_artifacts a JOIN jobs j ON j.id=a.job_id
                 LEFT JOIN artifact_sources x ON x.job_id=a.job_id AND x.digest=a.digest
                 WHERE x.server_id IS NULL AND j.runner_server_id=?1) THEN 'revoke_artifacts' END")
-            .bind(id).fetch_one(&mut *tx).await?;
+            .bind(id).bind(pending).fetch_one(&mut *tx).await?;
         if let Some(code) = blocked {
             return Err(StoreError::InvalidTransition(code));
         }
@@ -172,7 +178,8 @@ impl Store {
                 tx.commit().await?;
                 return Ok(archives);
             }
-            Revocation::Start { archives: expected } => {
+            Revocation::Start { archives: expected }
+            | Revocation::Disable { archives: expected } => {
                 if archives != expected {
                     return Err(StoreError::Conflict);
                 }
@@ -180,7 +187,11 @@ impl Store {
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;
-                "revoking"
+                if matches!(action, Revocation::Disable { .. }) {
+                    "disabled_local"
+                } else {
+                    "revoking"
+                }
             }
             Revocation::Retry => "retry",
             Revocation::Finish => {
@@ -411,9 +422,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn revocation_survives_interruption_and_fences_late_operations() -> Result<(), StoreError>
-    {
+    async fn worker_fixture() -> Result<(std::path::PathBuf, Store, String), StoreError> {
         let path = std::env::temp_dir().join(format!("revoke-{}.db", uuid::Uuid::now_v7()));
         let store = Store::connect(&path).await?;
         sqlx::raw_sql("INSERT INTO users(id,username,display_name,is_superadmin) VALUES('a','admin','Admin',1),('m','member','Member',0);
@@ -427,8 +436,169 @@ mod tests {
             INSERT INTO jobs(id,run_id,workflow_name,job_key,commands,trust_level,runner_server_id,max_attempts,auto_assign)
             VALUES('j','run','ci','build','[[\"true\"]]','presubmit','s',3,0);")
             .execute(store.pool()).await?;
-        let row = store.server("s").await?;
         let session = store.issue_password_session("a", "unused").await?;
+        Ok((path, store, session))
+    }
+
+    #[tokio::test]
+    async fn disable_rechecks_preview_and_rolls_back_on_audit_failure() -> Result<(), StoreError> {
+        let (path, store, session) = worker_fixture().await?;
+        let row = store.update_server_status("s", "offline").await?;
+        let disable = Revocation::Disable { archives: 0 };
+        let revoke = |step| {
+            with_request_actor(
+                "a".into(),
+                store.revoke_server(&session, &row, &[1], "key", step),
+            )
+        };
+        assert!(
+            matches!(revoke(disable).await, Err(StoreError::InvalidTransition(code)) if code == "revoke_jobs")
+        );
+        sqlx::query("UPDATE jobs SET state='failed'")
+            .execute(store.pool())
+            .await?;
+        let other = store.issue_password_session("a", "unused").await?;
+        let preview = store.revoke_server(&other, &row, &[1], "key", Revocation::Check);
+        assert_eq!(with_request_actor("a".into(), preview).await?, 0);
+        store.revoke_session(&other).await?;
+        assert!(matches!(
+            with_request_actor(
+                "a".into(),
+                store.revoke_server(&other, &row, &[1], "key", disable)
+            )
+            .await,
+            Err(StoreError::Forbidden)
+        ));
+        for sql in [
+            "UPDATE servers SET host_key_fingerprint='new-pin'",
+            "UPDATE servers SET host_key_fingerprint='pin'; UPDATE server_keys SET ciphertext=x'02'",
+        ] {
+            sqlx::raw_sql(sql).execute(store.pool()).await?;
+            assert!(matches!(revoke(disable).await, Err(StoreError::Conflict)));
+        }
+        sqlx::raw_sql(
+            "UPDATE server_keys SET ciphertext=x'01';
+            CREATE TRIGGER fail_disable BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.event'='server.revoke' AND NEW.event->>'$.phase'='disabled_local'
+            BEGIN SELECT RAISE(ABORT,'failed'); END",
+        )
+        .execute(store.pool())
+        .await?;
+        assert!(matches!(
+            revoke(disable).await,
+            Err(StoreError::Database(_))
+        ));
+        assert_eq!(store.server("s").await?, row);
+        assert_eq!(store.server_key("s").await?, Some(vec![1]));
+        sqlx::query("DROP TRIGGER fail_disable")
+            .execute(store.pool())
+            .await?;
+        assert_eq!(revoke(disable).await?, 0);
+        assert!(matches!(revoke(disable).await, Err(StoreError::Conflict)));
+        let events: Vec<sqlx::types::Json<serde_json::Value>> = sqlx::query_scalar(
+            "SELECT event FROM audit_log WHERE event->>'$.event'='server.revoke'",
+        )
+        .fetch_all(store.pool())
+        .await?;
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].0,
+            json!({
+                "event": "server.revoke", "actor": "a", "server_id": "s",
+                "phase": "disabled_local", "key": "key", "host_key": "pin", "archives": 0
+            })
+        );
+        store.pool.close().await;
+        crate::remove_fixture_files(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disable_fences_work_after_restart_and_allows_revocation() -> Result<(), StoreError> {
+        let (path, store, session) = worker_fixture().await?;
+        let row = store.server("s").await?;
+        sqlx::query("UPDATE jobs SET auto_assign=1,runner_server_id=NULL,workflow_deadline=unixepoch()+3600")
+            .execute(store.pool()).await?;
+        let node = json!({"job_sandbox":1,"job_deadline":1});
+        let ready = store
+            .record_server_probe(&row, None, Ok((&node, &serde_json::Value::Null)))
+            .await?;
+        assert_eq!(store.queued_jobs(1).await?.len(), 1);
+        let disable = Revocation::Disable { archives: 0 };
+        with_request_actor(
+            "a".into(),
+            store.revoke_server(&session, &ready, &[1], "key", disable),
+        )
+        .await?;
+        store.pool.close().await;
+
+        let store = Store::connect(&path).await?;
+        let pending = store.server("s").await?;
+        assert_eq!(pending.status, "revoking");
+        assert_eq!(store.activity_counts().await?.pending_revocations, 1);
+        assert!(matches!(
+            store.check_server_name("machine").await,
+            Err(StoreError::ServerNameTaken)
+        ));
+        assert!(matches!(
+            store.server_key("s").await,
+            Err(StoreError::Conflict)
+        ));
+        assert!(store.queued_jobs(1).await?.is_empty());
+        assert!(matches!(
+            store.claim_job("j").await,
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(store.job("j").await?.state, "queued");
+        assert!(matches!(
+            store
+                .record_server_probe(&pending, None, Ok((&node, &serde_json::Value::Null)))
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        for access in [crate::ServerAccess::Operate, crate::ServerAccess::Probe] {
+            let action = store.admit_server_action(&session, &ready, access, "{}");
+            assert!(matches!(
+                with_request_actor("a".into(), action).await,
+                Err(StoreError::Forbidden)
+            ));
+        }
+        let key = with_request_actor("a".into(), store.server_rotation("s", &session, true))
+            .await?
+            .current;
+        assert_eq!(key, [1]);
+        let resume = |step| {
+            with_request_actor(
+                "a".into(),
+                store.revoke_server(&session, &pending, &key, "key", step),
+            )
+        };
+        assert_eq!(resume(Revocation::Check).await?, 0);
+        for step in [disable, Revocation::Start { archives: 0 }] {
+            assert!(matches!(resume(step).await, Err(StoreError::Conflict)));
+        }
+        resume(Revocation::Retry).await?;
+        resume(Revocation::Finish).await?;
+        assert_eq!(store.server("s").await?.status, "revoked");
+        store.check_server_name("machine").await?;
+        assert!(matches!(
+            with_request_actor("a".into(), store.server_rotation("s", &session, true)).await,
+            Err(StoreError::NotFound)
+        ));
+        let phases: Vec<String> = sqlx::query_scalar(
+            "SELECT event->>'$.phase' FROM audit_log WHERE event->>'$.event'='server.revoke' ORDER BY rowid",
+        ).fetch_all(store.pool()).await?;
+        assert_eq!(phases, ["disabled_local", "retry", "revoked"]);
+        store.pool.close().await;
+        crate::remove_fixture_files(path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revocation_survives_interruption_and_fences_late_operations() -> Result<(), StoreError>
+    {
+        let (path, store, session) = worker_fixture().await?;
+        let row = store.server("s").await?;
         let start = || {
             store.revoke_server(
                 &session,
@@ -448,7 +618,8 @@ mod tests {
             ("DELETE FROM agent_dispatch; INSERT INTO server_grants VALUES('s','m',1,0,0,0)","revoke_grants"),
             ("DELETE FROM server_grants; INSERT INTO artifact_uploads(receipt,digest,server_id,job_id,job_version,admin) VALUES('r','d','s','j',1,1)","revoke_artifacts"),
             ("DELETE FROM artifact_uploads; INSERT INTO artifacts(digest,size,media_type,retention_until) VALUES('d',1,'bin',CURRENT_TIMESTAMP); INSERT INTO artifact_copies(digest,server_id,receipt) VALUES('d','s','r')", "revoke_artifacts"),
-            ("DELETE FROM artifact_copies; INSERT INTO server_rotations VALUES('s',x'02',0)","revoke_rotation"),
+            ("DELETE FROM artifact_copies; INSERT INTO registry_pulls(operation_id,server_id,target_pin,repository,digest,version) VALUES('op','s','pin','repo','digest','version')", "revoke_pull"),
+            ("UPDATE registry_pulls SET state='failed'; INSERT INTO server_rotations VALUES('s',x'02',0)","revoke_rotation"),
         ] {
             sqlx::raw_sql(sql).execute(store.pool()).await?;
             assert!(matches!(with_request_actor("a".into(),start()).await,Err(StoreError::InvalidTransition(code)) if code==expected));
@@ -634,6 +805,10 @@ mod tests {
             .transition_run("bound", jewel_core::RunState::Cancelled, "stop")
             .await?;
         assert_eq!(revoke(Revocation::Check).await?, 1);
+        assert!(matches!(
+            revoke(Revocation::Disable { archives: 0 }).await,
+            Err(StoreError::Conflict)
+        ));
         assert!(revoke(Revocation::Start { archives: 0 }).await.is_err());
         revoke(Revocation::Start { archives: 1 }).await?;
         assert!(store.create_deployment("d2", &input).await.is_err());

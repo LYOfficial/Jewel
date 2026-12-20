@@ -32,7 +32,15 @@ pub(super) fn access(id: &str) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> 
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Action {
     Check {},
-    Apply { confirm: bool, expected: Preview },
+    Disable {
+        confirm: bool,
+        name: String,
+        expected: Preview,
+    },
+    Apply {
+        confirm: bool,
+        expected: Preview,
+    },
 }
 
 #[derive(Deserialize, Serialize, PartialEq, utoipa::ToSchema)]
@@ -50,6 +58,11 @@ pub(super) struct Preview {
 #[serde(untagged)]
 enum ServerRevocationReceipt {
     Check(Preview),
+    Disabled {
+        #[schema(pattern = "^disabled_local$")]
+        phase: &'static str,
+        key: String,
+    },
     Removed {
         #[schema(pattern = "^revoked$")]
         phase: &'static str,
@@ -82,7 +95,7 @@ fn remote(e: SshClientError) -> Response {
     }
 }
 
-/// Superadmin only. Echo the checked preview to remove the dedicated SSH key.
+/// Superadmin only. Echo the checked preview to disable locally or remove the dedicated SSH key.
 #[utoipa::path(post, path = "/api/v1/servers/{id}/revoke", operation_id = "revoke_server", tag = "Servers",
     request_body = Action, responses((status = 200, body = ServerRevocationReceipt),
         (status = 409, description = "Unavailable, blocked, changed or needs inspection"),
@@ -147,6 +160,23 @@ async fn revoke(
     match action {
         Action::Check {} => {
             return Ok(Json(ServerRevocationReceipt::Check(preview)).into_response())
+        }
+        Action::Disable {
+            confirm: true,
+            name,
+            expected,
+        } if !pending && name == row.name && expected == preview => {
+            // Exclude active SSH users without dialing the unavailable host.
+            // The durable fence retains the envelope for a later Apply.
+            let _exclusive = gate(id).try_write_owned().map_err(|_| busy())?;
+            transition(Revocation::Disable { archives })
+                .await
+                .map_err(db_error)?;
+            return Ok(Json(ServerRevocationReceipt::Disabled {
+                phase: "disabled_local",
+                key: fingerprint,
+            })
+            .into_response());
         }
         Action::Apply {
             confirm: true,

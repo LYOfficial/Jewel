@@ -1201,6 +1201,8 @@ def check_registry_pulls(call, directory, admin, alice, extra):
                 if mode == 'disconnect':
                     Forge.restart()
                     pending(1)
+                    revoke = 'servers/' + peer.server_id + '/revoke'
+                    assert call(revoke, dict(action='check'), 409)['code'] == 'revoke_pull'
                     assert call(detail) == result and result in call(path)['items']
                     call(path, form(), 409)
                     peer.mode = 'pending'
@@ -1216,6 +1218,7 @@ def check_registry_pulls(call, directory, admin, alice, extra):
             assert peer.calls == expected
         assert len(call(path)['items']) == 6
         pending(0)
+        assert api(revoke, dict(action='check'), admin)['pending'] is False
         events = call('admin/audit/search', dict(q=operation))['items']
         assert [e['event'] for e in events] == ['registry.pull_verified', 'registry.pull_admitted']
         assert not any(marker in json.dumps(call(path)) for marker in (peer.secret, peer.username))
@@ -1940,6 +1943,23 @@ def check_remote_actions(call, spec, server, admin, alice):
         assert not schema.is_valid(extra)
         api(path, extra, admin, 422)
         api(path, dict(body, extra='x' * 4096), admin, 413)
+        if name == 'revoke':
+            preview = dict(host_key='SHA256:' + 'A' * 43, key='SHA256:' + 'B' * 43, pending=False, archives=0)
+            disable = dict(action='disable', confirm=True, expected=preview, name='worker-a')
+            assert schema.is_valid(disable)
+            for invalid in [dict(disable, extra=True), dict(disable, action='apply'), dict(disable, name=None),
+                            dict(disable, expected=dict(preview, extra=True)),
+                            *({k: v for k, v in disable.items() if k != missing} for missing in disable)]:
+                assert not schema.is_valid(invalid)
+                api(path, invalid, admin, 422)
+            for token, status in [(None, 401), (fixture['STATIC'], 403), (alice, 403), (admin, 409)]:
+                call(path, disable, status, token=token)
+            result = root.evolve(schema=op['responses']['200']['content']['application/json']['schema'])
+            assert result.is_valid(preview)
+            for phase in ('disabled_local', 'revoked'):
+                assert result.is_valid(dict(phase=phase, key=preview['key']))
+            assert not result.is_valid(dict(phase='revoking', key=preview['key']))
+            assert not result.is_valid(dict(phase='disabled_local'))
         if name == 'node-update':
             update = dict(action='apply', confirm=True, installed_sha256='a' * 64, bundled_sha256='b' * 64)
             assert schema.is_valid(update)

@@ -184,6 +184,17 @@ fi
             assert revocations() == 1 and compose(host, 'cat', path) == before
         finally:
             compose(host, 'unlink', path + '2')
+    if role == 'deploy':
+        disable = dict(apply, action='disable', name=name)
+        assert post(revoke, dict(disable, name=name + '-other'), 409)['error'] == 'revoke_changed'
+        assert post(revoke, disable, 200) == dict(phase='disabled_local', key=preview['key'])
+        assert revocations() == 1 and compose(host, 'cat', path) == original
+        assert post(revoke, disable, 409)['error'] == 'revoke_changed'
+        assert post(revoke, apply, 409)['error'] == 'revoke_changed'
+        assert post('/identity', occupied, 409)['error'] == 'server_name_taken'
+        post(prefix + '/probe', {}, 409)
+        apply['expected'] = post(revoke, dict(action='check'), 200)
+        assert apply['expected'] == dict(preview, pending=True)
     assert post(revoke, apply, 200) == dict(phase='revoked', key=preview['key'])
     assert revocations() == 0 and compose(host, 'cat', path) == before
     assert post(revoke, apply, 409)['error'] == 'revoke_unavailable'

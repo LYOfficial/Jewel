@@ -164,6 +164,7 @@ export function KeyRotation({
 }
 
 type OffboardPreview = { host_key: string; key: string; pending: boolean; archives: number };
+type OffboardAction = "check" | "disable" | "apply";
 
 export function OffboardServer({
   api,
@@ -176,32 +177,40 @@ export function OffboardServer({
   server: Server;
   disabled: boolean;
   onBusy: (active: boolean) => void;
-  onResult: (done: boolean) => void;
+  onResult: (done: boolean) => Promise<void>;
 }) {
   const { tr } = useLanguage();
   const [preview, setPreview] = useState<OffboardPreview>();
   const [name, setName] = useState("");
-  const [action, setAction] = useState<"check" | "apply">();
+  const [action, setAction] = useState<OffboardAction>();
   const [error, setError] = useFeedback();
   const pending = server.status === "revoking";
+  const checked = !!preview && preview.pending === pending && preview.host_key === server.host_key_fingerprint;
+  const canConfirm = !disabled && !!name && name === server.name;
   function clear() {
     setPreview(undefined);
     setName("");
     setError("");
   }
-  async function request(expected?: OffboardPreview) {
-    if (disabled || action || (expected && name !== server.name)) return;
+  async function request(mode: OffboardAction) {
+    if (disabled || action || (mode === "disable" && pending)) return;
+    if (mode !== "check" && (!checked || !canConfirm)) return;
     onBusy(true);
     clear();
-    setAction(expected ? "apply" : "check");
+    setAction(mode);
     const path = `/api/v1/servers/${encodeURIComponent(server.id)}/revoke`;
+    let removed = false;
     try {
-      if (!expected) {
-        const next = await api<OffboardPreview>(path, {
-          method: "POST",
-          body: JSON.stringify({ action: "check" }),
-          signal: AbortSignal.timeout(15000),
-        });
+      if (mode === "check") {
+        const next = await api<OffboardPreview>(
+          path,
+          {
+            method: "POST",
+            body: JSON.stringify({ action: "check" }),
+            signal: AbortSignal.timeout(15000),
+          },
+          200,
+        );
         if (
           !sshFingerprint(next?.host_key) ||
           !sshFingerprint(next.key) ||
@@ -212,24 +221,41 @@ export function OffboardServer({
         )
           throw new Error();
         if (next.host_key !== server.host_key_fingerprint || next.pending !== pending) {
-          onResult(false);
+          await onResult(false);
           throw new ApiError("revoke_changed", 409);
         }
         const { host_key, key, pending: resuming, archives } = next;
         setPreview({ host_key, key, pending: resuming, archives });
-      } else {
-        const result = await api<{ phase: string; key: string }>(path, {
-          method: "POST",
-          body: JSON.stringify({ action: "apply", confirm: true, expected }),
-          signal: AbortSignal.timeout(60000),
-        });
-        if (result?.phase !== "revoked" || result.key !== expected.key) throw new Error();
-        onResult(true);
+      } else if (preview) {
+        const local = mode === "disable";
+        const result = await api<{ phase: string; key: string }>(
+          path,
+          {
+            method: "POST",
+            redirect: "error",
+            body: JSON.stringify({
+              action: mode,
+              confirm: true,
+              name: local ? server.name : undefined,
+              expected: preview,
+            }),
+            signal: AbortSignal.timeout(local ? 15000 : 60000),
+          },
+          200,
+        );
+        if (
+          result?.phase !== (local ? "disabled_local" : "revoked") ||
+          result.key !== preview.key ||
+          Object.keys(result).length !== 2
+        )
+          throw new Error();
+        removed = !local;
       }
     } catch (e) {
-      setError(keyError(e, !!expected));
-      if (expected) onResult(false);
+      setError(keyError(e, mode !== "check"));
     } finally {
+      // Reconcile every write before allowing a new check, even after a lost receipt.
+      if (mode !== "check") await onResult(removed);
       setAction(undefined);
       onBusy(false);
     }
@@ -241,25 +267,24 @@ export function OffboardServer({
           {tr("offboardPending")}
         </p>
       )}
-      {!preview || preview.pending !== pending ? (
+      {!checked ? (
         <button
           className="j-btn j-btn-sm text-[var(--bad)] max-sm:min-h-11"
           disabled={disabled}
-          onClick={() => request()}
+          onClick={() => request("check")}
         >
           {tr(
-            action === "check"
-              ? "checking"
-              : action === "apply"
-                ? "offboardWorking"
-                : pending
-                  ? "offboardResume"
-                  : "offboardCheck",
+            action
+              ? ({ check: "checking", disable: "working", apply: "offboardWorking" } as const)[action]
+              : pending
+                ? "offboardResume"
+                : "offboardCheck",
           )}
         </button>
       ) : (
         <div className="space-y-2">
           <p>{tr("offboardImpact", preview.archives)}</p>
+          {!pending && <p className="text-[var(--warn)]">{tr("offboardDisableHint")}</p>}
           <p>
             {tr("hostFingerprint")} <code>{preview.host_key}</code>
           </p>
@@ -281,10 +306,21 @@ export function OffboardServer({
             <button className="j-btn j-btn-sm max-sm:min-h-11" onClick={clear}>
               {tr("cancel")}
             </button>
+            {!pending && (
+              <button
+                type="button"
+                data-disable-local={server.id}
+                className="j-btn j-btn-sm max-sm:min-h-11"
+                disabled={!canConfirm}
+                onClick={() => request("disable")}
+              >
+                {tr("offboardDisable")}
+              </button>
+            )}
             <button
               className="j-btn j-btn-sm j-btn-danger max-sm:min-h-11"
-              disabled={disabled || name !== server.name}
-              onClick={() => request(preview)}
+              disabled={!canConfirm}
+              onClick={() => request("apply")}
             >
               {tr("offboardConfirm")}
             </button>

@@ -1449,7 +1449,7 @@ confirmation returns 409. Monitor `jewel_servers_key_rotations_pending` and
 inspect `server.rotate_key` transitions and `server.key_edit` authorizations
 in the audit log. No automatic retry runs after an interruption.
 
-The browser waits up to 15 seconds for a key preview, 150 seconds for rotation
+The browser waits up to 15 seconds for a key preview or local disable, 150 seconds for rotation
 and 60 seconds for removal. A preview with invalid fingerprints, an inconsistent
 phase or an invalid archive count cannot be confirmed. If the write times out
 or the returned fingerprints do not match, refresh the server pool and request
@@ -1461,19 +1461,36 @@ phase is retained. A 403 alone cannot tell you whether an earlier remote edit
 succeeded. For node updates, check both digests; for Docker operations, refresh
 the resource inventory before considering another action.
 
-**Details → Check before removing server** is available to a signed-in human
+**Details → Check before disabling or removing** is available to a signed-in human
 superadmin for a pinned server with a dedicated key. Finish any key rotation,
 revoke member grants, drain work and artifact uploads/copies, and resolve
-deployment bindings first. A cancelled run with no deployment retains its
+deployment bindings first. If `revoke_pull` appears, check the outstanding image
+pull in Administration while the target can still answer SSH status requests.
+A cancelled run with no deployment retains its
 historical binding. Delete all domain bindings, including disabled ones, and
 let active proxy streams close. Check the host and key fingerprints and the
 number of archive receipts, then type the exact server name to confirm.
 
 `POST /api/v1/servers/{id}/revoke` with `{"action":"check"}` returns
-`host_key`, `key`, `pending` and `archives`. Send the complete response as
-`expected` with `action: "apply"` and `confirm: true`. The initial login must
-succeed. Before editing the exact dedicated public key line Jewel durably
-pauses the registration (`revoking`). Only explicit rejection of the key by a
+`host_key`, `key`, `pending` and `archives`. Choose one of two actions:
+
+- **Disable locally** if the host is unreachable. This starts removal without
+  an SSH connection. Send `action: "disable"`, `confirm: true`, the exact
+  server `name` and the complete non-pending check as `expected`. The receipt
+  `phase: "disabled_local"` means Jewel has stopped scheduling and probing
+  this registration. The name stays reserved and Jewel keeps the encrypted
+  private key. **The remote public key may still grant access.** If there is
+  a security incident, follow your host isolation procedure independently.
+  This action has no local undo. Restore connectivity to finish removal.
+- **Remove or resume removal** to contact the host now. Send the complete
+  current check as `expected` with `action: "apply"` and `confirm: true`.
+  Starting removal directly requires a successful login. Jewel pauses the
+  registration before editing the exact dedicated public key line.
+
+Both paths use the same blockers above. If the reply is lost, refresh the
+server pool and check the original registration ID before doing anything
+else. A `revoking` registration requires a fresh check with `pending: true`.
+Only explicit rejection of the key by a
 new SSH connection to the pinned host permits deletion of its encrypted key.
 If interrupted, restore connectivity, check alternate key sources and file
 permissions as for rotation, then **Resume server removal** with a fresh

@@ -245,7 +245,7 @@ pub(super) async fn scheduler(store: Store) {
 #[derive(Clone)]
 struct Endpoint {
     attempt: String,
-    repo: PathBuf,
+    repo: RepositoryPath,
     checkout: Arc<AtomicBool>,
     git_key: String,
     model_id: String,
@@ -853,8 +853,12 @@ async fn execute(store: &Store, claim: &AgentClaim) -> Result<()> {
             );
         }
         let dir = tempfile::tempdir()?;
-        checkout_repo =
-            jewel_git::handoff_checkout(&repo, dir.path(), &h.takeover_id, &h.revision)?;
+        checkout_repo = repo.checkout(jewel_git::handoff_checkout(
+            &repo,
+            dir.path(),
+            &h.takeover_id,
+            &h.revision,
+        )?);
         view = Some(dir);
         branch = "handoff".into();
         prompt.push_str(&format!(

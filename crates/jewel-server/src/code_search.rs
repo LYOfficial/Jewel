@@ -96,8 +96,8 @@ fn git(repo: &FsPath) -> TokioCommand {
     cmd
 }
 
-async fn scan(repo: &FsPath, input: &Search) -> Result<Response> {
-    let path = repo.to_owned();
+async fn scan(repo: &RepositoryPath, input: &Search) -> Result<Response> {
+    let path = repo.clone();
     let branch = input.branch.clone();
     let head = tokio::task::spawn_blocking(move || branch_head(&path, &branch)).await?;
     let oid = input.expected_head.as_str();

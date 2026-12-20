@@ -133,7 +133,21 @@ impl Store {
                 return Err(StoreError::Conflict);
             }
         }
-        let published = resolve(&m)?;
+        // The policy is frozen by the intent, but a team can lose its reviewer
+        // or repository grant between reservation and this write transaction.
+        // Require the exact signer in the receipt. Recovery only observes Git.
+        let revoked = !recovery && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM merge_intents m, json_each(m.approvals) a
+             WHERE m.attempt=? AND instr(a.value->>'$.username','/')>0 AND NOT EXISTS (
+                SELECT 1 FROM team_signatures s JOIN eligible_team_approvers e USING(repository_id,team_id,user_id)
+                JOIN users u ON u.id=s.user_id JOIN path_policies v USING(repository_id)
+                WHERE s.pr_id=m.pr_id AND s.repository_id=m.repository_id AND s.edit_revision=m.edit_revision
+                  AND s.source_oid=m.source_oid AND s.target_oid=m.target_oid
+                  AND s.policy_revision=m.team_policy_revision AND v.revision=s.policy_revision
+                  AND s.pattern=a.value->>'$.pattern' AND e.username=a.value->>'$.username'
+                  AND u.username=a.value->>'$.signed_by'))",
+        ).bind(attempt).fetch_one(&mut *tx).await?;
+        let published = !revoked && resolve(&m)?;
         sqlx::query("DELETE FROM merge_intents WHERE attempt=?")
             .bind(attempt)
             .execute(&mut *tx)
@@ -174,6 +188,9 @@ impl Store {
             "tree_oid":m.tree_oid,"merge_oid":m.merge_oid,"method":m.method,"path_approvals":m.approvals.0,"job_id":m.job_id}).to_string())
             .execute(&mut *tx).await?;
         tx.commit().await?;
+        if revoked {
+            return Err(StoreError::PathApprovalRequired);
+        }
         Ok(published)
     }
 }

@@ -1427,10 +1427,54 @@ pub fn diff_revisions(
     target_oid: String,
     max_bytes: usize,
 ) -> Result<DiffSummary, GitError> {
-    if !full_oid(&source_oid) || !full_oid(&target_oid) || source_oid.len() != target_oid.len() {
-        return Err(GitError::InvalidRef);
+    diff_summary(
+        repo,
+        (source_branch, target_branch),
+        source_oid,
+        target_oid,
+        None,
+        max_bytes,
+    )
+}
+
+/// Show what would land on the target using the tree returned by [`merge_tree`]
+/// for these heads. Keep the original commit IDs for [`with_review_heads`].
+pub fn diff_merge_tree(
+    repo: &Path,
+    branches: (&str, &str),
+    source_oid: String,
+    target_oid: String,
+    tree: &str,
+    max_bytes: usize,
+) -> Result<DiffSummary, GitError> {
+    diff_summary(
+        repo,
+        branches,
+        source_oid,
+        target_oid,
+        Some(tree),
+        max_bytes,
+    )
+}
+
+fn diff_summary(
+    repo: &Path,
+    (source_branch, target_branch): (&str, &str),
+    source_oid: String,
+    target_oid: String,
+    tree: Option<&str>,
+    max_bytes: usize,
+) -> Result<DiffSummary, GitError> {
+    for oid in [source_oid.as_str(), target_oid.as_str()]
+        .into_iter()
+        .chain(tree)
+    {
+        if !full_oid(oid) || oid.len() != target_oid.len() {
+            return Err(GitError::InvalidRef);
+        }
     }
-    let (files, patch) = review_diff::read(repo, &target_oid, &source_oid, max_bytes)?;
+    let (files, patch) =
+        review_diff::read(repo, &target_oid, tree.unwrap_or(&source_oid), max_bytes)?;
     Ok(DiffSummary {
         source_branch: source_branch.to_owned(),
         target_branch: target_branch.to_owned(),
@@ -2015,6 +2059,30 @@ fn reject_symbolic_ref(repo: &Path, name: &str) -> Result<(), GitError> {
         return Err(GitError::ProtectedBranch);
     }
     Ok(())
+}
+
+/// Pin both direct heads while recording a decision on an inspected diff.
+/// The transaction only verifies refs; the callback must not change them.
+pub fn with_review_heads<T>(
+    repo: &Path,
+    diff: &DiffSummary,
+    record: impl FnOnce() -> T,
+) -> Result<T, GitError> {
+    validate_branch(&diff.source_branch)?;
+    validate_branch(&diff.target_branch)?;
+    if !full_oid(&diff.source_oid) || !full_oid(&diff.target_oid) {
+        return Err(GitError::InvalidRef);
+    }
+    let commands = format!(
+        "verify refs/heads/{} {}\nverify refs/heads/{} {}\n",
+        diff.source_branch, diff.source_oid, diff.target_branch, diff.target_oid
+    );
+    let mut result = None;
+    publish_refs(repo, &commands, |_| {
+        result = Some(record());
+        Ok(())
+    })?;
+    result.ok_or(GitError::CasRejected)
 }
 
 /// Keep all ref locks from verification through the final policy check.
@@ -2751,6 +2819,58 @@ mod tests {
     }
 
     #[test]
+    fn merge_diff_shows_only_changes_landing_on_target_and_pins_both_heads() {
+        let repo = std::env::temp_dir().join(format!("jewel-merge-diff-{}", uuid::Uuid::now_v7()));
+        init_bare_at(&repo, "main").unwrap();
+        let file = |path: &str, content: &str| FileChange {
+            path: path.into(),
+            content: Some(content.into()),
+            previous_path: None,
+        };
+        let commit = |parent: Option<&str>, changes: &[FileChange]| {
+            prepare_commit(&repo, parent, "edit", "Demo", "demo@localhost", changes).unwrap()
+        };
+        let base = commit(None, &[file("readme", "title\nline\nline\nbefore\n")]);
+        let target = commit(
+            Some(&base),
+            &[
+                file("target-only", "keep me\n"),
+                file("readme", "new title\nline\nline\nbefore\n"),
+            ],
+        );
+        update_ref_cas(&repo, "refs/heads/main", &target, Some("")).unwrap();
+        update_ref_cas(&repo, "refs/heads/topic", &base, Some("")).unwrap();
+        let review = |source: &str| {
+            let tree = merge_tree(&repo, "topic", "main", source, &target).unwrap();
+            diff_merge_tree(
+                &repo,
+                ("topic", "main"),
+                source.into(),
+                target.clone(),
+                &tree,
+                1024,
+            )
+            .unwrap()
+        };
+        let behind = review(&base);
+        assert!(behind.files.is_empty() && behind.patch.is_empty());
+
+        let source = commit(Some(&base), &[file("readme", "title\nline\nline\nafter\n")]);
+        update_ref_cas(&repo, "refs/heads/topic", &source, Some(&base)).unwrap();
+        assert!(with_review_heads(&repo, &behind, || panic!("signed a stale source")).is_err());
+        let diff = review(&source);
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(diff.files[0].path, "readme");
+        assert!(!diff.patch.contains("target-only"));
+        assert!(diff.patch.contains("\n new title\n"));
+        assert!(diff.patch.contains("\n-before\n+after\n"));
+        assert_eq!(diff.source_oid, source);
+        assert_eq!(diff.target_oid, target);
+        with_review_heads(&repo, &diff, || ()).unwrap();
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
     fn branch_diff_is_bounded_and_contains_real_changes() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2822,6 +2942,12 @@ mod tests {
         let diff = diff_branches(&repo, "agent/run-1", "main", 1024).unwrap();
         assert!(diff.patch.contains("-before") && diff.patch.contains("+after"));
         assert!(diff_branches(&repo, "agent/run-1", "main", 1).is_err());
+        with_review_heads(&repo, &diff, || {
+            for name in ["agent/run-1", "main"] {
+                assert!(repo.join(format!("refs/heads/{name}.lock")).exists());
+            }
+        })
+        .unwrap();
         let merge = |source: &str, target: &str| {
             merge_bare_ref(
                 &repo,
@@ -2948,6 +3074,7 @@ mod tests {
         assert!(publish("old").is_err());
         assert_eq!(branch_head(&repo, "main").unwrap(), *base);
         publish("next").unwrap();
+        assert!(with_review_heads(&repo, &diff, || panic!("signed a stale target")).is_err());
         assert!(recover("next").unwrap());
         assert!(recover("no-proof").is_err());
         let next = ("next", MergeMethod::Merge);

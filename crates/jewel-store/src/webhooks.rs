@@ -74,7 +74,7 @@ async fn authorize(
     repo: &str,
 ) -> Result<String, StoreError> {
     let actor = admin_session(tx, session).await?;
-    sqlx::query("SELECT id FROM repositories WHERE id=?")
+    sqlx::query("SELECT id FROM active_repositories WHERE id=?")
         .bind(repo)
         .fetch_optional(&mut **tx)
         .await?

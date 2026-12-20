@@ -466,7 +466,7 @@ impl Store {
     ) -> Result<Vec<CodingOption>, StoreError> {
         let mut tx = self.pool.begin().await?;
         let repo: String =
-            sqlx::query_scalar("SELECT id FROM repositories WHERE owner=? AND name=?")
+            sqlx::query_scalar("SELECT id FROM active_repositories WHERE owner=? AND name=?")
                 .bind(owner)
                 .bind(name)
                 .fetch_optional(&mut *tx)
@@ -515,7 +515,7 @@ impl Store {
         actor: &str,
     ) -> Result<ModelBindings, StoreError> {
         let repo: String =
-            sqlx::query_scalar("SELECT id FROM repositories WHERE owner=? AND name=?")
+            sqlx::query_scalar("SELECT id FROM active_repositories WHERE owner=? AND name=?")
                 .bind(owner)
                 .bind(name)
                 .fetch_optional(&mut *tx)
@@ -583,7 +583,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         let operator = Operator::resolve(&mut tx, session).await?;
         let repo: String =
-            sqlx::query_scalar("SELECT id FROM repositories WHERE owner=? AND name=?")
+            sqlx::query_scalar("SELECT id FROM active_repositories WHERE owner=? AND name=?")
                 .bind(owner)
                 .bind(name)
                 .fetch_optional(&mut *tx)

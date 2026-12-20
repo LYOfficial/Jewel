@@ -22,7 +22,7 @@ pub(super) struct Dispatch {
 
 struct Snapshot {
     pr: PullRequestRecord,
-    repo: PathBuf,
+    repo: RepositoryPath,
     source: String,
     target: String,
     merged: Option<String>,

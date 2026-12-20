@@ -21,7 +21,15 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         END;
         CREATE VIEW IF NOT EXISTS repository_code_access AS
         SELECT r.*,g.role AS direct_role FROM repository_git_access r
-        LEFT JOIN repository_grants g ON g.repository_id=r.id AND g.user_id=r.user_id;",
+        LEFT JOIN repository_grants g ON g.repository_id=r.id AND g.user_id=r.user_id;
+        CREATE VIEW IF NOT EXISTS repository_team_access AS
+        SELECT r.*, (SELECT max(g.role) FROM team_members tm
+            JOIN organization_teams t ON t.id=tm.team_id
+            JOIN organizations o ON o.id=t.organization_id AND o.slug=r.owner
+            JOIN organization_memberships m ON m.organization_id=o.id AND m.user_id=tm.user_id
+            JOIN team_grants g ON g.team_id=t.id AND g.repository_id=r.id
+            WHERE tm.user_id=r.user_id AND g.role IN ('read','write')) AS team_role
+        FROM repository_code_access r;",
     )
     .execute(pool)
     .await?;
@@ -33,7 +41,8 @@ struct Collaborator {
     username: String,
     role: String,
     #[serde(skip)]
-    git_role: String,
+    #[sqlx(flatten)]
+    roles: git_access::CodeRoles,
     #[sqlx(skip)]
     inherited: Access,
 }
@@ -88,7 +97,7 @@ async fn manager(
     // precondition, since either can change the result of removing a grant.
     let manager = sqlx::query_as::<_, Manager>(
         "SELECT r.user_id AS actor,r.visibility,r.project_access,r.direct_role,
-         json_array(r.id,r.owner,r.name,r.visibility,o.id,v.revision,d.revision) AS revision
+         json_array('teams-v1',r.id,r.owner,r.name,r.visibility,o.id,v.revision,d.revision) AS revision
          FROM repository_code_access r JOIN auth_sessions s ON s.user_id=r.user_id
          JOIN auth_accounts a ON a.user_id=r.user_id
          LEFT JOIN organizations o ON o.slug=r.owner
@@ -116,11 +125,11 @@ async fn roster(
 ) -> Result<RepositoryRoster, StoreError> {
     let manager = manager(tx, session, repo).await?;
     let mut items = sqlx::query_as::<_, Collaborator>(
-        "SELECT u.username,r.direct_role AS role,r.git_role FROM repository_code_access r
+        "SELECT u.username,r.direct_role AS role,r.git_role,r.visibility,r.team_role,r.direct_role FROM repository_team_access r
          JOIN users u ON u.id=r.user_id WHERE r.id=? AND r.direct_role IS NOT NULL ORDER BY u.username",
     ).bind(repo).fetch_all(&mut **tx).await?;
     for item in &mut items {
-        item.inherited = Access::inherited(&item.git_role);
+        item.inherited = item.roles.inherited();
     }
     Ok(RepositoryRoster {
         revision: hash_token(&manager.revision),

@@ -366,9 +366,9 @@ mod tests {
         assert!(!ids.contains(&parent) && !ids.contains(&private) && !ids.contains(&base));
         let full = bundle(repo, &revision, None).await?;
         let delta = bundle(repo, &revision, Some(&base)).await?;
-        let expected = archive(repo.to_owned(), &revision).await?;
+        let expected = archive(repo, &revision).await?;
         local(&["replace", &revision, &parent])?;
-        assert_eq!(archive(repo.to_owned(), &revision).await?, expected);
+        assert_eq!(archive(repo, &revision).await?, expected);
         assert_eq!(bundle(repo, &revision, None).await?, full);
         local(&["replace", "-d", &revision])?;
         assert!(delta.len() < 1024 && full.len() > 8192);
@@ -377,7 +377,7 @@ mod tests {
         std::fs::write(repo.join(".gitattributes"), "large export-ignore\n")?;
         std::fs::File::create(repo.join("large"))?.set_len(MAX_SOURCE)?;
         let large = commit()?;
-        assert!(archive(repo.to_owned(), &large).await?.len() < 65536);
+        assert!(archive(repo, &large).await?.len() < 65536);
         assert!(bundle(repo, &large, Some(&revision))
             .await
             .unwrap_err()

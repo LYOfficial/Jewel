@@ -92,6 +92,9 @@ pub use releases::{
 mod repository_creation;
 pub use repository_creation::RepositoryCreation;
 mod repository_members;
+mod repository_paths;
+pub mod repository_rename;
+pub mod repository_trash;
 pub use repository_members::{RepositoryRoleChange, RepositoryRoster, VisibilityChange};
 mod reviewer;
 mod run_control;
@@ -107,6 +110,8 @@ pub use server_rotation::ServerRotation;
 mod schedules;
 mod ssh_keys;
 mod task_runs;
+mod teams;
+pub use teams::{TeamChange, TeamGrant, TeamRoster};
 mod usage;
 pub use usage::UsageReport;
 pub mod webhooks;
@@ -477,6 +482,7 @@ pub struct ActivityCounts {
     pub release_archive_receipts: i64,
     pub unresolved_import_installs: i64,
     pub pending_repository_creations: i64,
+    pub pending_repository_renames: i64,
     pub pending_default_branches: i64,
     pub pending_pushes: i64,
     pub unconfirmed_pushes: i64,
@@ -1107,10 +1113,12 @@ impl Store {
         }
         tx.commit().await?;
         organization_members::migrate(&pool).await?;
-        git_access::migrate(&pool).await?;
+        teams::migrate(&pool).await?;
+        git_access::migrate_keys(&pool).await?;
         repository_creation::migrate(&pool).await?;
         repository_members::migrate(&pool).await?;
         default_branch::migrate(&pool).await?;
+        repository_rename::migrate(&pool).await?;
         git_tokens::migrate(&pool).await?;
         ssh_keys::migrate(&pool).await?;
         server_access::migrate(&pool).await?;
@@ -1128,6 +1136,7 @@ impl Store {
         handoff::migrate(&pool).await?;
         guidance::migrate(&pool).await?;
         notifications::migrate(&pool).await?;
+        path_approvals::migrate_teams(&pool).await?;
         job_retention::migrate(&pool).await?;
         // Rank only eligible workers. The region is a preference, never a requirement.
         sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v10 AS SELECT j.id,
@@ -1217,6 +1226,8 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        repository_trash::migrate(&pool).await?;
+        git_access::migrate_access(&pool).await?;
         Ok(Self {
             pool,
             password_workers: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
@@ -1302,6 +1313,7 @@ impl Store {
                          count(*) FILTER (WHERE due<=unixepoch()) overdue_artifact_uploads FROM artifact_uploads)
              CROSS JOIN (SELECT count(receipt) release_archive_receipts FROM release_archives)
              CROSS JOIN (SELECT count(*) pending_repository_creations FROM repository_creations)
+             CROSS JOIN (SELECT count(*) pending_repository_renames FROM repository_rename_intents)
              CROSS JOIN (SELECT count(*) pending_default_branches FROM default_branch_intents)
              CROSS JOIN (SELECT count(*) unresolved_import_installs FROM import_installs p
                          JOIN import_items i ON p.item_id=i.id LEFT JOIN import_queue q ON i.job_id=q.job_id
@@ -1381,6 +1393,21 @@ impl Store {
         {
             return Err(StoreError::InvalidValue(
                 "pending default branch change; recover before backup or restore".into(),
+            ));
+        }
+        if sqlx::query(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='repository_rename_intents'",
+        )
+        .fetch_optional(&mut db)
+        .await?
+        .is_some()
+            && sqlx::query("SELECT 1 FROM repository_rename_intents LIMIT 1")
+                .fetch_optional(&mut db)
+                .await?
+                .is_some()
+        {
+            return Err(StoreError::InvalidValue(
+                "pending repository rename; recover before backup or restore".into(),
             ));
         }
         let repos = sqlx::query_as("SELECT owner,name FROM repositories ORDER BY owner,name")
@@ -1899,7 +1926,7 @@ impl Store {
     }
 
     pub async fn repository(&self, id: &str) -> Result<RepositoryRecord, StoreError> {
-        sqlx::query_as("SELECT id, owner, name, default_branch, visibility, created_at FROM repositories WHERE id = ?")
+        sqlx::query_as("SELECT id, owner, name, default_branch, visibility, created_at FROM active_repositories WHERE id = ?")
             .bind(id).fetch_optional(&self.pool).await?.ok_or(StoreError::NotFound)
     }
 
@@ -1910,7 +1937,7 @@ impl Store {
     async fn repositories_in(
         db: &mut sqlx::SqliteConnection,
     ) -> Result<Vec<RepositoryRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT id, owner, name, default_branch, visibility, created_at FROM repositories ORDER BY created_at DESC")
+        Ok(sqlx::query_as("SELECT id, owner, name, default_branch, visibility, created_at FROM active_repositories ORDER BY created_at DESC")
             .fetch_all(db).await?)
     }
 
@@ -1949,7 +1976,7 @@ impl Store {
             return Err(StoreError::InvalidValue("max rework".into()));
         }
         let repository: String =
-            sqlx::query_scalar("SELECT id FROM repositories WHERE owner = ? AND name = ?")
+            sqlx::query_scalar("SELECT id FROM active_repositories WHERE owner = ? AND name = ?")
                 .bind(input.owner)
                 .bind(input.repository)
                 .fetch_optional(&mut **tx)
@@ -1998,7 +2025,7 @@ impl Store {
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let (repository_id, default): (String, String) = sqlx::query_as(
-            "SELECT id, default_branch FROM repositories WHERE owner = ? AND name = ?",
+            "SELECT id, default_branch FROM active_repositories WHERE owner = ? AND name = ?",
         )
         .bind(input.owner)
         .bind(input.repository)
@@ -2409,7 +2436,7 @@ impl Store {
             return Err(StoreError::PullRequestChanged);
         }
         if state != "open" || sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM merge_intents m JOIN pull_requests p ON p.repository_id=m.repository_id AND p.target_branch=m.target_branch WHERE p.id=?1)
-            OR EXISTS(SELECT 1 FROM default_branch_intents d JOIN pull_requests p USING(repository_id) WHERE p.id=?1)")
+            OR EXISTS(SELECT 1 FROM switching_repositories d JOIN pull_requests p USING(repository_id) WHERE p.id=?1)")
             .bind(id).fetch_one(&mut *transaction).await? {
             return Err(StoreError::Conflict);
         }
@@ -2512,8 +2539,9 @@ impl Store {
             return Err(StoreError::Forbidden);
         }
         let attempt = uuid::Uuid::now_v7().to_string();
-        sqlx::query("INSERT INTO merge_intents(attempt,pr_id,repository_id,target_branch,run_id,run_version,actor,source_oid,target_oid,tree_oid,merge_oid,approvals,job_id,edit_revision,method)
-            SELECT ?,p.id,p.repository_id,p.target_branch,?,?,?,?,?,?,?,?,(SELECT job_id FROM merge_candidates WHERE pr_id=p.id),p.edit_revision,?
+        sqlx::query("INSERT INTO merge_intents(attempt,pr_id,repository_id,target_branch,run_id,run_version,actor,source_oid,target_oid,tree_oid,merge_oid,approvals,job_id,edit_revision,method,team_policy_revision)
+            SELECT ?,p.id,p.repository_id,p.target_branch,?,?,?,?,?,?,?,?,(SELECT job_id FROM merge_candidates WHERE pr_id=p.id),p.edit_revision,?,
+                (SELECT revision FROM path_policies WHERE repository_id=p.repository_id)
             FROM pull_requests p WHERE p.id=?")
             .bind(&attempt).bind(run.as_ref().map(|r| &r.id)).bind(run.as_ref().map(|r| r.state_version)).bind(audit_actor())
             .bind(source_oid).bind(target_oid).bind(prepared.tree_oid).bind(prepared.merge_oid)
@@ -2959,6 +2987,11 @@ impl Store {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(session) = session {
             admin_session(&mut tx, session).await?;
+        }
+        if input.scope.starts_with("repository:") && sqlx::query_scalar::<_,bool>(
+            "SELECT EXISTS(SELECT 1 FROM trashed_repository_paths WHERE ?='repository:'||owner||'/'||name)",
+        ).bind(input.scope).fetch_one(&mut *tx).await? {
+            return Err(StoreError::NotFound);
         }
         if let Some(user) = input.scope.strip_prefix("personal:") {
             if session.is_none() {
@@ -3560,7 +3593,7 @@ impl Store {
             return Ok(false);
         }
         let found: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM job_tokens jt JOIN active_job_attempts j ON j.id = jt.job_id JOIN runs ru ON ru.id = j.run_id JOIN tasks t ON t.id = ru.task_id JOIN repositories r ON r.id = t.repository_id WHERE jt.token_hash = ? AND jt.expires_at > CURRENT_TIMESTAMP AND r.owner = ? AND r.name = ?",
+            "SELECT 1 FROM job_tokens jt JOIN active_job_attempts j ON j.id = jt.job_id JOIN runs ru ON ru.id = j.run_id JOIN tasks t ON t.id = ru.task_id JOIN active_repositories r ON r.id = t.repository_id WHERE jt.token_hash = ? AND jt.expires_at > CURRENT_TIMESTAMP AND r.owner = ? AND r.name = ?",
         )
         .bind(hash_token(token))
         .bind(owner)
@@ -8915,7 +8948,7 @@ mod tests {
         sqlx::raw_sql("DROP TRIGGER notify_run; DROP TRIGGER notify_job;
             DROP TRIGGER notify_deployment; DROP TRIGGER notify_new_pull;
             DROP TRIGGER notify_pull; DROP TRIGGER notify_signature; DROP TRIGGER retire_signature;
-            DROP TABLE notification_signers; DROP TABLE notification_reads; DROP TABLE notification_items;")
+            DROP TABLE notification_teams; DROP TABLE notification_signers; DROP TABLE notification_reads; DROP TABLE notification_items;")
             .execute(store.pool()).await?;
         store.pool.close().await;
         let store = Store::connect(&path).await?;
@@ -8969,6 +9002,93 @@ mod tests {
                 .await?,
             0
         );
+        // Completing the personal review must not waive a matching team gate.
+        sqlx::raw_sql("INSERT INTO organizations(id,slug,name) VALUES('o','acme','Acme');
+            INSERT INTO users(id,username,display_name) VALUES('a','alice','Alice'),('b','bob','Bob');
+            INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('a','unused',0),('b','unused',0);
+            INSERT INTO organization_memberships VALUES('o','a','team_only'),('o','b','team_only');
+            INSERT INTO organization_teams VALUES('dev','o','dev'),('docs','o','docs');
+            INSERT INTO team_members VALUES('dev','a'),('docs','b');
+            INSERT INTO team_grants VALUES('dev','repo','read'),('docs','repo','read');")
+            .execute(store.pool()).await?;
+        with_request_actor(
+            admin.clone(),
+            store.set_path_policy(
+                "acme",
+                "api",
+                &session,
+                0,
+                "src/ @acme/dev\ndocs/ @acme/docs",
+            ),
+        )
+        .await?;
+        let park = || {
+            store.merge_checked(&prs[0], "one", "base", Some("tree1"), &evidence, || {
+                panic!("missing team approval")
+            })
+        };
+        assert!(matches!(
+            park().await,
+            Err(StoreError::PathApprovalRequired)
+        ));
+        let inbox = store.notifications("a", 1, 10, false).await?;
+        assert_eq!(inbox.total, 1);
+        let item = &inbox.items[0];
+        assert_eq!(item.kind, "team_signature");
+        assert_eq!(item.resource, prs[0]);
+        assert_eq!(item.title, "acme/api");
+        assert!(item.run_id.is_none());
+        assert_eq!(store.notifications("b", 1, 10, false).await?.total, 0);
+        assert_eq!(
+            store
+                .read_notifications("b", std::slice::from_ref(&item.id))
+                .await?,
+            0
+        );
+        sqlx::query("DELETE FROM team_members WHERE team_id='dev'")
+            .execute(store.pool())
+            .await?;
+        assert_eq!(store.notifications("a", 1, 10, false).await?.total, 0);
+        assert_eq!(
+            store
+                .read_notifications("a", std::slice::from_ref(&item.id))
+                .await?,
+            0
+        );
+        sqlx::query("INSERT INTO team_members VALUES('dev','a')")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            park().await,
+            Err(StoreError::PathApprovalRequired)
+        ));
+        let fresh = store.notifications("a", 1, 10, true).await?;
+        assert_ne!(fresh.items[0].id, item.id);
+        assert_eq!(
+            store
+                .read_notifications("a", std::slice::from_ref(&fresh.items[0].id))
+                .await?,
+            1
+        );
+        sqlx::query("DELETE FROM team_members WHERE team_id='docs'")
+            .execute(store.pool())
+            .await?;
+        let retained = store.notifications("a", 1, 10, false).await?;
+        assert_eq!(retained.items[0].id, fresh.items[0].id);
+        assert_eq!(retained.unread, 0);
+        let alice = store.issue_password_session("a", "unused").await?;
+        let pr = store.pull_request(&prs[0]).await?;
+        let (_, seen, _) = with_request_actor(
+            "a".into(),
+            store.team_approval(&pr, &alice, "one", "base", &evidence, None),
+        )
+        .await?;
+        with_request_actor(
+            "a".into(),
+            store.team_approval(&pr, &alice, "one", "base", &evidence, Some((1, &seen))),
+        )
+        .await?;
+        assert_eq!(store.notifications("a", 1, 10, false).await?.total, 0);
         store
             .merge_checked(&prs[0], "one", "base", Some("tree1"), &evidence, || {
                 Ok("newbase".into())

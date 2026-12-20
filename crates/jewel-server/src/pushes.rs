@@ -51,6 +51,7 @@ pub(super) fn install() -> Result<tempfile::TempDir> {
 }
 
 pub(super) struct Hook {
+    path_pin: String,
     receipt: uuid::Uuid,
     store: Store,
     ids: Vec<String>,
@@ -78,6 +79,7 @@ impl Hook {
         };
         let webhooks = store.push_webhooks(owner, name).await?;
         Ok(Self {
+            path_pin: store.receive_pin(owner, name).await?,
             receipt: uuid::Uuid::now_v7(),
             store: store.clone(),
             ids,
@@ -174,11 +176,13 @@ impl Hook {
                 (config::get().data.reserve_mib << 20).to_string(),
             )
             .env_remove("JEWEL_RECEIVE_TOKEN_PIN")
+            .env_remove("JEWEL_RECEIVE_PATH_PIN")
             .env_remove("JEWEL_RECEIVE_WEBHOOKS")
             .env_remove("JEWEL_RECEIVE_WATCHES")
             .env("JEWEL_RECEIVE_TRANSPORT", "static")
             .env_remove("JEWEL_RECEIVE_GRANTS");
         if let Some(grant) = grant {
+            git.env("JEWEL_RECEIVE_PATH_PIN", &grant.path_pin);
             if !grant.webhooks.is_empty() {
                 git.env(
                     "JEWEL_RECEIVE_WEBHOOKS",
@@ -311,8 +315,22 @@ pub(super) async fn receive() -> Result<()> {
     // Check even static writers and unobserved refs. At prepared, the actual
     // affected refs are locked: switching to one of them can no longer race us.
     if matches!(phase_name.as_str(), "capacity" | "prepared") {
+        let repo = env::current_dir()?;
+        let db = PathBuf::from(env::var_os("JEWEL_RECEIVE_DB").context("missing database")?);
+        let owner = repo
+            .parent()
+            .and_then(FsPath::file_name)
+            .and_then(|s| s.to_str())
+            .context("missing owner")?;
+        let name = repo
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix(".git"))
+            .context("missing name")?;
         anyhow::ensure!(
-            git_ssh::default_ref(&env::current_dir()?)? == env::var("JEWEL_RECEIVE_HEAD")?
+            git_ssh::default_ref(&repo)? == env::var("JEWEL_RECEIVE_HEAD")?
+                && Store::check_receive_pin(&db, owner, name, &env::var("JEWEL_RECEIVE_PATH_PIN")?)
+                    .await?
         );
     }
     let transport = env::var("JEWEL_RECEIVE_TRANSPORT").unwrap_or_default();

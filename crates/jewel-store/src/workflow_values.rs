@@ -99,7 +99,7 @@ async fn authorize(
     let exists = match scope.split_once(':') {
         None if scope == "instance" => true,
         Some(("repository", id)) => {
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM repositories WHERE id=?)")
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM active_repositories WHERE id=?)")
                 .bind(id)
                 .fetch_one(&mut **tx)
                 .await?

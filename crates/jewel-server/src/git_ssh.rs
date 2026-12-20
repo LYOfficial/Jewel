@@ -15,6 +15,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::ChildStdin,
     sync::Semaphore,
+    time::{sleep_until, timeout_at, Instant},
 };
 
 // Stop feeding Git on pressure. Never kill it in response to a late sample:
@@ -185,6 +186,8 @@ pub async fn pack(
         "transfer.hideRefs=refs/replace/",
         "-c",
         "receive.fsckObjects=true",
+        "-c",
+        "receive.autogc=false",
     ]);
     if command == "receive-pack" {
         if let Some((budget, grant)) = receive {
@@ -269,7 +272,7 @@ pub async fn start(store: Store) -> Result<Option<Endpoint>> {
                 store: store.clone(),
                 identity: None,
                 channel: None,
-                task: None,
+                cancel: None,
                 v2: false,
             };
             let config = config.clone();
@@ -291,10 +294,65 @@ pub async fn start(store: Store) -> Result<Option<Endpoint>> {
 
 struct Client {
     store: Store,
-    identity: Option<(String, String)>,
+    identity: Option<Identity>,
     channel: Option<Channel<Msg>>,
-    task: Option<AbortOnDrop>,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
     v2: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Identity {
+    user: String,
+    username: String,
+    registration: String,
+    fingerprint: String,
+}
+
+impl Identity {
+    async fn lookup(store: &Store, fingerprint: &str) -> Result<Self> {
+        let (user, registration) = store
+            .git_key_registration(fingerprint)
+            .await?
+            .context("unregistered Git key")?;
+        let username = store.user(&user).await?.username;
+        Ok(Self {
+            user,
+            username,
+            registration,
+            fingerprint: fingerprint.into(),
+        })
+    }
+
+    async fn read_lease(&self, store: &Store, grant: &jewel_store::GitGrant) -> Result<Instant> {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        timeout_at(deadline, async {
+            ensure!(Self::lookup(store, &self.fingerprint).await? == *self);
+            // Check the original registration and effective access in one snapshot.
+            ensure!(grant.check(store, false).await?);
+            Ok(deadline)
+        })
+        .await?
+    }
+}
+
+// One lease for both directions, including idle negotiation and draining Git
+// after client EOF. Pause the transfer during renewal; never extend the lease
+// by the time spent waiting on the database or by the number of SSH packets.
+async fn guarded_upload(
+    store: &Store,
+    identity: &Identity,
+    grant: &jewel_store::GitGrant,
+    mut deadline: Instant,
+    transfer: impl std::future::Future<Output = Result<bool>>,
+) -> Result<bool> {
+    tokio::pin!(transfer);
+    loop {
+        tokio::select! {
+            biased;
+            _ = sleep_until(deadline) => deadline = identity.read_lease(store, grant).await?,
+            result = &mut transfer => return result,
+        }
+    }
 }
 
 fn parse(data: &[u8]) -> Option<(&'static str, &str, &str)> {
@@ -323,7 +381,7 @@ impl server::Handler for Client {
     ) -> Result<Auth, Self::Error> {
         if user == "git" && key.algorithm == &Algorithm::Ed25519 {
             let fp = fingerprint(key.public_key);
-            if let Ok(Some(identity)) = self.store.git_key_registration(&fp).await {
+            if let Ok(identity) = Identity::lookup(&self.store, &fp).await {
                 self.identity = Some(identity);
                 return Ok(Auth::Accept);
             }
@@ -337,7 +395,7 @@ impl server::Handler for Client {
         reply: server::ChannelOpenHandle,
         _: &mut Session,
     ) -> Result<(), Self::Error> {
-        if self.identity.is_some() && self.channel.is_none() && self.task.is_none() {
+        if self.identity.is_some() && self.channel.is_none() && self.cancel.is_none() {
             self.channel = Some(channel);
             reply.accept().await;
         }
@@ -379,17 +437,21 @@ impl server::Handler for Client {
         let Some((cmd, owner, name)) = parse(data) else {
             return session.channel_failure(id);
         };
-        let Some((user, registration)) = &self.identity else {
+        let Some(identity) = &self.identity else {
             return session.channel_failure(id);
         };
-        let grant = jewel_store::GitGrant::ssh(registration, user, owner, name);
-        if !grant
-            .check(&self.store, cmd == "receive-pack")
-            .await
-            .unwrap_or(false)
-        {
+        let user = &identity.user;
+        let grant = jewel_store::GitGrant::ssh(&identity.registration, user, owner, name);
+        let read_until = if cmd == "upload-pack" {
+            let Ok(deadline) = identity.read_lease(&self.store, &grant).await else {
+                return session.channel_failure(id);
+            };
+            Some(deadline)
+        } else if grant.check(&self.store, true).await.unwrap_or(false) {
+            None
+        } else {
             return session.channel_failure(id);
-        }
+        };
         let Ok(repo) = browse_repository_path(owner, name) else {
             return session.channel_failure(id);
         };
@@ -409,11 +471,19 @@ impl server::Handler for Client {
         };
         session.channel_success(id)?;
         let v2 = self.v2;
-        self.task = Some(AbortOnDrop(tokio::spawn(async move {
+        let identity = identity.clone();
+        let store = self.store.clone();
+        let (cancel, disconnected) = tokio::sync::oneshot::channel();
+        self.cancel = Some(cancel);
+        tokio::spawn(async move {
             let (mut rx, tx) = channel.split();
+            // Dropping the client cancels the transfer, not the reaper. Keep
+            // both the path and first-push reservation until Git has exited.
+            let path = repo.clone();
+            let mut running = None;
             let work = async {
                 let policy = receive.as_ref().map(|(budget, hook)| (*budget, Some(hook)));
-                let (mut process, _guard) = pack(&repo, cmd, policy).await?;
+                let (mut process, guard) = pack(&repo, cmd, policy).await?;
                 if cmd == "receive-pack" {
                     process.env("JEWEL_RECEIVE_TOKEN_PIN", serde_json::to_string(&grant)?);
                 }
@@ -422,11 +492,12 @@ impl server::Handler for Client {
                 }
                 process
                     .arg("--")
-                    .arg(&repo)
+                    .arg(&*repo)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null());
-                let (mut child, _group) = jewel_node::CommandGroup::spawn(&mut process)?;
+                let (child, group) = jewel_node::CommandGroup::spawn(&mut process)?;
+                let (child, _, _) = running.insert((child, group, guard));
                 let mut stdin = child.stdin.take().unwrap();
                 let mut stdout = child.stdout.take().unwrap();
                 let mut writer = tx.make_writer();
@@ -452,11 +523,30 @@ impl server::Handler for Client {
                 pushes::Hook::finished(receive.map(|(_, hook)| hook)).await;
                 Ok::<_, anyhow::Error>(status.success())
             };
-            let success = matches!(timeout(Duration::from_secs(600), work).await, Ok(Ok(true)));
+            let run = async {
+                if let Some(deadline) = read_until {
+                    guarded_upload(&store, &identity, &grant, deadline, work).await
+                } else {
+                    work.await
+                }
+            };
+            let success = tokio::select! {
+                biased;
+                _ = disconnected => false,
+                result = timeout(Duration::from_secs(600), run) => matches!(result, Ok(Ok(true))),
+            };
+            if let Some((mut child, group, _guard)) = running {
+                drop(group);
+                if child.id().is_some() {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                }
+            }
+            drop(path);
             let _ = tx.eof().await;
             let _ = tx.exit_status(u32::from(!success)).await;
             let _ = tx.close().await;
-        })));
+        });
         Ok(())
     }
 }

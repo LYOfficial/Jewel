@@ -242,9 +242,41 @@ repository and branch list again before taking any further action. Never retry
 the PUT automatically. Success records `repository.default_branch` in the audit
 log; neither branch tip nor existing PR targets are rewritten.
 
+`POST /api/v1/repositories/{owner}/{repo}/rename` requires the original
+human superadmin session. Send exactly `{"repository_id":"<id>","new_name":"site-v2"}`
+(4096 bytes maximum). The owner cannot change. Use 1–100 ASCII letters,
+digits, `_`, `-` or `.`, starting with a letter, digit or `_`. Device names,
+consecutive dots, a trailing dot, a `.git` suffix and case-only changes are
+invalid (400). Unknown fields or a positional array return 422. A stale ID
+or path, an occupied or retired name, a destination model scope, or concurrent
+work returns `409 repository_rename_conflict`. Low disk space returns 507.
+
+Success returns the updated `RepositoryRecord` directly (200, `private, no-store`)
+and records `repository.renamed`. The old address is retired permanently.
+After a timeout, a malformed receipt or `500 repository_rename_unconfirmed`,
+read `GET /api/v1/repositories` and match the immutable ID, owner and name.
+Never replay an uncertain POST. See [rename recovery](OPERATIONS.md#rename-a-repository).
+
+Repository trash requires the original human superadmin session. Under
+`/api/v1/admin/repository-trash`, `GET` returns `{items:[...]}` for recycled
+repositories. `GET /{id}` returns one active or recycled repository:
+`{repository_id,owner,name,revision,deleted_at}`. The timestamp is UTC or
+`null` when active. The opaque revision is session-specific. Read it again
+after login, even with the same account.
+
+`POST /{id}/trash` and `POST /{id}/restore` under that prefix accept exactly
+`{"owner":"admin","name":"site","revision":"<from GET>"}` (4096 bytes max).
+Success returns the updated entry (200, `private, no-store`) and records
+`repository.trashed` or `repository.restored`. An invalid confirmation shape
+returns 422, insufficient authority 403, unknown ID 404, low disk 507, and
+stale state, linked resources or an occupied path `409 repository_trash_conflict`.
+After a timeout, invalid receipt or `500 repository_trash_unconfirmed`, read
+the entry by ID to verify the address, changed revision and desired state.
+Do not replay the POST. See [eligibility and rollback](OPERATIONS.md#repository-trash).
+
 `POST /api/v1/repositories` reserves the owner and name together, ignoring
 ASCII case for collisions with existing repositories and pending creations
-or imports (400). The server rechecks the original session, password-change
+or imports, renames and retired names (400). The server rechecks the original session, password-change
 requirement and namespace permission before publication (403). The static
 API token is also supported. The repository row and `repository.created`
 audit event commit together. If the response is lost or you receive 500
@@ -348,6 +380,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/external-identities/{provider}/unlink` | `{expected_revision}` removes the caller's exact link and aliases while preserving a login method. Returns `{ok:true,provider,removed_revision}`. 4 KiB limit. |
 | GET/POST | `/api/v1/organizations` | List or create organization records |
 | GET/POST | `/api/v1/admin/organizations/{id}/members` | Human superadmin session: read candidates or change one organization-wide role using the current roster revision. |
+| GET/PUT | `/api/v1/admin/organizations/{id}/teams` | Human superadmin session: list teams or replace one team's membership and repository permissions. |
 | GET | `/api/v1/import-authorizations` | `{items}`: unclaimed, unexpired authorizations for this session, without provider tokens. |
 | POST | `/api/v1/import-authorizations/{id}/revoke` | No body. 204 discards an unused local authorization. Unknown, already claimed or another session: 404. |
 | POST | `/api/v1/import-jobs/discover` | Send `access` directly: `{provider,pat}` or `{provider,grant}` → accessible sources, destination owners and organization diagnostics |
@@ -360,6 +393,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/api/v1/repositories` | `{items}` contains the same readable repositories and capability flags as `bootstrap.repositories`. Responses are `private, no-store`. |
 | POST | `/api/v1/repositories` | `{owner,name,default_branch?,visibility?}` creates an empty bare repository. Defaults: `main`, `private`. |
 | GET, PUT | `/api/v1/repositories/{id}/default-branch` | Preview with `?target=...`, then confirm both branch tips and the default revision. |
+| POST | `/api/v1/repositories/{owner}/{repo}/rename` | Human superadmin only. Pin the current repository ID and specify a new name under the same owner. |
 | GET | `/api/v1/repositories/{owner}/{repo}/tree?ref_name=main&path=` | List a committed tree directory |
 | GET | `/api/v1/repositories/{owner}/{repo}/blob?ref_name=main&path=README.md` | Read a UTF-8 blob without NUL, up to 1 MiB. Use the full commit ID for a stable view. |
 | POST | `/api/v1/repositories/{owner}/{repo}/search` | Read permission. JSON `{branch,expected_head,query,directory?}` (8 KiB body). Exact branch head required, otherwise 409 `search_stale`. Case-sensitive literal, 1–128 characters, nonblank, single line. Directory is repository-relative, recursive and literal. Returns `{head,items:[{path,mode,line,before,after}],scanned,skipped,truncated}` with one snippet per matching line (1-based; insert the query between `before` and `after`). Use `head` for subsequent blob reads. |
@@ -391,6 +425,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/pull-requests/{id}/reviews` | Submit a revision-bound decision or [inline comment](#review-and-conflict-handling) |
 | POST | `/api/v1/pull-requests/{id}/merge` | Merge after approval. Supply `{expected_revision,source_oid,target_oid,method}`. [Merge methods](#merge-methods). An empty request selects `merge` at revision zero. |
 | GET, PUT | `/api/v1/repositories/{owner}/{repo}/path-approvals` | Superadministrator session only. Read or replace versioned [path approval rules](#path-approvals) |
+| GET, POST | `/api/v1/pull-requests/{id}/team-approval` | Assigned team member session only. Read the diff or sign the [matching team rules](#path-approvals) |
 | GET | `/api/v1/pull-requests/{id}/merge-pool` | PR ID, auto-merge Run ID and latest approved candidate (nullable), queue position, hold flag, revisions, tree and check status |
 | GET/POST | `/api/v1/runs/{id}/auto-merge` | Read `{run_id,configuration: null \| {command, held}}` or confirm automatic merge and pin the required command before dispatch (human superadmin session) |
 | POST | `/api/v1/tasks/{task_id}/runs` | Create a persisted Run. Optional `coder_choice` selects a coding profile for this Run. A group may also set `tester_harness`. A signed-in superadmin may pin `role_harnesses` for this Run. |
@@ -672,6 +707,20 @@ POST `{user_id,role,expected_revision}` to the same endpoint. `guest` and `repor
 
 If an older database contains a user and an organization with the same name, the organization owns that namespace. The matching username grants neither personal project access nor a personal import destination. Authorized organization imports remain available.
 
+### Organization teams
+
+Use `team_only` on the membership endpoint for an organization member with no organization-wide Git grant. Removing membership (`none`) also drops all of that user's team memberships in this organization. Rejoining does not restore them. Changing a role without leaving keeps existing teams.
+
+`GET /api/v1/admin/organizations/{id}/teams` returns `{revision,members:[{user_id,username}],repositories:[{id,name}],items:[{id,name,user_ids,grants}]}`. Both methods require a signed-in human superadmin. Use the IDs and revision from this response.
+
+`PUT` creates one team with `team_id: null`. For an update pass the existing ID and unchanged name. Supply both complete arrays, including empty arrays to clear members or grants. For example:
+
+```json
+{"expected_revision":"<revision>","team_id":null,"name":"docs","user_ids":["<user-id>"],"grants":[{"repository_id":"<repository-id>","role":"read"}]}
+```
+
+Only `read` and `write` are valid. The 64 KiB request limit applies to the entire body. Success returns the new roster (200) and records `organization.team` with the previous state and new assignments in the same transaction. Reload on 409 (`organization_teams_changed`) or an uncertain response before considering another write. Team changes also invalidate stale organization and repository membership forms. The strongest applicable grant wins; teams cannot grant repository administration or personal project access.
+
 ### Repository members
 
 `GET /api/v1/repositories/{id}/members` uses the repository ID and returns `{revision,visibility,can_assign_admin,items:[{username,role,inherited}]}`. Only direct assignments appear. `inherited` is the code access remaining without the grant (`none`, `read` or `write`). Both methods require a human session after password setup and return `Cache-Control: no-store`.
@@ -682,7 +731,7 @@ POST `{username,role,expected_revision}` to the same endpoint. Use the exact log
 
 Personal owners and instance superadmins can POST `{visibility,expected_revision}` to `/api/v1/repositories/{id}/visibility` using a human session. Use the revision from `GET /api/v1/repositories/{id}/members`. Success returns the updated roster with recalculated inherited access. The change and `repository.visibility` audit commit together. Invalid visibility returns 400, insufficient access 403, unchanged or stale settings 409 (`repository_visibility_changed`). Read the roster again before retrying. Visibility and membership share a revision, including changes reverted to their original values.
 
-`private` removes the baseline read grant. Both `internal` and `public` allow all signed-in human members to browse and clone code, including history. Neither allows anonymous access. Direct grants and organization roles continue to apply.
+`private` removes the baseline read grant. Both `internal` and `public` allow all signed-in human members to browse and clone code, including history. Neither allows anonymous access. Direct grants, teams and organization roles continue to apply.
 
 ### Server permissions
 
@@ -697,9 +746,9 @@ write automatically. This comparison checks current values, not edit history.
 
 After first login, POST `{username,password}` to `/api/v1/auth/change-password`. Members keep their assigned username. Other sessions expire. Member bootstrap returns readable repositories, personal tasks, Runs and pull requests, bound models without endpoints or key suffixes, permitted servers (with `permissions`) and filtered deployments. Member Run detail includes `can_control` for their own dispatches. Delegated Jobs are presubmit only; access to Job details, logs, streams and artifacts requires a current grant.
 
-Repository discovery uses the Git read policy. Signed-in humans see their own repositories, direct and organization grants, and `internal` and `public` code. Both visibility levels require authentication. `can_push` allows code writes subject to branch protection; `can_manage_members` allows roster access; `project_access` marks the personal or instance administrator project view. These flags never replace server-side checks. Organization and repository roles alone do not grant Issue, pull request, task, Run, model or deployment access. The code-only view supports tree, blob, search, commits and branches. Read-only users can issue read-only personal Git tokens for these repositories.
+Repository discovery uses the Git read policy. Signed-in humans see their own repositories, direct, team and organization grants, and `internal` and `public` code. Both visibility levels require authentication. `can_push` allows code writes subject to branch protection; `can_manage_members` allows roster access; `project_access` marks the personal or instance administrator project view. These flags never replace server-side checks. Organization, team and repository roles alone do not grant Issue, pull request, task, Run, model or deployment access. The code-only view supports tree, blob, search, commits and branches. Read-only users can issue read-only personal Git tokens for these repositories.
 
-Notifications are a current view, not an audit history. Items contain `id,kind,resource,state,title,context,run_id,created_at,unread`. `resource` identifies a Run (`run`), PR (`review`, `signature`), Job (`job`), deployment (`deployment`) or server (`server`). An open local PR is not an assignment: only `signature` names a missing human approval from a checked automatic merge. Imported discussions and pending automated reviews are excluded. A host operator without repository access receives no Run link (`run_id: null`). Failed managed deliveries and rollbacks replace their corresponding Run alerts when the deployment is visible. Reads are personal and do not approve, retry or otherwise change the resource. Replacement occurrences have new IDs; the client must submit the IDs it displayed.
+Notifications are a current view, not an audit history. Items contain `id,kind,resource,state,title,context,run_id,created_at,unread`. `resource` identifies a Run (`run`), PR (`review`, `signature`, `team_signature`), Job (`job`), deployment (`deployment`) or server (`server`). An open local PR is not an assignment: `signature` and `team_signature` name missing approvals from a checked automatic merge. A team notification shows the repository and a short PR ID instead of the private title, links to `#/team-approval/{id}` and carries no Run link. Current eligibility is checked both on listing and marking read. Imported discussions and pending automated reviews are excluded. A host operator without repository access receives no Run link (`run_id: null`). Failed managed deliveries and rollbacks replace their corresponding Run alerts when the deployment is visible. Reads are personal and do not approve, retry or otherwise change the resource. Replacement occurrences have new IDs; the client must submit the IDs it displayed.
 
 Server notifications use `title` for the server name, `context` for the role and `run_id: null`. Disk level (`disk_low` or `disk_critical`), artifact quota (`artifact_low` at 90% or `artifact_full` at 100% and above) and `cleanup_error` have independent receipts. Only human superadmins or members with `manage` or `operate` on this server see them. Trusted hosts are superadmin-only. Repeated samples at the same level keep their IDs. An unsuccessful probe hides the alerts until the next successful probe. A change in level, including recurrence after recovery, creates a fresh occurrence. See [server checks](OPERATIONS.md#enroll-an-ssh-server) for thresholds.
 
@@ -916,7 +965,11 @@ When the Run has a pinned `reviewer`, each native publication queues a read-only
 
 Both methods require the original human superadministrator session to remain valid inside the policy transaction. Successful responses are HTTP 200 with `Cache-Control: private, no-store`. The PUT envelope is limited to 256 KiB (including JSON escaping). The response increments the revision by one and returns sorted, deduplicated rules without comments. After a conflict or an uncertain write, read the current policy and compare it with the draft before attempting another update.
 
-`GET` returns `{"revision":0,"rules":""}` for an unconfigured repository. `PUT` replaces all platform rules, for example `{"revision":0,"rules":"src/ @alice\nCargo.lock @admin"}`. Use the last returned revision. Concurrent updates return 409 `path_policy_changed`; an empty rules string clears the platform rules. Changes are audited and platform reviewers are stored by user ID. Only human superadministrators and the personal repository owner can currently review the PR. Teams are not yet supported.
+`GET` returns `{"revision":0,"rules":""}` for an unconfigured repository. `PUT` replaces all platform rules, for example `{"revision":0,"rules":"src/ @acme/reviewers\nCargo.lock @admin"}`. Use the last returned revision. Concurrent updates return 409 `path_policy_changed`; an empty rules string clears the platform rules. Changes are audited and platform reviewers are stored by user or team ID. Only human superadministrators and the personal repository owner can submit general PR reviews.
+
+Platform rules also accept `@organization/team` in place of `@username`. A team must belong to the repository organization, hold an explicit read or write grant and have an eligible ordinary human member. Each matching team rule needs one current signer. Repository `.jewel/owners` files accept individuals only. Removing the signer, the team grant or organization membership retires the corresponding signatures permanently. Replacing the policy requires fresh team signatures. A missing team or signer blocks the affected paths until an eligible member signs or the administrator changes the policy.
+
+`GET /api/v1/pull-requests/{id}/team-approval` returns `pr_id,edit_revision,policy_revision,assignment_revision,source_branch,target_branch,source_oid,target_oid,patch,files,items` for the open local PR. The diff compares the target to the proposed merge tree. Only matching assignments for the current member are shown. `POST` to the same endpoint with `{expected_revision,policy_revision,assignment_revision,source_oid,target_oid}` (4096 bytes maximum, `expected_revision` is the PR edit revision) signs these assignments and returns the updated snapshot. Echo the opaque `assignment_revision` from GET: a changed organization roster or assignment requires a fresh review. Both return 200 with `private, no-store`. Stale versions return 409; missing eligibility returns 403. Read back before retrying an uncertain write. A team item uses `username: "acme/reviewers"` and includes `signed_by` when approved. The signature does not create a general review, authorize a merge or give access to PR metadata or jobs.
 
 One rule per line: an exact repository-relative file, a directory ending in `/`, or `*` for every path, then whitespace and one `@username`. Matching is case-sensitive. Blank lines and lines starting with `#` are ignored. Patterns cannot contain whitespace, backslashes, `.` or `..` components or other glob syntax. Each policy permits up to 128 distinct rules and 32 KiB of UTF-8; patterns are limited to 512 bytes. All matching reviewers must approve. Git rules from `.jewel/owners` in the target and prospective merge tree add to platform requirements. Editing or removing this file requires all reviewers named in either version. Malformed files, symlinks, ineligible reviewers or uninspectable changes block publication. Use a regular file and valid users before enabling this feature on an existing repository.
 

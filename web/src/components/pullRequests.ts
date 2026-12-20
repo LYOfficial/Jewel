@@ -4,6 +4,7 @@ import type { Api, PullRequest } from "./JewelApp";
 import type { GroupEventData } from "./GroupHistory";
 import type { DiffSummary, MergeMethod, MergePool, PrDetailState } from "./PullRequestPage";
 import type { InlineReview, Review } from "./ReviewDiff";
+import { validApproval } from "./pathApprovals";
 import { sessionToken } from "./session";
 import { count, oid, text, unique, uuid } from "./workflowTriggers";
 
@@ -102,13 +103,7 @@ export function validPullDiff(
     gate.conflict === undefined &&
     gate.paths === undefined &&
     Array.isArray(gate.items) &&
-    gate.items.every(
-      (item) =>
-        text(item?.pattern) &&
-        text(item.username) &&
-        typeof item.platform === "boolean" &&
-        typeof item.approved === "boolean",
-    )
+    gate.items.every(validApproval)
   );
 }
 

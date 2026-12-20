@@ -80,6 +80,9 @@ mod pushes;
 mod relay;
 mod releases;
 mod repository_creation;
+mod repository_rename;
+mod repository_trash;
+use repository_rename::RepositoryPath;
 mod reviewer;
 mod schedules;
 mod server_access;
@@ -173,6 +176,12 @@ async fn serve() -> Result<()> {
     let store = Store::connect(data_path())
         .await
         .context("connect database")?;
+    repository_trash::recover(&store)
+        .await
+        .context("secure recycled repositories")?;
+    repository_rename::recover(&store)
+        .await
+        .context("reconcile repository renames")?;
     repository_creation::recover(&store)
         .await
         .context("reconcile repository creations")?;
@@ -903,7 +912,7 @@ async fn git_info_refs(
     advertise_git(path, service, headers).await
 }
 
-async fn advertise_git(path: PathBuf, service: &str, headers: HeaderMap) -> Response {
+async fn advertise_git(path: RepositoryPath, service: &str, headers: HeaderMap) -> Response {
     let command = if service == "git-upload-pack" {
         "upload-pack"
     } else {
@@ -914,7 +923,7 @@ async fn advertise_git(path: PathBuf, service: &str, headers: HeaderMap) -> Resp
     };
     process
         .args(["--stateless-rpc", "--advertise-refs", "--"])
-        .arg(path)
+        .arg(&*path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1172,13 +1181,17 @@ fn default_history_limit() -> usize {
     20
 }
 
-fn browse_repository_path(owner: &str, repo: &str) -> Result<PathBuf, StatusCode> {
+fn browse_repository_path(owner: &str, repo: &str) -> Result<RepositoryPath, StatusCode> {
     let database_path = data_path();
     let data_dir = database_path
         .parent()
         .unwrap_or_else(|| FsPath::new("data"));
     let path = bare_repo_path(data_dir, owner, repo).map_err(|_| StatusCode::BAD_REQUEST)?;
-    if path.is_dir()
+    if owner.ends_with('.') || repository_trash::hidden(&path) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let path = RepositoryPath::open(path).ok_or(StatusCode::CONFLICT)?;
+    if repository_trash::physical_path(&path)
         && default_branch::visible(&path)
         && matches!(std::fs::symlink_metadata(path.join(imports::MARKER)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
     {
@@ -3379,14 +3392,30 @@ async fn pull_request_heads(
     store: &Store,
     id: &str,
     session: Option<&str>,
-) -> Result<(jewel_store::PullRequestRecord, PathBuf, String, String), Response> {
+) -> Result<
+    (
+        jewel_store::PullRequestRecord,
+        RepositoryPath,
+        String,
+        String,
+    ),
+    Response,
+> {
     let pr = store.read_pull(id, session).await.map_err(store_error)?;
     inspect_pull_heads(pr).await
 }
 
 async fn inspect_pull_heads(
     pr: jewel_store::PullRequestRecord,
-) -> Result<(jewel_store::PullRequestRecord, PathBuf, String, String), Response> {
+) -> Result<
+    (
+        jewel_store::PullRequestRecord,
+        RepositoryPath,
+        String,
+        String,
+    ),
+    Response,
+> {
     if pr.origin.imported_at.is_some() {
         return Err(StatusCode::CONFLICT.into_response());
     }

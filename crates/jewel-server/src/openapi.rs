@@ -225,7 +225,19 @@ fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
     router
         .routes(routes!(list_organizations, create_organization))
         .routes(routes!(server_access::roster, server_access::set_role))
+        .routes(
+            routes!(
+                server_access::organization_teams,
+                server_access::save_organization_team
+            )
+            .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .routes(routes!(list_repositories, create_repository))
+        .routes(routes!(repository_rename::rename).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(repository_trash::list))
+        .routes(routes!(repository_trash::state))
+        .routes(routes!(repository_trash::trash).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(repository_trash::restore).layer(DefaultBodyLimit::max(4096)))
         .routes(
             routes!(default_branch::preview, default_branch::change)
                 .layer(DefaultBodyLimit::max(4096)),
@@ -271,6 +283,10 @@ fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
             routes!(get_pull_request, update_pull_request).layer(DefaultBodyLimit::max(640 * 1024)),
         )
         .routes(routes!(pull_request_diff))
+        .routes(
+            routes!(path_approvals::team_diff, path_approvals::sign_team)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
         .routes(routes!(list_reviews, create_review))
         .routes(routes!(merge_pull_request).layer(DefaultBodyLimit::max(4096)))
 }

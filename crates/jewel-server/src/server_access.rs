@@ -190,6 +190,49 @@ pub(super) async fn set_role(
         })
 }
 
+/// Read teams, eligible members and repositories as a human superadmin.
+#[utoipa::path(get, path = "/api/v1/admin/organizations/{id}/teams", tag = "Administration",
+    responses((status = 200, body = jewel_store::TeamRoster), (status = 404, description = "Unknown organization")))]
+pub(super) async fn organization_teams(
+    State(store): State<Store>,
+    Path(org): Path<String>,
+    auth: Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    store
+        .organization_teams(admin(&auth, &headers)?, &org)
+        .await
+        .map(private_json)
+        .map_err(store_error)
+}
+
+/// As a human superadmin, create a team with `team_id: null` or replace all members
+/// and repository grants of an existing team without changing its name.
+#[utoipa::path(put, path = "/api/v1/admin/organizations/{id}/teams", tag = "Administration",
+    request_body = jewel_store::TeamChange,
+    responses((status = 200, body = jewel_store::TeamRoster), (status = 400, description = "Invalid team or grants"),
+        (status = 404, description = "Unknown organization, team, member or repository"),
+        (status = 409, description = "organization_teams_changed"),
+        (status = 413, description = "Body exceeds 64 KiB"), (status = 422, description = "Invalid request fields")))]
+pub(super) async fn save_organization_team(
+    State(store): State<Store>,
+    Path(org): Path<String>,
+    auth: Session,
+    headers: HeaderMap,
+    Json(change): Json<jewel_store::TeamChange>,
+) -> Result<Response, Response> {
+    store
+        .save_organization_team(admin(&auth, &headers)?, &org, &change)
+        .await
+        .map(private_json)
+        .map_err(|error| match error {
+            StoreError::Conflict => {
+                api_error::response(StatusCode::CONFLICT, "organization_teams_changed")
+            }
+            other => store_error(other),
+        })
+}
+
 pub(super) fn member_session<'a>(
     auth: &Session,
     headers: &'a HeaderMap,
@@ -473,6 +516,9 @@ pub(super) async fn authorize(
                 .personal_namespace(actor, &store.issue(id).await?.repository_owner)
                 .await?
         }
+        // The dedicated handler checks the assigned team before Git access and
+        // again in the signature transaction. All other PR routes stay private.
+        ["pull-requests", _, "team-approval"] => true,
         ["pull-requests", id, ..] => {
             store
                 .personal_namespace(actor, &store.pull_request(id).await?.repository_owner)

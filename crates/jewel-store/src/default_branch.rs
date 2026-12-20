@@ -79,7 +79,7 @@ pub(super) async fn available(
     tx: &mut Transaction<'_, Sqlite>,
     id: &str,
 ) -> Result<(), StoreError> {
-    if sqlx::query("SELECT 1 FROM default_branch_intents WHERE repository_id=?")
+    if sqlx::query("SELECT 1 FROM switching_repositories WHERE repository_id=?")
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?
@@ -96,7 +96,7 @@ pub(super) async fn snapshot(
 ) -> Result<Snapshot, StoreError> {
     let mut row: Snapshot = sqlx::query_as(
         "SELECT r.owner,r.name,r.default_branch,
-        json_array(r.id,r.owner,r.name,r.default_branch,v.version) AS revision FROM repositories r
+        json_array(r.id,r.owner,r.name,r.default_branch,v.version) AS revision FROM active_repositories r
         LEFT JOIN default_branch_versions v ON v.repository_id=r.id WHERE r.id=?",
     )
     .bind(id)
@@ -129,7 +129,7 @@ async fn authorized(
 
 // A Created Run can still acquire an agent or deployment. A Merged Run
 // cannot acquire a new binding, but its existing delivery may still be live.
-async fn idle(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<(), StoreError> {
+pub(super) async fn idle(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<(), StoreError> {
     let blocker: Option<String> = sqlx::query_scalar("WITH project AS MATERIALIZED (
         SELECT r.id,r.state FROM runs r JOIN tasks t ON t.id=r.task_id WHERE t.repository_id=?1)
         SELECT CASE

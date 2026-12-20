@@ -79,7 +79,7 @@ and compare its full ID to `image.id` before deciding how to resume.
 
 ### Clean guest acceptance
 
-When installation or demo inputs change, the Compose workflow passes its
+When runtime, installation or demo inputs change, the Compose workflow passes its
 scanned archive to separate KVM guests for Ubuntu 22.04 (`jammy`), Ubuntu
 24.04 (`noble`) and Debian 12 (`bookworm`). Manual main runs also exercise
 these guests. They use independent disks, kernels and Docker daemons. The
@@ -475,9 +475,23 @@ On the next request the shared balance includes all earlier attempts and pending
 
 ## Organization membership
 
-In **Admin → Users and organizations**, a signed-in human superadmin can create an organization, open **Manage members**, select an existing login and confirm a role change. The role covers **all** current and future repositories whose owner equals the organization slug. Guests and reporters can read code; developers and maintainers can also push to unprotected branches. Owners can also import repositories. Only instance superadmins manage membership. These roles do not grant access to personal tasks, discussions, models or servers.
+In **Admin → Users and organizations**, a signed-in human superadmin can create an organization, open **Manage members**, select an existing login and confirm a role change. Except for **Team only**, the role covers **all** current and future repositories whose owner equals the organization slug. Guests and reporters can read code; developers and maintainers can also push to unprotected branches. Owners can also import repositories. Only instance superadmins manage membership. These roles do not grant access to personal tasks, discussions, models or servers.
 
 Select **Remove** to end membership. Signed-in users keep baseline read access to public and internal repositories. Existing Git tokens stay scoped to their repository and are checked against current permissions; restoring access can make an unexpired token usable again. Revoke the token separately if needed. After a conflict or a lost response, refresh the roster and check the current role before retrying.
+
+### Share one private repository with a team
+
+1. As a human superadmin, open **Admin → Users and organizations**. Under **Manage members**, choose **Team only** for someone who needs selected repositories. **Guest** already gives read access to every repository in the organization.
+2. Open **Manage teams**, select **New team**, name the team, select the member, and grant read or write access for the intended repository. Save and reopen the panel. Check from the member's account that the intended private repository appears and unrelated private repositories do not. Write access is subject to branch protection.
+3. To revoke access, clear that grant or remove the member from the team. Check other teams, the organization role, direct grants and visibility if access remains. Removing organization membership drops all team memberships in that organization; adding the account back does not restore them. A team cannot delegate administration, grant access to personal tasks or authorize deployment.
+
+### Request a team signature for a path
+
+1. Give the team explicit read or write access to the organization repository. In **Repository → Settings → Path approvals**, a human superadmin can add `src/ @acme/reviewers` to require a member of `acme/reviewers` to review changes under `src/`. Keep each personal or team requirement on its own line. Team rules belong to platform settings, not `.jewel/owners`.
+2. Open a matching PR as the administrator. Share the team approval link with a reviewer. The link is not a credential. The reviewer signs in with their own account and checks the two branch tips, the code diff and all their matching assignments before signing. For automatic merges the reviewer can also open the pending assignment from the inbox after checks pass.
+3. Refresh the PR and verify the signer. Team signatures do not replace a required personal approval or start a manual merge. After a changed head, PR edit or policy change, review the new snapshot. If a response was lost, reopen the link and check the current signatures before taking any further action.
+
+On rollback to a pre-team-approval binary, automatic scheduling pauses for repositories with team rules. New merge reservations and policy replacements are rejected, even on unrelated paths. The older editor cannot display the complete policy. Restore a team-aware version before editing it or merging. Re-upgrading rechecks legacy waits against their existing jobs. Recovery of an already published Git transaction remains available.
 
 ## First commit in the browser
 
@@ -493,6 +507,35 @@ branch and protects it from subsequent direct edits. An empty file is valid.
 If another user starts a push or initializes the repository, copy any drafts
 before refreshing. Check the new branch before trying again. You can also
 initialize the default branch by pushing with Git.
+
+## Rename a repository
+
+As a human superadmin, open **Repository settings → Rename repository**.
+Review both addresses before confirming. The old address stops working and
+cannot be reused, even by the same repository. There is no redirect. In each
+clone run `git remote set-url origin <new-clone-url>` and check `git ls-remote
+origin HEAD`. For SSH use the new SSH clone URL. Update external integrations
+that store the old path. Repository ID, refs, issues, access grants and PRs stay
+with the repository. Exact `repository:owner/name` model scopes move with it;
+choose another name if a model already targets the destination.
+
+Let Git transfers and editor operations finish. Apply the same Run and
+workflow precautions as for [a default branch switch](#switch-the-default-branch).
+After an uncertain receipt, check the repository list by ID and verify the
+remote before making any further change. A second rename cannot restore a
+retired address.
+
+The data volume must support hard links and atomic, no-replace directory
+renames. Startup and periodic maintenance reconcile `repository_rename_intents`
+against the SQLite commit decision. A moved but uncommitted directory returns
+to its old path only with matching hard links to its original `HEAD`. The
+`jewel-import-id` barrier blocks Git access during the move. Backup and restore
+reject outstanding intents or leftover witnesses. If startup fails or
+`jewel_repository_renames_pending` persists, stop Jewel and preserve the entire
+volume, including WAL, both paths, `.jewel-rename-*` and hard links. Do not
+delete markers or move directories manually. Restore a verified paired
+snapshot on a fresh volume when ownership cannot be established. For a
+downgrade, use the matching pre-upgrade database and Git snapshot together.
 
 ## Switch the default branch
 
@@ -616,11 +659,11 @@ The short ID on each row copies that commit's full ID.
 
 Open **Repository → Settings → Repository members**. Enter an existing member's exact username, select a role and confirm the repository and account. Personal owners and instance superadmins may grant administrator access. A repository administrator can manage other members' read and write access, but cannot change administrators, grant instance privileges, or access project models and deployments through this role.
 
-Select a member to edit or remove their direct grant. The list shows the access that would remain after removal. For example, a developer in the parent organization keeps write access even with a direct read-only grant. To stop access, check **both** sources and repository visibility. Removing an administrator leaves their previous grants to others in place. Refresh after a conflict or a lost response. Revoke personal tokens separately if they should stay disabled after regranting access.
+Select a member to edit or remove their direct grant. The list shows the access that would remain after removal. For example, a developer in the parent organization keeps write access even with a direct read-only grant. To stop access, check direct grants, teams, the organization role and repository visibility. Removing an administrator leaves their previous grants to others in place. Refresh after a conflict or a lost response. Revoke personal tokens separately if they should stay disabled after regranting access.
 
 ## Repository visibility
 
-Under **Repository → Settings → Visibility**, personal owners and instance superadmins can switch between private, internal and public. Check the repository name and audience before confirming. Internal and public both give all signed-in members read access to the full code history. Anonymous access is disabled. After switching to private, review remaining direct and organization grants. Previously downloaded copies cannot be recalled. If confirmation fails, refresh the member list to check both visibility and grants before retrying.
+Under **Repository → Settings → Visibility**, personal owners and instance superadmins can switch between private, internal and public. Check the repository name and audience before confirming. Internal and public both give all signed-in members read access to the full code history. Anonymous access is disabled. After switching to private, review remaining direct, team and organization grants. Previously downloaded copies cannot be recalled. If confirmation fails, refresh the member list to check both visibility and grants before retrying.
 
 ## Personal Git tokens
 
@@ -643,8 +686,9 @@ The token also works as a Bearer credential on the repository's Git Smart
 HTTP endpoints only. It grants no browser or REST API access. Pushes retain
 branch protections and use the owner's existing push workflow grants. Jewel
 checks current access at the request, after staging its body, in `pre-receive`
-and when Git locks the refs for an update. Revocation does not interrupt an
-already streaming fetch or undo a push past the final check. Removing access
+and when Git locks the refs for an update. Authenticated HTTP fetches recheck
+before streaming and on the next output chunk after each one-second window.
+Revocation cannot recall buffered bytes or undo a push past the final check. Removing access
 blocks use while the permission is absent; revoke the token to retire it
 permanently. Signing out ends the browser session; changing the account
 password revokes all its personal Git tokens.
@@ -769,7 +813,9 @@ the original credential and current repository access both in quarantine and
 at the locked `prepared` phase, even without a workflow. Registering the same
 public key again does not authorize a push started under the old registration.
 A rejection after quarantine can leave unreachable Git objects. Revocation
-does not reverse an update past the last check or stop an active download.
+does not reverse an update past the last check or recall buffered bytes.
+Active SSH fetches pause every 250 ms to recheck the account, key registration
+and read permission. Failed or timed-out checks close the channel.
 
 Web edits and new branches also recheck the session and write permission while
 Git holds the reference locks. An expired session, changed login name, lost
@@ -1734,11 +1780,43 @@ receipt, missing target or unverifiable history needs operator review. Restore
 a consistent snapshot if necessary. Do not fabricate a receipt or delete the
 intent to force startup. This protocol applies to new PR merges only.
 
+## Repository trash
+
+As a human superadmin, open repository settings, select **Move to trash**,
+type the full case-sensitive `owner/name` and confirm. To undo this, open
+**Repositories → Repository trash**, check the original address and confirm
+restoration. A conflict requires a fresh check. If a receipt is missing, use
+**Check repository status** before taking another action.
+
+Only idle code-only repositories qualify. Even closed tasks, issues or pull
+requests, team grants, model bindings or repository-scoped profiles, path
+policies, webhooks, workflow settings, imports and pending operations can
+block removal. Finish active Git or web transfers first. No linked data is
+deleted to make a repository eligible.
+
+The original address stays reserved and the bare repository remains in the
+data directory, including in backups. This does not free disk space. The
+repository disappears from normal listings, and web, HTTP Git and SSH Git
+access stop. Restoration preserves the ID, refs, visibility and individual
+grants. Review who will regain access. Reissue any needed personal or agent
+Git tokens: revoked credentials are never reactivated by this operation.
+
+Take a **pre-upgrade snapshot** before enabling this feature. Before committing
+the first removal, Jewel seals the volume for v4, even if the final database
+commit then fails. The seal remains after restoration. Older versions reject
+the volume and v4 backups. To downgrade, use the matching pre-upgrade snapshot
+on a fresh volume; reconcile any intervening changes and credentials separately.
+Never remove or edit `.restore-in-progress`: the exact v4 receipt at this path
+protects against older binaries serving hidden repositories. An empty or invalid
+receipt still indicates interrupted activation. Keep the volume for diagnosis
+if the receipt is missing or invalid, or a recycled repository fails its HEAD
+or directory checks. Recover from a verified snapshot on a fresh volume.
+
 ## Backup and restore
 
 Use a maintenance window. Stop the server and any external writers before
 backup, migration or restore. These commands and `serve` take an exclusive
-data-directory lock. v3 backups contain a consistent SQLite snapshot (including
+data-directory lock. v3 and v4 backups contain a consistent SQLite snapshot (including
 committed WAL records and configuration stored in the database), all bare Git
 repositories including internal refs, the effective non-secret server settings
 of the **backup process** and a SHA-256 manifest. Supply the same configuration
@@ -1763,7 +1841,8 @@ them to the source. Allow space for an extra database. To roll back, stop the
 new instance and use the previous image with the pre-upgrade snapshot. Restore
 requires an empty target volume and verifies files, SQLite integrity and Git
 connectivity before activation. v1 backups lack checksums; v1 and v2 have no
-separate settings snapshot. Use a v3-aware binary to restore a v3 backup.
+separate settings snapshot. A [sealed volume](#repository-trash) produces a v4
+backup, which requires a trash-aware binary to restore. Other backups remain v3.
 For a local Docker
 installation with a fresh named volume and a readable snapshot:
 

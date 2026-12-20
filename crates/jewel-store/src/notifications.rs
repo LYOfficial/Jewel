@@ -17,6 +17,13 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     sqlx::raw_sql(include_str!("storage_alerts.sql"))
         .execute(&mut *tx)
         .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS notification_teams(
+        item TEXT NOT NULL REFERENCES notification_items(id) ON DELETE CASCADE,
+        team_id TEXT NOT NULL, PRIMARY KEY(item,team_id))",
+    )
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -70,6 +77,17 @@ visible AS (
       OR (n.kind='review' AND NOT EXISTS (SELECT 1 FROM merge_pool m WHERE m.run_id=a.run_id)
         AND NOT EXISTS (SELECT 1 FROM agent_reviews v WHERE v.run_id=a.run_id AND v.phase IN ('pending','running'))))
     UNION ALL
+    SELECT n.seq,n.id,'team_signature',n.resource,n.created_at,p.state,
+        repo.owner||'/'||repo.name,substr(p.id,1,12),NULL
+    FROM notification_items n JOIN pull_requests p ON n.kind='signature' AND p.id=n.resource
+    JOIN repositories repo ON repo.id=p.repository_id JOIN viewer u
+    JOIN merge_signature_wait w ON w.pr_id=p.id
+    JOIN merge_candidates c ON c.pr_id=p.id AND c.job_id=w.job_id AND NOT c.held AND c.job_state='succeeded'
+    WHERE NOT EXISTS (SELECT 1 FROM merge_intents WHERE pr_id=p.id)
+    AND NOT EXISTS (SELECT 1 FROM import_origins WHERE local_id=p.id)
+    AND EXISTS (SELECT 1 FROM notification_teams a JOIN eligible_team_approvers e USING(team_id)
+        WHERE a.item=n.id AND e.repository_id=p.repository_id AND e.user_id=u.id)
+    UNION ALL
     SELECT n.*,j.state,j.job_key,repo.owner||'/'||repo.name,r.id
     FROM notification_items n JOIN jobs j ON n.kind='job' AND j.id=n.resource
     JOIN runs r ON r.id=j.run_id JOIN tasks t ON t.id=r.task_id JOIN repositories repo ON repo.id=t.repository_id JOIN viewer u
@@ -105,11 +123,45 @@ impl Store {
     ) -> Result<(), StoreError> {
         let names: std::collections::BTreeSet<_> = approvals
             .iter()
-            .filter(|a| !a.approved)
+            .filter(|a| !a.approved && !a.username.contains('/'))
             .map(|a| &a.username)
             .collect();
         sqlx::query("INSERT INTO notification_signers(item,user_id) SELECT n.id,u.id FROM notification_items n JOIN users u ON u.username IN (SELECT value FROM json_each(?)) WHERE n.kind='signature' AND n.resource=?")
             .bind(sqlx::types::Json(names)).bind(pr).execute(&mut **tx).await?;
+        // Record evaluation even if no team path matched. Signed teams still
+        // matter for revocation, but only missing approvals need recipients.
+        sqlx::query(
+            "INSERT INTO team_wait_policies(pr_id,policy_revision)
+            SELECT w.pr_id,v.revision FROM merge_signature_wait w
+            JOIN pull_requests p ON p.id=w.pr_id JOIN path_policies v USING(repository_id)
+            WHERE w.pr_id=? AND EXISTS (SELECT 1 FROM path_team_approvers a
+                WHERE a.repository_id=p.repository_id)",
+        )
+        .bind(pr)
+        .execute(&mut **tx)
+        .await?;
+        let teams: Vec<_> = approvals
+            .iter()
+            .filter(|a| a.platform && a.username.contains('/'))
+            .map(|a| (&a.pattern, &a.username, !a.approved))
+            .collect();
+        if !teams.is_empty() {
+            sqlx::query(
+                "INSERT INTO team_wait_matches(pr_id,team_id,pending)
+                SELECT w.pr_id,a.team_id,max(j.value->>2) FROM team_wait_policies w
+                JOIN pull_requests p ON p.id=w.pr_id JOIN path_team_approvers a USING(repository_id)
+                JOIN json_each(?) j ON a.pattern=j.value->>0 AND a.username=j.value->>1
+                WHERE w.pr_id=? GROUP BY w.pr_id,a.team_id",
+            )
+            .bind(sqlx::types::Json(teams))
+            .bind(pr)
+            .execute(&mut **tx)
+            .await?;
+            sqlx::query("INSERT INTO notification_teams(item,team_id)
+                SELECT n.id,m.team_id FROM notification_items n JOIN team_wait_matches m ON m.pr_id=n.resource
+                WHERE n.kind='signature' AND n.resource=? AND m.pending")
+                .bind(pr).execute(&mut **tx).await?;
+        }
         Ok(())
     }
 

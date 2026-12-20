@@ -259,6 +259,15 @@ impl Store {
         Ok((job, items))
     }
 
+    pub async fn occupied_import_paths(&self) -> Result<Vec<String>, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT lower(owner || '/' || name) FROM repositories
+            UNION ALL SELECT lower(owner || '/' || name) FROM reserved_repository_names",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     pub async fn import_destinations(
         &self,
         reader: &ReplayReader,

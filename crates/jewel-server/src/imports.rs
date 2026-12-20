@@ -271,11 +271,10 @@ async fn prepare(
     let account = forge.account().await.map_err(provider::failure)?;
     let mut plans = Vec::new();
     let mut taken: HashSet<_> = store
-        .repositories()
+        .occupied_import_paths()
         .await
         .map_err(store_error)?
         .into_iter()
-        .map(|r| format!("{}/{}", r.owner, r.name).to_ascii_lowercase())
         .collect();
     let mut total = 0u64;
     for s in &request.repositories {
@@ -600,6 +599,9 @@ pub(super) async fn scheduler(store: Store) {
     let mut cleanup = std::time::Instant::now();
     loop {
         if cleanup.elapsed() >= Duration::from_secs(60) {
+            if repository_rename::recover(&store).await.is_err() {
+                tracing::warn!("repository rename pending; preserving evidence");
+            }
             if repository_creation::recover(&store).await.is_err() {
                 tracing::warn!("repository creation recovery unavailable");
             }

@@ -7,6 +7,7 @@ import runpy
 import secrets
 import sqlite3
 import subprocess
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
@@ -561,7 +562,7 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
     issue = api(path + 'issues', dict(title='Private issue', body='project only'), admin, 201)['id']
 
     def role(value):
-        lang = {'reporter': 'en', 'developer': 'zh-TW', None: 'zh-CN'}[value]
+        lang = {'team_only': 'zh-CN', 'reporter': 'en', 'developer': 'zh-TW', None: 'zh-CN'}[value]
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
         messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
         form.locator('select[name=user]').select_option(alice)
@@ -581,7 +582,7 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
         snapshot = api('bootstrap', token=user)
         assert snapshot['repositories'] == api('repositories', token=user)['items']
         seen = {r['id']: (r['can_push'], r['project_access']) for r in snapshot['repositories']}
-        assert seen.get(ids['code']) == ((value == 'developer', False) if value else None)
+        assert seen.get(ids['code']) == ((value == 'developer', False) if value in ('reporter', 'developer') else None)
         assert seen[ids['docs']] == seen[ids['team']] == (False, False)
         assert not any(r['owner'] == 'bob' and r['name'] == 'demo' for r in snapshot['repositories'])
         assert all(t['id'] != task for t in snapshot['tasks']) and all(r['id'] != run for r in snapshot['runs'])
@@ -591,6 +592,8 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
         api('pull-requests', dict(params, source_branch='topic'), user, 403)
         api(path+'issues', dict(title='denied'), user, 403)
 
+    role('team_only')
+    check_team_editor(page, base, admin, user, org, alice, ids['code'])
     role('reporter')
     check_code_refs(bare, git, path, user, head)
     assert api(path+'search', dict(branch='main', expected_head=head, query='shared'), user)['items']
@@ -669,7 +672,8 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
     with closing(sqlite3.connect(directory / 'jewel.db')) as db:
         changes = [json.loads(e) for e, in db.execute("SELECT event FROM audit_log WHERE event LIKE '%organization.role%' ORDER BY id")]
         assert [(e['previous'], e['role']) for e in changes] == [
-            (None, 'guest'), ('guest', None), (None, 'reporter'), ('reporter', 'developer'), ('developer', None)]
+            (None, 'guest'), ('guest', None), (None, 'team_only'), ('team_only', 'reporter'),
+            ('reporter', 'developer'), ('developer', None)]
         assert all(e['actor'] == manager and e['user_id'] == alice and e['organization_id'] == org for e in changes)
     print('Organization roles: three locales, superadmin session, cancelled changes, stale revision and audit OK')
     api(path+'branches', token=user, status=403)
@@ -715,6 +719,232 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
     assert api('tasks/'+tid, token=user)['id'] == tid
     assert api('bootstrap', token=user)['models'] == allocated
     print('Legacy organization collision: personal listings, detail and mutations isolated OK')
+
+
+def check_team_editor(page, base, admin, user, org, alice, repo):
+    path = f'admin/organizations/{org}/teams'
+    url = base + '/api/v1/' + path
+    card = page.get_by_role('group', name='shared', exact=True)
+    form = card.locator('form:has(select[name=team_id])')
+    member = form.get_by_role('checkbox', name='@alice', exact=True)
+    grant = form.get_by_role('combobox', name='shared/code', exact=True)
+    submit = form.locator('[type=submit]')
+
+    def confirm():
+        page.once('dialog', lambda d: d.accept())
+        submit.click()
+
+    def visible():
+        return [(r['can_push'], r['project_access']) for r in api('bootstrap', token=user)['repositories'] if r['id'] == repo]
+
+    card.get_by_role('button', name=m['orgTeams']).click()
+    field = form.locator('[name=name]')
+    field.fill('..')
+    expect(submit).to_be_disabled()
+    field.fill('writers')
+    member.check()
+    grant.select_option('read')
+    page.once('dialog', lambda d: d.dismiss())
+    submit.click()
+    assert api(path, token=admin)['items'] == []
+    with page.expect_response(url) as created:
+        confirm()
+    assert created.value.status == 200 and 'no-store' in created.value.headers['cache-control']
+    state = created.value.json()
+    assert state == api(path, token=admin) and visible() == [(False, False)]
+    expect(form.get_by_role('status')).to_have_text(m['teamSaved'].format('writers'))
+    page.reload()
+    card.get_by_role('button', name=m['orgTeams']).click()
+    for lang, width in [('zh-CN', 390), ('zh-TW', 360), ('en', 1440)]:
+        page.set_viewport_size(dict(width=width, height=844))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        catalog = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        expect(form.get_by_text(catalog['teamPolicy'], exact=True)).to_be_visible()
+        expect(member).to_be_checked()
+        expect(grant).to_have_value('read')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+    # A competing edit invalidates this confirmation; the UI must require a fresh read.
+    grant.select_option('write')
+    changed = dict(team_id=state['items'][0]['id'], name='writers', user_ids=[alice], grants=[],
+                   expected_revision=state['revision'])
+    api(path, changed, admin, method='PUT')
+    with page.expect_response(url) as stale:
+        confirm()
+    assert stale.value.status == 409 and not visible()
+    expect(card.get_by_role('alert')).to_have_text(catalog['teamChanged'])
+    card.get_by_role('button', name=catalog['teamReload']).click()
+    expect(grant).to_have_value('')
+
+    # Commit a real PUT but drop its receipt. Reload must recover without a second PUT.
+    calls = []
+
+    def lost(route):
+        calls.append(route.request.method)
+        if route.request.method == 'PUT':
+            assert route.fetch().status == 200
+            route.abort()
+        else:
+            route.continue_()
+
+    grant.select_option('write')
+    page.route(url, lost)
+    try:
+        confirm()
+        expect(card.get_by_role('alert')).to_have_text(catalog['teamUnknown'])
+        expect(submit).to_have_count(0)
+        card.get_by_role('button', name=catalog['teamReload']).click()
+        expect(grant).to_have_value('write')
+        assert calls == ['PUT', 'GET'] and visible() == [(True, False)]
+    finally:
+        page.unroute(url, lost)
+
+    # Even a correct target and revision cannot authenticate a partial directory.
+    def partial(route):
+        response = route.fetch()
+        assert response.status == 200
+        route.fulfill(response=response, json=dict(response.json(), repositories=[]))
+
+    page.route(url, partial, times=1)
+    form.get_by_role('button', name=catalog['teamClearGrants']).click()
+    confirm()
+    expect(card.get_by_role('alert')).to_have_text(catalog['teamUnknown'])
+    card.get_by_role('button', name=catalog['teamReload']).click()
+    expect(grant).to_have_value('')
+    assert not visible()
+    form.get_by_role('button', name=catalog['teamClearMembers']).click()
+    with page.expect_response(url) as saved:
+        confirm()
+    assert saved.value.status == 200 and not visible()
+    expect(member).not_to_be_checked()
+    expect(grant).to_have_value('')
+    page.set_viewport_size(dict(width=375, height=812))
+    card.get_by_role('button', name=catalog['orgMembers']).click()
+    print('Team UI: create, reload, three locales, stale edits, lost receipt, clear and member readback OK')
+
+
+def check_team_signatures(base, page, member, admin, user, alice):
+    org = api('organizations', dict(name='Quality', slug='quality'), admin, 201)['id']
+    repo = api('repositories', dict(owner='quality', name='library', visibility='private'), admin, 201)['repository']
+    roles = f'admin/organizations/{org}/members'
+    teams = f'admin/organizations/{org}/teams'
+    api(roles, dict(user_id=alice, role='team_only', expected_revision=api(roles, token=admin)['revision']), admin)
+    grant = dict(name='reviewers', team_id=None, user_ids=[alice], grants=[dict(repository_id=repo['id'], role='read')],
+                 expected_revision=api(teams, token=admin)['revision'])
+    roster = api(teams, grant, admin, method='PUT')
+    code = 'repositories/quality/library/'
+    policy = code+'path-approvals'
+    rule = 'src/ @quality/reviewers'
+    page.set_viewport_size(dict(width=1440, height=900))
+    page.goto(base + '/#/r/quality~library/settings')
+    page.reload()
+    page.locator('select:has(option[value="zh-TW"])').first.select_option('zh-CN')
+    field = page.locator('#repo-policy textarea')
+    save = page.locator('#repo-policy').get_by_role('button', name=m['saveChanges'], exact=True)
+    for bad in ('src/ @other/reviewers', rule+'/nested'):
+        field.fill(bad)
+        save.click()
+        expect(page.locator('#repo-policy [role=alert]')).to_have_text(m['errors']['invalid value: path approval rules'])
+    field.fill(rule)
+    save.click()
+    expect(page.get_by_text(m['pathPolicySaved'], exact=True)).to_be_visible()
+    page.reload()
+    expect(field).to_have_value(rule)
+    initial = dict(branch='main', expected_head='', initialize=True, message='Seed',
+                   changes=[dict(path='src/lib.txt', content='before\n', create_only=True)])
+    target = api(code+'commit', initial, admin, 201)['commit_id']
+    change = dict(branch='topic', expected_head=target, create_from='main', message='Edit',
+                  changes=[dict(path='src/lib.txt', content='after\n')])
+    source = api(code+'commit', change, admin, 201)['commit_id']
+    pr = api('pull-requests', dict(owner='quality', repository='library', title='Private review title',
+                                   source_branch='topic'), admin, 201)['id']
+    url = base + '/#/team-approval/' + pr
+    endpoint = base + '/api/v1/pull-requests/' + pr + '/team-approval'
+    page.goto(base + '/#/pr/' + pr)
+    copy = page.get_by_role('button', name=m['copyTeamLink'], exact=True)
+    page.evaluate('Object.defineProperty(navigator,"clipboard",{value:{writeText:t=>window.savedLink=t},configurable:true})')
+    copy.click()
+    assert page.evaluate('window.savedLink') == url
+    page.evaluate('Object.defineProperty(navigator,"clipboard",{value:undefined,configurable:true})')
+    copy.click()
+    expect(page.get_by_text(url, exact=True)).to_be_visible()
+    requests = []
+
+    def watch(req):
+        if '/api/v1/pull-requests/' + pr in req.url:
+            requests.append((req.method, req.url))
+
+    member.on('request', watch)
+    member.goto(url)
+    member.reload()
+    for lang, width in [('en', 1440), ('zh-TW', 360), ('zh-CN', 390)]:
+        member.set_viewport_size(dict(width=width, height=844 if width < 500 else 900))
+        member.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        catalog = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        sign = member.get_by_role('button', name=catalog['signTeamApproval'], exact=True)
+        expect(sign).to_be_visible()
+        assert sign.bounding_box()['height'] >= 44
+        for value in (source, target, catalog['teamOneSigner']):
+            expect(member.get_by_text(value, exact=True)).to_be_visible()
+        expect(member.locator('.j-diff-file').first).to_be_visible()
+        expect(member.locator('.j-review-actions')).to_have_count(0)
+        expect(member.get_by_text('Private review title')).to_have_count(0)
+        assert member.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    assert requests and all(r == ('GET', endpoint) for r in requests)
+    api(policy, dict(revision=1, rules=rule+'\nsrc/ @admin'), admin, method='PUT')
+    requests.clear()
+    with member.expect_response(endpoint) as stale:
+        sign.click()
+    assert stale.value.status == 409
+    expect(member.get_by_text(m['teamApprovalStale'])).to_be_visible()
+    expect(sign).to_be_visible()
+    assert requests == [('POST', endpoint), ('GET', endpoint)]
+
+    seen = api('pull-requests/'+pr+'/team-approval', token=user)['assignment_revision']
+
+    def lost(route):
+        assert route.request.post_data_json == dict(expected_revision=0, policy_revision=2,
+                                                    assignment_revision=seen, source_oid=source, target_oid=target)
+        assert route.fetch().status == 200
+        route.abort()
+
+    requests.clear()
+    member.route(endpoint, lost, times=1)
+    sign.focus()
+    sign.press('Enter')
+    expect(member.get_by_text(m['teamApprovalUnknown'])).to_be_visible()
+    signed = m['teamSignedBy'].format('alice')
+    expect(member.get_by_text(signed, exact=True)).to_be_visible()
+    assert requests == [('POST', endpoint), ('GET', endpoint)]
+    member.reload()
+    expect(member.get_by_text(signed, exact=True)).to_be_visible()
+    expect(sign).to_have_count(0)
+    page.reload()
+    expect(page.get_by_text(signed, exact=True)).to_be_visible()
+    expect(page.get_by_text(m['awaitingSignature'], exact=True)).to_have_count(1)
+    change = dict(grant, team_id=roster['items'][0]['id'], expected_revision=roster['revision'])
+    revoked = api(teams, dict(change, grants=[]), admin, method='PUT')
+    member.get_by_role('button', name=m['refreshDiff'], exact=True).click()
+    expect(member.get_by_text(m['accessDenied'], exact=True)).to_be_visible()
+    expect(member.locator('.j-diff-file')).to_have_count(0)
+    expect(sign).to_have_count(0)
+    member.remove_listener('request', watch)
+    api('pull-requests/'+pr+'/team-approval', token=user, status=403)
+    api(teams, dict(change, expected_revision=revoked['revision']), admin, method='PUT')
+    member.reload()
+    expect(sign).to_be_visible()
+    expect(member.get_by_text(signed, exact=True)).to_have_count(0)
+    sign.click()
+    expect(member.get_by_text(signed, exact=True)).to_be_visible()
+    page.reload()
+    expect(page.get_by_text(signed, exact=True)).to_be_visible()
+    with page.expect_response(endpoint.removesuffix('team-approval')+'merge') as merge:
+        page.get_by_role('button', name=m['approveAndMerge']).click()
+    assert merge.value.status == 200
+    page.reload()
+    assert api('pull-requests/'+pr, token=admin)['state'] == 'merged'
+    assert api(code+'blob?path=src/lib.txt', token=user)['content'] == 'after\n'
+    print('Team signature UI: shared link, three locales, keyboard, stale/lost receipt, revocation, re-sign and merge OK')
 
 
 def check_collaborators(directory, base, page, member, admin, user, repo, org, alice):
@@ -947,6 +1177,281 @@ def check_code_refs(bare, git, path, user, head):
     run('symbolic-ref', '--delete', 'refs/tags/alias')
     run('symbolic-ref', '--delete', 'refs/heads/alias')
     print('Code reads: direct refs, exact commits, hidden checkpoints, aliases and replace refs OK')
+
+
+def check_repository_trash(browser, admin):
+    base = api.__globals__['base']
+    owner, name = 'admin', 'recover-code'
+    path = f'{owner}/{name}'
+    repo = api('repositories', dict(owner=owner, name=name), admin, 201)['repository']
+    rid = repo['id']
+    route = f'#/r/{owner}~{name}'
+    settings = base + '/' + route + '/settings'
+    listing = base + '/#/repos'
+    state = 'admin/repository-trash/' + rid
+    detail = base + '/api/v1/' + state
+    errors, writes = [], []
+
+    def visit(token):
+        storage = dict(cookies=[], origins=[dict(origin=base, localStorage=[dict(name='jewel_token', value=token)])])
+        page = browser.new_page(storage_state=storage, viewport=dict(width=390, height=844))
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        page.goto(settings)
+        expect(page.locator('#repo-general')).to_be_visible()
+        return page
+
+    automated = visit(fixture['STATIC'])
+    expect(automated.locator('#repo-trash')).to_have_count(0)
+    automated.goto(listing)
+    expect(automated.locator(f'a[href="{route}"]')).to_be_visible()
+    expect(automated.locator('#repository-trash')).to_have_count(0)
+    automated.close()
+    page = visit(admin)
+    page.on('request', lambda r: writes.append((r.url, r.post_data_json))
+            if r.method == 'POST' and r.url.startswith(detail) else None)
+    card = page.locator('#repo-trash')
+    field = page.locator('#repo-trash-path')
+    submit = page.locator('#repo-trash-submit')
+    check = page.locator('#repo-trash-check')
+    expect(field).to_be_editable()
+    for bad in (name, path.upper(), path + ' '):
+        field.fill(bad)
+        expect(submit).to_be_disabled()
+    field.fill(path)
+    locales = [('en', 360), ('zh-TW', 1440), ('zh-CN', 390)]
+
+    def language(locale, width):
+        page.set_viewport_size(dict(width=width, height=900 if width > 820 else 844))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        return json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+
+    for locale, width in locales:
+        words = language(locale, width)
+        nav = page.get_by_role('navigation', name=words['repositorySettings'], exact=True)
+        nav.get_by_role('button', name=words['trashRepository'], exact=True).press('Enter')
+        expect(card).to_be_focused()
+        page.keyboard.press('Tab')
+        expect(field).to_be_focused()
+        expect(card).to_contain_text(words['trashScope'])
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if width < 820:
+            assert min(field.bounding_box()['height'], submit.bounding_box()['height']) >= 44
+        prompts = []
+        page.once('dialog', lambda d, log=prompts: (log.append(d.message), d.dismiss()))
+        field.press('Enter')
+        assert prompts == [words['trashConfirm'].format(path) + '\n' + words['trashAccess']]
+    assert not writes
+
+    # Another session completed both actions. A stale form must not remove the repo again.
+    def action(verb):
+        key = api(state, token=admin)['revision']
+        return api(state + '/' + verb, dict(owner=owner, name=name, revision=key), admin)
+
+    action('trash')
+    current = action('restore')
+    page.once('dialog', lambda d: d.accept())
+    with page.expect_response(detail + '/trash') as conflict:
+        submit.click()
+    assert conflict.value.status == 409
+    expect(card.get_by_role('alert')).to_have_text(m['errors']['repository_trash_conflict'])
+    check.press('Enter')
+    expect(field).to_be_editable()
+    field.fill(path)
+
+    def lose_receipt(route):
+        response = route.fetch()
+        assert response.status == 200 and response.json()['repository_id'] == rid
+        route.abort()
+
+    page.route(detail + '/trash', lose_receipt, times=1)
+    page.route(detail, lambda r: r.fulfill(status=200, json=current), times=1)
+    page.once('dialog', lambda d: d.accept())
+    field.press('Enter')
+    expect(card.get_by_role('alert')).to_have_text(m['trashUnconfirmed'])
+    expect(field).not_to_be_editable()
+    expect(submit).to_have_count(0)
+    check.press('Enter')
+    expect(page).to_have_url(listing)
+    trash = page.locator('#repository-trash')
+    restore = page.locator('#repo-restore-' + rid)
+    link = page.locator(f'a[href="{route}"]')
+    expect(restore).to_be_visible()
+    expect(link).to_have_count(0)
+    page.reload()
+    expect(restore).to_be_visible()
+    for locale, width in locales:
+        words = language(locale, width)
+        page.locator('#repository-trash-open').press('Enter')
+        expect(trash).to_be_focused()
+        expect(trash).to_contain_text(words['restoreImpact'])
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if width < 820:
+            assert restore.bounding_box()['height'] >= 44
+        prompts = []
+        page.once('dialog', lambda d, log=prompts: (log.append(d.message), d.dismiss()))
+        restore.press('Enter')
+        assert prompts == [words['restoreConfirm'].format(path) + '\n' + words['restoreImpact']]
+    removed = api(state, token=admin)
+    page.route(detail + '/restore', lose_receipt, times=1)
+    page.once('dialog', lambda d: d.accept())
+    restore.press('Enter')
+    expect(trash).to_contain_text(m['repositoryRestored'].format(path))
+    expect(trash).to_contain_text(m['trashEmpty'])
+    expect(link).to_be_visible()
+    page.reload()
+    expect(link).to_be_visible()
+    assert len(writes) == 3 and writes[0][0] == detail + '/trash'
+    assert writes[1:] == [(detail + '/' + verb, dict(owner=owner, name=name, revision=item['revision']))
+                          for verb, item in [('trash', current), ('restore', removed)]]
+    assert not errors, errors
+    page.close()
+    print('Trash: admin-only, three languages, keyboard, cancellation, stale pin, lost receipts and refresh OK')
+
+
+def check_repository_rename(browser, admin):
+    base = api.__globals__['base']
+    listing = base + '/api/v1/repositories'
+    owner, old, taken = 'rename-team', 'original', 'occupied'
+    api('organizations', dict(name='Rename team', slug=owner), admin, 201)
+    repo = api('repositories', dict(owner=owner, name=old), admin, 201)['repository']
+    api('repositories', dict(owner=owner, name=taken), admin, 201)
+    writes, errors = [], []
+
+    def url(name):
+        return f'{base}/#/r/{owner}~{name}/settings'
+
+    def open_settings(token):
+        state = dict(cookies=[], origins=[dict(origin=base, localStorage=[dict(name='jewel_token', value=token)])])
+        page = browser.new_page(storage_state=state, viewport=dict(width=375, height=812))
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        page.goto(url(old))
+        expect(page.locator('#repo-general')).to_be_visible()
+        return page
+
+    automated = open_settings(fixture['STATIC'])
+    expect(automated.locator('#repo-rename')).to_have_count(0)
+    automated.close()
+    page = open_settings(admin)
+    page.on('request', lambda r: writes.append((r.url, r.post_data_json)) if r.url.endswith('/rename') else None)
+    card = page.locator('#repo-rename')
+    field = card.get_by_role('textbox')
+    submit = card.locator('[type=submit]')
+    retry = card.get_by_role('button', name=m['renameCheck'], exact=True)
+    endpoint = f'{listing}/{owner}/{old}/rename'
+    policy = page.locator('#repo-policy textarea')
+    policy.fill('src/ @admin')
+    for bad in (old, old.upper(), 'project.GiT', 'a/b', 'a..b', 'a' * 101, 'con.txt', '-bad', 'bad.'):
+        field.fill(bad)
+        expect(submit).to_be_disabled()
+    field.fill('r' * 100)
+    for locale, width in [('en', 360), ('zh-TW', 1280), ('zh-CN', 375)]:
+        page.set_viewport_size(dict(width=width, height=812))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        words = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        nav = page.get_by_role('navigation', name=words['repositorySettings'], exact=True)
+        nav.get_by_role('button', name=words['renameRepository'], exact=True).press('Enter')
+        expect(card).to_be_focused()
+        page.keyboard.press('Tab')
+        expect(card.get_by_label(words['newRepositoryName'], exact=True)).to_be_focused()
+        expect(card).to_contain_text(words['renameImpact'])
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if width < 820:
+            assert min(field.bounding_box()['height'], submit.bounding_box()['height']) >= 44
+        prompts = []
+        page.once('dialog', lambda d, log=prompts: (log.append(d.message), d.dismiss()))
+        field.press('Enter')
+        prompt = words['renameConfirm'].format(f'{owner}/{old}', f'{owner}/' + 'r' * 100)
+        assert prompts == [prompt + '\n' + words['renameImpact']]
+    assert not writes
+
+    # Matching a name alone would switch to the other repository after this 409.
+    field.fill(taken)
+    page.once('dialog', lambda d: d.accept())
+    with page.expect_response(endpoint) as conflict, page.expect_response(listing):
+        submit.click()
+    assert conflict.value.status == 409 and conflict.value.json()['code'] == 'repository_rename_conflict'
+    expect(card.get_by_role('alert')).to_contain_text(m['errors']['repository_rename_conflict'])
+    expect(field).to_have_value(taken)
+    expect(page).to_have_url(url(old))
+    expect(submit).to_have_count(0)
+    retry.click()
+    expect(field).to_be_editable()
+    assert writes == [(endpoint, dict(repository_id=repo['id'], new_name=taken))]
+
+    def check_saved(name):
+        expect(page).to_have_url(url(name))
+        expect(page.locator('#view h1')).to_have_text(f'{owner}/{name}')
+        expect(card.get_by_role('status')).to_contain_text(m['renameSaved'].format(f'{owner}/{name}'))
+        expect(card.locator('code')).to_have_text(f'git remote set-url origin {base}/git/{owner}/{name}.git')
+        expect(field).to_have_value('')
+        expect(policy).to_have_value('src/ @admin')
+        expect(policy).to_be_editable()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+    field.fill('renamed')
+    page.once('dialog', lambda d: d.accept())
+    with page.expect_response(endpoint) as saved, page.expect_response(base + '/api/v1/bootstrap'):
+        field.press('Enter')
+    assert saved.value.status == 200 and saved.value.json() == dict(repo, name='renamed')
+    check_saved('renamed')
+
+    def lose_receipt(route):
+        response = route.fetch()
+        assert response.status == 200 and response.json() == dict(repo, name='recovered')
+        route.abort()
+
+    # A failed read-back must leave only the GET available, never another POST.
+    second = f'{listing}/{owner}/renamed/rename'
+    page.route(second, lose_receipt, times=1)
+    page.route(listing, lambda r: r.fulfill(status=200, json=dict(items=[])), times=1)
+    field.fill('recovered')
+    page.once('dialog', lambda d: d.accept())
+    with page.expect_response(listing):
+        submit.click()
+    expect(card.get_by_role('alert')).to_have_text(m['renameUnconfirmed'])
+    expect(field).to_have_value('recovered')
+    expect(field).not_to_be_editable()
+    expect(submit).to_have_count(0)
+    expect(page).to_have_url(url('renamed'))
+    with page.expect_response(listing):
+        retry.press('Enter')
+    check_saved('recovered')
+
+    # A plausible id/name pair is not a complete 200 receipt. Even when the list
+    # still shows the old name, repeated checks cannot replay the original request.
+    third = f'{listing}/{owner}/recovered/rename'
+    partial = dict(id=repo['id'], owner=owner, name='incomplete')
+    page.route(third, lambda r: r.fulfill(status=200, json=partial), times=1)
+    field.fill('incomplete')
+    page.once('dialog', lambda d: d.accept())
+    with page.expect_response(listing):
+        submit.click()
+    expect(card.get_by_role('alert')).to_contain_text(m['renameUnconfirmed'])
+    with page.expect_response(listing):
+        retry.click()
+    expect(card.get_by_role('alert')).to_contain_text(m['renameCurrent'].format(f'{owner}/recovered'))
+    expect(field).to_have_value('incomplete')
+    expect(submit).to_have_count(0)
+    expect(page).to_have_url(url('recovered'))
+    expected = [(endpoint, taken), (endpoint, 'renamed'), (second, 'recovered'), (third, 'incomplete')]
+    assert writes == [(path, dict(repository_id=repo['id'], new_name=name)) for path, name in expected]
+
+    # Simulate a changed session while this document still holds the draft.
+    reads = []
+    page.on('request', lambda r: reads.append(r.method) if r.url == listing else None)
+    page.evaluate('value => localStorage.setItem("jewel_token", value)', fixture['STATIC'])
+    retry.click()
+    expect(card.get_by_role('alert')).to_have_text(m['sessionChanged'])
+    expect(field).to_have_value('incomplete')
+    assert not reads and len(writes) == len(expected)
+    page.once('dialog', lambda d: d.accept())
+    page.goto(base + '/#/repos')
+    expect(page.locator(f'a[href="#/r/{owner}~recovered"]')).to_be_visible()
+    for name in (old, 'renamed'):
+        expect(page.locator(f'a[href="#/r/{owner}~{name}"]')).to_have_count(0)
+    page.close()
+    assert not errors, errors
+    print('Repository rename: admin, keyboard, three locales, conflict, drafts, real rename and lost receipt OK')
 
 
 def check_default_branch(page, base, admin, directory):
@@ -5166,7 +5671,10 @@ def exercise(directory, admin, password, browser, extra_secrets):
     check_task_dialog(base, page, member, admin, user, model)
     check_issues(directory, base, member, admin, user)
     check_repository_visibility(directory, base, member, admin, user, alice, page)
+    check_team_signatures(base, page, member, admin, user, alice)
     check_default_branch(page, base, admin, directory)
+    check_repository_rename(browser, admin)
+    check_repository_trash(browser, admin)
     check_model_revoke(page, member, base, admin, user, alice)
     check_account_change(member, base, password)
     assert not errors, errors
@@ -5177,6 +5685,11 @@ if __name__ == '__main__':
     with fixture['instance'](extra_secrets=extra_secrets) as instance, sync_playwright() as playwright:
         chrome = playwright.chromium.launch(channel='chrome')
         try:
-            exercise(*instance, chrome, extra_secrets)
+            if sys.argv[1:] == ['--repository-rename']:
+                check_repository_rename(chrome, instance[1])
+            elif sys.argv[1:] == ['--repository-trash']:
+                check_repository_trash(chrome, instance[1])
+            else:
+                exercise(*instance, chrome, extra_secrets)
         finally:
             chrome.close()

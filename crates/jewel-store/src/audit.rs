@@ -22,6 +22,19 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     )
     .execute(pool)
     .await?;
+    // Large, server-authored changes can carry a small immutable search envelope.
+    // Keep the existing scan bound even for malformed or client-supplied events.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('audit_log') WHERE name='summary')",
+    )
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        sqlx::query("ALTER TABLE audit_log ADD COLUMN summary TEXT CHECK(length(CAST(summary AS BLOB))<=1024)")
+            .execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -100,8 +113,8 @@ impl Store {
         // raw JSON: even a hit count could disclose private payload contents.
         let rows: Vec<AuditRow> = sqlx::query_as(
             "WITH recent AS MATERIALIZED (
-                SELECT id,created_at,CASE WHEN length(CAST(event AS BLOB))<=65536
-                   THEN CASE WHEN json_valid(event) THEN event END END AS e
+                SELECT id,created_at,CASE WHEN summary IS NOT NULL AND json_valid(summary) THEN summary
+                   WHEN length(CAST(event AS BLOB))<=65536 THEN CASE WHEN json_valid(event) THEN event END END AS e
                 FROM audit_log WHERE id<=? ORDER BY id DESC LIMIT 257)
              SELECT w.id,w.created_at,CASE WHEN json_type(e,'$.event')='text' THEN e->>'$.event'
                 WHEN json_type(e,'$.event') IS NULL AND json_type(e,'$.kind')='text' THEN e->>'$.kind' END AS event,

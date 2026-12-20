@@ -9,7 +9,7 @@ import { PageBoundary } from "./PageBoundary";
 
 type Item = {
   id: string;
-  kind: "run" | "review" | "signature" | "job" | "deployment" | "server";
+  kind: "run" | "review" | "signature" | "team_signature" | "job" | "deployment" | "server";
   resource: string;
   state: string;
   title: string;
@@ -33,6 +33,8 @@ function destination(item: Item) {
       return `#/deploys/${id}`;
     case "server":
       return `#/servers/${id}/storage`;
+    case "team_signature":
+      return `#/team-approval/${id}`;
     default:
       return `#/pr/${id}`;
   }
@@ -138,8 +140,8 @@ export function InboxLink({ item, onOpen }: { item: Item; onOpen: () => void }) 
       ? tr(Object.hasOwn(serverLabels, item.state) ? serverLabels[item.state as keyof typeof serverLabels] : "nodeDisk")
       : item.kind === "review"
         ? tr("inboxReview")
-        : item.kind === "signature"
-          ? tr("inboxSignature")
+        : item.kind === "signature" || item.kind === "team_signature"
+          ? tr(item.kind === "signature" ? "inboxSignature" : "teamApproval")
           : item.kind === "job"
             ? tr("inboxJob")
             : item.kind === "deployment"
@@ -148,6 +150,7 @@ export function InboxLink({ item, onOpen }: { item: Item; onOpen: () => void }) 
   const icon = {
     review: "pr",
     signature: "shield",
+    team_signature: "shield",
     deployment: "cloud",
     job: "terminal",
     run: "hand",
@@ -157,6 +160,7 @@ export function InboxLink({ item, onOpen }: { item: Item; onOpen: () => void }) 
     item.kind === "review" || item.state === "Reviewing"
       ? "run"
       : item.kind === "signature" ||
+          item.kind === "team_signature" ||
           ["NeedsHuman", "release_stalled", "release_interrupted", "awaiting_approval", "disk_low"].includes(item.state)
         ? "warn"
         : "bad";

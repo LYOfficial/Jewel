@@ -117,7 +117,7 @@ fn tool(values: &[&str]) -> Value {
 }
 
 // The answer exists only in the pixels, never in the textual instructions.
-fn vision(anthropic: bool) -> Result<(Value, String), png::EncodingError> {
+fn vision(protocol: ModelProtocol) -> Result<(Value, String), png::EncodingError> {
     use rand::seq::SliceRandom;
     let mut colors = [
         ("red", [255, 0, 0]),
@@ -140,20 +140,28 @@ fn vision(anthropic: bool) -> Result<(Value, String), png::EncodingError> {
     writer.write_image_data(&row.repeat(128))?;
     writer.finish()?;
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-    let image = if anthropic {
-        json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}})
-    } else {
-        json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{data}")}})
+    let prompt = "Name the six vertical color bands from left to right. Use black, blue, green, red, white and yellow once each. Reply only with the six words separated by spaces.";
+    let image = match protocol {
+        ModelProtocol::OpenAiResponses => {
+            return Ok((
+                json!([{"type":"input_image","image_url":format!("data:image/png;base64,{data}")},
+                       {"type":"input_text","text":prompt}]),
+                answer,
+            ));
+        }
+        ModelProtocol::AnthropicCompatible => {
+            json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}})
+        }
+        ModelProtocol::OpenAiCompatible => {
+            json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{data}")}})
+        }
     };
-    Ok((
-        json!([image,{"type":"text","text":"Name the six vertical color bands from left to right. Use black, blue, green, red, white and yellow once each. Reply only with the six words separated by spaces."}]),
-        answer,
-    ))
+    Ok((json!([image,{"type":"text","text":prompt}]), answer))
 }
 
 fn challenge(
     capability: Capability,
-    anthropic: bool,
+    protocol: ModelProtocol,
 ) -> Result<(ModelChatRequest, String), png::EncodingError> {
     let mut tools = Vec::new();
     let mut answer = String::new();
@@ -170,7 +178,7 @@ fn challenge(
         Capability::Reasoning => json!("What is 17 times 23? Reply only with the decimal integer."),
         Capability::Context => unreachable!("metadata probes do not generate messages"),
         Capability::Vision => {
-            let (content, expected) = vision(anthropic)?;
+            let (content, expected) = vision(protocol)?;
             answer = expected;
             content
         }
@@ -406,7 +414,10 @@ pub(super) async fn probe(
         .await
         .map_err(store_error)?;
     if protocol == ModelProtocol::OpenAiResponses
-        && !matches!(capability, Capability::Tools | Capability::Context)
+        && !matches!(
+            capability,
+            Capability::Tools | Capability::Vision | Capability::Context
+        )
     {
         return Err(store_error(StoreError::InvalidValue(
             "unsupported model probe".into(),
@@ -418,11 +429,19 @@ pub(super) async fn probe(
             .ok_or_else(|| store_error(StoreError::InvalidValue("model metadata URL".into())))?;
         (request, String::new(), None)
     } else {
-        let (challenge, answer) =
-            challenge(capability, protocol == ModelProtocol::AnthropicCompatible)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
-        let body = model_wire::provider_body(&profile.model, &challenge, LIMIT, protocol)
-            .map_err(|s| store_error(StoreError::InvalidValue(s.into())))?;
+        let (challenge, answer) = challenge(capability, protocol)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        // Only this server-generated probe may send pixels. The gateway's
+        // Responses history validator still rejects all caller-supplied images.
+        let body = if protocol == ModelProtocol::OpenAiResponses
+            && matches!(capability, Capability::Vision)
+        {
+            json!({"model":profile.model,"input":challenge.messages,"max_output_tokens":LIMIT,
+                "store":false,"stream":false,"parallel_tool_calls":false})
+        } else {
+            model_wire::provider_body(&profile.model, &challenge, LIMIT, protocol)
+                .map_err(|s| store_error(StoreError::InvalidValue(s.into())))?
+        };
         let request = model_wire::outbound(&profile, protocol, &key, &body)
             .map_err(|_| StatusCode::BAD_GATEWAY.into_response())?;
         (request, answer, Some(challenge))
@@ -478,6 +497,43 @@ pub(super) async fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responses_image_is_exclusive_to_the_generated_probe() {
+        let protocol = ModelProtocol::OpenAiResponses;
+        let (request, answer) = challenge(Capability::Vision, protocol).unwrap();
+        let parts = &request.messages[0]["content"];
+        assert_eq!(parts[0]["type"], "input_image");
+        assert!(parts[0]["image_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,iVBOR"));
+        assert_eq!(parts[1]["type"], "input_text");
+        assert!(model_wire::provider_body("m", &request, LIMIT, protocol).is_err());
+        let response = json!({"object":"response","status":"completed","output":[{
+            "type":"message","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":answer}]}]});
+        let accepted = |raw| {
+            model_wire::reply(protocol, raw, &request)
+                .is_some_and(|reply| image_answer(&reply, false, &answer))
+        };
+        assert!(accepted(response.clone()));
+        let mut partial = response.clone();
+        partial["status"] = json!("incomplete");
+        partial["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        assert!(!accepted(partial));
+        for extra in [
+            json!({"type":"refusal","refusal":"no"}),
+            json!({"type":"output_text","text":" extra"}),
+        ] {
+            let mut mixed = response.clone();
+            mixed["output"][0]["content"]
+                .as_array_mut()
+                .unwrap()
+                .push(extra);
+            assert!(!accepted(mixed));
+        }
+    }
 
     #[test]
     fn limits_require_an_exact_model_and_unambiguous_positive_integers() {

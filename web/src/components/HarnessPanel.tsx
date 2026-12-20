@@ -169,15 +169,30 @@ type Props = {
 };
 const capabilities = ["tools", "streaming", "vision", "parallel", "reasoning", "context"] as const;
 type Capability = (typeof capabilities)[number];
-const responsesCapabilities: readonly Capability[] = ["tools", "context"];
+const responsesCapabilities: readonly Capability[] = ["tools", "vision", "context"];
 type ModelProbeResult = {
   capability: Capability;
   result: string;
   status?: number;
   elapsed_ms: number;
-  usage?: { input_tokens: number; output_tokens: number };
+  usage?: { input_tokens: number; output_tokens: number } | null;
   limits?: { context_tokens?: number; input_tokens?: number };
 };
+function validResponsesVision(report: ModelProbeResult) {
+  const { result, elapsed_ms, usage, status } = report;
+  const tokens = (n: number) => count(n) && n <= 4294967295;
+  if (!count(elapsed_ms)) return false;
+  if (usage !== null) {
+    if (typeof usage !== "object" || Object.keys(usage).length !== 2) return false;
+    if (!tokens(usage.input_tokens) || !tokens(usage.output_tokens)) return false;
+  }
+  if (result === "rejected")
+    return status !== undefined && count(status) && status >= 300 && status <= 599 && Object.keys(report).length === 5;
+  return (
+    Object.keys(report).length === 4 &&
+    ["vision", "truncated", "invalid_response", "unavailable", "timeout", "oversized"].includes(result)
+  );
+}
 function validLimits(limits: ModelProbeResult["limits"]) {
   const total = limits?.context_tokens;
   const input = limits?.input_tokens;
@@ -198,20 +213,31 @@ function ModelProbe({ api, base, responses }: { api: Api; base: string; response
   const [error, setError] = useFeedback();
   async function probe() {
     if (busy || !choices.includes(capability)) return;
+    const responsesVision = responses && capability === "vision";
     setBusy(true);
     setResult(undefined);
     setError("");
     try {
-      const report = await api<ModelProbeResult>(`${base}/probe`, {
-        method: "POST",
-        body: JSON.stringify({ capability }),
-        signal: AbortSignal.timeout(35000),
-      });
-      if (report.capability !== capability || (report.result === "context" && !validLimits(report.limits)))
+      const report = await api<ModelProbeResult>(
+        `${base}/probe`,
+        {
+          method: "POST",
+          body: JSON.stringify({ capability }),
+          signal: AbortSignal.timeout(35000),
+        },
+        responsesVision ? 200 : undefined,
+      );
+      if (
+        report?.capability !== capability ||
+        (responsesVision && !validResponsesVision(report)) ||
+        (report.result === "context" && !validLimits(report.limits))
+      )
         setError("probeUnconfirmed");
       else setResult(report);
     } catch (e) {
-      setError(e instanceof ApiError && e.status === 429 ? "tooManyTestsTryAgainInSeconds" : asError(e));
+      if (e instanceof ApiError && e.status === 429) setError("tooManyTestsTryAgainInSeconds");
+      else if (responsesVision && e instanceof ApiError && e.status === 403) setError("superAdministratorAccessRequired");
+      else setError(responsesVision ? "probeUnconfirmed" : asError(e));
     } finally {
       setBusy(false);
     }
@@ -226,7 +252,7 @@ function ModelProbe({ api, base, responses }: { api: Api; base: string; response
   };
   const success = result?.result === (capability === "tools" ? "tool_call" : capability);
   const limits = success && capability === "context" ? result?.limits : undefined;
-  const requestHint = responses ? "responsesToolHint" : "sendsOneFixedRequestWithUpTo";
+  const requestHint = capability === "vision" ? "sendsOneFixedRequestWithUpTo" : "responsesToolHint";
   const messages: Record<string, string> = {
     tool_call: tr("connectedValidToolCallReceived"),
     text_only: tr("connectedTextOnly"),
@@ -241,7 +267,7 @@ function ModelProbe({ api, base, responses }: { api: Api; base: string; response
     <div className="space-y-2 text-xs text-[var(--muted)]">
       <div className="flex flex-wrap gap-2">
         <select
-          className="j-input min-w-0 flex-1 max-[820px]:min-h-11"
+          className="j-input min-h-11 min-w-11 flex-1"
           name="capability"
           aria-label={tr("probeCapability")}
           value={capability}
@@ -258,7 +284,7 @@ function ModelProbe({ api, base, responses }: { api: Api; base: string; response
             </option>
           ))}
         </select>
-        <button className="j-btn j-btn-sm max-[820px]:min-h-11" disabled={busy} onClick={probe}>
+        <button className="j-btn j-btn-sm min-h-11 min-w-11" disabled={busy} onClick={probe}>
           {busy ? tr("testing") : tr("probeStart")}
         </button>
       </div>

@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import runpy
 import secrets
 import socket
 import subprocess
@@ -23,6 +24,7 @@ BIN = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target')) / 'debug'
 JEWEL = Path(os.environ.get('JEWEL_TEST_BINARY', BIN / ('jewel-server.exe' if os.name == 'nt' else 'jewel-server')))
 HOST = '127.0.0.1'
 KEY = secrets.token_hex(24)
+STATIC = secrets.token_hex(24)
 MODEL = 'fixture-coder'
 CONTEXT = 'org/limits?#'
 PROTOCOL = 'openai_responses'
@@ -32,6 +34,8 @@ AFTER = 'version=2\nkeep this line\n'
 READ = dict(path='version.txt')
 EDIT = dict(**READ, old='version=1', new='version=2')
 USAGE = dict(input_tokens=11, output_tokens=7)
+VISION = ('Name the six vertical color bands from left to right. Use black, blue, green, red, white and yellow '
+          'once each. Reply only with the six words separated by spaces.')
 
 
 def schema(name, args):
@@ -70,8 +74,11 @@ class Provider(BaseHTTPRequestHandler):
             self.send_error(500)
             return
         value = self.server.replies.pop(0)
+        if callable(value):
+            value = value(json.loads(raw))
+        status, value = value if isinstance(value, tuple) else (200, value)
         body = value if isinstance(value, bytes) else json.dumps(value).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
@@ -85,7 +92,8 @@ class Fixture(HTTPServer):
         super().__init__((HOST, 0), Provider)
         self.requests = []
         self.replies = []
-        self.credentials = []
+        self.credentials = [STATIC]
+        self.private = {KEY, VISION, 'data:image/png;base64,', 'iVBORw0KGgo'}
 
     @contextmanager
     def expect(self, *replies, limit=256, metadata=False):
@@ -120,7 +128,7 @@ class Fixture(HTTPServer):
 def check_probes(api, provider, path, other):
     probe = path + '/probe'
     with provider.expect():
-        for capability in ('streaming', 'parallel', 'vision', 'reasoning'):
+        for capability in ('streaming', 'parallel', 'reasoning'):
             api(probe, dict(capability=capability), status=400)
     with provider.expect(reply(call('jewel_ping', dict(value='ready')))) as sent:
         report = api(probe, dict(capability='tools'))
@@ -131,12 +139,74 @@ def check_probes(api, provider, path, other):
     assert tool['name'] == 'jewel_ping' and tool['parameters']['properties']['value']['enum'] == ['ready']
     with provider.expect():
         api(probe, dict(capability='context'), status=429)
+        api(probe, dict(capability='vision'), status=429)
     # Separate profile so the shared probe cooldown requires no sleep.
     with provider.expect(dict(id=CONTEXT, object='model', context_length=131072, secret=KEY), metadata=True):
         report = api(other + '/probe', dict(capability='context'))
     assert report['capability'] == report['result'] == 'context' and report['usage'] is None
     assert report['limits'] == dict(context_tokens=131072)
     print('Responses: tools, encoded context lookup, cooldown and unsupported probes OK')
+
+
+def check_vision(api, provider, settings):
+    image_answer = runpy.run_path(str(ROOT / 'scripts/test-agent-gateway.py'))['image_answer']
+    request = dict(capability='vision')
+    profiles = []
+    for case in ('valid', 'wrong', 'refusal', 'truncated', 'failed', 'malformed', 'rejected'):
+        profile = api('models', dict(settings, name='vision-' + case, model=MODEL), 201)
+        profiles.append(profile['id'])
+        path = 'models/' + profile['id']
+        probe = path + '/probe'
+        if case == 'valid':
+            with provider.expect():
+                api(probe, request, 403, bearer=STATIC)
+                remote = settings['base_url'] + 'private.png'
+                for extra in (dict(image_url=remote), dict(image='data:image/png;base64,iVBORw0KGgo='),
+                              dict(input=[dict(type='input_image', image_url=remote)]), dict(prompt='custom')):
+                    api(probe, dict(request, **extra), 422)
+
+        def respond(body, case=case):
+            url = body['input'][0]['content'][0]['image_url']
+            answer = image_answer(dict(type='image_url', image_url=dict(url=url)), anthropic=False)
+            provider.private.add(answer)
+            if case == 'wrong':
+                answer = ' '.join(reversed(answer.split()))
+                provider.private.add(answer)
+            # Even the exact answer must fail if refused, incomplete or accompanied by an error.
+            item = message(dict(type='output_text', text=answer))
+            if case == 'refusal':
+                item['content'].append(dict(type='refusal', refusal=KEY))
+            if case == 'truncated':
+                return reply(item, status='incomplete', incomplete_details=dict(reason='max_output_tokens'))
+            if case == 'failed':
+                return reply(item, status='failed', error=dict(code='server_error', message=KEY))
+            if case == 'malformed':
+                return b'{invalid'
+            if case == 'rejected':
+                return 403, dict(error=dict(message=KEY))
+            return reply(item)
+
+        with provider.expect(respond) as sent:
+            report = api(probe, request)
+        body, = sent
+        url = body['input'][0]['content'][0]['image_url']
+        content = [dict(type='input_image', image_url=url), dict(type='input_text', text=VISION)]
+        assert 'tools' not in body and body['input'] == [dict(role='user', content=content)]
+        result = {'valid': 'vision', 'truncated': 'truncated', 'rejected': 'rejected'}.get(case, 'invalid_response')
+        usage = None if case in ('failed', 'malformed', 'rejected') else USAGE
+        assert isinstance(report['elapsed_ms'], int) and report['elapsed_ms'] >= 0
+        expected = dict(request, result=result, elapsed_ms=report['elapsed_ms'], usage=usage)
+        if case == 'rejected':
+            expected['status'] = 403
+        assert report == expected, case
+        with provider.expect():
+            api(probe, dict(capability='tools'), 429)
+            assert api(path + '/usage')['items'] == []
+    events = api('admin/audit/search', dict(q='model.probed'))['items']
+    assert [e['resource_id'] for e in events if e['resource_id'] in profiles] == profiles[::-1]
+    assert all(e['event'] == 'model.probed' and e['username'] == 'admin' for e in events)
+    print('Responses: six-color PNG, wrong order, refusal, truncation, errors, cooldown, usage and audit OK')
+    return url
 
 
 def run_agent(directory, env, task, timeout, *, success):
@@ -201,19 +271,21 @@ def check_history(sent):
 def exercise(directory, port, provider, env, remaining):
     admin = None
 
-    def api(path, body=None, status=200, *, method=None, gateway=None):
+    def api(path, body=None, status=200, *, method=None, gateway=None, bearer=None):
         headers = {'Content-Type': 'application/json'}
         if gateway:
             headers['x-jewel-gateway-token'] = gateway
-        elif admin:
-            headers['Authorization'] = 'Bearer ' + admin
+        elif bearer or admin:
+            headers['Authorization'] = 'Bearer ' + (bearer or admin)
         with closing(HTTPConnection(HOST, port, timeout=remaining(10))) as client:
             client.request(method or ('GET' if body is None else 'POST'), '/api/v1/' + path,
                            None if body is None else json.dumps(body).encode(), headers)
             with client.getresponse() as response:
                 raw = response.read()
                 assert response.status == status, (path, response.status, status)
-                assert KEY.encode() not in raw and not any(s.encode() in raw for s in provider.credentials)
+                assert not any(s.encode() in raw for s in [*provider.private, *provider.credentials])
+                if path.endswith('/probe') and status == 429:
+                    assert response.headers['Retry-After'] == '30'
                 if path.endswith(('/chat', '/tokens', '/usage')):
                     assert 'no-store' in response.headers['Cache-Control']
                 return json.loads(raw) if raw else None
@@ -230,6 +302,7 @@ def exercise(directory, port, provider, env, remaining):
     assert model['protocol'] == context['protocol'] == PROTOCOL
     path, other = 'models/' + model['id'], 'models/' + context['id']
     check_probes(api, provider, path, other)
+    image_url = check_vision(api, provider, settings)
     bindings = 'repositories/admin/demo/models'
     coder = dict(role='coder', model_id=model['id'], model=MODEL, protocol=PROTOCOL, harness='jewel-native@1')
     saved = api(bindings, dict(expected_revision=api(bindings)['revision'], items=[coder]), method='PUT')
@@ -257,6 +330,9 @@ def exercise(directory, port, provider, env, remaining):
         for field in [dict(stream=True), dict(previous_response_id='resp_x'), dict(conversation='source'),
                       dict(store=True), dict(parallel_tool_calls=True)]:
             api(chat, dict(body, **field), 400, gateway=receipt['token'])
+        for content in ([dict(type='input_image', image_url=image_url), dict(type='input_text', text=VISION)],
+                        [dict(type='image_url', image_url=dict(url=image_url)), dict(type='text', text=VISION)]):
+            api(chat, dict(run_id=run, messages=[dict(role='user', content=content)]), 400, gateway=receipt['token'])
         fn = dict(type='function', id='call_1', function=dict(name='edit', arguments=json.dumps(EDIT)))
         bad_pair = [dict(role='assistant', tool_calls=[fn]),
                     dict(role='tool', tool_call_id='call_2', content='wrong result')]
@@ -351,7 +427,7 @@ def main():
         clean.update(NO_PROXY='*', PYTHONUTF8='1')
         env = dict(clean, JEWEL_CONFIG=str(config), JEWEL_DATA_DIR=str(directory), JEWEL_PROXY_ENABLED='0',
                    JEWEL_HTTP_HOST=HOST, JEWEL_HTTP_PORT=str(port), JEWEL_PUBLIC_BASE_URL=f'http://{HOST}:{port}',
-                   JEWEL_API_TOKEN=secrets.token_hex(24), JEWEL_MASTER_KEY=base64.b64encode(secrets.token_bytes(32)).decode())
+                   JEWEL_API_TOKEN=STATIC, JEWEL_MASTER_KEY=base64.b64encode(secrets.token_bytes(32)).decode())
         with (directory / 'server.log').open('wb') as log:
             server = subprocess.Popen([JEWEL.resolve(), 'serve'], env=env, cwd=ROOT, stdout=log, stderr=log)
             try:
@@ -376,7 +452,7 @@ def main():
                 server.wait(timeout=5)
                 provider.shutdown()
         logs = (directory / 'server.log').read_bytes()
-        assert not any(s.encode() in logs for s in [KEY, *provider.credentials])
+        assert not any(s.encode() in logs for s in [*provider.private, *provider.credentials])
 
 
 if __name__ == '__main__':

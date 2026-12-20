@@ -56,6 +56,10 @@ protected route returns HTTP 401 with `WWW-Authenticate: Bearer` and:
 }
 ```
 
+An unregistered GET or HEAD path under `/api/v1/` returns 404 (`not_found`)
+even without credentials. A matching protected route still requires authentication
+before Jewel looks up a resource by ID.
+
 Use the HTTP status and `code` for control flow. `message` is a diagnostic,
 and `error` retains the compatibility string used by older clients. Reject
 receipts whose `details.http_status` disagrees with the response. An unknown
@@ -688,6 +692,8 @@ The ordinary API request limit remains 2 MiB.
 All four operations require a human superadmin session after password rotation. Successful replies use `Cache-Control: private, no-store`. `GET /api/v1/proxy` returns `{"enabled":false}` when disabled (other operations return 503). When enabled, it includes `suffixes`, `directory`, `acme`, `targets` and `items`. Routes and eligible targets share one authorized database snapshot. `current` refers to the deployment; `active` requires the current enabled generation to be loaded by the proxy, not a successful upstream request. `expires` and `retry_at` are Unix seconds. Private keys and encrypted blobs are omitted.
 
 `GET /api/v1/deployments/{id}/expose` checks the approved configuration digest at the release revision and returns `{"items":[{"host":"api.apps.example.org","port":8080,"tls":true}]}` filtered by ingress policy. It rechecks the original session after reading Git. A stale target or unavailable manifest returns 409.
+
+An eligible TLS entry also has `"dns01":true` when `acme` is enabled and the exact host has a local Cloudflare target. Otherwise the field is absent. This advertises configuration only; file access and provider authorization are checked during issuance. Submit `{"hostname":"api.apps.example.org","port":8080,"deployment_id":"…","source":"acme-dns01"}`. No provider credential, zone, API endpoint, PEM chain or private key is accepted for DNS-01. A missing local target or disabled ACME returns 400. Poll `GET /api/v1/proxy` for the route's `active`, `expires`, `retry_at` and `last_error`. `acme_dns_failed` covers order, credential, timeout and cleanup failures. An existing certificate can remain active while renewal retries.
 
 `global_rps` and `domain_rps` are the configured request rates for all application routes together and each hostname separately (0 disables that limit). `hsts_seconds` is null to inherit the upstream policy over TLS, 0 to clear it, or a positive max-age. These values are read-only and set at [startup](OPERATIONS.md#application-domains).
 

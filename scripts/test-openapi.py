@@ -2683,6 +2683,12 @@ def check_proxy(call, spec, admin, member):
     assert 'certificate' not in schemas['ProxyRoute']['properties']
     for name in ('private_key', 'chain'):
         assert schemas['ProxyApproval']['properties'][name]['writeOnly']
+    declaration = Draft202012Validator(spec).evolve(schema=schemas['ProxyDeclaration'])
+    entry = dict(host='app.test', port=8080, tls=True)
+    assert declaration.is_valid(entry) and declaration.is_valid(dict(entry, dns01=True))
+    assert all(not declaration.is_valid(dict(entry, dns01=v)) for v in (False, None, 'true', 1))
+    source = Draft202012Validator(schemas['ProxyApproval']['properties']['source'])
+    assert source.is_valid('acme-dns01') and not source.is_valid('dns01')
     settings = Draft202012Validator(spec).evolve(schema=schemas['ProxySettings'])
     assert not settings.is_valid({'enabled': True})
     assert call('proxy') == {'enabled': False}
@@ -3236,9 +3242,40 @@ def check_workflow_values(call, spec, admin, member, org, model, extra_secrets):
     print('Workflow values: three scopes, redaction, exact post-merge dispatch, rotation and revocation OK')
 
 
-def exercise(spec, directory, admin, extra_secrets, password):
+def check_unknown_reads(admin):
     assert api('openapi.json', status=401)['code'] == 'authentication_required'
-    assert api('unknown-endpoint', token=admin, status=404)['code'] == 'not_found'
+    assert api('runs/' + str(uuid4()), status=401)['code'] == 'authentication_required'
+    path = 'unknown-endpoint/' + secrets.token_hex(12) + '?private=' + secrets.token_hex(12)
+    for token in (None, admin):
+        assert api(path, token=token, status=404) == dict(
+            code='not_found', message='not found', details=dict(http_status=404), error='not_found')
+    base = api.__globals__['base']
+    assert api(path, {}, status=401)['code'] == 'authentication_required'
+    for method, headers in [('GET', {}), ('HEAD', {}), ('HEAD', {'Authorization': 'Bearer ' + admin})]:
+        try:
+            urlopen(Request(base + '/api/v1/' + path, method=method, headers=headers), timeout=5).close()
+            raise AssertionError('unknown API returned success')
+        except HTTPError as error:
+            with error:
+                assert error.code == 404 and 'WWW-Authenticate' not in error.headers
+                assert error.headers['Cache-Control'] == 'private, no-store'
+                assert error.headers['X-Content-Type-Options'] == 'nosniff'
+                if method == 'HEAD':
+                    assert not error.read()
+    with urlopen(base + '/editor-callback', timeout=5) as response:
+        assert response.status == 200 and response.headers.get_content_type() == 'text/html'
+        assert response.headers['Cache-Control'] == 'no-store'
+    try:
+        urlopen(base + '/git/admin/missing.git/info/refs?service=git-upload-pack', timeout=5).close()
+        raise AssertionError('anonymous private Git request succeeded')
+    except HTTPError as error:
+        with error:
+            assert error.code == 401 and error.headers['WWW-Authenticate'] == 'Basic realm="Jewel Git"'
+    print('Unknown API reads: anonymous and authenticated 404, protected routes 401, no path echo OK')
+
+
+def exercise(spec, directory, admin, extra_secrets, password):
+    check_unknown_reads(admin)
     assert api('openapi.json', token=admin) == spec
     assert api('openapi.json', token=fixture['STATIC']) == spec
     assert api('openapi.json', {}, admin, 405)['code'] == 'method_not_allowed'

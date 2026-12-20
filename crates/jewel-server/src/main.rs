@@ -320,6 +320,20 @@ async fn require_api_token(
     let protected =
         request.uri().path().starts_with("/api/") || request.uri().path().starts_with("/git/");
     if protected {
+        // Axum supplies MatchedPath for registered routes, including dynamic
+        // ones, but not the SPA fallback. Never dispatch an unmatched API read.
+        if request.uri().path().starts_with("/api/v1/")
+            && matches!(
+                *request.method(),
+                axum::http::Method::GET | axum::http::Method::HEAD
+            )
+            && request
+                .extensions()
+                .get::<axum::extract::MatchedPath>()
+                .is_none()
+        {
+            return StatusCode::NOT_FOUND.into_response();
+        }
         if public_api(request.uri().path()) {
             return next.run(request).await;
         }

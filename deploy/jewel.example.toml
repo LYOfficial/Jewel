@@ -41,6 +41,12 @@ domain_rps = 0
 agree_tos = false
 # directory = "https://acme-staging-v02.api.letsencrypt.org/directory"
 # root = "/etc/jewel/test-ca.pem"
+# Optional: Cloudflare DNS-01 for this exact TLS declaration only. Set proxy.suffixes,
+# agree_tos and the desired directory above. Keep the token outside the data tree.
+# [[acme.dns01]]
+# hostname = "api.apps.example.org"
+# zone_id = "0123456789abcdef0123456789abcdef"
+# token_file = "/etc/jewel/zone.token"
 
 [relay]
 bytes_per_second = 0

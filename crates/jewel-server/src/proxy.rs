@@ -11,6 +11,8 @@ use jewel_proxy::{is_allowed_suffix, validate_hostname, Certificate, Engine, Sit
 use jewel_store::ProxyRoute;
 use std::sync::Arc;
 use tokio::sync::{Mutex, Notify};
+mod cloudflare;
+mod dns;
 mod verify;
 pub(super) use verify::ReleaseCheck;
 
@@ -111,6 +113,10 @@ pub(super) async fn start(store: &Store) -> Result<Control> {
 
 impl Manager {
     async fn check_dns(&self, host: &str) -> Result<()> {
+        #[cfg(test)]
+        if dns::fixture_host(host) {
+            return Ok(());
+        }
         let expected = if self.ingress.is_empty() {
             tokio::net::lookup_host((self.reserved.as_str(), 0))
                 .await?
@@ -256,14 +262,30 @@ impl Manager {
         Ok(account)
     }
 
-    async fn issue(&self, host: &str) -> Result<(Vec<u8>, i64)> {
+    async fn issue(&self, route: &ProxyRoute) -> Result<(Vec<u8>, i64)> {
+        let host = route.hostname.as_str();
+        let dns = if route.source == dns::SOURCE {
+            Some(dns::client(host, None).await?)
+        } else {
+            None
+        };
         let account = self.account().await?;
         let mut order = account
             .new_order(&NewOrder::new(&[Identifier::Dns(host.to_owned())]))
             .await?;
+        ensure!(
+            order.state().authorizations.len() == 1,
+            "unexpected authorization count"
+        );
         let mut auths = order.authorizations();
         while let Some(auth) = auths.next().await {
             let mut auth = auth?;
+            let identity = auth.identifier();
+            ensure!(
+                !identity.wildcard
+                    && matches!(identity.identifier, Identifier::Dns(name) if name == host),
+                "unexpected ACME identity"
+            );
             if auth.status == AuthorizationStatus::Valid {
                 continue;
             }
@@ -271,14 +293,22 @@ impl Manager {
                 auth.status == AuthorizationStatus::Pending,
                 "unexpected ACME authorization"
             );
-            let mut challenge = auth
-                .challenge(ChallengeType::Http01)
-                .context("HTTP-01 unavailable")?;
-            self.engine.challenge(
-                host,
-                &challenge.token,
-                challenge.key_authorization().as_str(),
-            );
+            let kind = if dns.is_some() {
+                ChallengeType::Dns01
+            } else {
+                ChallengeType::Http01
+            };
+            let mut challenge = auth.challenge(kind).context("ACME challenge unavailable")?;
+            if let Some((zone, client)) = &dns {
+                let value = challenge.key_authorization().dns_value();
+                self.present_dns(route, zone, client, &value).await?;
+            } else {
+                self.engine.challenge(
+                    host,
+                    &challenge.token,
+                    challenge.key_authorization().as_str(),
+                );
+            }
             challenge.set_ready().await?;
         }
         let retry = RetryPolicy::new().timeout(Duration::from_secs(75));
@@ -292,24 +322,39 @@ impl Manager {
     }
 
     async fn maintain(&self) -> Result<()> {
+        // Reconcile an interrupted order even when its route has since been
+        // removed or the operator has disabled new orders. Keep HTTP-01 live.
+        let dns_ready = self.cleanup_dns().await;
         self.reload().await?;
         if !self.acme {
             return Ok(());
         }
         let now = jiff::Timestamp::now().as_second();
-        let Some(route) = self
-            .store
-            .proxy_routes()
-            .await?
-            .into_iter()
-            .find(|r| r.current && r.due(now) && self.allowed(&r.hostname, r.port as u16))
-        else {
+        let Some(route) = self.store.proxy_routes().await?.into_iter().find(|r| {
+            r.current
+                && r.due(now)
+                && self.allowed(&r.hostname, r.port as u16)
+                && (r.source != dns::SOURCE || dns_ready)
+        }) else {
             return Ok(());
         };
-        let result = timeout(Duration::from_secs(180), self.issue(&route.hostname)).await;
-        self.engine.clear_challenge(&route.hostname);
+        let is_dns = route.source == dns::SOURCE;
+        let limit = if is_dns {
+            dns::order_timeout()
+        } else {
+            Duration::from_secs(180)
+        };
+        let result = timeout(limit, self.issue(&route)).await;
+        let cleaned = if is_dns {
+            self.cleanup_dns().await
+        } else {
+            self.engine.clear_challenge(&route.hostname);
+            true
+        };
         let outcome = match &result {
-            Ok(Ok((blob, expires))) => Ok((blob.as_slice(), *expires)),
+            Ok(Ok((blob, expires))) if cleaned => Ok((blob.as_slice(), *expires)),
+            _ if is_dns => Err("acme_dns_failed"),
+            Ok(Ok(_)) => unreachable!("HTTP cleanup is infallible"),
             Ok(Err(_)) => Err("HTTP-01 签发失败，请核对域名解析、80 端口与 CA 配置"),
             Err(_) => Err("ACME 签发超时"),
         };
@@ -468,6 +513,9 @@ struct ProxyDeclaration {
     #[schema(minimum = 1024, maximum = 32767)]
     port: u16,
     tls: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = on, required = false)]
+    dns01: Option<bool>,
 }
 
 /// Read allowed domains from the verified release revision as a human superadmin.
@@ -493,6 +541,7 @@ pub(super) async fn proposals(
     let items = entries
         .into_iter()
         .map(|e| ProxyDeclaration {
+            dns01: (manager.acme && e.tls && dns::target(&e.host).is_some()).then_some(true),
             host: e.host,
             port: e.port,
             tls: e.tls,
@@ -515,7 +564,7 @@ pub(super) struct Approval {
     deployment_id: String,
     #[schema(minimum = 1024, maximum = 32767)]
     port: u16,
-    #[schema(pattern = "^(none|acme-http01|custom)$")]
+    #[schema(pattern = "^(none|acme-http01|acme-dns01|custom)$")]
     source: String,
     #[schema(write_only)]
     chain: Option<String>,
@@ -564,6 +613,7 @@ pub(super) async fn create(
     let cert = match (input.source.as_str(), input.chain, input.private_key) {
         ("none", None, None) => None,
         ("acme-http01", None, None) if manager.acme => None,
+        (dns::SOURCE, None, None) if manager.acme && dns::target(&host).is_some() => None,
         ("custom", Some(chain), Some(private)) => match manager.seal(&host, &chain, &private) {
             Ok(c) => Some(c),
             Err(_) => {

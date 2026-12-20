@@ -40,6 +40,8 @@ def exercise(root):
                       '[import]\nmax_mib = 32\n[bench]\nmax_cents = 7\n'
                       '[proxy]\nsuffixes = "apps.example.org"\n[[proxy.access]]\nhostname = "a.apps.example.org"\n'
                       'allow = ["192.0.2.0/24", "2001:db8::/32"]\ndeny = ["192.0.2.5/32"]\n'
+                      '[[acme.dns01]]\nhostname = "a.apps.example.org"\nzone_id = "0123456789abcdef0123456789abcdef"\n'
+                      f'token_file = {json.dumps(str(root / "dns-credential"))}\n'
                       '[[deploy.registry_targets]]\nserver_id = "0192fe06-3509-7746-81f1-f46da83ea2b2"\n'
                       'repository = "registry.example.org/acme/site"\nfingerprint = "SHA256:' + 'A'*43 + '"\n',
                       encoding='utf8')
@@ -337,6 +339,7 @@ def exercise(root):
     assert settings['jobs']['log_retention_days'] == 3650
     assert settings['import']['total_mib'] == 128
     assert 'oauth' not in settings
+    assert 'dns01' not in settings['acme'] and 'dns-credential' not in str(settings)
     assert 'registry_targets' not in settings['deploy']
     assert not settings['proxy']['enabled'] and Path(settings['data']['dir']) == data
     assert settings['data']['reserve_mib'] == 256

@@ -2,23 +2,12 @@
 //! Administrator approvals are separate from the repository's proposed routes.
 use super::{Store, StoreError};
 use serde::Serialize;
-use sqlx::SqlitePool;
+mod dns;
+mod schema;
+#[cfg(test)]
+mod tests;
 
-pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
-    sqlx::query("CREATE VIEW IF NOT EXISTS current_proxy_targets AS SELECT d.* FROM deployments d
-        JOIN run_releases b ON b.deployment_id=d.id AND b.phase='finished' AND b.server_id=d.server_id
-        JOIN servers s ON s.id=d.server_id WHERE d.state='succeeded' AND d.health='healthy'
-        AND s.status='ready' AND s.role='deploy' AND s.host_key_confirmed=1
-        AND NOT EXISTS (SELECT 1 FROM deployments newer WHERE newer.server_id=d.server_id AND newer.rowid>d.rowid AND newer.state='succeeded')").execute(pool).await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS proxy_hosts (
-        hostname TEXT PRIMARY KEY COLLATE NOCASE, deployment_id TEXT NOT NULL REFERENCES deployments(id),
-        port INTEGER NOT NULL CHECK(port BETWEEN 1024 AND 65535), source TEXT NOT NULL CHECK(source IN ('none','acme-http01','custom')),
-        enabled INTEGER NOT NULL DEFAULT 1, expires INTEGER, certificate BLOB,
-        retry_at INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
-        last_error TEXT, generation TEXT NOT NULL UNIQUE)").execute(pool).await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS acme_accounts (directory TEXT PRIMARY KEY, credentials BLOB NOT NULL)").execute(pool).await?;
-    Ok(())
-}
+pub(super) use schema::migrate;
 
 // An approval covers one repository and the exact reviewed deployment config.
 // Never allow a different program to take over the approved loopback port.
@@ -88,11 +77,40 @@ pub struct ProxyRoute {
 }
 
 impl ProxyRoute {
+    fn active_acme(&self) -> bool {
+        self.enabled && self.current && matches!(self.source.as_str(), "acme-http01" | "acme-dns01")
+    }
+
     pub fn due(&self, now: i64) -> bool {
-        self.enabled
-            && self.source == "acme-http01"
+        self.active_acme()
             && self.retry_at <= now
-            && self.expires.is_none_or(|t| t <= now + 30 * 86400)
+            && self
+                .expires
+                .is_none_or(|t| t <= now.saturating_add(30 * 86400))
+    }
+
+    // Call only inside BEGIN IMMEDIATE, before reserving a DNS write or
+    // recording either outcome of an order that may have outlived approval.
+    async fn check_acme(&self, tx: &mut sqlx::SqliteConnection) -> Result<(), StoreError> {
+        if !self.active_acme() {
+            return Err(StoreError::Conflict);
+        }
+        let approved = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM proxy_hosts p JOIN current_proxy_targets c ON c.id=p.deployment_id
+             WHERE p.generation=? AND p.enabled=1 AND p.source=? AND p.hostname=? COLLATE BINARY
+               AND p.deployment_id=? AND c.server_id=? AND p.port=?)",
+        )
+        .bind(&self.generation)
+        .bind(&self.source)
+        .bind(&self.hostname)
+        .bind(&self.deployment_id)
+        .bind(&self.server_id)
+        .bind(self.port)
+        .fetch_one(tx).await?;
+        if !approved {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
     }
 }
 
@@ -192,11 +210,12 @@ impl Store {
         result: Result<(&[u8], i64), &str>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        route.check_acme(&mut tx).await?;
         let before = snapshot(&mut tx, &route.hostname).await?;
         let changed=match result {
-            Ok((cert,expires))=>sqlx::query("UPDATE proxy_hosts SET certificate=?,expires=?,failures=0,last_error=NULL,retry_at=unixepoch()+86400 WHERE generation=? AND enabled AND source='acme-http01'")
+            Ok((cert,expires))=>sqlx::query("UPDATE proxy_hosts SET certificate=?,expires=?,failures=0,last_error=NULL,retry_at=unixepoch()+86400 WHERE generation=?")
                 .bind(cert).bind(expires).bind(&route.generation).execute(&mut *tx).await?,
-            Err(reason)=>sqlx::query("UPDATE proxy_hosts SET failures=failures+1,retry_at=unixepoch()+min(86400,300<<min(9,failures)),last_error=? WHERE generation=? AND enabled AND source='acme-http01'")
+            Err(reason)=>sqlx::query("UPDATE proxy_hosts SET failures=failures+1,retry_at=unixepoch()+min(86400,300<<min(9,failures)),last_error=? WHERE generation=?")
                 .bind(reason).bind(&route.generation).execute(&mut *tx).await?,
         };
         if changed.rows_affected() != 1 {

@@ -194,6 +194,50 @@ pub struct Acme {
     pub directory: Option<String>,
     pub root: Option<PathBuf>,
     pub agree_tos: bool,
+    // Re-authorize DNS writes locally after a restore, even on the same machine.
+    #[serde(skip_serializing)]
+    pub dns01: Vec<DnsTarget>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsTarget {
+    pub hostname: String,
+    pub zone_id: String,
+    pub token_file: PathBuf,
+}
+
+impl Acme {
+    fn validate_dns(&self, proxy: &Proxy, public: Option<&str>) -> Result<()> {
+        ensure!(self.dns01.len() <= 128, "too many acme.dns01 hosts");
+        let suffixes = proxy
+            .suffixes
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .collect::<Vec<_>>();
+        let mut hosts = std::collections::BTreeSet::new();
+        for entry in &self.dns01 {
+            let host = &entry.hostname;
+            ensure!(
+                host.len() + "_acme-challenge.".len() <= 253
+                    && jewel_proxy::validate_hostname(host).as_ref() == Ok(host)
+                    && jewel_proxy::is_allowed_suffix(host, &suffixes)
+                    && public
+                        .is_none_or(|name| !host.eq_ignore_ascii_case(name.trim_end_matches('.')))
+                    && hosts.insert(host)
+                    && entry.zone_id.len() == 32
+                    && entry
+                        .zone_id
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    && entry.token_file.is_absolute()
+                    && entry.token_file.file_name().is_some(),
+                "invalid or duplicate acme.dns01 target"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -333,8 +377,18 @@ impl Settings {
             "invalid HTTP listener"
         );
         let lists = self.proxy.access_lists()?;
-        if let Some(base) = &self.http.public_base_url {
-            let url = reqwest::Url::parse(base).context("invalid http.public_base_url")?;
+        let public = self
+            .http
+            .public_base_url
+            .as_deref()
+            .map(reqwest::Url::parse)
+            .transpose()
+            .context("invalid http.public_base_url")?;
+        self.acme.validate_dns(
+            &self.proxy,
+            public.as_ref().and_then(reqwest::Url::host_str),
+        )?;
+        if let Some(url) = public {
             ensure!(
                 !url.host_str()
                     .is_some_and(|host| lists.contains_key(host.trim_end_matches('.'))),
@@ -695,6 +749,43 @@ mod tests {
         assert_eq!(restored.import.total_mib, 1_048_576);
         for value in ["-1", "1048577", "0.5", "true"] {
             assert!(check_snapshot(&format!("[import]\ntotal_mib={value}")).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dns_writes_require_explicit_local_targets_and_are_not_exported() -> Result<()> {
+        let path = std::env::temp_dir().join("cloudflare.token");
+        let prefix = "[http]\npublic_base_url='https://forge.example.org'\n[proxy]\nsuffixes='*.example.org'\n";
+        let entry = format!(
+            "[[acme.dns01]]\nhostname='app.example.org'\nzone_id='{}'\ntoken_file='{}'\n",
+            "a".repeat(32),
+            path.display()
+        );
+        let input = format!("{prefix}{entry}");
+        let settings = parse(&input, &BTreeMap::new())?;
+        assert_eq!(settings.acme.dns01.len(), 1);
+        let snapshot = toml::to_string(&settings)?;
+        assert!(!snapshot.contains("dns01") && !snapshot.contains("cloudflare.token"));
+        assert!(parse(&snapshot, &BTreeMap::new())?.acme.dns01.is_empty());
+        for host in [
+            "APP.example.org",
+            "app.example.org.",
+            "*.example.org",
+            "example.org",
+            "app.example.net",
+            "forge.example.org",
+        ] {
+            assert!(check_snapshot(&input.replace("app.example.org", host)).is_err());
+        }
+        for bad in [
+            format!("{input}{entry}"),
+            input.replace(&"a".repeat(32), "../test"),
+            input.replace(&path.display().to_string(), "token"),
+            format!("{input}token='secret'\n"),
+            format!("{input}endpoint='https://example.org'\n"),
+        ] {
+            assert!(check_snapshot(&bad).is_err());
         }
         Ok(())
     }

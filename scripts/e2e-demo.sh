@@ -568,6 +568,13 @@ assert [v["source_oid"],v["target_oid"]]==sys.argv[1:]
 assert len(checks)==3 and all(c["state"]=="succeeded" and c["finished_at"] for c in checks),checks' "$source" "$base"
 }
 check_matrix_results
+preview_job=$(printf '%s' "$jobs" | json_field '["items"][0]["id"]')
+{
+  printf '%s\n' "$session"
+  if [ "${JEWEL_E2E_BROWSER:-0}" = 1 ]; then
+    printf '%s\n' "$account"
+  fi
+} | python3 scripts/demo_check_preview.py "$BASE_URL" "$pr_id" "$run_id" "$preview_job" "$source" "$base"
 echo 'Repository CI: automatic rework checks, duplicate refusal, pinned revision, offline matrix and dependent report OK'
 # The second PR starts before the version field exists. Its required command
 # can only pass after a fresh review and a checkout containing both changes.

@@ -34,7 +34,19 @@ jobs:
           python3 -I -c 'import socket,resource; assert [n for _,n in socket.if_nameindex()] == ["lo"]; assert resource.getrlimit(resource.RLIMIT_NPROC) == (256,256)'
           echo sandbox-verified
       - if: matrix.variant == 'normal'
-        run: test "$MODE" = normal && python3 -c 'import health; assert health.health()["status"] == "ok"' && echo first-check-passed
+        run: |
+          set -eu
+          test "$MODE" = normal
+          python3 - <<'PY'
+          import health
+
+          result = health.health()
+          assert result["status"] == "ok"
+          print("first-check-passed")
+          version = result.get("version")
+          if type(version) is int and version == 1:
+              print(f"JEWEL_PREVIEW_HTML <main><h1>Health</h1><p>Version {version}</p></main>")
+          PY
       - if: ${{ matrix.variant == 'isolated' }}
         env:
           FLAG: -I

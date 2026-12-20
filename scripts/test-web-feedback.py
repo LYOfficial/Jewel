@@ -1099,6 +1099,18 @@ def check_lazy_routes(page):
     files = ROOT / 'web/dist/_next/static/chunks'
     initial = (ROOT / 'web/dist/index.html').read_text(encoding='utf8')
 
+    # The global and repository run lists share one deferred view. Exclude
+    # the first-load language catalogs, which also contain the message key.
+    runs, = [p.name for p in files.glob('*.js') if p.name not in initial and b'taskStatusOrRunId' in p.read_bytes()]
+    route = base + '/_next/static/chunks/' + runs + '*'
+    page.route(route, lambda r: r.fulfill(status=404, body=''))
+    page.goto(base + '/#/runs')
+    expect(alert).to_be_visible(timeout=10000)
+    page.unroute(route)
+    alert.get_by_role('button', name=m['refresh']).click()
+    expect(page.get_by_role('textbox', name=m['filterRuns'], exact=True)).to_be_visible()
+    print('Deferred run list: missing script and explicit refresh recovery OK')
+
     def chunk(marker):
         filename, = [p.name for p in files.glob('*.js') if marker in p.read_bytes()]
         assert filename not in initial

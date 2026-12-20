@@ -1,0 +1,23 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+.j-check-preview button {
+  min-height: 44px;
+  min-width: 44px;
+  height: auto;
+  white-space: normal;
+}
+.j-check-preview iframe {
+  display: block;
+  width: 100%;
+  height: clamp(240px, 54vh, 560px);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color-scheme: light;
+  background: white;
+}
+.j-check-preview iframe:focus {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+[data-theme="dark"] .j-check-preview iframe {
+  filter: invert(0.92);
+}

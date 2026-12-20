@@ -2436,6 +2436,44 @@ def check_pull_checks(call, admin, member, run, path, target, directory):
     assert call(stop, method='POST') == dict(stopped=True, pr_id=pull['id'], watch_id=saved['id'])
     call(stop, method='POST', status=404)
     assert call(watch) == {'watch': None}
+    preview = 'jobs/' + job['id'] + '/check-preview'
+    for token, status in ((None, 401), (member, 403), (fixture['STATIC'], 403)):
+        for route in (preview, 'jobs/missing/check-preview'):
+            call(route, token=token, status=status)
+    call('jobs/missing/check-preview', status=404)
+    call(preview, status=404)
+    # Use the real checkout pair and dispatched check. Simulate only the
+    # successful worker and its log segments in this isolated controller.
+    html = '<main>检查</main>'
+    worker = str(uuid4())
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        db.execute('PRAGMA foreign_keys=ON')
+        with db:
+            db.execute("""INSERT INTO servers(id,name,host,port,user,role,region)
+                          VALUES(?,'preview','unused.invalid',22,'demo','worker','test')""", (worker,))
+            db.execute("""UPDATE jobs SET state='succeeded',attempts=1,runner_server_id=?,
+                          started_at=CURRENT_TIMESTAMP,finished_at=CURRENT_TIMESTAMP WHERE id=?""", (worker, job['id']))
+            db.execute("""INSERT INTO job_attempts(job_id,attempt,server_id,name,role,claimed_at,ended_at,state)
+                          VALUES(?,1,?,'preview','worker',unixepoch(),unixepoch(),'succeeded')""", (job['id'], worker))
+            db.executemany("INSERT INTO job_logs(job_id,sequence,stream,content,attempt) VALUES(?,?,'stdout',?,1)",
+                           [(job['id'], 0, 'ok\nJEWEL_PRE'), (job['id'], 1, 'VIEW_HTML '+html+'\n')])
+    expected = dict(job_id=job['id'], run_id=run, state_version=call('jobs/'+job['id'])['state_version'],
+                    attempt=1, pr_id=pull['id'], source_oid=source, target_oid=target, html=html)
+    assert call(preview) == expected
+    req = Request(api.__globals__['base']+'/api/v1/'+preview, headers={'Authorization': 'Bearer '+admin})
+    with urlopen(req, timeout=5) as response:
+        assert response.headers['Cache-Control'] == 'private, no-store'
+        assert response.headers.get_content_type() == 'application/json' and json.load(response) == expected
+    call(preview, token=member, status=403)
+    # Leave the immutable assignment intact, but remove the disposable worker
+    # before the empty-pool checks. A stale assignment alone cannot expose HTML.
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        db.execute('PRAGMA foreign_keys=ON')
+        with db:
+            db.execute('UPDATE jobs SET runner_server_id=NULL WHERE id=?', (job['id'],))
+            db.execute('DELETE FROM servers WHERE id=?', (worker,))
+    call(preview, status=404)
+    print('Check preview: human session, exact PR pair, private JSON and split worker output OK')
     print('PR checks: target discovery, exact pair, dispatch, delegated visibility and watch receipts OK')
 
 
@@ -3529,6 +3567,8 @@ def exercise(spec, directory, admin, extra_secrets, password):
                 seen.add(op['operationId'])
             call('auth/logout', method='POST', token=token, status=204)
             call(attempts, token=token, status=401)
+            call('jobs/'+job+'/check-preview', token=token, status=401)
+            call('jobs/'+job+'/check-preview', status=404)
             assert call(attempts) == empty
             print('Job assignments: private snapshot, required nullable end, session, member and static denials OK')
             with db:

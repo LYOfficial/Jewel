@@ -119,6 +119,20 @@ def exercise(page, base, password, lang, touch, *, use_token=False):
         expect(status).to_have_text(m['loginOffline'])
 
     controls(False)
+    if touch:
+        picker = page.get_by_role('combobox', name=m['language'], exact=True)
+        for control in (picker, username, current, sign_in, github, register, opener):
+            expect(control).to_be_visible()
+            assert control.evaluate('''el => {
+                const r = el.getBoundingClientRect();
+                return Math.min(r.width, r.height) >= 44 && r.left >= 0 && r.right <= innerWidth;
+            }''')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        picker.focus()
+        page.keyboard.press('Tab')
+        expect(username).to_be_focused()
+        page.keyboard.press('Tab')
+        expect(current).to_be_focused()
     ready = True
     expect(page.locator('[data-login-offline]')).to_be_hidden()
     page.evaluate('window.beforeOffline = JSON.stringify([localStorage, sessionStorage])')

@@ -5,7 +5,8 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use jewel_store::{Store, StoreError};
+use jewel_gateway::ModelProtocol;
+use jewel_store::{ModelProfileRecord, Store, StoreError};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -28,6 +29,39 @@ fn base(profile: &jewel_store::ModelProfileRecord) -> &str {
         .trim_end_matches("/v1")
 }
 
+pub(super) fn valid_responses_base(raw: &str) -> bool {
+    let raw = raw.trim();
+    !raw.contains(['\\', '\r', '\n', '\t'])
+        && reqwest::Url::parse(raw).is_ok_and(|url| {
+            (url.scheme() == "https"
+                || (url.scheme() == "http"
+                    && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && !url.path().trim_end_matches('/').ends_with("/v1/v1")
+        })
+}
+
+// Older releases accepted arbitrary protocol labels when registering profiles.
+// Only an explicit new registration can opt in to sending data to Responses.
+pub(super) async fn protocol(
+    store: &Store,
+    profile: &ModelProfileRecord,
+) -> Result<ModelProtocol, StoreError> {
+    let invalid = || StoreError::InvalidValue("unsupported model protocol".into());
+    let protocol = ModelProtocol::from_profile(&profile.protocol).ok_or_else(invalid)?;
+    if protocol == ModelProtocol::OpenAiResponses
+        && (!valid_responses_base(&profile.base_url)
+            || !store.responses_enabled(&profile.id).await?)
+    {
+        return Err(invalid());
+    }
+    Ok(protocol)
+}
+
 fn authenticate(
     mut request: reqwest::RequestBuilder,
     key: &str,
@@ -46,19 +80,23 @@ fn authenticate(
 
 pub(super) fn outbound(
     profile: &jewel_store::ModelProfileRecord,
+    protocol: ModelProtocol,
     key: &str,
     body: &Value,
 ) -> Result<reqwest::RequestBuilder, reqwest::Error> {
-    let anthropic = profile.protocol == "anthropic";
-    let route = if anthropic {
-        "messages"
-    } else {
-        "chat/completions"
+    let route = match protocol {
+        ModelProtocol::AnthropicCompatible => "messages",
+        ModelProtocol::OpenAiCompatible => "chat/completions",
+        ModelProtocol::OpenAiResponses => "responses",
     };
     let request = client()?
         .post(format!("{}/v1/{route}", base(profile)))
         .json(body);
-    Ok(authenticate(request, key, anthropic))
+    Ok(authenticate(
+        request,
+        key,
+        protocol == ModelProtocol::AnthropicCompatible,
+    ))
 }
 
 // Resolve just the configured model, never enumerate other models. A model
@@ -117,20 +155,27 @@ fn retry_delay(attempt: u8, headers: &HeaderMap) -> Option<Duration> {
 pub(super) async fn send(
     store: &Store,
     profile: &jewel_store::ModelProfileRecord,
+    protocol: ModelProtocol,
     key: &str,
     body: &Value,
     token: &str,
-    run: &str,
-    max_tokens: u32,
+    chat: &ModelChatRequest,
 ) -> Result<(reqwest::Response, String), Response> {
+    let max_tokens = chat.output_limit();
     let deadline = Instant::now() + Duration::from_secs(120);
     let input_bytes = body.to_string().len() as i64;
     let mut attempt = 0;
     loop {
-        let request =
-            outbound(profile, key, body).map_err(|_| StatusCode::BAD_GATEWAY.into_response())?;
+        let request = outbound(profile, protocol, key, body)
+            .map_err(|_| StatusCode::BAD_GATEWAY.into_response())?;
         let usage_id = store
-            .reserve_gateway_request(token, run, &profile.id, input_bytes, i64::from(max_tokens))
+            .reserve_gateway_request(
+                token,
+                &chat.run_id,
+                &profile.id,
+                input_bytes,
+                i64::from(max_tokens),
+            )
             .await
             .map_err(|error| {
                 let status = match error {
@@ -200,10 +245,13 @@ pub(super) fn provider_body(
     model: &str,
     request: &ModelChatRequest,
     max_tokens: u32,
-    anthropic: bool,
+    protocol: ModelProtocol,
 ) -> Result<Value, &'static str> {
+    if protocol == ModelProtocol::OpenAiResponses {
+        return super::responses::body(model, request, max_tokens);
+    }
     let mut body = json!({"model":model, "max_tokens":max_tokens, "stream":request.stream});
-    if !anthropic {
+    if protocol == ModelProtocol::OpenAiCompatible {
         body["messages"] = json!(request.messages);
         if !request.tools.is_empty() {
             body["tools"] = json!(request.tools);
@@ -258,6 +306,17 @@ pub(super) fn provider_body(
     Ok(body)
 }
 
+pub(super) fn reply(
+    protocol: ModelProtocol,
+    value: Value,
+    request: &ModelChatRequest,
+) -> Option<Value> {
+    match protocol {
+        ModelProtocol::OpenAiResponses => super::responses::normalize(&value, request),
+        _ => Some(value),
+    }
+}
+
 fn count(value: &Value) -> Option<u32> {
     value.as_u64()?.try_into().ok()
 }
@@ -273,8 +332,18 @@ pub(super) fn is_event_stream(headers: &HeaderMap) -> bool {
     }) && types.next().is_none()
 }
 
+pub(super) fn parse_object(bytes: &[u8], protocol: ModelProtocol) -> Option<Value> {
+    match protocol {
+        ModelProtocol::OpenAiResponses => super::responses::unique::object(bytes),
+        _ => serde_json::from_slice(bytes).ok().filter(Value::is_object),
+    }
+}
+
 /// Bound buffered replies even when the provider omits Content-Length.
-pub(super) async fn chat_json(mut response: reqwest::Response) -> Option<Value> {
+pub(super) async fn chat_json(
+    mut response: reqwest::Response,
+    protocol: ModelProtocol,
+) -> Option<Value> {
     const LIMIT: usize = 4 * 1024 * 1024;
     if response.content_length().is_some_and(|n| n > LIMIT as u64) {
         return None;
@@ -286,7 +355,7 @@ pub(super) async fn chat_json(mut response: reqwest::Response) -> Option<Value> 
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes).ok().filter(Value::is_object)
+    parse_object(&bytes, protocol)
 }
 
 pub(super) fn usage(value: &Value) -> Option<(u32, u32)> {
@@ -365,6 +434,29 @@ pub(super) fn relay_stream(response: reqwest::Response, store: Store, usage_id: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responses_url_requires_tls_outside_loopback_and_a_clean_prefix() {
+        for url in [
+            "http://localhost:3000",
+            "https://example.com/api/v1/",
+            "http://127.0.0.1:4000/prefix",
+            "http://[::1]:3000",
+        ] {
+            assert!(valid_responses_base(url));
+        }
+        for url in [
+            "http://example.com",
+            "https://key@host/",
+            "https://host/v1?test",
+            "https://host/#x",
+            "file:///tmp",
+            "https://host/v1/v1/",
+            "https://ho\nst",
+        ] {
+            assert!(!valid_responses_base(url));
+        }
+    }
 
     #[test]
     fn fragmented_sse_usage_supports_both_protocols() {

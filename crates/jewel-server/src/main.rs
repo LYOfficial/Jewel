@@ -85,6 +85,7 @@ mod repository_creation;
 mod repository_rename;
 mod repository_trash;
 use repository_rename::RepositoryPath;
+mod responses;
 mod reviewer;
 mod schedules;
 mod server_access;
@@ -2420,6 +2421,7 @@ struct CreateModelRequest {
     name: String,
     base_url: String,
     model: String,
+    /// openai_compatible (default), anthropic, or openai_responses (non-streaming).
     #[serde(default = "default_model_protocol")]
     protocol: String,
     #[serde(default = "default_model_scope")]
@@ -2601,6 +2603,11 @@ async fn create_model(
         Ok(value) => value,
         Err(response) => return response,
     };
+    if request.protocol == "openai_responses"
+        && !model_wire::valid_responses_base(&request.base_url)
+    {
+        return store_error(StoreError::InvalidValue("model base URL".into()));
+    }
     if request.adaptation_status != "unadapted"
         || !adaptation::available(&request.model, &request.harness)
     {
@@ -2693,6 +2700,17 @@ struct ModelChatRequest {
     max_tokens: Option<u32>,
     #[serde(default)]
     stream: bool,
+    // Legacy providers ignore extensions. Responses only accepts the native
+    // client's redundant model hint; provider state controls must be rejected.
+    #[schema(ignore)]
+    #[serde(flatten)]
+    extensions: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+impl ModelChatRequest {
+    fn output_limit(&self) -> u32 {
+        self.max_tokens.unwrap_or(256)
+    }
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -2793,7 +2811,8 @@ async fn model_usage(
 
 /// Send a request using the Run's pinned model. The gateway header suffices without a Bearer.
 /// A legacy body token requires separate administrator or automation authentication.
-/// Set stream=true for provider SSE frames. Both formats retain provider-specific fields.
+/// Set stream=true for provider SSE frames on Chat Completions and Anthropic profiles.
+/// OpenAI Responses supports non-streaming text and one function call; replies use Chat Completions shape.
 #[utoipa::path(post, path = "/api/v1/models/{id}/chat", tag = "Gateway", security(("gateway" = [])),
     request_body = ModelChatRequest,
     responses((status = 200, content((Object = "application/json"), (String = "text/event-stream"))),
@@ -2831,7 +2850,7 @@ async fn model_chat(
     {
         return store_error(StoreError::InvalidValue("model chat request".into()));
     }
-    let max_tokens = request.max_tokens.unwrap_or(256);
+    let max_tokens = request.output_limit();
     if max_tokens == 0 || max_tokens > 8192 {
         return store_error(StoreError::InvalidValue("model chat token limit".into()));
     }
@@ -2840,8 +2859,11 @@ async fn model_chat(
         Err(StoreError::NotFound) => return StatusCode::UNAUTHORIZED.into_response(),
         Err(error) => return store_error(error),
     };
-    let anthropic = profile.protocol == "anthropic";
-    let body = match model_wire::provider_body(&profile.model, &request, max_tokens, anthropic) {
+    let protocol = match model_wire::protocol(&store, &profile).await {
+        Ok(protocol) => protocol,
+        Err(error) => return store_error(error),
+    };
+    let body = match model_wire::provider_body(&profile.model, &request, max_tokens, protocol) {
         Ok(body) => body,
         Err(reason) => return store_error(StoreError::InvalidValue(reason.into())),
     };
@@ -2850,13 +2872,7 @@ async fn model_chat(
         Err(error) => return store_error(error),
     };
     let (response, usage_id) = match model_wire::send(
-        &store,
-        &profile,
-        &api_key,
-        &body,
-        token,
-        &request.run_id,
-        max_tokens,
+        &store, &profile, protocol, &api_key, &body, token, &request,
     )
     .await
     {
@@ -2877,7 +2893,10 @@ async fn model_chat(
             .body(model_wire::relay_stream(response, store, usage_id))
             .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
     } else {
-        match model_wire::chat_json(response).await {
+        match model_wire::chat_json(response, protocol)
+            .await
+            .and_then(|value| model_wire::reply(protocol, value, &request))
+        {
             Some(value) => {
                 if let Some((input, output)) = model_wire::usage(&value) {
                     if let Err(error) = store.settle_gateway_usage(&usage_id, input, output).await {

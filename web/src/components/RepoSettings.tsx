@@ -4,7 +4,7 @@
 import { useCallback, useState, type FormEvent } from "react";
 import { ApiError, MessageError, useFeedback, useLanguage } from "../i18n";
 import type { Api, DataState, ModelSelection, Repository } from "./JewelApp";
-import { type Bindings, sameModels, validBindings, validProfile } from "./modelBindings";
+import { type Bindings, modelProtocols, sameModels, validBindings, validProfile } from "./modelBindings";
 import { CardHead, Empty, Field } from "./RunShared";
 import Webhooks from "./Webhooks";
 import { useResource } from "./useResource";
@@ -414,7 +414,7 @@ export default function RepoSettings({
   onRenamed: (next: Repository) => void;
   onTrashed: () => void;
 }) {
-  const { tr } = useLanguage();
+  const { tr, term } = useLanguage();
   const endpoint = `/api/v1/repositories/${repo.owner}/${repo.name}/models`;
   const [draft, edit] = useState<{ coder: string; reviewer: string }>();
   const [busy, setBusy] = useState(false);
@@ -435,7 +435,7 @@ export default function RepoSettings({
   const organization = data.organizations.find((o) => o.slug === repo.owner)?.slug;
   if (organization) scopes.push(`organization:${organization}`);
   const eligible = (catalog.value?.items ?? []).filter(
-    (m) => scopes.includes(m.scope) && ["openai_compatible", "anthropic"].includes(m.protocol),
+    (m) => scopes.includes(m.scope) && modelProtocols.includes(m.protocol),
   );
   const mismatch =
     catalog.value &&
@@ -508,17 +508,28 @@ export default function RepoSettings({
       setBusy(false);
     }
   }
+  function profileLabel({ model, protocol, harness }: Pick<ModelSelection, "model" | "protocol" | "harness">) {
+    return protocol === "openai_responses" ? `${model} · ${term(protocol)} · ${harness}` : `${model} · ${harness}`;
+  }
   const options = eligible.map((m) => (
     <option value={m.id} key={m.id}>
-      {m.name} · {m.model} · {m.harness}
+      {m.name} · {profileLabel(m)}
     </option>
   ));
+  function selection(id: string) {
+    const profile = eligible.find((m) => m.id === id);
+    return profile?.protocol === "openai_responses" ? (
+      <small className="block text-[var(--muted)] [overflow-wrap:anywhere]">
+        {profile.name} · {profileLabel(profile)}
+      </small>
+    ) : null;
+  }
   function describe(profiles: ModelSelection[]) {
     return profiles.length ? (
       profiles.map((m) => (
         <p key={m.role}>
           {tr(m.role === "coder" ? "codingAgent" : "independentReviewer")} ·{" "}
-          {eligible.find((p) => p.id === m.model_id)?.name ?? m.model_id} · {m.model} · {m.harness}
+          {eligible.find((p) => p.id === m.model_id)?.name ?? m.model_id} · {profileLabel(m)}
         </p>
       ))
     ) : (
@@ -637,9 +648,10 @@ export default function RepoSettings({
               <>
                 <Field label={tr("codingAgent")}>
                   <select
+                    name="coder"
                     required
                     disabled={locked}
-                    className="j-input"
+                    className="j-input min-w-0 max-[821px]:min-h-11"
                     value={coder}
                     onChange={(e) => edit({ coder: e.target.value, reviewer })}
                   >
@@ -651,11 +663,13 @@ export default function RepoSettings({
                     )}
                     {options}
                   </select>
+                  {selection(coder)}
                 </Field>
                 <Field label={tr("independentReviewer")}>
                   <select
+                    name="reviewer"
                     disabled={locked}
-                    className="j-input"
+                    className="j-input min-w-0 max-[821px]:min-h-11"
                     value={reviewer}
                     onChange={(e) => edit({ coder, reviewer: e.target.value })}
                   >
@@ -667,7 +681,13 @@ export default function RepoSettings({
                     )}
                     {options}
                   </select>
+                  {selection(reviewer)}
                 </Field>
+                {changed && items.some((m) => m.protocol === "openai_responses") && (
+                  <p role="status" className="text-xs text-[var(--muted)]">
+                    {tr("responsesLegacyHint")}
+                  </p>
+                )}
                 {admin ? (
                   <button disabled={locked || !changed} className="j-btn j-btn-primary max-[821px]:min-h-11">
                     {tr("saveAssignments")}

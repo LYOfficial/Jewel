@@ -159,7 +159,7 @@ function Summary({ report, date }: { report: Report; date: string }) {
 }
 
 type Props = {
-  model: { id: string; harness: string; adaptation_status: string };
+  model: DataState["models"][number];
   setup?: boolean;
   admin: boolean;
   available: boolean;
@@ -169,6 +169,7 @@ type Props = {
 };
 const capabilities = ["tools", "streaming", "vision", "parallel", "reasoning", "context"] as const;
 type Capability = (typeof capabilities)[number];
+const responsesCapabilities: readonly Capability[] = ["tools", "context"];
 type ModelProbeResult = {
   capability: Capability;
   result: string;
@@ -188,14 +189,15 @@ function validLimits(limits: ModelProbeResult["limits"]) {
     (total === undefined || input === undefined || input <= total)
   );
 }
-function ModelProbe({ api, base }: { api: Props["api"]; base: string }) {
+function ModelProbe({ api, base, responses }: { api: Api; base: string; responses: boolean }) {
   const { tr, locale } = useLanguage();
+  const choices = responses ? responsesCapabilities : capabilities;
   const [capability, select] = useState<Capability>("tools");
   const [result, setResult] = useState<ModelProbeResult>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useFeedback();
   async function probe() {
-    if (busy) return;
+    if (busy || !choices.includes(capability)) return;
     setBusy(true);
     setResult(undefined);
     setError("");
@@ -224,6 +226,7 @@ function ModelProbe({ api, base }: { api: Props["api"]; base: string }) {
   };
   const success = result?.result === (capability === "tools" ? "tool_call" : capability);
   const limits = success && capability === "context" ? result?.limits : undefined;
+  const requestHint = responses ? "responsesToolHint" : "sendsOneFixedRequestWithUpTo";
   const messages: Record<string, string> = {
     tool_call: tr("connectedValidToolCallReceived"),
     text_only: tr("connectedTextOnly"),
@@ -239,6 +242,7 @@ function ModelProbe({ api, base }: { api: Props["api"]; base: string }) {
       <div className="flex flex-wrap gap-2">
         <select
           className="j-input min-w-0 flex-1 max-[820px]:min-h-11"
+          name="capability"
           aria-label={tr("probeCapability")}
           value={capability}
           disabled={busy}
@@ -248,7 +252,7 @@ function ModelProbe({ api, base }: { api: Props["api"]; base: string }) {
             setError("");
           }}
         >
-          {capabilities.map((key) => (
+          {choices.map((key) => (
             <option key={key} value={key}>
               {labels[key]}
             </option>
@@ -258,7 +262,7 @@ function ModelProbe({ api, base }: { api: Props["api"]; base: string }) {
           {busy ? tr("testing") : tr("probeStart")}
         </button>
       </div>
-      <p>{tr(capability === "context" ? "probeContextHint" : "sendsOneFixedRequestWithUpTo")}</p>
+      <p>{tr(capability === "context" ? "probeContextHint" : requestHint)}</p>
       {capability === "reasoning" && <p>{tr("probeReasoningHint")}</p>}
       <div role="status" aria-live="polite">
         {error && <p className="text-[var(--bad)]">{error}</p>}
@@ -373,6 +377,11 @@ function ModelCards({
               <b>{value}</b>
             </div>
           ))}
+          {model.protocol === "openai_responses" && !model.revoked_at && (
+            <p className="text-xs text-[var(--muted)]">
+              {tr("responsesHint")} {tr("responsesLegacyHint")}
+            </p>
+          )}
           {manage && (
             <HarnessPanel
               key={`${admin}:${!!model.revoked_at}`}
@@ -567,7 +576,14 @@ function HarnessPanel({ model, admin, available, api, reload, time, setup }: Pro
   const over = estimate > Number(cap);
   return (
     <div className="flex flex-col gap-2 text-xs">
-      {admin && <ModelProbe api={api} base={base} />}
+      {admin && (
+        <ModelProbe
+          key={JSON.stringify([model.id, model.model, model.protocol])}
+          api={api}
+          base={base}
+          responses={model.protocol === "openai_responses"}
+        />
+      )}
       {admin && <GatewayBudget api={api} url={`${base}/budget`} />}
       {setup && !latest && (
         <p className="font-semibold text-[var(--brand)]">{tr("modelSavedStepChooseAnEvaluationPlan")}</p>

@@ -3040,6 +3040,12 @@ impl Store {
                 }
                 other => StoreError::Database(other),
             })?;
+        if input.protocol == "openai_responses" {
+            sqlx::query("INSERT INTO responses_registrations(model_id) VALUES(?)")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query("INSERT INTO audit_log(event) VALUES(?)")
             .bind(serde_json::json!({"event":"model.created","actor":audit_actor(),"model_id":id,"scope":input.scope}).to_string())
             .execute(&mut *tx).await?;
@@ -3655,7 +3661,7 @@ impl Store {
         if !scoped {
             return Err(StoreError::Forbidden);
         }
-        sqlx::query_as("SELECT * FROM model_profile_details WHERE id=?")
+        sqlx::query_as("SELECT d.* FROM model_profile_details d JOIN supported_model_profiles_v2 m USING(id) WHERE d.id=?")
             .bind(model)
             .fetch_optional(&mut *tx)
             .await?
@@ -3748,7 +3754,7 @@ impl Store {
         }
         let issued = sqlx::query_as("INSERT INTO gateway_tokens (id, token_hash, model_id, run_id, expires_at, input_budget, output_budget, requests_per_minute)
             SELECT ?, ?, m.model_id, r.id, datetime('now', ?), ?, ?, ? FROM runs r
-            JOIN run_gateway_models m ON m.run_id=r.id AND m.model_id=?
+            JOIN run_gateway_models_v2 m ON m.run_id=r.id AND m.model_id=?
             WHERE r.id=? AND r.state IN (SELECT name FROM gateway_run_states)
             RETURNING id, model_id, run_id, expires_at, input_budget, output_budget, used_input, used_output, requests_per_minute, request_count, revoked, created_at")
             .bind(token_id)
@@ -3804,7 +3810,7 @@ impl Store {
             return Err(StoreError::InvalidValue("gateway token scope".into()));
         }
         if !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM run_gateway_models m JOIN runs r ON r.id=m.run_id
+            "SELECT EXISTS(SELECT 1 FROM run_gateway_models_v2 m JOIN runs r ON r.id=m.run_id
              WHERE m.run_id=? AND m.model_id=? AND r.state IN (SELECT name FROM gateway_run_states))",
         )
         .bind(run_id)
@@ -12911,6 +12917,211 @@ mod tests {
             .await
             .unwrap());
         remove_fixture(store, path).await;
+    }
+
+    fn responses_profile<'a>(name: &'a str, scope: &'a str) -> CreateModelProfileInput<'a> {
+        CreateModelProfileInput {
+            name,
+            scope,
+            protocol: "openai_responses",
+            model: "coder",
+            base_url: "http://localhost",
+            harness: "minimal@1",
+            adaptation_status: "unadapted",
+            api_key_last4: "",
+            api_key_ciphertext: "",
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_requires_new_registration_across_upgrade_and_rollback(
+    ) -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        // Recreate the previous schema and its free-form protocol registrations.
+        sqlx::raw_sql("DROP VIEW run_gateway_models_v2;
+            DROP VIEW personal_coders_v2;
+            DROP VIEW eligible_models_v2;
+            DROP VIEW supported_model_profiles_v2;
+            DROP TABLE responses_registrations;
+            UPDATE model_profiles SET protocol='anthropic' WHERE id='critic';
+            INSERT INTO model_profiles(id,name,base_url,model,protocol,scope,harness,adaptation_status)
+            VALUES('old','old','url','m','openai_responses','instance','minimal@1','unadapted');")
+            .execute(store.pool()).await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        store.create_run("unbound", "task").await?;
+        assert!(!store.responses_enabled("old").await?);
+        assert!(matches!(
+            store
+                .create_model_profile("old", &responses_profile("old", "instance"))
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        store
+            .create_model_profile("new", &responses_profile("new", "instance"))
+            .await?;
+        let pinned = store
+            .set_repository_models("acme", "api", "new", Some("critic"), "admin")
+            .await?;
+        store.create_run("pinned", "task").await?;
+        let token = issue_gateway_token_for_test(&store, "new", "pinned").await;
+        // A rolled-back binary can still use both original protocols, but cannot
+        // authorize Responses even for an existing token or an unbound Run.
+        let legacy: Vec<(String, String)> = sqlx::query_as(
+            "SELECT run_id,model_id FROM run_gateway_models ORDER BY run_id,model_id",
+        )
+        .fetch_all(store.pool())
+        .await?;
+        assert_eq!(
+            legacy,
+            [
+                ("pinned".to_owned(), "critic".to_owned()),
+                ("unbound".to_owned(), "critic".to_owned()),
+                ("unbound".to_owned(), "model".to_owned()),
+            ]
+        );
+        sqlx::query("INSERT INTO model_profiles(id,name,base_url,model,protocol,scope,harness,adaptation_status)
+            VALUES('rollback','rollback','url','m','openai_responses','instance','minimal@1','unadapted')")
+            .execute(store.pool()).await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        for id in ["old", "rollback", "model", "critic", "missing"] {
+            assert!(!store.responses_enabled(id).await?);
+        }
+        assert!(store.responses_enabled("new").await?);
+        let allowed: Vec<String> = sqlx::query_scalar(
+            "SELECT model_id FROM run_gateway_models_v2 WHERE run_id='unbound' ORDER BY model_id",
+        )
+        .fetch_all(store.pool())
+        .await?;
+        assert_eq!(allowed, ["critic", "model", "new"]);
+        for id in ["old", "rollback"] {
+            assert!(matches!(
+                store
+                    .set_repository_models("acme", "api", id, None, "admin")
+                    .await,
+                Err(StoreError::InvalidValue(_))
+            ));
+        }
+        assert_eq!(store.run_models("pinned").await?, pinned);
+        assert_eq!(
+            store
+                .gateway_profile(&token, "pinned", "new")
+                .await?
+                .protocol,
+            "openai_responses"
+        );
+        store
+            .reserve_gateway_request(&token, "pinned", "new", 4, 100)
+            .await?;
+        assert!(matches!(
+            store
+                .reserve_gateway_request(&token, "pinned", "new", 4, 1)
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        // Losing the registration must fail closed even with an unexpired token.
+        sqlx::query("DELETE FROM responses_registrations WHERE model_id='new'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            store.gateway_profile(&token, "pinned", "new").await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store
+                .reserve_gateway_request(&token, "pinned", "new", 4, 0)
+                .await,
+            Err(StoreError::Forbidden)
+        ));
+        assert_eq!(store.gateway_token("token-1").await?.request_count, 1);
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn responses_respects_scope_and_personal_revocation() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let admin = trigger_admin(&store).await?;
+        let owner = issue_owner(&store).await;
+        for (id, scope) in [
+            ("shared", "repository:acme/api"),
+            ("other", "repository:acme/elsewhere"),
+            ("private", "personal:owner"),
+        ] {
+            with_request_actor(
+                "admin".into(),
+                store.register_model_profile(id, &responses_profile(id, scope), Some(&admin)),
+            )
+            .await?;
+        }
+        for id in ["other", "private"] {
+            assert!(matches!(
+                store
+                    .set_repository_models("acme", "api", id, None, "admin")
+                    .await,
+                Err(StoreError::InvalidValue(_))
+            ));
+        }
+        store
+            .set_repository_models("acme", "api", "shared", None, "admin")
+            .await?;
+        with_request_actor("owner".into(), async {
+            let choices = store.coding_options(&owner, "acme", "api").await?;
+            assert_eq!(
+                choices
+                    .iter()
+                    .map(|m| m.model_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["private", "shared"]
+            );
+            let visible = store.visible_models(Some(&owner)).await?;
+            assert_eq!(
+                visible.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+                ["private", "shared"]
+            );
+            store
+                .create_selected_run("personal", "task", Some(&owner), &choose_coder("private"))
+                .await
+        })
+        .await?;
+        store.enqueue_agent("personal", "owner").await?;
+        let token = issue_gateway_token_for_test(&store, "private", "personal").await;
+        assert!(store.responses_enabled("private").await?);
+        assert!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM personal_coders WHERE model_id='private')
+            OR EXISTS(SELECT 1 FROM run_gateway_models WHERE run_id='personal')"
+            )
+            .fetch_one(store.pool())
+            .await?
+        );
+        with_request_actor(
+            "admin".into(),
+            store.revoke_personal_model(&admin, "private", "owner"),
+        )
+        .await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        assert!(!store.responses_enabled("private").await?);
+        assert!(!store.gateway_token_is_valid(&token).await?);
+        assert_eq!(
+            store.model_profile("private").await?.protocol,
+            "openai_responses"
+        );
+        assert_eq!(
+            store.run_models("personal").await?[0].protocol,
+            "openai_responses"
+        );
+        assert!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM run_gateway_models_v2 WHERE run_id='personal')"
+            )
+            .fetch_one(store.pool())
+            .await?
+        );
+        remove_fixture(store, path).await;
+        Ok(())
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@
 //! One bounded, server-generated challenge. Never execute the returned call
 //! or relay model text, upstream headers or provider errors to the browser.
 use super::*;
+use jewel_gateway::ModelProtocol;
 use serde_json::Value;
 mod stream;
 
@@ -176,6 +177,7 @@ fn challenge(
     };
     Ok((
         ModelChatRequest {
+            extensions: Default::default(),
             run_id: String::new(),
             gateway_token: String::new(),
             stream: matches!(capability, Capability::Streaming),
@@ -304,11 +306,13 @@ fn verdict(reply: &Value, anthropic: bool) -> &'static str {
 
 async fn check(
     request: reqwest::RequestBuilder,
-    anthropic: bool,
+    protocol: ModelProtocol,
+    challenge: Option<&ModelChatRequest>,
     capability: Capability,
     answer: &str,
     model: &str,
 ) -> Result<ProbeReport, reqwest::Error> {
+    let anthropic = protocol == ModelProtocol::AnthropicCompatible;
     let mut report = ProbeReport {
         capability,
         result: "invalid_response",
@@ -341,7 +345,9 @@ async fn check(
             report.usage = usage;
         }
     } else {
-        let reply = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let Some(reply) = model_wire::parse_object(&bytes, protocol) else {
+            return Ok(report);
+        };
         if matches!(capability, Capability::Context) {
             report.limits = context_limits(&reply, model);
             if report.limits.is_some() {
@@ -349,6 +355,10 @@ async fn check(
             }
             return Ok(report);
         }
+        let Some(reply) = challenge.and_then(|input| model_wire::reply(protocol, reply, input))
+        else {
+            return Ok(report);
+        };
         report.usage = model_wire::usage(&reply).map(|(input_tokens, output_tokens)| ProbeUsage {
             input_tokens,
             output_tokens,
@@ -392,28 +402,30 @@ pub(super) async fn probe(
             .capability
     };
     let profile = store.active_model_profile(&id).await.map_err(store_error)?;
-    let anthropic = match profile.protocol.as_str() {
-        "openai_compatible" => false,
-        "anthropic" => true,
-        _ => {
-            return Err(store_error(StoreError::InvalidValue(
-                "unsupported model protocol".into(),
-            )))
-        }
-    };
+    let protocol = model_wire::protocol(&store, &profile)
+        .await
+        .map_err(store_error)?;
+    if protocol == ModelProtocol::OpenAiResponses
+        && !matches!(capability, Capability::Tools | Capability::Context)
+    {
+        return Err(store_error(StoreError::InvalidValue(
+            "unsupported model probe".into(),
+        )));
+    }
     let key = model_key(&store, &id).await.map_err(store_error)?;
-    let (request, answer) = if matches!(capability, Capability::Context) {
+    let (request, answer, input) = if matches!(capability, Capability::Context) {
         let request = model_wire::model_metadata(&profile, &key)
             .ok_or_else(|| store_error(StoreError::InvalidValue("model metadata URL".into())))?;
-        (request, String::new())
+        (request, String::new(), None)
     } else {
-        let (challenge, answer) = challenge(capability, anthropic)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
-        let body = model_wire::provider_body(&profile.model, &challenge, LIMIT, anthropic)
+        let (challenge, answer) =
+            challenge(capability, protocol == ModelProtocol::AnthropicCompatible)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        let body = model_wire::provider_body(&profile.model, &challenge, LIMIT, protocol)
             .map_err(|s| store_error(StoreError::InvalidValue(s.into())))?;
-        let request = model_wire::outbound(&profile, &key, &body)
+        let request = model_wire::outbound(&profile, protocol, &key, &body)
             .map_err(|_| StatusCode::BAD_GATEWAY.into_response())?;
-        (request, answer)
+        (request, answer, Some(challenge))
     };
     let actor = store
         .admit_model_probe(session, &id)
@@ -427,7 +439,14 @@ pub(super) async fn probe(
     let start = std::time::Instant::now();
     let mut report = match timeout(
         Duration::from_secs(30),
-        check(request, anthropic, capability, &answer, &profile.model),
+        check(
+            request,
+            protocol,
+            input.as_ref(),
+            capability,
+            &answer,
+            &profile.model,
+        ),
     )
     .await
     {

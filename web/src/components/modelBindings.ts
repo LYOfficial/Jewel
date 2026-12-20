@@ -4,10 +4,12 @@ import type { ModelSelection } from "./JewelApp";
 export type Bindings = { repository_id: string; revision: string; items: ModelSelection[] };
 export type RunModels = { run_id: string; items: ModelSelection[] };
 
+export const modelProtocols: readonly string[] = ["openai_compatible", "anthropic", "openai_responses"];
+
 export function validProfile(profile: Omit<ModelSelection, "role">) {
   return (
     [profile?.model_id, profile?.model, profile?.harness].every((v) => typeof v === "string" && !!v.trim()) &&
-    ["openai_compatible", "anthropic"].includes(profile.protocol)
+    modelProtocols.includes(profile.protocol)
   );
 }
 

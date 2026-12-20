@@ -474,6 +474,13 @@ On the next request the shared balance includes all earlier attempts and pending
 
 `jewel_gateway_retries_total` counts extra chat attempts observed by the running process, including failures before response headers. Compare its rate with `jewel_gateway_response_headers_seconds_count`. A sustained increase can indicate provider overload or connection trouble. The durable usage page counts attempts, including rejected ones. A one-request-per-minute credential (including the independent reviewer) cannot make a second attempt during backoff. Probes and independent evaluations do not use chat retries.
 
+### Use an OpenAI Responses model
+
+1. In **Models → Add model**, enter a new profile name, model ID, the provider's HTTPS base URL (for example `https://api.openai.com/v1`) and its key. Select **OpenAI Responses**. Check the scope before saving. A profile with this label saved by an older release stays inactive; register a new name after upgrading.
+2. Test a single function call. The probe sends a fixed challenge and never executes the answer. The separate context check reads advertised limits. Both share a 30-second cooldown. Review provider billing and retention terms: `store: false` requests stateless generation, and the provider still receives the supplied conversation and tool history.
+3. Set the per-Run spending limit before using a paid model. In **Repository → Settings → Agent models**, choose the coder, save, reload and check the model in the new task preview. Use a model that supports non-streaming text and one function call per turn without saved response IDs. Verify the committed diff and usage before approving work.
+4. Before downgrading, finish active Runs and rebind to a supported profile. Older versions cannot issue or use gateway credentials for Responses. A change of repository bindings only affects new Runs.
+
 ## Organization membership
 
 In **Admin → Users and organizations**, a signed-in human superadmin can create an organization, open **Manage members**, select an existing login and confirm a role change. Except for **Team only**, the role covers **all** current and future repositories whose owner equals the organization slug. Guests and reporters can read code; developers and maintainers can also push to unprotected branches. Owners can also import repositories. Only instance superadmins manage membership. These roles do not grant access to personal tasks, discussions, models or servers.

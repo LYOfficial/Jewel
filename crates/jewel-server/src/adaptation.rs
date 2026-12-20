@@ -292,9 +292,9 @@ pub(super) async fn start(
         .harness_profile(&id, session)
         .await
         .map_err(store_error)?;
-    if !matches!(model.protocol.as_str(), "openai_compatible" | "anthropic") {
-        return Err(StatusCode::BAD_REQUEST.into_response());
-    }
+    let protocol = model_wire::protocol(&store, &model)
+        .await
+        .map_err(store_error)?;
     let estimate = options
         .validate(&model.model, ceiling())
         .map_err(|e| store_error(StoreError::InvalidValue(e.to_string())))?;
@@ -331,6 +331,7 @@ pub(super) async fn start(
         let endpoint = Arc::new(Endpoint {
             store: store.clone(),
             model,
+            protocol,
             key,
             report: report.clone(),
             token: token.value,
@@ -413,6 +414,7 @@ pub(super) async fn cleanup(store: Store) {
 }
 
 struct Endpoint {
+    protocol: jewel_gateway::ModelProtocol,
     store: Store,
     model: ModelProfileRecord,
     key: String,
@@ -466,13 +468,8 @@ async fn chat(
         .filter(|(id, _)| *id == e.report)
         .and_then(|(_, n)| n.parse::<usize>().ok())
         .ok_or(StatusCode::FORBIDDEN)?;
-    let body = model_wire::provider_body(
-        &e.model.model,
-        &input,
-        OUTPUT,
-        e.model.protocol == "anthropic",
-    )
-    .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let body = model_wire::provider_body(&e.model.model, &input, OUTPUT, e.protocol)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
     let mut usage = e.usage.lock().await;
     if usage.closed
         || usage.pending
@@ -495,8 +492,8 @@ async fn chat(
         usage.exhausted = true;
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    let request =
-        model_wire::outbound(&e.model, &e.key, &body).map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let request = model_wire::outbound(&e.model, e.protocol, &e.key, &body)
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
     usage.steps += 1;
     usage.requests += 1;
     usage.pending = true;
@@ -519,7 +516,8 @@ async fn chat(
         }
         bytes.extend_from_slice(&chunk);
     }
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let value = model_wire::parse_object(&bytes, e.protocol).ok_or(StatusCode::BAD_GATEWAY)?;
+    let value = model_wire::reply(e.protocol, value, &input).ok_or(StatusCode::BAD_GATEWAY)?;
     let (input, output) = model_wire::usage(&value).ok_or(StatusCode::BAD_GATEWAY)?;
     usage.pending = false;
     usage.input += u64::from(input);

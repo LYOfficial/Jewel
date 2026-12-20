@@ -92,6 +92,8 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         run_id TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL, model_id TEXT NOT NULL REFERENCES model_profiles(id),
         model TEXT NOT NULL, protocol TEXT NOT NULL, harness TEXT NOT NULL, PRIMARY KEY(run_id,role))")
         .execute(pool).await?;
+    // Freeze the unversioned views for rollback. Older gateways route all
+    // non-Anthropic protocols to chat/completions after checking these views.
     sqlx::query(
         "CREATE VIEW IF NOT EXISTS eligible_models AS
         SELECT r.id repository_id, m.id model_id, m.model, m.protocol, m.scope, m.harness
@@ -135,6 +137,39 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
             JOIN run_creators c ON c.run_id=r.id JOIN run_models b ON b.run_id=r.id AND b.role='coder'
             JOIN personal_coders p ON p.repository_id=t.repository_id AND p.user_id=c.user_id AND p.model_id=b.model_id;",
     ).execute(pool).await?;
+    // Older releases accept arbitrary protocol strings, including during a
+    // rollback. Only an explicit new registration may opt in; never backfill.
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS responses_registrations (
+            model_id TEXT PRIMARY KEY REFERENCES model_profiles(id) ON DELETE CASCADE);
+         CREATE VIEW IF NOT EXISTS supported_model_profiles_v2 AS
+            SELECT m.id,m.scope,m.model,m.protocol,m.harness FROM model_profiles m
+            WHERE NOT EXISTS(SELECT 1 FROM personal_model_revocations r WHERE r.model_id=m.id)
+            AND (m.protocol IN ('openai_compatible','anthropic') OR
+                (m.protocol='openai_responses' AND EXISTS(
+                    SELECT 1 FROM responses_registrations e WHERE e.model_id=m.id)));
+         CREATE VIEW IF NOT EXISTS eligible_models_v2 AS
+            SELECT r.id repository_id,m.id model_id,m.model,m.protocol,m.scope,m.harness
+            FROM repositories r LEFT JOIN organizations o ON o.slug=r.owner
+            JOIN supported_model_profiles_v2 m ON m.scope IN
+            ('instance','organization:'||o.slug,'repository:'||r.owner||'/'||r.name);
+         CREATE VIEW IF NOT EXISTS personal_coders_v2 AS
+            SELECT r.id repository_id,u.id user_id,m.id model_id,m.scope,m.model,m.protocol,m.harness
+            FROM users u JOIN auth_accounts a ON a.user_id=u.id
+            JOIN repositories r ON r.owner=u.username
+            JOIN supported_model_profiles_v2 m ON m.scope='personal:'||u.id
+            WHERE u.kind='human' AND NOT a.must_change_password
+            AND NOT EXISTS(SELECT 1 FROM organizations o WHERE o.slug=r.owner);
+         CREATE VIEW IF NOT EXISTS run_gateway_models_v2 AS
+            SELECT r.id run_id,m.model_id FROM runs r JOIN tasks t ON t.id=r.task_id
+            JOIN eligible_models_v2 m ON m.repository_id=t.repository_id
+            WHERE EXISTS(SELECT 1 FROM run_models b WHERE b.run_id=r.id AND b.model_id=m.model_id)
+               OR (m.scope='instance' AND NOT EXISTS(SELECT 1 FROM run_models b WHERE b.run_id=r.id))
+            UNION ALL
+            SELECT r.id,b.model_id FROM runs r JOIN tasks t ON t.id=r.task_id
+            JOIN run_creators c ON c.run_id=r.id JOIN run_models b ON b.run_id=r.id AND b.role='coder'
+            JOIN personal_coders_v2 p ON p.repository_id=t.repository_id AND p.user_id=c.user_id AND p.model_id=b.model_id;",
+    ).execute(pool).await?;
     Ok(())
 }
 
@@ -148,11 +183,11 @@ async fn options(
 ) -> Result<Vec<CodingOption>, StoreError> {
     Ok(sqlx::query_as(
         "WITH candidates AS (
-            SELECT p.model_id,0 priority FROM personal_coders p WHERE p.repository_id=?1 AND p.user_id=?2
+            SELECT p.model_id,0 priority FROM personal_coders_v2 p WHERE p.repository_id=?1 AND p.user_id=?2
             UNION ALL
             SELECT m.model_id,CASE WHEN m.scope GLOB 'repository:*' THEN 1
                 WHEN m.scope GLOB 'organization:*' THEN 2 ELSE 3 END
-            FROM eligible_models m WHERE m.repository_id=?1 AND (
+            FROM eligible_models_v2 m WHERE m.repository_id=?1 AND (
                 EXISTS(SELECT 1 FROM users WHERE id=?2 AND is_superadmin AND kind='human') OR
                 EXISTS(SELECT 1 FROM repository_models b WHERE b.repository_id=?1 AND b.role='coder' AND b.model_id=m.model_id)))
          SELECT c.model_id,m.name,m.scope,m.model,m.protocol,m.harness FROM candidates c
@@ -205,7 +240,7 @@ pub(super) async fn snapshot(
     .await?;
     let bound: Vec<ModelSelection> = sqlx::query_as(
         "SELECT b.role, m.model_id, m.model, m.protocol, m.harness FROM repository_models b
-        JOIN eligible_models m USING(repository_id,model_id) WHERE b.repository_id=? AND (? OR b.role!='coder')
+        JOIN eligible_models_v2 m USING(repository_id,model_id) WHERE b.repository_id=? AND (? OR b.role!='coder')
         ORDER BY b.role",
     )
     .bind(repo)
@@ -333,7 +368,7 @@ async fn bindings(
     .fetch_optional(&mut **tx)
     .await?;
     let items: Vec<ModelSelection> = sqlx::query_as("SELECT b.role,m.model_id,m.model,m.protocol,m.harness FROM repository_models b
-        JOIN eligible_models m USING(repository_id,model_id) WHERE b.repository_id=? ORDER BY b.role")
+        JOIN eligible_models_v2 m USING(repository_id,model_id) WHERE b.repository_id=? ORDER BY b.role")
         .bind(repo).fetch_all(&mut **tx).await?;
     // Adaptation can update a bound Harness without replacing the role.
     let revision = hash_token(
@@ -359,12 +394,23 @@ async fn pinned_models(
 }
 
 impl Store {
+    /// Probe and adaptation bypass the Run gateway. Check their protocol opt-in
+    /// independently of the historical protocol returned by model_profile().
+    pub async fn responses_enabled(&self, id: &str) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM supported_model_profiles_v2 WHERE id=? AND protocol='openai_responses')",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     /// All capability challenges share the same cooldown, including older clients.
     pub async fn admit_model_probe(&self, session: &str, id: &str) -> Result<String, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let actor = super::admin_session(&mut tx, session).await?;
         if !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM model_profile_details WHERE id=? AND revoked_at IS NULL)",
+            "SELECT EXISTS(SELECT 1 FROM supported_model_profiles_v2 WHERE id=?)",
         )
         .bind(id)
         .fetch_one(&mut *tx)
@@ -550,7 +596,7 @@ impl Store {
             let Some(id) = id else { continue };
             let inserted = sqlx::query(
                 "INSERT INTO repository_models(repository_id,role,model_id)
-                 SELECT repository_id,?,model_id FROM eligible_models WHERE repository_id=? AND model_id=?",
+                 SELECT repository_id,?,model_id FROM eligible_models_v2 WHERE repository_id=? AND model_id=?",
             )
             .bind(role)
             .bind(&repo)

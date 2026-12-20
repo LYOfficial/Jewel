@@ -112,6 +112,9 @@ export default function TaskDialog({
         : bound;
   const coder = models?.find((m) => m.role === "coder");
   const reviewer = models?.find((m) => m.role === "reviewer");
+  function modelName(profile: { model: string; protocol: string }) {
+    return profile.protocol === "openai_responses" ? `${profile.model} · ${term(profile.protocol)}` : profile.model;
+  }
   const roles: Role[] = admin && signedIn && coder ? ["coder"] : [];
   if (roles.length && group) roles.push("planner");
   if (roles.length && reviewer) roles.push("reviewer");
@@ -508,19 +511,19 @@ export default function TaskDialog({
                           <>
                             <dt>{term("planner")}</dt>
                             <dd>
-                              {coder.model} · {(active.includes("planner") && overrides.planner) || codingHarness}
+                              {modelName(coder)} · {(active.includes("planner") && overrides.planner) || codingHarness}
                             </dd>
                           </>
                         )}
                         <dt>{term("coder")}</dt>
                         <dd>
-                          {coder.model} · {codingHarness}
+                          {modelName(coder)} · {codingHarness}
                         </dd>
                         {group && (
                           <>
                             <dt>{term("tester")}</dt>
                             <dd>
-                              {coder.model} · {tester || codingHarness}
+                              {modelName(coder)} · {tester || codingHarness}
                             </dd>
                           </>
                         )}
@@ -528,7 +531,7 @@ export default function TaskDialog({
                           <>
                             <dt>{term("reviewer")}</dt>
                             <dd>
-                              {reviewer.model} ·{" "}
+                              {modelName(reviewer)} ·{" "}
                               {(active.includes("reviewer") && overrides.reviewer) || reviewer.harness}
                             </dd>
                           </>

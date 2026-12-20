@@ -244,6 +244,7 @@ async fn review(store: &Store, c: &ReviewClaim) -> Result<()> {
     )?
     .value;
     let input = ModelChatRequest {
+        extensions: Default::default(),
         run_id: c.run_id.clone(),
         gateway_token: token.clone(),
         messages: vec![

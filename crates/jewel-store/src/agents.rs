@@ -382,7 +382,7 @@ impl Store {
         if sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM run_models b JOIN model_profiles m ON m.id=b.model_id
             WHERE b.run_id=?1 AND m.scope GLOB 'personal:*' AND NOT EXISTS(
-              SELECT 1 FROM run_creators c JOIN run_gateway_models g USING(run_id)
+              SELECT 1 FROM run_creators c JOIN run_gateway_models_v2 g USING(run_id)
               WHERE c.run_id=b.run_id AND c.user_id=?2 AND g.model_id=b.model_id))",
         )
         .bind(run)

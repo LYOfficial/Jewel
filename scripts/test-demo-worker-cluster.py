@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise worker-suite archive and enrollment gates without Docker or KVM."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import gzip
 import hmac
 import io
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+import demo_worker_vms as vms
 from demo_worker_cluster import digest, enroll, runtime
 from demo_worker_merge import workflow
 from demo_worker_verify import MASK_CANARY, check_logs
@@ -60,6 +64,44 @@ def archive(path, fault):
 
 
 class Cluster(unittest.TestCase):
+    def test_worker_policy(self):
+        shell = shutil.which('dash') or '/bin/sh'
+        subprocess.run([shell, '-n'], input=vms._PROVISION.encode(), check=True, timeout=5)
+        self.assertIn(vms._NO_SUDO, vms._PROVISION)
+        check = '''set -eu
+hostname() { echo jewel-ordinary1; }
+sudo() {
+    test "$LC_ALL:$*" = 'C:-n -l -U jewel' || return 2
+    printf '%s\\n' "$report_text"
+    return "$status"
+}
+report_text=$1
+status=$2
+''' + vms._NO_SUDO
+        denial = 'User jewel is not allowed to run sudo on jewel-ordinary1.'
+        grant = 'User jewel may run the following commands on jewel-ordinary1:\n    (ALL) ALL'
+        for text, status in ((denial, 0), (grant, 0), ('', 0), ('warning\n' + denial, 0),
+                             (denial + '\n' + grant, 0), (denial, 1), ('policy error', 1)):
+            with self.subTest(report=text, status=status):
+                result = subprocess.run([shell, '-c', check, 'test', text, str(status)],
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode == 0, text == denial and status == 0)
+                self.assertFalse(result.stdout or result.stderr)
+
+    def test_cloud_init_gate(self):
+        for phase, expected in [('failed:sudo-policy', 'sudo-policy'), ('disk', 'disk'),
+                                ('failed:complete', 'cloud-init'), ('failed:private', 'cloud-init'),
+                                ('missing', 'cloud-init'), ('complete\nprivate', 'cloud-init')]:
+            with self.subTest(phase=phase), patch.object(vms, '_ssh', return_value=phase) as ssh, \
+                    redirect_stderr(io.StringIO()) as log, self.assertRaises(RuntimeError):
+                vms._ready(Path('ordinary1'), '127.0.0.2', 2222, 'pin', 0)
+            self.assertEqual(log.getvalue(), f'Worker setup failed: ordinary1 phase={expected}\n')
+            ssh.assert_called_once()
+        with patch.object(vms, '_ssh', side_effect=['complete', '256 wrong']) as ssh, \
+                self.assertRaisesRegex(RuntimeError, 'host key'):
+            vms._ready(Path('ordinary1'), '127.0.0.2', 2222, 'pin', 0)
+        self.assertEqual(ssh.call_count, 2)
+
     def test_report_only(self):
         ordinary, report = workflow().split('\n  report:\n')
         self.assertNotIn('      - env:', ordinary)

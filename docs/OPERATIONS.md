@@ -108,6 +108,13 @@ Debian 12 guests use separate disks, boot IDs, pinned SSH identities and
 unprivileged accounts. Each guest reaches the host checkout endpoint through
 QEMU's `10.0.2.2` alias. No production host or model credential is needed.
 
+If guest preparation fails, check `Worker setup failed` for the last stage.
+At `sudo-policy`, the pinned Debian image must report explicitly that the
+worker has no sudo rights. A successful privilege listing alone is ambiguous.
+When updating the guest image, verify the C-locale denial text and the exit
+status before changing this check. Keep the seed, SSH keys and raw cloud-init
+logs private.
+
 Check the three `Worker enrollment` receipts, the private repository's merge
 commit and the `Worker cluster` result. The two ordinary jobs must run on
 different workers. Only the authorized report can use the trusted worker and

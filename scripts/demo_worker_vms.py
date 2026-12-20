@@ -15,10 +15,21 @@ from tempfile import TemporaryDirectory
 import time
 
 
+# The pinned Bookworm sudo (1.9.13p3) returns success when root lists a
+# user's privileges, even for an empty list. Require its explicit denial.
+_NO_SUDO = '''host=$(hostname -s)
+test -n "$host"
+report=$(LC_ALL=C sudo -n -l -U jewel 2>&1)
+test "$report" = "User jewel is not allowed to run sudo on $host."
+'''
+
 # Run this in cloud-final so all three guests install packages concurrently.
 _PROVISION = r'''set -eu
+phase() { echo "$1" > /run/jewel-worker-phase; }
+phase platform
 . /etc/os-release
 test "$ID:$VERSION_ID" = debian:12
+phase disk
 test "$(blockdev --getsize64 /dev/vda)" = 9663676416
 test "$(df -B1 --output=size / | tail -1)" -ge 7516192768
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
@@ -27,15 +38,21 @@ packages() {
         -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
         -o APT::Update::Error-Mode=any -o APT::Get::Remove=false "$@"
 }
+phase apt-update
 packages update
+phase apt-install
 packages install ca-certificates curl git python3 bubblewrap util-linux iproute2
+phase account
 useradd -m -U -s /bin/sh jewel
 test "$(id -Gn jewel)" = jewel
-if command -v sudo && sudo -n -l -U jewel; then exit 1; fi
+phase sudo-policy
+''' + _NO_SUDO + '''phase bootstrap-key
 install -d -o jewel -g jewel -m 700 /home/jewel/.ssh
 install -o jewel -g jewel -m 600 /root/bootstrap.pub /home/jewel/.ssh/authorized_keys
+phase sshd
 /usr/sbin/sshd -t
 systemctl reload ssh
+phase complete
 '''
 
 _SSHD = '''HostKey /etc/ssh/ssh_host_ed25519_key
@@ -57,6 +74,8 @@ test "$(id -Gn)" = jewel
 test "$HOME" = /home/jewel
 test ! -e "$HOME/.jewel/bin/jewel-node"
 git --version >/dev/null
+test -x /usr/bin/prlimit
+command -v flock >/dev/null
 python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 11))'
 bwrap --unshare-user --unshare-net --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --chdir / /usr/bin/true
 cat /proc/sys/kernel/random/boot_id
@@ -205,9 +224,17 @@ def _wait_ssh(folder, vm, host, port, deadline):
 
 
 def _ready(folder, host, port, pin, deadline):
-    observed = _ssh(folder, host, port, 'cloud-init status --wait >/dev/null && '
-                    'ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub',
-                    timeout=max(1, deadline - time.monotonic()))
+    # Never forward guest logs, command output or arbitrary marker contents.
+    phase = _ssh(folder, host, port, 'cloud-init status --wait >/dev/null || printf "failed:"; '
+                 'cat /run/jewel-worker-phase || echo missing', timeout=max(1, deadline - time.monotonic()))
+    if phase != 'complete':
+        stage = phase.removeprefix('failed:')
+        if stage not in ('platform', 'disk', 'apt-update', 'apt-install', 'account', 'sudo-policy',
+                         'bootstrap-key', 'sshd'):
+            stage = 'cloud-init'
+        print(f'Worker setup failed: {folder.name} phase={stage}', file=sys.stderr)
+        raise RuntimeError('Worker provisioning failed')
+    observed = _ssh(folder, host, port, 'ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub')
     if observed.split()[1:2] != [pin]:
         raise RuntimeError('Unexpected worker host key')
     boot_id = _ssh(folder, host, port, 'sh -s', user='jewel', data=_PROBE)

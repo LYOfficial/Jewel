@@ -49,6 +49,9 @@ RECOVERY_OK = ('Recovery OK: SSH dropped during verification, expiry, cancellati
                'replay and no late actions')
 PROXY_OK = 'Proxy verification: forwarded-only 503 rolled back; HTTPS passed and lost verdict reconciled without a second switch OK'
 WORKERS_OK = 'Worker proof: two ordinary SSH sandboxes, dedicated trusted report, distinct pins and cleanup OK'
+FIXTURE_SOURCE = re.compile(
+    r'Fixture source: (?:(?:mock-llm|demo-engine|registry) (?:public\.ecr\.aws|mirror\.gcr\.io|docker\.io)|pebble ghcr\.io)'
+)
 RECOVERY_ERROR = re.compile(
     r'Recovery diagnostic: case=(?:setup|command|disconnect|cancel|renew|rollback_health|interrupted|unstable|deadline|'
     r'ports-incomplete|ports-local|ports-warn|ports-block|unknown) line=[0-9]{1,6} '
@@ -171,6 +174,7 @@ print(json.dumps(dict(journal=j.get('state'), failure=j.get('failure_phase'),
 def guest(image):
     steps = re.findall(r'^echo "(\[[0-9]+/16\] [^"]+)"$', Path(__file__).with_name('e2e-demo.sh').read_text(), re.M)
     step = probes = 0
+    sources = set()
     artifact_quota = workers = False
     verified = passed = resumed = recovered = replayed = pulled = switched = proxied = failed = False
     pattern = ' '.join(f'{k}=(?:{v}|unknown)' for k, v in FIELDS.items())
@@ -178,6 +182,11 @@ def guest(image):
         line = raw.rstrip(b'\r\n').decode(errors='replace')
         if step < len(steps) and line == steps[step]:
             step += 1
+        elif FIXTURE_SOURCE.fullmatch(line):
+            service = line.split()[2]
+            if step != 1 or service in sources:
+                failed = True
+            sources.add(service)
         elif line == 'Verified controller image: ' + image:
             verified = True
         elif line == ARTIFACT_QUOTA_OK:
@@ -220,7 +229,7 @@ def guest(image):
         else:
             continue
         print(line, flush=True)
-    if failed or not (step == len(steps) == 16 and verified and artifact_quota and recovered and passed):
+    if failed or len(sources) != 4 or not (step == len(steps) == 16 and verified and artifact_quota and recovered and passed):
         raise SystemExit('Incomplete guest demo receipts')
 
 

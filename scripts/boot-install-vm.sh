@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# One ephemeral GitHub-hosted ubuntu-24.04 runner per guest.
+# One ephemeral GitHub-hosted ubuntu-24.04 runner per suite.
 set +x
 set -euo pipefail
 umask 077
 ulimit -c 0
 
-if [[ $# != 2 || ! $1 =~ ^(jammy|noble|bookworm)$ || $2 != /* ]]; then
-  echo 'usage: bash scripts/boot-install-vm.sh jammy|noble|bookworm /absolute/path/to/verified' >&2
+if [[ $# != 2 || ! $1 =~ ^(jammy|noble|bookworm|workers)$ || $2 != /* ]]; then
+  echo 'usage: bash scripts/boot-install-vm.sh jammy|noble|bookworm|workers /absolute/path/to/verified' >&2
   exit 2
 fi
 
@@ -51,7 +51,7 @@ case $suite in
     base=https://cloud-images.ubuntu.com/releases/noble/release-20261213
     image=ubuntu-24.04-server-cloudimg-amd64.img
     digest=ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2 ;;
-  bookworm)
+  bookworm|workers)
     base=https://cloud.debian.org/images/cloud/bookworm/20261217-2695
     image=debian-12-generic-amd64-20261217-2695.qcow2
     digest=f06282cbd7cff52406d93e1bf205ec41c0d841bbac9664fc32044b148bb96033fff736655b5dff045f887927c41973ba7a697198af8ed6a6bca4ff38872f9ef9 ;;
@@ -103,7 +103,7 @@ phase=download
 printf 'VM source: suite=%s commit=%s image=%s/%s\n' "$suite" "$sha" "$base" "$image"
 manifest=SHA256SUMS
 check=sha256sum
-if [[ $suite == bookworm ]]; then
+if [[ $suite == bookworm || $suite == workers ]]; then
   manifest=SHA512SUMS
   check=sha512sum
 fi
@@ -118,6 +118,15 @@ grep -Fxq -e "$digest *$image" -e "$digest  $image" sums || fail 'official check
 download 7m "$image" guest.qcow2
 printf '%s  guest.qcow2\n' "$digest" | "$check" --check --status || fail 'cloud image checksum mismatch'
 printf 'VM image verified: %s %s elapsed=%ds\n' "$manifest" "$digest" "$SECONDS"
+if [[ $suite == workers ]]; then
+  phase=workers
+  mkdir source
+  tar -xf source.tar -C source scripts
+  cd source
+  timeout -k 20s 15m python3 -B -u scripts/demo_worker_cluster.py "$sha" "$verified" "$work/guest.qcow2"
+  phase=complete
+  exit 0
+fi
 qemu-img resize -q -f qcow2 guest.qcow2 36G
 
 phase=seed

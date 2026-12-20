@@ -99,6 +99,25 @@ and interrupted lease recovery. Check each guest's cleanup and the host's VM
 teardown before counting it as passed. Run the VM scripts only on disposable
 KVM runners; the guest setup installs packages as root.
 
+### Verify post-merge placement on separate kernels
+
+The `workers` matrix entry uses its own disposable KVM runner. It checks the
+release tag, config digest and layer hashes before reading the static controller
+and node from the scanned archive. The controller listens on loopback. Three
+Debian 12 guests use separate disks, boot IDs, pinned SSH identities and
+unprivileged accounts. Each guest reaches the host checkout endpoint through
+QEMU's `10.0.2.2` alias. No production host or model credential is needed.
+
+Check the three `Worker enrollment` receipts, the private repository's merge
+commit and the `Worker cluster` result. The two ordinary jobs must run on
+different workers. Only the authorized report can use the trusted worker and
+its disposable secret. The test checks job logs, free slots, empty workspaces
+and leases before tearing down all three guests. Require clean VM teardown
+and the same archive and image digests as the three installation tests.
+This exercise has its own timer. It uses a scripted model and an automated
+administrator session. Separate physical hosts, an external model and
+independent human review still require their own acceptance evidence.
+
 For a failed demo, check `Release diagnostic` and `Recovery diagnostic` in
 the guest log. `stop` and `listen` identify a failed service switch. Listening
 only confirms the new process bound its socket; the node still checks HTTP
@@ -191,6 +210,10 @@ Images, they try ECR Public, Google's cache and Docker Hub in order, always
 with the original repository and SHA-256 digest. Pebble uses GHCR only.
 The private Compose overlay in the lease contains just service names and
 selected image references. Local runs use only the configured original sources.
+In step 1, check the four `Fixture source:` receipts for `mock-llm`,
+`demo-engine`, `registry` and `pebble`. Each clean-install guest requires
+one allowed registry hostname per service before step 2. Its log filter
+does not publish registry responses or expanded service configuration.
 Python helpers reuse
 the running model fixture's image ID; only the isolated nested Engine tags it
 as `python:3.11-slim`.

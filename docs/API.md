@@ -918,6 +918,8 @@ Creating a Run with selected models snapshots them and records a `models.selecte
 
 ### Gateway chat
 
+For text questions from an editor, see the [ACP v1 stdio agent](ACP.md). It uses a dedicated short-lived gateway credential and this same endpoint.
+
 `POST /api/v1/models/{id}/chat` accepts up to 2 MiB of JSON. Send one
 `x-jewel-gateway-token` header (OpenAPI security scheme `gateway`). No Bearer
 is needed. A legacy client using only the `gateway_token` body field must

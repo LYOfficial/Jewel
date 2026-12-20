@@ -46,6 +46,8 @@ jobs:
         timeout-minutes: 3
       - run: cargo run --locked -p jewel-core --example run-state-machine -- --check
       - run: python scripts/test-agent-gateway.py
+      - run: python scripts/test-acp-review.py
+        timeout-minutes: 3
       - run: python scripts/test-responses-gateway.py
         timeout-minutes: 3
       - run: python scripts/test-oauth.py

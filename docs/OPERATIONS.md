@@ -485,6 +485,14 @@ Select **Remove** to end membership. Signed-in users keep baseline read access t
 2. Open **Manage teams**, select **New team**, name the team, select the member, and grant read or write access for the intended repository. Save and reopen the panel. Check from the member's account that the intended private repository appears and unrelated private repositories do not. Write access is subject to branch protection.
 3. To revoke access, clear that grant or remove the member from the team. Check other teams, the organization role, direct grants and visibility if access remains. Removing organization membership drops all team memberships in that organization; adding the account back does not restore them. A team cannot delegate administration, grant access to personal tasks or authorize deployment.
 
+### Request a team signature for a path
+
+1. Give the team explicit read or write access to the organization repository. In **Repository → Settings → Path approvals**, a human superadmin can add `src/ @acme/reviewers` to require a member of `acme/reviewers` to review changes under `src/`. Keep each personal or team requirement on its own line. Team rules belong to platform settings, not `.jewel/owners`.
+2. Open a matching PR as the administrator. Share the team approval link with a reviewer. The link is not a credential. The reviewer signs in with their own account and checks the two branch tips, the code diff and all their matching assignments before signing. For automatic merges the reviewer can also open the pending assignment from the inbox after checks pass.
+3. Refresh the PR and verify the signer. Team signatures do not replace a required personal approval or start a manual merge. After a changed head, PR edit or policy change, review the new snapshot. If a response was lost, reopen the link and check the current signatures before taking any further action.
+
+On rollback to a pre-team-approval binary, automatic scheduling pauses for repositories with team rules. New merge reservations and policy replacements are rejected, even on unrelated paths. The older editor cannot display the complete policy. Restore a team-aware version before editing it or merging. Re-upgrading rechecks legacy waits against their existing jobs. Recovery of an already published Git transaction remains available.
+
 ## First commit in the browser
 
 Under **Repositories → New repository**, keep `main` or enter another default

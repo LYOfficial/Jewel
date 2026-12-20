@@ -822,6 +822,130 @@ def check_team_editor(page, base, admin, user, org, alice, repo):
     print('Team UI: create, reload, three locales, stale edits, lost receipt, clear and member readback OK')
 
 
+def check_team_signatures(base, page, member, admin, user, alice):
+    org = api('organizations', dict(name='Quality', slug='quality'), admin, 201)['id']
+    repo = api('repositories', dict(owner='quality', name='library', visibility='private'), admin, 201)['repository']
+    roles = f'admin/organizations/{org}/members'
+    teams = f'admin/organizations/{org}/teams'
+    api(roles, dict(user_id=alice, role='team_only', expected_revision=api(roles, token=admin)['revision']), admin)
+    grant = dict(name='reviewers', team_id=None, user_ids=[alice], grants=[dict(repository_id=repo['id'], role='read')],
+                 expected_revision=api(teams, token=admin)['revision'])
+    roster = api(teams, grant, admin, method='PUT')
+    code = 'repositories/quality/library/'
+    policy = code+'path-approvals'
+    rule = 'src/ @quality/reviewers'
+    page.set_viewport_size(dict(width=1440, height=900))
+    page.goto(base + '/#/r/quality~library/settings')
+    page.reload()
+    page.locator('select:has(option[value="zh-TW"])').first.select_option('zh-CN')
+    field = page.locator('#repo-policy textarea')
+    save = page.locator('#repo-policy').get_by_role('button', name=m['saveChanges'], exact=True)
+    for bad in ('src/ @other/reviewers', rule+'/nested'):
+        field.fill(bad)
+        save.click()
+        expect(page.locator('#repo-policy [role=alert]')).to_have_text(m['errors']['invalid value: path approval rules'])
+    field.fill(rule)
+    save.click()
+    expect(page.get_by_text(m['pathPolicySaved'], exact=True)).to_be_visible()
+    page.reload()
+    expect(field).to_have_value(rule)
+    initial = dict(branch='main', expected_head='', initialize=True, message='Seed',
+                   changes=[dict(path='src/lib.txt', content='before\n', create_only=True)])
+    target = api(code+'commit', initial, admin, 201)['commit_id']
+    change = dict(branch='topic', expected_head=target, create_from='main', message='Edit',
+                  changes=[dict(path='src/lib.txt', content='after\n')])
+    source = api(code+'commit', change, admin, 201)['commit_id']
+    pr = api('pull-requests', dict(owner='quality', repository='library', title='Private review title',
+                                   source_branch='topic'), admin, 201)['id']
+    url = base + '/#/team-approval/' + pr
+    endpoint = base + '/api/v1/pull-requests/' + pr + '/team-approval'
+    page.goto(base + '/#/pr/' + pr)
+    copy = page.get_by_role('button', name=m['copyTeamLink'], exact=True)
+    page.evaluate('Object.defineProperty(navigator,"clipboard",{value:{writeText:t=>window.savedLink=t},configurable:true})')
+    copy.click()
+    assert page.evaluate('window.savedLink') == url
+    page.evaluate('Object.defineProperty(navigator,"clipboard",{value:undefined,configurable:true})')
+    copy.click()
+    expect(page.get_by_text(url, exact=True)).to_be_visible()
+    requests = []
+
+    def watch(req):
+        if '/api/v1/pull-requests/' + pr in req.url:
+            requests.append((req.method, req.url))
+
+    member.on('request', watch)
+    member.goto(url)
+    member.reload()
+    for lang, width in [('en', 1440), ('zh-TW', 360), ('zh-CN', 390)]:
+        member.set_viewport_size(dict(width=width, height=844 if width < 500 else 900))
+        member.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        catalog = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        sign = member.get_by_role('button', name=catalog['signTeamApproval'], exact=True)
+        expect(sign).to_be_visible()
+        assert sign.bounding_box()['height'] >= 44
+        for value in (source, target, catalog['teamOneSigner']):
+            expect(member.get_by_text(value, exact=True)).to_be_visible()
+        expect(member.locator('.j-diff-file').first).to_be_visible()
+        expect(member.locator('.j-review-actions')).to_have_count(0)
+        expect(member.get_by_text('Private review title')).to_have_count(0)
+        assert member.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    assert requests and all(r == ('GET', endpoint) for r in requests)
+    api(policy, dict(revision=1, rules=rule+'\nsrc/ @admin'), admin, method='PUT')
+    requests.clear()
+    with member.expect_response(endpoint) as stale:
+        sign.click()
+    assert stale.value.status == 409
+    expect(member.get_by_text(m['teamApprovalStale'])).to_be_visible()
+    expect(sign).to_be_visible()
+    assert requests == [('POST', endpoint), ('GET', endpoint)]
+
+    seen = api('pull-requests/'+pr+'/team-approval', token=user)['assignment_revision']
+
+    def lost(route):
+        assert route.request.post_data_json == dict(expected_revision=0, policy_revision=2,
+                                                    assignment_revision=seen, source_oid=source, target_oid=target)
+        assert route.fetch().status == 200
+        route.abort()
+
+    requests.clear()
+    member.route(endpoint, lost, times=1)
+    sign.focus()
+    sign.press('Enter')
+    expect(member.get_by_text(m['teamApprovalUnknown'])).to_be_visible()
+    signed = m['teamSignedBy'].format('alice')
+    expect(member.get_by_text(signed, exact=True)).to_be_visible()
+    assert requests == [('POST', endpoint), ('GET', endpoint)]
+    member.reload()
+    expect(member.get_by_text(signed, exact=True)).to_be_visible()
+    expect(sign).to_have_count(0)
+    page.reload()
+    expect(page.get_by_text(signed, exact=True)).to_be_visible()
+    expect(page.get_by_text(m['awaitingSignature'], exact=True)).to_have_count(1)
+    change = dict(grant, team_id=roster['items'][0]['id'], expected_revision=roster['revision'])
+    revoked = api(teams, dict(change, grants=[]), admin, method='PUT')
+    member.get_by_role('button', name=m['refreshDiff'], exact=True).click()
+    expect(member.get_by_text(m['accessDenied'], exact=True)).to_be_visible()
+    expect(member.locator('.j-diff-file')).to_have_count(0)
+    expect(sign).to_have_count(0)
+    member.remove_listener('request', watch)
+    api('pull-requests/'+pr+'/team-approval', token=user, status=403)
+    api(teams, dict(change, expected_revision=revoked['revision']), admin, method='PUT')
+    member.reload()
+    expect(sign).to_be_visible()
+    expect(member.get_by_text(signed, exact=True)).to_have_count(0)
+    sign.click()
+    expect(member.get_by_text(signed, exact=True)).to_be_visible()
+    page.reload()
+    expect(page.get_by_text(signed, exact=True)).to_be_visible()
+    with page.expect_response(endpoint.removesuffix('team-approval')+'merge') as merge:
+        page.get_by_role('button', name=m['approveAndMerge']).click()
+    assert merge.value.status == 200
+    page.reload()
+    assert api('pull-requests/'+pr, token=admin)['state'] == 'merged'
+    assert api(code+'blob?path=src/lib.txt', token=user)['content'] == 'after\n'
+    print('Team signature UI: shared link, three locales, keyboard, stale/lost receipt, revocation, re-sign and merge OK')
+
+
 def check_collaborators(directory, base, page, member, admin, user, repo, org, alice):
     path = f'repositories/{repo}/members'
     url = base + '/api/v1/' + path
@@ -5271,6 +5395,7 @@ def exercise(directory, admin, password, browser, extra_secrets):
     check_task_dialog(base, page, member, admin, user, model)
     check_issues(directory, base, member, admin, user)
     check_repository_visibility(directory, base, member, admin, user, alice, page)
+    check_team_signatures(base, page, member, admin, user, alice)
     check_default_branch(page, base, admin, directory)
     check_model_revoke(page, member, base, admin, user, alice)
     check_account_change(member, base, password)

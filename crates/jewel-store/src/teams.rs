@@ -282,12 +282,15 @@ impl Store {
         let current = roster(&mut tx, org).await?;
         let previous = current.validate(change)?;
         let id: String = if let Some(team) = previous {
-            sqlx::query("DELETE FROM team_members WHERE team_id=?")
+            // Preserve unchanged assignments: removal permanently retires signatures.
+            sqlx::query("DELETE FROM team_members WHERE team_id=? AND user_id NOT IN (SELECT value FROM json_each(?))")
                 .bind(&team.id)
+                .bind(Json(&change.user_ids))
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("DELETE FROM team_grants WHERE team_id=?")
+            sqlx::query("DELETE FROM team_grants WHERE team_id=? AND repository_id NOT IN (SELECT value->>'$.repository_id' FROM json_each(?))")
                 .bind(&team.id)
+                .bind(Json(&change.grants))
                 .execute(&mut *tx)
                 .await?;
             team.id.clone()
@@ -303,14 +306,15 @@ impl Store {
             .await?
             .ok_or(StoreError::Conflict)?
         };
-        sqlx::query("INSERT INTO team_members(team_id,user_id) SELECT ?,value FROM json_each(?)")
+        sqlx::query("INSERT INTO team_members(team_id,user_id) SELECT ?,value FROM json_each(?) WHERE true ON CONFLICT(team_id,user_id) DO NOTHING")
             .bind(&id)
             .bind(Json(&change.user_ids))
             .execute(&mut *tx)
             .await?;
         sqlx::query(
             "INSERT INTO team_grants(team_id,repository_id,role)
-            SELECT ?,value->>'$.repository_id',value->>'$.role' FROM json_each(?)",
+            SELECT ?,value->>'$.repository_id',value->>'$.role' FROM json_each(?) WHERE true
+            ON CONFLICT(team_id,repository_id) DO UPDATE SET role=excluded.role WHERE team_grants.role<>excluded.role",
         )
         .bind(&id)
         .bind(Json(&change.grants))

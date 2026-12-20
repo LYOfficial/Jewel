@@ -9,13 +9,14 @@ import { CardHead, Empty, Field } from "./RunShared";
 import Webhooks from "./Webhooks";
 import { useResource } from "./useResource";
 import { validBranches } from "./repositoryRead";
+import { policyReviewer } from "./pathApprovals";
 
 type Policy = { revision: number; rules: string };
 const bytes = (s: string) => new TextEncoder().encode(s).length;
 
 // The server removes comments, sorts on (pattern, username) and deduplicates.
 // Compare entries, not line positions or locale-dependent sort order.
-function policyEntries(text: string) {
+function policyEntries(text: string, organization?: string) {
   if (typeof text !== "string" || bytes(text) > 32768) return;
   const entries = new Set<string>();
   for (const raw of text.split("\n")) {
@@ -23,10 +24,8 @@ function policyEntries(text: string) {
     if (!pattern || pattern.startsWith("#")) continue;
     if (
       extra ||
-      !user ||
-      !/^@[a-zA-Z0-9._-]{1,100}$/.test(user) ||
-      user === "@." ||
-      user === "@.." ||
+      !user?.startsWith("@") ||
+      !policyReviewer(user.slice(1), organization) ||
       bytes(pattern) > 512 ||
       /\p{Cc}/u.test(pattern) ||
       (pattern !== "*" &&
@@ -43,18 +42,21 @@ function policyEntries(text: string) {
   return entries;
 }
 
-function validPolicy(value: Policy) {
+function validPolicy(value: Policy, organization?: string) {
   if (!Number.isSafeInteger(value?.revision) || value.revision < 0 || (!value.revision && value.rules !== ""))
     return false;
-  const entries = policyEntries(value.rules);
+  const entries = policyEntries(value.rules, organization);
   return !!entries && [...entries].join("\n") === value.rules;
 }
 
-function PathPolicyEditor({ endpoint, api }: { endpoint: string; api: Api }) {
+function PathPolicyEditor({ endpoint, api, organization }: { endpoint: string; api: Api; organization?: string }) {
   const { tr } = useLanguage();
   const [attempt, refresh] = useState(0);
   const [minimum, setMinimum] = useState(0);
-  const validate = useCallback((value: Policy) => validPolicy(value) && value.revision >= minimum, [minimum]);
+  const validate = useCallback(
+    (value: Policy) => validPolicy(value, organization) && value.revision >= minimum,
+    [minimum, organization],
+  );
   const snapshot = useResource<Policy>(api, endpoint, attempt, 15000, validate);
   const [receipt, setReceipt] = useState<Policy>();
   const [draft, edit] = useState<string>();
@@ -72,7 +74,7 @@ function PathPolicyEditor({ endpoint, api }: { endpoint: string; api: Api }) {
   async function save(event: FormEvent) {
     event.preventDefault();
     if (locked || rules === policy.rules) return;
-    const entries = policyEntries(rules);
+    const entries = policyEntries(rules, organization);
     if (!entries) {
       setError(new ApiError("invalid value: path approval rules", 400));
       return;
@@ -90,7 +92,7 @@ function PathPolicyEditor({ endpoint, api }: { endpoint: string; api: Api }) {
         200,
       );
       if (
-        !validPolicy(next) ||
+        !validPolicy(next, organization) ||
         next.revision !== policy.revision + 1 ||
         (next.rules ? next.rules.split("\n") : []).some((line) => !entries.delete(line)) ||
         entries.size
@@ -122,15 +124,19 @@ function PathPolicyEditor({ endpoint, api }: { endpoint: string; api: Api }) {
     <form id="repo-policy" tabIndex={-1} className="j-card scroll-mt-20" onSubmit={save}>
       <CardHead title={tr("pathApprovals")} />
       <div className="space-y-3 p-5 text-sm">
-        <p className="text-[var(--muted)] [overflow-wrap:anywhere]">{tr("pathApprovalHelp")}</p>
+        <p id="policy-help" className="text-[var(--muted)] [overflow-wrap:anywhere]">
+          {tr("pathApprovalHelp")} {organization && tr("teamRuleHelp", organization)}
+        </p>
         <textarea
           className="j-input min-h-28 font-mono"
           aria-label={tr("pathApprovals")}
           spellCheck={false}
           readOnly={locked}
-          aria-describedby="policy-feedback"
+          aria-describedby="policy-help policy-feedback"
           value={rules}
-          placeholder="src/ @admin"
+          placeholder={organization ? `src/ @${organization}/team` : "src/ @admin"}
+          autoCapitalize="none"
+          autoCorrect="off"
           onChange={(e) => {
             edit(e.target.value);
             setError(null);
@@ -419,7 +425,8 @@ export default function RepoSettings({
   const coder = draft?.coder ?? current?.items[0]?.model_id ?? "";
   const reviewer = draft?.reviewer ?? current?.items[1]?.model_id ?? "";
   const scopes = ["instance", `repository:${repo.owner}/${repo.name}`];
-  if (data.organizations.some((o) => o.slug === repo.owner)) scopes.push(`organization:${repo.owner}`);
+  const organization = data.organizations.find((o) => o.slug === repo.owner)?.slug;
+  if (organization) scopes.push(`organization:${organization}`);
   const eligible = (catalog.value?.items ?? []).filter(
     (m) => scopes.includes(m.scope) && ["openai_compatible", "anthropic"].includes(m.protocol),
   );
@@ -671,6 +678,7 @@ export default function RepoSettings({
           <PathPolicyEditor
             key={repo.id}
             api={api}
+            organization={organization}
             endpoint={`/api/v1/repositories/${repo.owner}/${repo.name}/path-approvals`}
           />
         )}

@@ -163,7 +163,7 @@ def api(path, data=None, token=None, status=200, *, method=None):
         if status in (200, 201) and (path.endswith(('/path-approvals', '/models')) or
                                      re.fullmatch(r'deployments(?:/[^/]+/(?:plan|state))?', path) or
                                      re.fullmatch(r'runs/[^/]+/checkpoints(?:/[^/]+)?', path) or
-                                     re.fullmatch(r'pull-requests(?:/[^/]+(?:/(?:reviews|merge|merge-pool|diff|history))?)?', path)):
+                                     re.fullmatch(r'pull-requests(?:/[^/]+(?:/(?:reviews|merge|merge-pool|diff|history|team-approval))?)?', path)):
             assert response.headers.get('Cache-Control') == 'private, no-store', path
         if path.startswith('auth/') or path in ('admin/audit/search', 'admin/usage'):
             assert 'no-store' in response.headers['Cache-Control']

@@ -33,11 +33,6 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         DELETE FROM merge_signature_wait WHERE pr_id IN (SELECT id FROM pull_requests WHERE repository_id=NEW.repository_id AND target_branch=NEW.target_branch); END").execute(pool).await?;
     sqlx::query("CREATE TRIGGER IF NOT EXISTS retire_signature_wait AFTER UPDATE OF job_id ON merge_pool WHEN OLD.job_id IS NOT NEW.job_id BEGIN
         DELETE FROM merge_signature_wait WHERE job_id=OLD.job_id; END").execute(pool).await?;
-    sqlx::query("CREATE VIEW IF NOT EXISTS merge_ready_queue AS SELECT run_id,
-        row_number() OVER (PARTITION BY repository_id,target_branch ORDER BY queued_at,run_id) position
-        FROM merge_candidates c WHERE held=0 AND coalesce(job_state,'') NOT IN ('failed','cancelled')
-        AND NOT EXISTS (SELECT 1 FROM merge_signature_wait w WHERE w.pr_id=c.pr_id AND w.job_id=c.job_id)")
-        .execute(pool).await?;
     sqlx::query("DROP VIEW IF EXISTS merge_queue")
         .execute(pool)
         .await?;
@@ -45,6 +40,15 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         WHEN OLD.state='Reviewing' AND NEW.state!='Reviewing' BEGIN
         UPDATE jobs SET state='cancelled',finished_at=CURRENT_TIMESTAMP WHERE id=(SELECT job_id FROM merge_pool WHERE run_id=NEW.id) AND state IN ('queued','running');
         UPDATE merge_pool SET job_id=NULL,review_id=NULL,tree_oid=NULL WHERE run_id=NEW.id AND NEW.state IN ('Rework','Paused'); END").execute(pool).await?;
+    Ok(())
+}
+
+// Replace the legacy queue atomically with the team policy migration. The
+// initial pool migration runs before path_team_approvers exists on a new DB.
+pub(super) async fn migrate_team_queue(tx: &mut Transaction<'_, Sqlite>) -> Result<(), StoreError> {
+    sqlx::raw_sql(include_str!("merge_pool.sql"))
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }
 
@@ -141,7 +145,7 @@ impl Store {
     }
 
     pub async fn merge_candidates(&self) -> Result<Vec<Candidate>, StoreError> {
-        Ok(sqlx::query_as("SELECT c.*,q.position,0 awaiting_signatures FROM merge_candidates c JOIN merge_ready_queue q USING(run_id) WHERE q.position=1
+        Ok(sqlx::query_as("SELECT c.*,q.position,0 awaiting_signatures FROM merge_candidates c JOIN merge_ready_queue_v2 q USING(run_id) WHERE q.position=1
             AND NOT EXISTS(SELECT 1 FROM merge_intents m WHERE m.repository_id=c.repository_id AND m.target_branch=c.target_branch) ORDER BY queued_at,run_id")
             .fetch_all(&self.pool).await?)
     }
@@ -150,7 +154,7 @@ impl Store {
         tx: &mut Transaction<'_, Sqlite>,
         pr: &str,
     ) -> Result<Option<Candidate>, StoreError> {
-        Ok(sqlx::query_as("SELECT c.*,q.position,EXISTS(SELECT 1 FROM merge_signature_wait w WHERE w.pr_id=c.pr_id AND w.job_id=c.job_id) awaiting_signatures FROM merge_candidates c LEFT JOIN merge_ready_queue q USING(run_id) WHERE pr_id=?")
+        Ok(sqlx::query_as("SELECT c.*,q.position,EXISTS(SELECT 1 FROM merge_signature_wait w WHERE w.pr_id=c.pr_id AND w.job_id=c.job_id) awaiting_signatures FROM merge_candidates c LEFT JOIN merge_ready_queue_v2 q USING(run_id) WHERE pr_id=?")
             .bind(pr)
             .fetch_optional(&mut **tx).await?)
     }
@@ -250,7 +254,7 @@ test "$(git write-tree)" = "$3""#,
             check
         ]);
         let result=sqlx::query("INSERT INTO jobs(id,run_id,workflow_name,job_key,commands,trust_level,auto_assign,max_attempts,workflow_deadline,delegated_by)
-             SELECT ?,run_id,'Jewel required',?,?,'presubmit',1,1,unixepoch()+?,(SELECT delegated_by FROM agent_dispatch a WHERE a.run_id=merge_candidates.run_id) FROM merge_candidates JOIN merge_ready_queue USING(run_id) WHERE position=1 AND run_id=? AND review_id=? AND source_oid=? AND target_oid=? AND held=0 AND job_id IS NULL AND command=?")
+             SELECT ?,run_id,'Jewel required',?,?,'presubmit',1,1,unixepoch()+?,(SELECT delegated_by FROM agent_dispatch a WHERE a.run_id=merge_candidates.run_id) FROM merge_candidates JOIN merge_ready_queue_v2 USING(run_id) WHERE position=1 AND run_id=? AND review_id=? AND source_oid=? AND target_oid=? AND held=0 AND job_id IS NULL AND command=?")
             .bind(&id).bind(format!("required-{id}")).bind(commands.to_string()).bind(jewel_core::MAX_WORKFLOW_MINUTES*60).bind(&c.run_id).bind(&c.review_id).bind(&c.source_oid).bind(&c.target_oid).bind(&c.command).execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
             return Err(StoreError::Conflict);
@@ -380,7 +384,7 @@ test "$(git write-tree)" = "$3""#,
         if !managed && tree.is_none() {
             return Ok(false);
         }
-        let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM merge_candidates JOIN merge_ready_queue USING(run_id) WHERE position=1 AND pr_id=? AND source_oid=? AND target_oid=? AND tree_oid=? AND held=0 AND job_state='succeeded')")
+        let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM merge_candidates JOIN merge_ready_queue_v2 USING(run_id) WHERE position=1 AND pr_id=? AND source_oid=? AND target_oid=? AND tree_oid=? AND held=0 AND job_state='succeeded')")
             .bind(pr).bind(source).bind(target).bind(tree).fetch_one(&mut **tx).await?;
         if !valid {
             return Err(StoreError::InvalidTransition(
@@ -389,4 +393,96 @@ test "$(git write-tree)" = "$3""#,
         }
         Ok(true)
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rollback_skips_team_repos_and_upgrade_repairs_legacy_waits() -> Result<(), StoreError> {
+    let path = std::env::temp_dir().join(format!("merge-queue-{}.db", uuid::Uuid::now_v7()));
+    let store = Store::connect(&path).await?;
+    crate::tests::trigger_admin(&store).await?;
+    sqlx::raw_sql(
+        "INSERT INTO repositories(id,owner,name,default_branch,visibility) VALUES('r','acme','code','main','private');
+         INSERT INTO tasks(id,repository_id,title,description,mode,merge_policy,max_rework) VALUES('t','r','Task','','single','auto',1);
+         INSERT INTO runs(id,task_id,state) VALUES('run','t','Reviewing');
+         INSERT INTO pull_requests(id,repository_id,title,body,source_branch,target_branch) VALUES('pr','r','Title','','topic','main');
+         INSERT INTO agent_dispatch(run_id,phase,pr_id) VALUES('run','published','pr');
+         INSERT INTO model_profiles(id,name,base_url,model,protocol,scope,harness,adaptation_status)
+             VALUES('m','model','http://localhost','model','openai_compatible','instance','minimal@1','unadapted');
+         INSERT INTO agent_reviews(id,run_id,pr_id,model_id,source_oid,checkpoint,target_oid,phase)
+             VALUES('review','run','pr','m','src','snapshot','base','approve');
+         INSERT INTO merge_pool(run_id,command) VALUES('run','[\"true\"]');
+         INSERT INTO path_policies VALUES('r',1);",
+    )
+    .execute(store.pool())
+    .await?;
+    let legacy = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM merge_ready_queue WHERE run_id='run' AND position=1)",
+        )
+    };
+    assert!(legacy().fetch_one(store.pool()).await?);
+    // A pinned rule still applies when the named team no longer exists.
+    sqlx::query("INSERT INTO path_team_approvers VALUES('r','src/','dev','acme/dev')")
+        .execute(store.pool())
+        .await?;
+    assert!(!legacy().fetch_one(store.pool()).await?);
+    let candidate = store.merge_candidate("pr").await?;
+    assert_eq!(candidate.position, Some(1));
+    store.schedule_presubmit(&candidate, "tree").await?;
+    sqlx::query("UPDATE jobs SET state='succeeded' WHERE run_id='run'")
+        .execute(store.pool())
+        .await?;
+    let job = store.merge_candidates().await?[0].job_id.clone().unwrap();
+    assert!(!legacy().fetch_one(store.pool()).await?);
+
+    // Upgrade an unguarded queue with a personal-only wait, then replay T1 startup.
+    let t1 = "CREATE VIEW IF NOT EXISTS merge_ready_queue AS SELECT run_id,
+        row_number() OVER (PARTITION BY repository_id,target_branch ORDER BY queued_at,run_id) position
+        FROM merge_candidates c WHERE held=0 AND coalesce(job_state,'') NOT IN ('failed','cancelled')
+        AND NOT EXISTS (SELECT 1 FROM merge_signature_wait w WHERE w.pr_id=c.pr_id AND w.job_id=c.job_id);
+        DROP VIEW IF EXISTS merge_queue;";
+    sqlx::raw_sql("DROP VIEW merge_ready_queue; DROP VIEW merge_ready_queue_v2;")
+        .execute(store.pool())
+        .await?;
+    sqlx::raw_sql(t1).execute(store.pool()).await?;
+    assert!(legacy().fetch_one(store.pool()).await?);
+    sqlx::query("INSERT INTO merge_signature_wait VALUES('pr',?)")
+        .bind(&job)
+        .execute(store.pool())
+        .await?;
+    store.pool.close().await;
+    let store = Store::connect(&path).await?;
+    sqlx::raw_sql(t1).execute(store.pool()).await?;
+    assert!(!legacy().fetch_one(store.pool()).await?);
+    let ready = store.merge_candidates().await?;
+    assert_eq!(ready[0].job_id.as_ref(), Some(&job));
+    let evidence = crate::MergePaths {
+        paths: vec!["src/main.rs".into()],
+        target_rules: "src/ @admin".into(),
+        ..crate::empty_paths()
+    };
+    assert!(matches!(
+        store
+            .merge_checked("pr", "src", "base", Some("tree"), &evidence, || panic!(
+                "missing signatures"
+            ))
+            .await,
+        Err(StoreError::PathApprovalRequired)
+    ));
+    let mixed = "SELECT item FROM notification_teams JOIN notification_signers USING(item)
+        WHERE team_id='dev' AND user_id='admin'";
+    let item: String = sqlx::query_scalar(mixed).fetch_one(store.pool()).await?;
+    store.pool.close().await;
+    let store = Store::connect(&path).await?;
+    assert!(store.merge_candidate("pr").await?.awaiting_signatures);
+    let current: String = sqlx::query_scalar(mixed).fetch_one(store.pool()).await?;
+    assert_eq!(current, item);
+    sqlx::raw_sql("DELETE FROM merge_signature_wait; DELETE FROM path_team_approvers;")
+        .execute(store.pool())
+        .await?;
+    assert!(legacy().fetch_one(store.pool()).await?);
+    store.pool.close().await;
+    crate::remove_fixture_files(path);
+    Ok(())
 }

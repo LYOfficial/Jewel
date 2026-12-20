@@ -1131,6 +1131,7 @@ impl Store {
         handoff::migrate(&pool).await?;
         guidance::migrate(&pool).await?;
         notifications::migrate(&pool).await?;
+        path_approvals::migrate_teams(&pool).await?;
         job_retention::migrate(&pool).await?;
         // Rank only eligible workers. The region is a preference, never a requirement.
         sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v10 AS SELECT j.id,
@@ -2515,8 +2516,9 @@ impl Store {
             return Err(StoreError::Forbidden);
         }
         let attempt = uuid::Uuid::now_v7().to_string();
-        sqlx::query("INSERT INTO merge_intents(attempt,pr_id,repository_id,target_branch,run_id,run_version,actor,source_oid,target_oid,tree_oid,merge_oid,approvals,job_id,edit_revision,method)
-            SELECT ?,p.id,p.repository_id,p.target_branch,?,?,?,?,?,?,?,?,(SELECT job_id FROM merge_candidates WHERE pr_id=p.id),p.edit_revision,?
+        sqlx::query("INSERT INTO merge_intents(attempt,pr_id,repository_id,target_branch,run_id,run_version,actor,source_oid,target_oid,tree_oid,merge_oid,approvals,job_id,edit_revision,method,team_policy_revision)
+            SELECT ?,p.id,p.repository_id,p.target_branch,?,?,?,?,?,?,?,?,(SELECT job_id FROM merge_candidates WHERE pr_id=p.id),p.edit_revision,?,
+                (SELECT revision FROM path_policies WHERE repository_id=p.repository_id)
             FROM pull_requests p WHERE p.id=?")
             .bind(&attempt).bind(run.as_ref().map(|r| &r.id)).bind(run.as_ref().map(|r| r.state_version)).bind(audit_actor())
             .bind(source_oid).bind(target_oid).bind(prepared.tree_oid).bind(prepared.merge_oid)
@@ -8918,7 +8920,7 @@ mod tests {
         sqlx::raw_sql("DROP TRIGGER notify_run; DROP TRIGGER notify_job;
             DROP TRIGGER notify_deployment; DROP TRIGGER notify_new_pull;
             DROP TRIGGER notify_pull; DROP TRIGGER notify_signature; DROP TRIGGER retire_signature;
-            DROP TABLE notification_signers; DROP TABLE notification_reads; DROP TABLE notification_items;")
+            DROP TABLE notification_teams; DROP TABLE notification_signers; DROP TABLE notification_reads; DROP TABLE notification_items;")
             .execute(store.pool()).await?;
         store.pool.close().await;
         let store = Store::connect(&path).await?;
@@ -8972,6 +8974,93 @@ mod tests {
                 .await?,
             0
         );
+        // Completing the personal review must not waive a matching team gate.
+        sqlx::raw_sql("INSERT INTO organizations(id,slug,name) VALUES('o','acme','Acme');
+            INSERT INTO users(id,username,display_name) VALUES('a','alice','Alice'),('b','bob','Bob');
+            INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('a','unused',0),('b','unused',0);
+            INSERT INTO organization_memberships VALUES('o','a','team_only'),('o','b','team_only');
+            INSERT INTO organization_teams VALUES('dev','o','dev'),('docs','o','docs');
+            INSERT INTO team_members VALUES('dev','a'),('docs','b');
+            INSERT INTO team_grants VALUES('dev','repo','read'),('docs','repo','read');")
+            .execute(store.pool()).await?;
+        with_request_actor(
+            admin.clone(),
+            store.set_path_policy(
+                "acme",
+                "api",
+                &session,
+                0,
+                "src/ @acme/dev\ndocs/ @acme/docs",
+            ),
+        )
+        .await?;
+        let park = || {
+            store.merge_checked(&prs[0], "one", "base", Some("tree1"), &evidence, || {
+                panic!("missing team approval")
+            })
+        };
+        assert!(matches!(
+            park().await,
+            Err(StoreError::PathApprovalRequired)
+        ));
+        let inbox = store.notifications("a", 1, 10, false).await?;
+        assert_eq!(inbox.total, 1);
+        let item = &inbox.items[0];
+        assert_eq!(item.kind, "team_signature");
+        assert_eq!(item.resource, prs[0]);
+        assert_eq!(item.title, "acme/api");
+        assert!(item.run_id.is_none());
+        assert_eq!(store.notifications("b", 1, 10, false).await?.total, 0);
+        assert_eq!(
+            store
+                .read_notifications("b", std::slice::from_ref(&item.id))
+                .await?,
+            0
+        );
+        sqlx::query("DELETE FROM team_members WHERE team_id='dev'")
+            .execute(store.pool())
+            .await?;
+        assert_eq!(store.notifications("a", 1, 10, false).await?.total, 0);
+        assert_eq!(
+            store
+                .read_notifications("a", std::slice::from_ref(&item.id))
+                .await?,
+            0
+        );
+        sqlx::query("INSERT INTO team_members VALUES('dev','a')")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            park().await,
+            Err(StoreError::PathApprovalRequired)
+        ));
+        let fresh = store.notifications("a", 1, 10, true).await?;
+        assert_ne!(fresh.items[0].id, item.id);
+        assert_eq!(
+            store
+                .read_notifications("a", std::slice::from_ref(&fresh.items[0].id))
+                .await?,
+            1
+        );
+        sqlx::query("DELETE FROM team_members WHERE team_id='docs'")
+            .execute(store.pool())
+            .await?;
+        let retained = store.notifications("a", 1, 10, false).await?;
+        assert_eq!(retained.items[0].id, fresh.items[0].id);
+        assert_eq!(retained.unread, 0);
+        let alice = store.issue_password_session("a", "unused").await?;
+        let pr = store.pull_request(&prs[0]).await?;
+        let (_, seen, _) = with_request_actor(
+            "a".into(),
+            store.team_approval(&pr, &alice, "one", "base", &evidence, None),
+        )
+        .await?;
+        with_request_actor(
+            "a".into(),
+            store.team_approval(&pr, &alice, "one", "base", &evidence, Some((1, &seen))),
+        )
+        .await?;
+        assert_eq!(store.notifications("a", 1, 10, false).await?.total, 0);
         store
             .merge_checked(&prs[0], "one", "base", Some("tree1"), &evidence, || {
                 Ok("newbase".into())

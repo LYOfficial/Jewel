@@ -73,6 +73,8 @@ const WorkspaceEditor = lazy(() => import("./WorkspaceEditor"));
 const RepoCode = lazy(() => import("./RepoCode"));
 const loadPullRequest = () => import("./PullRequestPage");
 const PullRequestPage = lazy(loadPullRequest);
+const TeamApprovalPage = lazy(() => import("./TeamApprovalPage"));
+const teamApprovalRoute = /^\/team-approval\/[\w-]+$/;
 const ModelsPage = lazy(() => import("./HarnessPanel"));
 const EnginePanel = lazy(() => import("./EnginePanel").then((m) => ({ default: m.EnginePanel })));
 const ProxyPanel = lazy(() => import("./ProxyPanel").then((m) => ({ default: m.ProxyPanel })));
@@ -419,6 +421,7 @@ function navigation(admin?: boolean) {
 function pageLabel(path: string): Message {
   if (path.startsWith("/run/")) return "runDetails";
   if (path.startsWith("/pr/")) return "pullRequests";
+  if (teamApprovalRoute.test(path)) return "teamApproval";
   if (path.startsWith("/r/")) return "repository";
   if (path === "/imports" || path.startsWith("/imports/")) return "importRepositories";
   if (path === "/login" || path === "/settings") return "personalSettings";
@@ -589,13 +592,19 @@ function Layout({
   }, [path, data.status]);
   const avatar = Array.from(username)[0]?.toUpperCase() || "J";
   const unread = data.inbox?.unread ?? 0;
+  const teamApproval = teamApprovalRoute.test(path);
   const showTask =
-    !path.startsWith("/r/") ||
-    data.repositories.some(
-      (r) => r.project_access && `${r.owner}~${r.name}` === decodeURIComponent(path.split("/")[2]),
-    );
+    !teamApproval &&
+    (!path.startsWith("/r/") ||
+      data.repositories.some(
+        (r) => r.project_access && `${r.owner}~${r.name}` === decodeURIComponent(path.split("/")[2]),
+      ));
   const active =
-    path.startsWith("/r/") || path === "/imports" || path.startsWith("/imports/") || path.startsWith("/pr/")
+    teamApproval ||
+    path.startsWith("/r/") ||
+    path === "/imports" ||
+    path.startsWith("/imports/") ||
+    path.startsWith("/pr/")
       ? "/repos"
       : path.startsWith("/run/")
         ? "/runs"
@@ -3068,6 +3077,8 @@ function Application() {
         api={api}
       />
     );
+  else if (teamApprovalRoute.test(path))
+    content = <TeamApprovalPage key={`${data.identity?.user.id}:${path}`} api={api} id={path.split("/")[2]} />;
   else if (path.startsWith("/pr/"))
     content =
       detailError && prDetail?.pullRequest.id !== decodeURIComponent(path.slice(4)) ? (

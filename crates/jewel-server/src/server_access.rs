@@ -516,6 +516,9 @@ pub(super) async fn authorize(
                 .personal_namespace(actor, &store.issue(id).await?.repository_owner)
                 .await?
         }
+        // The dedicated handler checks the assigned team before Git access and
+        // again in the signature transaction. All other PR routes stay private.
+        ["pull-requests", _, "team-approval"] => true,
         ["pull-requests", id, ..] => {
             store
                 .personal_namespace(actor, &store.pull_request(id).await?.repository_owner)

@@ -67,7 +67,7 @@ export function validInbox(inbox: Inbox, limit: number, page = 1, unread = false
       inbox.items,
       (i) =>
         /^[0-9a-f]{32}$/i.test(i.id) &&
-        ["job", "deployment", "review", "signature", "server", "run"].includes(i.kind) &&
+        ["job", "deployment", "review", "signature", "team_signature", "server", "run"].includes(i.kind) &&
         [i.resource, i.state, i.created_at].every(text) &&
         typeof i.title === "string" &&
         typeof i.context === "string" &&

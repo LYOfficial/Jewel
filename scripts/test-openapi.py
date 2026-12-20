@@ -211,6 +211,180 @@ def check_organization_teams(call, spec, admin, alice, org, user_id):
     print('Organization teams: human superadmin, create, immutable name, grant replacement, stale revision and removal OK')
 
 
+def check_team_approvals(call, spec, admin, outsider, extra_secrets):
+    invite = call('admin/members', dict(username='signer'), 201)
+    user = invite['user']['id']
+    signer = call('auth/login', dict(username='signer', password=invite['initial_password']), token=None)['token']
+    password = secrets.token_hex(20)
+    extra_secrets.extend([invite['initial_password'], password, signer])
+    call('auth/change-password', dict(username='signer', password=password), token=signer)
+    org = call('organizations', dict(name='Quality', slug='quality'), 201)['id']
+    members = f'admin/organizations/{org}/members'
+    teams = f'admin/organizations/{org}/teams'
+    repo = call('repositories', dict(owner='quality', name='library'), 201)['repository']
+    code = 'repositories/quality/library/'
+    policy = code + 'path-approvals'
+    grants = [dict(repository_id=repo['id'], role='read')]
+    rule = 'src/ @quality/reviewers'
+    draft = dict(revision=0, rules=rule)
+
+    def role(value):
+        call(members, dict(user_id=user, role=value, expected_revision=call(members)['revision']))
+
+    def team(users, access):
+        roster = call(teams)
+        team_id = roster['items'][0]['id'] if roster['items'] else None
+        call(teams, dict(expected_revision=roster['revision'], team_id=team_id, name='reviewers',
+                         user_ids=users, grants=access), method='PUT')
+
+    # Inherited code access cannot substitute for the team's explicit grant.
+    role('reporter')
+    team([user], [])
+    call(policy, draft, 400, method='PUT')
+    team([], grants)
+    call(policy, draft, 400, method='PUT')
+    team([user], grants)
+    call('organizations', dict(name='Mirror', slug='mirror'), 201)
+    call('repositories', dict(owner='mirror', name='library'), 201)
+    call('repositories/mirror/library/path-approvals', draft, 400, method='PUT')
+    for invalid in ('src/ @signer', 'src/ @quality/missing', rule + '/extra'):
+        call(policy, dict(draft, rules=invalid), 400, method='PUT')
+    call(policy, draft, 403, method='PUT', token=signer)
+    saved = call(policy, dict(draft, rules=rule+'\n'+rule), method='PUT')
+    assert saved == call(policy) == dict(revision=1, rules=rule)
+
+    def commit(branch, head, path, content, **options):
+        change = dict(path=path, content=content, create_only=not head)
+        body = dict(branch=branch, expected_head=head, changes=[change], message='Update '+path, **options)
+        return call(code+'commit', body, 201)['commit_id']
+
+    base = commit('main', '', 'src/lib.txt', 'base\n', initialize=True)
+    project = dict(owner='quality', repository='library', title='Review library')
+    # A team token in the prospective .jewel/owners is invalid, and a change
+    # outside src/ must not be disclosed through the restricted endpoint.
+    bad = commit('local-rule', base, '.jewel/owners', rule+'\n', create_from='main')
+    local = 'pull-requests/' + call('pull-requests', dict(project, source_branch='local-rule'), 201)['id']
+    assert call(local+'/diff')['path_approvals'] == dict(invalid=True)
+    call(local+'/team-approval', token=signer, status=403)
+    local_pins = dict(expected_revision=0, policy_revision=saved['revision'], assignment_revision='0'*64, source_oid=bad, target_oid=base)
+    call(local+'/team-approval', local_pins, 403, token=signer)
+
+    # Use a non-default target so both tips can advance through the real editor.
+    call(code+'branches', dict(name='release'), 201)
+    head = commit('topic', base, 'src/lib.txt', 'first\n', create_from='main')
+    request = dict(project, source_branch='topic', target_branch='release', body='Private PR description')
+    call('pull-requests', request, 403, token=signer)
+    pull = call('pull-requests', request, 201)
+    pr = 'pull-requests/' + pull['id']
+    endpoint, reviews, merge = pr+'/team-approval', pr+'/reviews', pr+'/merge'
+    pins = dict(expected_revision=pull['edit_revision'], source_oid=head, target_oid=base)
+    pending = dict(pattern='src/', username='quality/reviewers', platform=True, approved=False)
+    signed = dict(pending, approved=True, signed_by='signer')
+    seen = '0'*64
+
+    def signature():
+        return dict(pins, policy_revision=saved['revision'], assignment_revision=seen)
+
+    def sign():
+        nonlocal seen
+        diff = call(pr+'/diff')
+        assert pending in diff['path_approvals']['items']
+        preview = call(endpoint, token=signer)
+        seen = preview['assignment_revision']
+        assert re.fullmatch('[0-9a-f]{64}', seen)
+        assert preview == dict(pr_id=pull['id'], edit_revision=pins['expected_revision'], policy_revision=saved['revision'],
+                               assignment_revision=seen,
+                               source_branch='topic', target_branch='release', source_oid=pins['source_oid'],
+                               target_oid=pins['target_oid'], patch=preview['patch'], files=preview['files'], items=[pending])
+        assert [f['path'] for f in preview['files']] == ['src/lib.txt']
+        assert 'notes.txt' not in preview['patch'] and '-base' in preview['patch']
+        assert ('+first' if pins['source_oid'] == initial_head else '+second') in preview['patch']
+        receipt = call(endpoint, signature(), token=signer)
+        assert receipt == dict(preview, items=[signed])
+        return receipt
+
+    def denied(token, status=403):
+        call(endpoint, status=status, token=token)
+        call(endpoint, signature(), status, token=token)
+
+    denied(None, 401)
+    for token in (admin, fixture['STATIC'], outsider):
+        denied(token)
+    for path in (pr, pr+'/diff', pr+'/history', reviews, pr+'/checks', pr+'/merge-pool', policy):
+        call(path, status=403, token=signer)
+    assert pull['id'] not in {row['id'] for row in call('pull-requests', token=signer)['items']}
+    call(pr, dict(action='close', expected_revision=0), 403, method='PATCH', token=signer)
+    call(reviews, dict(pins, decision='approve'), 403, token=signer)
+    op = spec['paths']['/api/v1/pull-requests/{id}/team-approval']['post']
+    schema = Draft202012Validator(spec).evolve(schema=op['requestBody']['content']['application/json']['schema'])
+    for body in (pins, dict(signature(), signed_by='admin')):
+        assert not schema.is_valid(body)
+        api(endpoint, body, signer, 422)
+    api(endpoint, dict(signature(), source_oid='x'*4096), signer, 413)
+
+    initial_head = head
+    call(endpoint, signature(), 409, token=signer)
+    receipt = sign()
+    # A permission upgrade preserves continuous explicit access and the signature.
+    team([user], [dict(grants[0], role='write')])
+    call(endpoint, signature(), 409, token=signer)
+    seen = call(endpoint, token=signer)['assignment_revision']
+    assert seen != receipt['assignment_revision']
+    assert call(endpoint, token=signer) == call(endpoint, signature(), token=signer) == dict(receipt, assignment_revision=seen)
+    event, = call('admin/audit/search', dict(q='path_approval.signed'))['items']
+    assert event['actor'] == user and event['resource_id'] == pull['id']
+    assert call(pr+'/diff')['path_approvals']['items'] == [signed]
+    assert call(reviews)['items'] == []
+    assert 'human approval' in call(merge, pins, 409)['error']
+    call(reviews, dict(pins, decision='approve'), 201)
+    # Removing the grant or leaving the organization retires the signature
+    # permanently, even when the same user, team, grant and Git pair return.
+    team([user], [])
+    call(code+'tree', token=signer)
+    denied(signer)
+    assert call(merge, pins, 409)['error'] == 'path_approval_required'
+    team([user], grants)
+    assert call(merge, pins, 409)['error'] == 'path_approval_required'
+    call(endpoint, signature(), 409, token=signer)
+    sign()
+    role('none')
+    denied(signer)
+    role('team_only')
+    denied(signer)
+    team([user], grants)
+    assert call(merge, pins, 409)['error'] == 'path_approval_required'
+
+    # Change one pin at a time. Each old POST must fail and each new GET
+    # must show a pending rule before the next signature is accepted.
+    sign()
+    head = commit('topic', head, 'src/lib.txt', 'second\n')
+    call(endpoint, signature(), 409, token=signer)
+    pins['source_oid'] = head
+    sign()
+    target = commit('release', base, 'notes.txt', 'release\n')
+    call(endpoint, signature(), 409, token=signer)
+    pins['target_oid'] = target
+    sign()
+    edit = dict(action='edit', expected_revision=pins['expected_revision'], title='Revised library', body='')
+    revised = call(pr, edit, method='PATCH')
+    call(endpoint, signature(), 409, token=signer)
+    pins['expected_revision'] = revised['edit_revision']
+    sign()
+    mixed = call(policy, dict(saved, rules=rule+'\nsrc/ @admin'), method='PUT')
+    call(endpoint, signature(), 409, token=signer)
+    saved = mixed
+    sign()
+    personal = dict(pattern='src/', username='admin', platform=True, approved=False)
+    assert call(pr+'/diff')['path_approvals']['items'] == [personal, signed]
+    assert 'human approval' in call(merge, pins, 409)['error']
+    call(reviews, dict(pins, decision='approve'), 201)
+    assert call(pr+'/diff')['path_approvals']['items'] == [dict(personal, approved=True), signed]
+    call(merge, pins, 403, token=signer)
+    assert call(merge, pins)['state'] == 'merged'
+    denied(signer)
+    print('Team approvals: scoped diff, role and grant revocation, both tips, edit, policy and separate human review OK')
+
+
 def check_default_branch(call, directory, admin, alice, repo, original, oid):
     rid = repo['id']
     bare = directory / 'repos/admin' / (repo['name']+'.git')
@@ -2847,6 +3021,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     check_proxy(call, spec, admin, fresh)
     check_deployment_history(call, directory, admin, fresh, invite['user']['id'], task['id'])
     check_release(call, directory, spec, admin, fresh, model)
+    check_team_approvals(call, spec, admin, fresh, extra_secrets)
     call('audit', {}, 403, token=fresh)
     # Creation recovery deliberately revokes all of Alice's sessions.
     check_creation(directory, admin, fresh, invite['user']['id'])

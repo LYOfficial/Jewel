@@ -7,7 +7,7 @@ use jewel_store::{MergePaths, PathPolicy};
 #[serde(deny_unknown_fields)]
 pub(super) struct Update {
     revision: i64,
-    /// One pattern and @username per line. Empty text clears the platform policy.
+    /// One pattern and @username or @organization/team per line. Empty text clears the policy.
     rules: String,
 }
 
@@ -54,6 +54,134 @@ pub(super) async fn set_policy(
             }
             other => store_error(other),
         })
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TeamSignature {
+    expected_revision: i64,
+    policy_revision: i64,
+    assignment_revision: String,
+    source_oid: String,
+    target_oid: String,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub(super) struct TeamApproval {
+    pr_id: String,
+    edit_revision: i64,
+    policy_revision: i64,
+    assignment_revision: String,
+    #[serde(flatten)]
+    diff: jewel_git::DiffSummary,
+    items: Vec<jewel_store::PathApproval>,
+}
+
+/// Read the code diff and matching assignments as an eligible team member.
+#[utoipa::path(get, path = "/api/v1/pull-requests/{id}/team-approval", tag = "Pull requests",
+    responses((status = 200, body = TeamApproval), (status = 403), (status = 409)))]
+pub(super) async fn team_diff(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    team_receipt(store, id, auth, headers, None).await
+}
+
+/// Sign the matching team requirements for this exact diff and policy. Never merges.
+#[utoipa::path(post, path = "/api/v1/pull-requests/{id}/team-approval", tag = "Pull requests", request_body = TeamSignature,
+    responses((status = 200, body = TeamApproval), (status = 403), (status = 409), (status = 413), (status = 422)))]
+pub(super) async fn sign_team(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    Json(signature): Json<TeamSignature>,
+) -> Result<Response, Response> {
+    team_receipt(store, id, auth, headers, Some(signature)).await
+}
+
+async fn team_receipt(
+    store: Store,
+    id: String,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    signature: Option<TeamSignature>,
+) -> Result<Response, Response> {
+    let session = server_access::member_session(&auth, &headers)?.to_owned();
+    let actor = server_access::member(&auth)
+        .ok_or_else(|| store_error(StoreError::Forbidden))?
+        .user
+        .id
+        .clone();
+    let pr = store
+        .team_pull(&id, &session)
+        .await
+        .map_err(pr_change_error)?;
+    let (pr, repo, source, target) = inspect_pull_heads(pr).await?;
+    if signature.as_ref().is_some_and(|s| {
+        s.expected_revision != pr.edit_revision || s.source_oid != source || s.target_oid != target
+    }) {
+        return Err(store_error(StoreError::PullRequestChanged));
+    }
+    let edit_revision = pr.edit_revision;
+    let (diff, result) = tokio::task::spawn_blocking(move || {
+        data_disk::publish(&repo)?;
+        let tree = jewel_git::merge_tree(
+            &repo,
+            &pr.source_branch,
+            &pr.target_branch,
+            &source,
+            &target,
+        )?;
+        let paths = evidence(&repo, &target, &tree)?;
+        let diff = jewel_git::diff_merge_tree(
+            &repo,
+            (&pr.source_branch, &pr.target_branch),
+            source,
+            target,
+            &tree,
+            PR_DIFF_LIMIT,
+        )?;
+        let sign = signature
+            .as_ref()
+            .map(|s| (s.policy_revision, s.assignment_revision.as_str()));
+        let record = || {
+            tokio::runtime::Handle::current().block_on(jewel_store::with_request_actor(
+                actor,
+                store.team_approval(
+                    &pr,
+                    &session,
+                    &diff.source_oid,
+                    &diff.target_oid,
+                    &paths,
+                    sign,
+                ),
+            ))
+        };
+        let result = if sign.is_some() {
+            jewel_git::with_review_heads(&repo, &diff, record)?
+        } else {
+            record()
+        };
+        Ok::<_, GitError>((diff, result))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+    .map_err(|error| match error {
+        GitError::MergeConflict(_) => api_error::response(StatusCode::CONFLICT, "merge conflict"),
+        other => git_edit_error(other),
+    })?;
+    let (policy_revision, assignment_revision, items) = result.map_err(pr_change_error)?;
+    Ok(private_json(TeamApproval {
+        pr_id: id,
+        edit_revision,
+        policy_revision,
+        assignment_revision,
+        diff,
+        items,
+    }))
 }
 
 pub(super) fn evidence(repo: &FsPath, target: &str, tree: &str) -> Result<MergePaths, GitError> {

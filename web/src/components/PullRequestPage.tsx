@@ -3,9 +3,11 @@
 
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { asError, useErrorText, useFeedback, useLanguage } from "../i18n";
+import ApprovalList from "./ApprovalList";
 import { Icon } from "./Icon";
 import type { Api, PullRequest } from "./JewelApp";
 import { PageBoundary } from "./PageBoundary";
+import { teamName, type PathApproval } from "./pathApprovals";
 import { ReviewBody, ReviewDiff, type DiffFile, type DiffJump, type Review } from "./ReviewDiff";
 import { CardHead, Chip, Empty, shortId } from "./RunShared";
 import { mergePull, sendReview, validPullDiff, type ReloadPull } from "./pullRequests";
@@ -27,7 +29,7 @@ export type DiffSummary = {
     error?: string;
     conflict?: boolean;
     paths?: string[];
-    items?: { pattern: string; username: string; platform: boolean; approved: boolean }[];
+    items?: PathApproval[];
   };
   merge_oid?: string;
   source_branch: string;
@@ -63,6 +65,41 @@ export type PrDetailState = {
   pool: MergePool;
   refreshError?: Error;
 } | null;
+
+function CopyTeamLink({ id }: { id: string }) {
+  const { tr } = useLanguage();
+  const [copied, setCopied] = useState<boolean>();
+  const link = `${location.origin}${location.pathname}#/team-approval/${encodeURIComponent(id)}`;
+  return (
+    <div className="space-y-1">
+      <button
+        className="j-btn min-h-11 max-w-full whitespace-normal"
+        onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(link);
+            setCopied(true);
+          } catch {
+            setCopied(false);
+          }
+        }}
+      >
+        {tr("copyTeamLink")}
+      </button>
+      {copied !== undefined && (
+        <div role="status">
+          {copied ? (
+            tr("copied")
+          ) : (
+            <>
+              {tr("yourBrowserCannotAccessTheClipboardCopy")}
+              <code className="block select-all">{link}</code>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export default function PullRequestPage({
   detail,
@@ -358,17 +395,8 @@ export default function PullRequestPage({
               {requirements.length > 0 && (
                 <section className="my-3 space-y-2 border-y border-[var(--line)] py-3 [overflow-wrap:anywhere]">
                   <h3 className="font-semibold">{tr("pathApprovals")}</h3>
-                  {requirements.map((r) => (
-                    <div key={`${r.platform}:${r.pattern}:${r.username}`}>
-                      <span className={r.approved ? "text-[var(--ok)]" : "text-[var(--warn)]"}>
-                        {r.approved ? term("approved") : tr("awaitingSignature")}
-                      </span>{" "}
-                      @{r.username} · <code>{r.pattern}</code>
-                      <div className="text-xs text-[var(--muted)]">
-                        {r.platform ? tr("platformRule") : ".jewel/owners"}
-                      </div>
-                    </div>
-                  ))}
+                  <ApprovalList items={requirements} />
+                  {admin && open && requirements.some((r) => teamName(r.username)) && <CopyTeamLink id={pr.id} />}
                 </section>
               )}
               {!auto ? (

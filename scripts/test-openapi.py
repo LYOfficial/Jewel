@@ -2726,6 +2726,11 @@ def check_dashboard(call, admin, member, pull):
 
 def check_proxy(call, spec, admin, member):
     schemas = spec['components']['schemas']
+    detail = schemas['DeploymentDetail']
+    fields, = [s for s in detail.get('allOf', [detail]) if 'site_reader' in s.get('properties', {})]
+    assert 'site_reader' not in fields.get('required', [])
+    reader = Draft202012Validator(spec).evolve(schema=fields['properties']['site_reader'])
+    assert reader.is_valid(True) and all(not reader.is_valid(v) for v in (False, 1, 'true', None, {}))
     assert 'certificate' not in schemas['ProxyRoute']['properties']
     for name in ('private_key', 'chain'):
         assert schemas['ProxyApproval']['properties'][name]['writeOnly']
@@ -2795,6 +2800,7 @@ def check_deployment_history(call, directory, admin, member, actor, task):
             assert call('deployments?after=a', token=token)['items'] == full[:1]
             assert call('deployments?before=gone', token=token)['missing']
             item = call('deployments/b', token=token)
+            assert 'site_reader' not in item
             assert item['run_id'] == full[0]['run_id'] and item['transfer']['confirmed'] == 50
             assert item['port_audit'] == dict(block=True, complete=True, exposed=0)
         for query in ('limit=0', 'limit=101', 'before=b&after=a', 'after=', 'unknown=1',

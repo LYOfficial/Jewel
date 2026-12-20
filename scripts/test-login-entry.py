@@ -109,6 +109,9 @@ def exercise(page, base, password, lang, touch):
         route.continue_()
 
     page.context.route('**/*', intercept)
+    # Playwright can deliver request and DOM events before the route callback.
+    # Wait for the handler to retain the actual route before testing either hold.
+    page.expose_function('fixtureRouteHeld', lambda kind: bool(scripts if kind == 'script' else pending))
     page.on('pageerror', lambda error: errors.append(type(error).__name__))
     # Observe insertions as well as stable states: a shell flashed and removed
     # during hydration would otherwise escape an assertion on the login page.
@@ -152,10 +155,8 @@ def exercise(page, base, password, lang, touch):
         location()
         assert not errors, errors
 
-    # Wait for the HTML parser, without waiting for deferred scripts to run.
-    with page.expect_request(lambda request: request.resource_type == 'script'):
-        page.goto(url, wait_until='commit')
-    page.wait_for_load_state('domcontentloaded', timeout=8000)
+    page.goto(url, wait_until='domcontentloaded', timeout=8000)
+    page.wait_for_function("() => window.fixtureRouteHeld('script')", timeout=8000)
     assert scripts, 'No external script was intercepted'
     loading('cold')
     cold = False
@@ -207,8 +208,8 @@ def exercise(page, base, password, lang, touch):
 
     bootstraps.clear()
     refreshing = True
-    with page.expect_request(base + BOOTSTRAP):
-        page.reload()
+    page.reload()
+    page.wait_for_function("() => window.fixtureRouteHeld('bootstrap')", timeout=8000)
     # The head script prefetches before React mounts. Wait until the app has
     # consumed the prefetch, so the assertion also covers hydrated startup.
     assert page.evaluate('''async () => {

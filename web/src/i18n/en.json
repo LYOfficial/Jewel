@@ -129,6 +129,7 @@
   "confirmDeploy": "Confirm and queue deployment",
   "confirmRejectDeployment": "Confirm rejection",
   "sites": "Published apps",
+  "sitesReaderHint": "Only apps you’re authorized to see are listed; each app still controls access.",
   "sitesEmpty": "No HTTPS sites available.",
   "newTab": "Open in a new tab",
   "followUpToggle": "Deployment investigation",

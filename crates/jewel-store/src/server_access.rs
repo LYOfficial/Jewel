@@ -400,6 +400,18 @@ impl Store {
         id: &str,
         session: Option<&str>,
     ) -> Result<super::releases::DeploymentDetail, StoreError> {
+        self.visible_deployment_with_readers(id, session, &[], |_, _, _, _| false)
+            .await
+    }
+
+    /// Pass only the configured (hostname, generation) pairs for the request actor.
+    pub async fn visible_deployment_with_readers(
+        &self,
+        id: &str,
+        session: Option<&str>,
+        readers: &[(&str, &str)],
+        loaded: impl Fn(&str, &str, &str, u16) -> bool,
+    ) -> Result<super::releases::DeploymentDetail, StoreError> {
         let mut tx = self.pool.begin().await?;
         let operator = Operator::resolve(&mut tx, session).await?;
         let record = if let Some(user) = operator.member() {
@@ -438,8 +450,15 @@ impl Store {
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
+        let site_reader = match operator.member() {
+            Some(user) if !readers.is_empty() => {
+                super::proxy::site_reader_in(&mut tx, id, user, readers, loaded).await?
+            }
+            _ => false,
+        };
         tx.commit().await?;
         Ok(super::releases::DeploymentDetail {
+            site_reader,
             port_audit,
             record,
             release_phase,

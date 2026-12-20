@@ -2081,6 +2081,19 @@ To check a published application, sign in as a human superadmin, open its succes
 
 Refresh the list after a release or certificate change. Links expire within 60 seconds, or sooner at certificate expiry. If the list is empty, check proxy enablement, domain approval, TLS and the loaded generation. If the deployment is unavailable, check the active release and any interrupted execution on that server. Resolve uncertain state through the deployment journal and verify a new managed release before relying on a link.
 
+To let a member see one link, first confirm they own the personal Run and already have `deploy` on the target server. This permission allows deployment: **do not grant it solely to show a link**. `operate` or `manage` alone does not qualify. As a human superadmin, verify the member's ID in `GET /api/v1/servers/{id}/permissions` and the active route's `hostname` and `generation` in `GET /api/v1/proxy`. Put the following entry in the local `jewel.toml`, replacing both placeholders, then restart Jewel and reopen the deployment as that member.
+
+```toml
+[[proxy.site_readers]]
+user_id = "<member UUID>"
+hostname = "api.apps.example.org"
+generation = "<approved route generation UUID>"
+```
+
+The list defaults to empty. Use lowercase hyphenated nonzero UUIDs and a canonical application hostname under `proxy.suffixes`. The console hostname, wildcards, duplicate user/hostname pairs and more than 128 entries are rejected. Each entry discloses one link in **Published apps**. Application sign-in, network rules and proxy administration are unchanged. A new release that moves the route, a disable/enable cycle or a new approval changes the generation. Review the new application before replacing the entry. A certificate renewal on the same generation does not require a new entry.
+
+To withdraw disclosure, remove the entry and restart. Revoking deploy permission also blocks the next lookup. Previously disclosed hostnames cannot be recalled; use the application or network policy to revoke access. Portable configuration snapshots omit the list. Review any existing local configuration before restoring a database or starting an older version; remove the entries before downgrading.
+
 The application proxy is off by default. It has its own listeners, separate from the forge. Set `JEWEL_PUBLIC_BASE_URL` to the forge URL, provide a stable `JEWEL_MASTER_KEY`, and allow SSH forwarding to the intended loopback port on the pinned deployment node. Example Compose override for the Jewel service:
 
 ```yaml

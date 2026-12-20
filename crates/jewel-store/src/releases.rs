@@ -129,8 +129,20 @@ pub struct PortReport {
     pub exposed: i64,
 }
 
+fn reader_flag() -> utoipa::openapi::schema::Object {
+    use utoipa::openapi::schema::{ObjectBuilder, Type};
+    ObjectBuilder::new()
+        .schema_type(Type::Boolean)
+        .enum_values(Some([true]))
+        .build()
+}
+
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct DeploymentDetail {
+    /// Member eligible to request HTTPS sites. Recheck the loaded route on each lookup.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[schema(schema_with = reader_flag, required = false)]
+    pub site_reader: bool,
     pub port_audit: Option<PortReport>,
     #[serde(flatten)]
     pub record: super::DeploymentRecord<Option<String>>,

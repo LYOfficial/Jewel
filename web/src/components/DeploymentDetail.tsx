@@ -22,6 +22,7 @@ type Progress = {
   updated_at: string;
 };
 type Detail = Deployment & {
+  site_reader?: true;
   port_audit: { block: boolean; complete: boolean; exposed: number } | null;
   transport: "relay" | "git-build" | null;
   release_phase: "awaiting_approval" | "queued" | "transferring" | "executing" | "inspection" | "finished" | null;
@@ -475,7 +476,7 @@ export default function DeploymentDetail({
                   item={item}
                 />
               )}
-            {admin &&
+            {(Object.hasOwn(item, "site_reader") ? item.site_reader === true : admin) &&
               !locked &&
               item.id === id &&
               item.run_id?.trim() &&
@@ -486,6 +487,7 @@ export default function DeploymentDetail({
                   key={JSON.stringify([item.id, item.run_id, item.server_id, item.revision])}
                   api={api}
                   item={item}
+                  reader={!admin}
                 />
               )}
             {item.retry && <RetryNotice retry={item.retry} executing={item.release_phase === "executing"} />}

@@ -129,6 +129,7 @@
   "confirmDeploy": "确认加入部署队列",
   "confirmRejectDeployment": "确认拒绝部署",
   "sites": "已发布应用",
+  "sitesReaderHint": "这里只列出你获准查看的应用，访问仍受应用自身的限制。",
   "sitesEmpty": "暂无可用的 HTTPS 站点。",
   "newTab": "在新标签页打开",
   "followUpToggle": "部署排查",

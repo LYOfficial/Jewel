@@ -54,7 +54,7 @@ function check(next: Sites, item: Deployment): Checked | undefined {
   if (until > Date.now()) return { hosts: [...hosts], until };
 }
 
-export default function DeploymentSites({ api, item }: { api: Api; item: Deployment }) {
+export default function DeploymentSites({ api, item, reader }: { api: Api; item: Deployment; reader: boolean }) {
   const { tr } = useLanguage();
   const section = useId();
   const [panel, setPanel] = useState<Panel>();
@@ -153,6 +153,7 @@ export default function DeploymentSites({ api, item }: { api: Api; item: Deploym
       <div id={section} hidden={!panel} className="space-y-3 px-5 pb-4">
         {panel && (
           <>
+            {reader && <p>{tr("sitesReaderHint")}</p>}
             {typeof panel === "string" ? (
               <p role={error ? "alert" : "status"} data-sites-error={error || undefined}>
                 {tr(panel)}

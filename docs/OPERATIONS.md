@@ -725,27 +725,32 @@ current line or a selection. Each open file has its own undo and redo history.
 Switch to the diff to review your changes before committing. Check the full
 list of changed files: the commit includes edits in other tabs too.
 
-### Saving one file for later
+### Saving drafts while editing several files
 
-Open one existing text file, edit it and choose **Save draft**. Wait for the
-save confirmation before leaving. This saves up to 256 KiB of UTF-8 file text
-in encrypted browser session storage. It leaves Git untouched. Use **Replace
-draft** to update the saved copy. Further edits, undo history, the commit form,
-new files, renames, deletions and multi-file changes are not saved automatically.
+Open an existing text file, edit it and choose **Save draft**. For each other
+file you want to keep, select its editor tab, check the path in the draft bar
+and save separately. Wait for confirmation each time. Jewel encrypts up to
+256 KiB of UTF-8 text per file in browser session storage. Browser quota also
+applies. Git stays unchanged. Use **Replace draft** to update one saved copy.
+The list of open tabs, later edits, undo history, commit form, new files,
+renames and deletions are not saved.
 
 Within 24 hours, use the same browser tab and login, select the same source
-branch, open the file and choose **Edit → Restore draft** before typing. Jewel
+branch, open a file and choose **Edit → Restore draft** before typing. Use
+the editor file tree to reopen the others and restore each one you need. Jewel
 checks the current write permission, repository and branch tip before inserting
 the saved text. If the branch moved, restoration is blocked. **Discard draft**
 removes the saved copy. Closing the tab, changing login or clearing site data
 can make drafts unavailable. Use HTTPS or localhost and allow session storage.
 
-After you save or restore a draft, committing that file clears its saved copy
-on a confirmed response. Starting a separate edit without restoring the draft
-leaves that copy alone. If the response is lost, Jewel checks the target
-branch and blocks resubmission from
-that draft. Compare the branch history and file contents before discarding the
-pending record. A matching branch name alone cannot confirm a commit.
+Review all changed files before submitting. One commit includes the edits in
+all open tabs. A confirmed response clears the saved copies for changed files
+you saved or restored during this edit. Closing a file and editing it again
+without restoring its draft leaves that copy alone. If a response is lost,
+Jewel checks the target branch and blocks resubmission while an open file has
+an unconfirmed draft. Compare the branch history and contents of each file
+before discarding its pending record. The warning shows the affected path
+when several files are open. A matching branch name alone cannot confirm a commit.
 
 ## Moving and deleting files in the browser
 

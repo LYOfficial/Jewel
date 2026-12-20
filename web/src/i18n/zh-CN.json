@@ -962,6 +962,7 @@
   "codeDraftRestore": "恢复草稿",
   "codeDraftDiscard": "丢弃草稿",
   "codeDraftHint": "仅保存当前文件文本（上限 256 KiB），不含提交表单。同一会话、同一标签页内保留 24 小时。",
+  "codeDraftMultiHint": "请逐个文件保存草稿。仅保存文本（每个文件上限 256 KiB），不含提交表单。同一会话、同一标签页内保留 24 小时。刷新后，重新打开对应文件并手动恢复草稿。",
   "codeDraftUnconfirmed": "提交未确认，请先核对目标分支，勿重发。",
   "codeDraftStale": "版本已变，无法恢复。",
   "codeDraftInvalid": "草稿已损坏或过期。",

@@ -962,6 +962,7 @@
   "codeDraftRestore": "Restore draft",
   "codeDraftDiscard": "Discard draft",
   "codeDraftHint": "Only this file’s text (up to 256 KiB) is saved for 24 hours in this tab and session. The commit form is excluded.",
+  "codeDraftMultiHint": "Save each file’s draft separately. Only text (up to 256 KiB per file) is kept for 24 hours in this tab and session. The commit form is excluded. After refreshing, reopen each file and restore its draft manually.",
   "codeDraftUnconfirmed": "Commit unconfirmed. Check the target branch first. Do not resend.",
   "codeDraftStale": "Version changed. Cannot restore draft.",
   "codeDraftInvalid": "Draft damaged or expired.",

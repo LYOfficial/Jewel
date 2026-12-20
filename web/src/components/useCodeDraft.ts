@@ -8,61 +8,80 @@ import { validBranches, type Branches } from "./repositoryRead";
 import type { SourceFile } from "./RepoFile";
 import { sessionToken } from "./session";
 
-type Access = { token: string; slot: Awaited<ReturnType<typeof openCodeDraft>> };
+type Access = {
+  token: string;
+  slot: Awaited<ReturnType<typeof openCodeDraft>>;
+  attached?: CodeDraft;
+};
 type State =
   | { status: "unavailable" }
   | { status: "none" | "stale" | "invalid" | "uncertain"; access: Access }
   | { status: "ready"; access: Access; value: CodeDraft };
 
 // RepoCode keys the editor on repository, branch, path, base OID and author.
-export function useCodeDraft(api: Api, repository: string, url: string, branch: string, file: SourceFile, enabled: boolean) {
-  const { path, oid, mode } = file;
-  const [state, setState] = useState<State>();
+export function useCodeDraft(api: Api, repository: string, url: string, branch: string, files: SourceFile[], current: SourceFile) {
+  const [states, setStates] = useState(new Map<string, State>());
   const [feedback, setFeedback] = useFeedback();
   const [working, setWorking] = useState(false);
   const [observed, setObserved] = useState("");
-  const active = useRef<Access | null>(null);
-  // A saved copy discovered on entry may belong to a different edit. Only
-  // consume it if this editor actually saved or restored that copy.
-  const attached = useRef<CodeDraft | null>(null);
+  // Only the original path identifies a tab. A close followed by an immediate
+  // reopen must invalidate any decrypt or save still finishing for the old tab.
+  const active = useRef(new Map<string, { access?: Access }>());
+  const uncertain = files.find((f) => f.path === current.path && states.get(f.path)?.status === "uncertain") ??
+    files.find((f) => states.get(f.path)?.status === "uncertain");
+  const blocked = !!uncertain || files.some((f) => !states.has(f.path));
+  const file = uncertain ?? current;
+  const { path, oid, mode } = file;
+  const state = states.get(path);
   const access = state && "access" in state ? state.access : undefined;
 
-  function check(handle: Access) {
-    if (active.current !== handle || sessionToken() !== handle.token) throw new MessageError("sessionChanged");
+  function setState(next: State, key = path) {
+    setStates((prev) => new Map(prev).set(key, next));
+  }
+
+  function check(handle: Access, key = path) {
+    if (active.current.get(key)?.access !== handle || sessionToken() !== handle.token) throw new MessageError("sessionChanged");
     return handle.slot;
   }
 
+  useLayoutEffect(() => () => active.current.clear(), []);
   useLayoutEffect(() => {
-    setState(undefined);
     setFeedback(null);
-    setObserved("");
-    attached.current = null;
-    if (!enabled) return;
-    let closed = false;
-    async function load() {
+  }, [path]);
+
+  useLayoutEffect(() => {
+    async function load({ path, oid, mode }: SourceFile) {
+      const entry: { access?: Access } = {};
+      active.current.set(path, entry);
       let handle: Access | undefined;
       try {
         const token = sessionToken();
         if (!token) throw new MessageError("sessionChanged");
         const slot = await openCodeDraft(repository, branch, path, token);
-        if (closed) return;
-        active.current = handle = { token, slot };
-        const value = await check(handle).read();
-        check(handle);
-        if (!value) setState({ status: "none", access: handle });
-        else if (value.pending) setState({ status: "uncertain", access: handle });
-        else if (value.oid !== oid || value.mode !== mode) setState({ status: "stale", access: handle });
-        else setState({ status: "ready", value, access: handle });
+        if (active.current.get(path) !== entry) return;
+        entry.access = handle = { token, slot };
+        const value = await check(handle, path).read();
+        check(handle, path);
+        if (!value) setState({ status: "none", access: handle }, path);
+        else if (value.pending) setState({ status: "uncertain", access: handle }, path);
+        else if (value.oid !== oid || value.mode !== mode) setState({ status: "stale", access: handle }, path);
+        else setState({ status: "ready", value, access: handle }, path);
       } catch {
-        if (!closed) setState(handle ? { status: "invalid", access: handle } : { status: "unavailable" });
+        if (active.current.get(path) === entry)
+          setState(handle ? { status: "invalid", access: handle } : { status: "unavailable" }, path);
       }
     }
-    void load();
-    return () => {
-      closed = true;
-      active.current = null;
-    };
-  }, [repository, branch, path, oid, mode, enabled]);
+    for (const key of active.current.keys()) {
+      if (files.some((f) => f.path === key)) continue;
+      active.current.delete(key);
+      setStates((prev) => {
+        const next = new Map(prev);
+        next.delete(key);
+        return next;
+      });
+    }
+    for (const f of files) if (!active.current.has(f.path)) void load(f);
+  }, [files, repository, branch]);
 
   async function head(name: string, signal: AbortSignal) {
     const list = await api<Branches>(url + "/branches", { signal, cache: "no-store" }, 200);
@@ -101,18 +120,18 @@ export function useCodeDraft(api: Api, repository: string, url: string, branch: 
           return;
         }
         restore(value.text);
-        attached.current = value;
+        access.attached = value;
         setFeedback("codeDraftRestored");
       } else {
         const value = { oid, mode, text };
         await check(access).save(value);
         check(access);
-        attached.current = value;
+        access.attached = value;
         setState({ status: "ready", access, value });
         setFeedback("codeDraftSaved");
       }
     } catch (error) {
-      if (active.current === access)
+      if (active.current.get(path)?.access === access)
         setFeedback(error instanceof ApiError || error instanceof MessageError ? error : "codeDraftFailed");
     } finally {
       setWorking(false);
@@ -123,59 +142,73 @@ export function useCodeDraft(api: Api, repository: string, url: string, branch: 
     if (!access || working) return;
     try {
       check(access).clear();
-      attached.current = null;
+      access.attached = undefined;
       setState({ status: "none", access });
-      setObserved("");
+      if (![...states.values()].some((s) => s !== state && s.status === "uncertain")) setObserved("");
       setFeedback(null);
     } catch {
       setFeedback("codeDraftFailed");
     }
   }
 
-  // Mark the saved snapshot before dispatch. A lost response, including a
-  // reload during the POST, must never make that snapshot sendable again.
-  async function commit<T>(includesFile: boolean, target: string, send: () => Promise<T>): Promise<T> {
-    if (enabled && (!state || state.status === "uncertain")) throw new MessageError("codeDraftUnconfirmed");
-    const value = attached.current;
-    if (!includesFile || !value || !access) return send();
+  // Only consume saved copies that this editor explicitly saved or restored.
+  // Finish every pending write before dispatching the single Git request.
+  async function commit<T>(paths: string[], target: string, send: () => Promise<T>): Promise<T> {
+    if (blocked) throw new MessageError("codeDraftUnconfirmed");
+    const marked: { key: string; access: Access; value: CodeDraft }[] = [];
+    async function undo() {
+      let failed = false;
+      for (const { key, access, value } of marked) {
+        try {
+          await check(access, key).save(value);
+        } catch {
+          failed = true;
+          setState({ status: "uncertain", access }, key);
+        }
+      }
+      if (failed) throw new UnconfirmedDraft();
+    }
     try {
-      await check(access).save({ ...value, pending: true });
-      check(access);
+      for (const key of paths) {
+        const access = active.current.get(key)?.access;
+        const value = access?.attached;
+        if (!access || !value) continue;
+        await check(access, key).save({ ...value, pending: true });
+        marked.push({ key, access, value });
+        check(access, key);
+      }
     } catch {
+      await undo();
       throw new MessageError("codeDraftFailed");
     }
+    if (!marked.length) return send();
     setFeedback(null);
     let result: T;
     try {
       result = await send();
     } catch (error) {
       if (error instanceof ApiError && error.code && error.status >= 400 && error.status < 500 && error.status !== 408) {
-        try {
-          await check(access).save(value);
-          check(access);
-        } catch {
-          setState({ status: "uncertain", access });
-          throw new UnconfirmedDraft();
-        }
+        await undo();
         throw error;
       }
       // The observed tip alone cannot prove authorship of this commit.
-      if (active.current === access) {
-        setState({ status: "uncertain", access });
-        const tip = await head(target, AbortSignal.timeout(10000)).catch(() => undefined);
-        if (active.current === access) setObserved(tip ? `${target} · ${tip}` : target);
-      }
+      for (const { key, access } of marked) setState({ status: "uncertain", access }, key);
+      const tip = await head(target, AbortSignal.timeout(10000)).catch(() => undefined);
+      setObserved(tip ? `${target} · ${tip}` : target);
       throw new UnconfirmedDraft();
     }
-    discard();
+    for (const { key, access } of marked) {
+      try {
+        check(access, key).clear();
+        access.attached = undefined;
+      } catch {
+        // A leftover pending record remains protected. Never retry a confirmed POST.
+      }
+    }
     return result;
   }
 
-  function detach() {
-    attached.current = null;
-    setFeedback(null);
-  }
-  return { status: state?.status, working, feedback, observed, edit, discard, commit, detach, reset: () => setFeedback(null) };
+  return { path, blocked, status: state?.status, working, feedback, observed, edit, discard, commit, reset: () => setFeedback(null) };
 }
 
 export class UnconfirmedDraft extends Error {}

@@ -962,6 +962,7 @@
   "codeDraftRestore": "恢復草稿",
   "codeDraftDiscard": "捨棄草稿",
   "codeDraftHint": "僅儲存目前檔案文字（上限 256 KiB），不含提交表單。同一工作階段、同一分頁內保留 24 小時。",
+  "codeDraftMultiHint": "請逐一儲存各檔案的草稿。僅儲存文字（每個檔案上限 256 KiB），不含提交表單。同一工作階段、同一分頁內保留 24 小時。重新整理後，請重新開啟對應檔案並手動恢復草稿。",
   "codeDraftUnconfirmed": "提交未確認，請先核對目標分支，勿重傳。",
   "codeDraftStale": "版本已變，無法恢復。",
   "codeDraftInvalid": "草稿已損壞或過期。",

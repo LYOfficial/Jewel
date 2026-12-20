@@ -81,6 +81,8 @@ jobs:
         timeout-minutes: 3
       - run: python scripts/test-code-draft.py
         timeout-minutes: 4
+      - run: python scripts/test-multi-code-draft.py
+        timeout-minutes: 4
       - run: python scripts/test-responses-web.py
         timeout-minutes: 3
       - run: python scripts/test-oauth-invite-web.py

@@ -53,6 +53,7 @@ jobs:
         with:
           python-version: '3.11'
       - run: python3 scripts/test-demo-engine.py
+      - run: python3 scripts/test-demo-fixtures.py
       - run: python3 -m pip install playwright==1.65.2 jsonschema==4.26.0
       - name: Run all 16 scenarios, browser handoff and fixture key checks
         env:

@@ -15,6 +15,7 @@ import traceback
 from uuid import UUID
 
 import demo_endpoint
+from demo_fixtures import candidates
 import demo_lease
 from demo_receipts import DIGEST_OK, REGISTRY_OK
 from demo_registry_checks import _inventory, _remove, exercise
@@ -82,7 +83,7 @@ def python(project, network, code, data, *mounts):
 
 
 @contextmanager
-def registry(project, network, root):
+def registry(project, network, root, image):
     # The four lease-owned files may be mode 0600 under a different host UID.
     # No other host paths, Docker sockets or project volumes are mounted.
     config = ['REGISTRY_HTTP_ADDR=127.0.0.1:443', 'REGISTRY_HTTP_TLS_CERTIFICATE=/fixture/server.crt',
@@ -92,7 +93,7 @@ def registry(project, network, root):
     ident = run(*helper(project, network), '-d', '--cap-add', 'NET_BIND_SERVICE', '--cap-add', 'DAC_OVERRIDE',
                 '--mount', f'type=bind,src={root},dst=/fixture,readonly',
                 '--tmpfs', '/var/lib/registry:rw,noexec,nosuid,nodev,size=32m',
-                *[arg for value in config for arg in ('-e', value)], IMAGE).decode().strip()
+                *[arg for value in config for arg in ('-e', value)], image).decode().strip()
     assert re.fullmatch('[0-9a-f]{64}', ident)
     try:
         item = container(ident)
@@ -187,9 +188,10 @@ def offline_runtime():
             for name in ('bin/busybox', f'lib/ld-musl-{arch}.so.1')}
 
 
-def main(base, server_id, revision):
+def main(base, server_id, revision, image):
     import demo_digest
 
+    assert image in candidates(IMAGE, os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted')
     assert re.fullmatch('[a-f0-9]{40}', revision)
     project = os.environ['COMPOSE_PROJECT_NAME']
     assert demo_lease.PROJECT.fullmatch(project) and project.startswith('jewel-e2e-')
@@ -212,7 +214,7 @@ print(user + ':' + crypt.crypt(password, crypt.mksalt(crypt.METHOD_BLOWFISH)))''
     with tempfile.TemporaryDirectory(dir=work) as directory:
         root = Path(directory)
         seed.prepare(root, username, secret, entry)
-        with registry(project, network, root) as ident:
+        with registry(project, network, root, image) as ident:
             code = Path(seed.__file__).read_text() + '''\nimport sys
 print(json.dumps(seed(Path('/'), *json.load(sys.stdin))))'''
             def publish(runtime=None):

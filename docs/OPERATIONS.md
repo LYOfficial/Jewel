@@ -185,11 +185,18 @@ back to the same digest on Docker Hub. For the five pinned Dockerfile bases
 on these runners only, the private builder uses Google's cache, ECR Public's
 `docker` namespace and Docker Hub in order. The lease holds temporary build
 definitions with the same image digests; host daemon settings are untouched.
-Pebble comes from GHCR. Python helpers reuse
+On hosted runners and their clean guests, each demo service and the Registry
+helper reuse a cached repository digest first. For missing Docker Official
+Images, they try ECR Public, Google's cache and Docker Hub in order, always
+with the original repository and SHA-256 digest. Pebble uses GHCR only.
+The private Compose overlay in the lease contains just service names and
+selected image references. Local runs use only the configured original sources.
+Python helpers reuse
 the running model fixture's image ID; only the isolated nested Engine tags it
 as `python:3.11-slim`.
 Before building, it pulls missing external service images (including nginx only
-for the optional comparison), retrying after 10, 30 and 60 seconds. Compose
+for the optional comparison), retrying unresolved images after 10, 30 and
+60 seconds within a seven-minute preparation deadline. Compose
 starts the services with `--pull never`; the nested Engine starts in step 14.
 It removes the builder and its cache after loading the two temporary images.
 It runs a privileged nested demo Engine and checks for fixture key leakage.
@@ -1258,7 +1265,7 @@ service. Its named socket volume is shared only with the simulated deployment
 node. Run the demo on a Linux Docker host supporting nested cgroups. Production
 Compose does not need this service.
 
-Step 14 requires OpenSSL and the pinned Registry 3 image from ECR Public.
+Step 14 requires OpenSSL and the pinned Registry 3 image selected before the build.
 The Registry listens only on loopback inside that Engine's network namespace.
 The inner daemon reads `/etc/docker/daemon.json` inside the disposable
 container. Its `dind` launcher mounts a fresh `/tmp` before starting Docker.

@@ -48,7 +48,8 @@ exec 9<"$lease"
 flock -n 9
 run_key=${lease##*-}
 export COMPOSE_PROJECT_NAME="jewel-e2e-$run_key"
-export COMPOSE_FILE="docker-compose.yml:scripts/compose-demo.yml"
+base_files=docker-compose.yml:scripts/compose-demo.yml
+export COMPOSE_FILE="$base_files"
 export JEWEL_IMAGE="${JEWEL_E2E_RUNTIME_ID:-jewel:e2e-$run_key}"
 export JEWEL_DEMO_NODE="jewel:node-$run_key"
 export JEWEL_RELAY_BYTES_PER_SECOND=131072
@@ -96,6 +97,8 @@ cleanup() {
   trap '' HUP INT TERM
   set +e
   failed=0
+  # The image-only overlay is removed with the private work directory.
+  export COMPOSE_FILE="$base_files"
   python3 scripts/demo_lease.py helpers "$COMPOSE_PROJECT_NAME" || failed=1
   rm -rf -- "$demo_dir" || failed=1
   if [ -n "$builder" ]; then
@@ -124,20 +127,9 @@ echo "[1/16] start Jewel and wait for readiness"
 echo "Disposable Compose project: $COMPOSE_PROJECT_NAME"
 # Resolve external service images before paying for a release build. Pulling
 # the CLI in Buildx does not populate the host Engine's image store for dind.
-prepare_fixtures() {
-  set -- mock-llm demo-engine pebble
-  registry=$(python3 scripts/demo_registry.py image)
-  if [ "${JEWEL_E2E_BENCH_PROXY:-0}" = 1 ]; then set -- "$@" bench-nginx; fi
-  for delay in 10 30 60; do
-    if docker compose --profile demo pull --policy missing "$@" &&
-       { docker image inspect "$registry" >/dev/null 2>&1 || docker pull "$registry"; }; then return 0; fi
-    echo "Fixture pull failed; retrying missing images in ${delay}s" >&2
-    sleep "$delay"
-  done
-  docker compose --profile demo pull --policy missing "$@"
-  docker image inspect "$registry" >/dev/null 2>&1 || docker pull "$registry"
-}
-prepare_fixtures
+registry=$(python3 scripts/demo_registry.py image)
+registry_pin=$(timeout -k 10s 7m python3 scripts/demo_fixtures.py "$demo_dir/fixtures.json" "$registry")
+export COMPOSE_FILE="$base_files:$demo_dir/fixtures.json"
 # Keep all layers and cache mounts out of the host's shared builder. Remove
 # the dedicated builder immediately after loading the demo images.
 # BuildKit v0.35.2 is not a library image. Google's cache may miss; only
@@ -1426,7 +1418,7 @@ docker save "$JEWEL_DEMO_PYTHON" | docker compose exec -T demo-engine docker loa
 docker compose exec -T demo-engine docker tag "$JEWEL_DEMO_PYTHON" python:3.11-slim
 printf '%s\n' "$session" | python3 scripts/test-containers.py "$BASE_URL" "$deploy_id" "$worker_id" "$revision"
 python3 scripts/test-deploy-recovery.py compose "$revision"
-printf '%s\n' "$session" | timeout -k 10s 5m python3 scripts/demo_registry.py "$BASE_URL" "$deploy_id" "$revision"
+printf '%s\n' "$session" | timeout -k 10s 5m python3 scripts/demo_registry.py "$BASE_URL" "$deploy_id" "$revision" "$registry_pin"
 verify_runtime
 python3 scripts/demo_endpoint.py verify
 check_metric 'jewel_registry_pulls_pending 0'

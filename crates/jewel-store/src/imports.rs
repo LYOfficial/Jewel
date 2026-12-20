@@ -10,10 +10,12 @@ use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 use uuid::Uuid;
 
 mod grants;
+mod quota;
 mod retry;
 pub const OCCUPIED_DESTINATION: &str = "occupied import destination";
 pub(super) use grants::diagnose;
 pub use grants::{Credential, Grant, GrantOwner, GrantToken, ImportAuthorization};
+pub use quota::{IMPORT_QUOTA_EXCEEDED, IMPORT_QUOTA_UNKNOWN};
 
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     sqlx::raw_sql("CREATE TABLE IF NOT EXISTS import_queue (
@@ -359,7 +361,18 @@ impl Store {
         job: Job,
         key: &MasterKey,
     ) -> Result<(), StoreError> {
-        self.enqueue_import_job(reader, job, key, None).await
+        self.enqueue_import_with_quota(reader, job, key, 0).await
+    }
+
+    pub async fn enqueue_import_with_quota(
+        &self,
+        reader: &ReplayReader,
+        job: Job,
+        key: &MasterKey,
+        total_bytes: u64,
+    ) -> Result<(), StoreError> {
+        self.enqueue_import_job(reader, job, key, None, total_bytes)
+            .await
     }
 
     pub async fn enqueue_import_retry(
@@ -369,7 +382,19 @@ impl Store {
         key: &MasterKey,
         failed_item: &str,
     ) -> Result<(), StoreError> {
-        self.enqueue_import_job(reader, job, key, Some(failed_item))
+        self.enqueue_import_retry_with_quota(reader, job, key, failed_item, 0)
+            .await
+    }
+
+    pub async fn enqueue_import_retry_with_quota(
+        &self,
+        reader: &ReplayReader,
+        job: Job,
+        key: &MasterKey,
+        failed_item: &str,
+        total_bytes: u64,
+    ) -> Result<(), StoreError> {
+        self.enqueue_import_job(reader, job, key, Some(failed_item), total_bytes)
             .await
     }
 
@@ -379,6 +404,7 @@ impl Store {
         job: Job,
         key: &MasterKey,
         failed_item: Option<&str>,
+        total_bytes: u64,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         human(&mut tx, reader).await?;
@@ -394,6 +420,7 @@ impl Store {
         } else {
             None
         };
+        quota::check_enqueue(&mut tx, &job.plans, total_bytes).await?;
         let secret = match &job.secret {
             Credential::Pat(pat) => key.seal(pat.as_bytes(), job.id.as_bytes())?,
             Credential::Grant(_) => vec![],
@@ -678,6 +705,18 @@ impl Store {
         publication: Publication,
         install: impl FnOnce() -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
+        self.publish_import_with_quota(item, nonce, publication, install, 0)
+            .await
+    }
+
+    pub async fn publish_import_with_quota(
+        &self,
+        item: &ImportItemRecord,
+        nonce: &str,
+        publication: Publication,
+        install: impl FnOnce() -> Result<(), StoreError>,
+        total_bytes: u64,
+    ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let (provider, actor): (String, String) = sqlx::query_as(
             "SELECT j.provider,j.user_id FROM import_jobs j JOIN import_queue q ON j.id=q.job_id
@@ -694,6 +733,7 @@ impl Store {
             return Err(StoreError::Forbidden);
         }
         let repo = &item.id;
+        quota::check_publish(&mut tx, repo, &publication.summary, total_bytes).await?;
         sqlx::query("INSERT INTO repositories(id,owner,name,default_branch,visibility) VALUES(?,?,?,?,'private')")
             .bind(repo).bind(&item.target_owner).bind(&item.target_name).bind(&publication.branch).execute(&mut *tx).await?;
         for d in publication.discussions {

@@ -1002,6 +1002,26 @@ does not roll back earlier imports. These are admission checks, not a hard
 filesystem quota: allow headroom for bursts, concurrent writes and SQLite
 growth. Monitor any separate mounts independently.
 
+To cap cumulative imports across users and jobs, set `total_mib` in `[import]`
+or `JEWEL_IMPORT_TOTAL_MIB` (0 disables the limit, otherwise 1–1048576 MiB).
+Restart Jewel and refresh the data volume card in `#/admin`. It shows the
+limit, the sum of successful Git sizes at publication and the estimated size
+of queued and running items. Existing successful imports count even if made
+while the limit was off. Later pushes, discussions and workspace files are
+outside this counter. Keep monitoring free space separately.
+
+Preview does not reserve capacity. Enqueue reserves each selected estimate
+except skips. Each publication replaces its own reservation with the actual
+Git size, preserving other reservations. Cancellation and failure release
+unfinished reservations. A retry needs room again. If the limit is exceeded,
+wait for pending work to finish or ask the administrator to review the limit.
+If usage is unknown, check the historical import reports and restore from a
+verified backup where needed. Never edit receipts to recover capacity.
+Restores retain the receipts. Review the inactive `jewel.restored.toml` and
+reapply the intended limit before serving traffic. A zero limit is omitted
+from snapshots. Older binaries require removing `total_mib` and its overrides;
+they cannot enforce the cap, so suspend imports during a downgrade.
+
 On restart, completed repositories and cached pages are reused; an incomplete
 Git transfer restarts. Cancellation keeps published repositories.
 

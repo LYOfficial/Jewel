@@ -295,6 +295,23 @@ def instance(handler=Provider, *, git_host_key=None, extra_secrets=(), config_te
             try:
                 restart()
                 handler.restart = staticmethod(restart)
+                def restore_fresh():
+                    # Exercise an offline snapshot into another empty data directory.
+                    # Keep the CA, listener, configuration and key in this fixture.
+                    nonlocal server
+                    server.terminate()
+                    server.wait(timeout=10)
+                    server = None
+                    snapshot = directory / 'offline-snapshot'
+                    fresh = directory / 'restored-data'
+                    subprocess.run([JEWEL, 'backup', '--output', snapshot], env=env, capture_output=True,
+                                   timeout=30, check=True)
+                    env['JEWEL_DATA_DIR'] = str(fresh)
+                    subprocess.run([JEWEL, 'restore', '--input', snapshot], env=env, capture_output=True,
+                                   timeout=30, check=True)
+                    restart()
+                    return fresh
+                handler.restore_fresh = staticmethod(restore_fresh)
                 def seal_server_key(server_id, private):
                     from nacl.bindings import crypto_aead_xchacha20poly1305_ietf_encrypt
                     nonce = secrets.token_bytes(24)

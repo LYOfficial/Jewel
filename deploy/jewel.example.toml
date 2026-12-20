@@ -70,6 +70,9 @@ log_retention_days = 0
 max_cents = 100
 
 [import]
+# Cumulative published Git bytes plus outstanding estimates, across all users.
+# 0 disables this limit; otherwise 1–1048576 MiB. Independent of free space.
+total_mib = 0
 max_mib = 1024
 batch_mib = 4096
 # Concurrent repositories within one import job (1–4). Restart after changes.

@@ -265,6 +265,8 @@ impl Default for Bench {
 #[derive(Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Import {
+    #[serde(skip_serializing_if = "quota_disabled")]
+    pub total_mib: u64,
     pub max_mib: u64,
     pub batch_mib: u64,
     #[serde(skip_serializing_if = "Import::serial")]
@@ -280,9 +282,14 @@ impl Import {
     }
 }
 
+fn quota_disabled(mib: &u64) -> bool {
+    *mib == 0
+}
+
 impl Default for Import {
     fn default() -> Self {
         Self {
+            total_mib: 0,
             max_mib: 1024,
             batch_mib: 4096,
             parallelism: 1,
@@ -403,6 +410,10 @@ impl Settings {
             "invalid import.parallelism"
         );
         ensure!(
+            self.import.total_mib <= 1_048_576,
+            "invalid import.total_mib"
+        );
+        ensure!(
             self.relay.archive_retention_days <= 3650,
             "invalid relay.archive_retention_days"
         );
@@ -457,6 +468,7 @@ const KEYS: &[&str] = &[
     "probes.interval_seconds",
     "jobs.log_retention_days",
     "bench.max_cents",
+    "import.total_mib",
     "import.max_mib",
     "import.batch_mib",
     "import.parallelism",
@@ -667,6 +679,23 @@ mod tests {
             restored.git_ssh.host_key,
             Some(r"C:\Jewel data\host".into())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cumulative_import_quota_is_optional_and_bounded() -> Result<()> {
+        for text in ["", "[import]\ntotal_mib = 0"] {
+            let settings = parse(text, &BTreeMap::new())?;
+            assert_eq!(settings.import.total_mib, 0);
+            assert!(!toml::to_string(&settings)?.contains("total_mib"));
+        }
+        let vars = BTreeMap::from([("import.total_mib".into(), "1048576".into())]);
+        let settings = parse("[import]\ntotal_mib=1", &vars)?;
+        let restored = parse(&toml::to_string(&settings)?, &BTreeMap::new())?;
+        assert_eq!(restored.import.total_mib, 1_048_576);
+        for value in ["-1", "1048577", "0.5", "true"] {
+            assert!(check_snapshot(&format!("[import]\ntotal_mib={value}")).is_err());
+        }
         Ok(())
     }
 

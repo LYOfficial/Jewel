@@ -6,7 +6,8 @@ use anyhow::{bail, ensure};
 use jewel_core::{validate_import_repository_name as valid_name, validate_import_source};
 use jewel_store::{
     imports::{
-        Credential, GrantOwner, ImportAuthorization, Job, Plan, Publication, OCCUPIED_DESTINATION,
+        Credential, GrantOwner, ImportAuthorization, Job, Plan, Publication, IMPORT_QUOTA_EXCEEDED,
+        IMPORT_QUOTA_UNKNOWN, OCCUPIED_DESTINATION,
     },
     ImportItemRecord, ImportJobRecord,
 };
@@ -51,7 +52,19 @@ fn reader(auth: &server_access::Session, headers: &HeaderMap) -> Result<ReplayRe
     ReplayReader::capture(Some(server_access::member_session(auth, headers)?)).map_err(store_error)
 }
 
+fn quota_error(err: &StoreError) -> Option<&'static str> {
+    match err {
+        StoreError::InvalidValue(reason) => [IMPORT_QUOTA_EXCEEDED, IMPORT_QUOTA_UNKNOWN]
+            .into_iter()
+            .find(|code| reason == code),
+        _ => None,
+    }
+}
+
 fn failure(err: StoreError) -> Response {
+    if let Some(code) = quota_error(&err) {
+        return api_error::response(StatusCode::INSUFFICIENT_STORAGE, code);
+    }
     match err {
         StoreError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         StoreError::Conflict => StatusCode::CONFLICT.into_response(),
@@ -476,14 +489,15 @@ pub(super) async fn submit(
         seconds: config::get().import.timeout as i64,
     };
     let key = configured_master_key().map_err(store_error)?;
+    let total_bytes = config::get().import.total_mib << 20;
     if let Some(item) = input.retry_item {
         store
-            .enqueue_import_retry(&reader, job, &key, &item)
+            .enqueue_import_retry_with_quota(&reader, job, &key, &item, total_bytes)
             .await
             .map_err(retry_failure)?;
     } else {
         store
-            .enqueue_import(&reader, job, &key)
+            .enqueue_import_with_quota(&reader, job, &key, total_bytes)
             .await
             .map_err(failure)?;
     }

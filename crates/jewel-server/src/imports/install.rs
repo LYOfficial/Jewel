@@ -193,13 +193,17 @@ pub(super) async fn publish(
     mark_bare(&stage, nonce)?;
     store.prepare_import_install(&item.id, nonce).await?;
     store
-        .publish_import(item, nonce, publication, || {
+        .publish_import_with_quota(item, nonce, publication, || {
             if !matches!(fs::symlink_metadata(&target), Err(e) if e.kind() == ErrorKind::NotFound) {
                 return Err(StoreError::Conflict);
             }
             move_bare(&repo, &target).map_err(|_| StoreError::Conflict)
-        })
-        .await?;
+        }, config::get().import.total_mib << 20)
+        .await
+        .map_err(|err| match quota_error(&err) {
+            Some(code) => anyhow::Error::new(provider::Diagnostic(code)),
+            None => err.into(),
+        })?;
     Ok(())
 }
 

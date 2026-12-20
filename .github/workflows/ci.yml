@@ -72,6 +72,12 @@ jobs:
       - run: python scripts/test-server-access.py --compose-digest
         timeout-minutes: 3
       - run: python scripts/test-web-network.py
+      - run: python scripts/test-import-quota.py
+        timeout-minutes: 4
+      - run: python scripts/test-import-quota-web.py
+        timeout-minutes: 4
+      - run: python scripts/test-import-quota-restore.py
+        timeout-minutes: 3
       - run: python scripts/test-import.py
       - run: python scripts/test-import-retry.py
         timeout-minutes: 4

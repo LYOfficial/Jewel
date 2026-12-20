@@ -3509,6 +3509,14 @@ def exercise(spec, directory, admin, extra_secrets, password):
     storage = root.evolve(schema=spec['components']['schemas']['DataVolume'])
     assert storage.is_valid(dict(volume, disk_available_bytes=None, disk_total_bytes=None))
     assert not storage.is_valid(dict(volume, reserve_bytes=0))
+    quota = dict(limit_bytes=1 << 20, used_bytes=1025, reserved_bytes=2048)
+    assert storage.is_valid(dict(volume, import_quota=quota))
+    assert storage.is_valid(dict(volume, import_quota=dict(quota, used_bytes=None, reserved_bytes=None)))
+    for bad in [None, {}, dict(quota, used_bytes=-1), dict(quota, reserved_bytes=-1),
+                dict(quota, limit_bytes=1048577), dict(quota, limit_bytes=1 << 41)]:
+        assert not storage.is_valid(dict(volume, import_quota=bad))
+    for field in quota:
+        assert not storage.is_valid(dict(volume, import_quota={k: v for k, v in quota.items() if k != field}))
     for key in volume:
         assert not storage.is_valid({k: v for k, v in volume.items() if k != key})
     empty = call('admin/usage')

@@ -26,14 +26,17 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
-      - name: Select clean VM checks for installation and demo changes
+      - name: Select clean VM checks for runtime, installation and demo changes
         id: scope
         env:
           BEFORE: ${{ github.event.before }}
         run: |
-          # Include manual runs, initial pushes and pushes spanning multiple commits.
+          # Every input copied into the runtime needs fresh same-SHA guest receipts.
+          # A missing comparison base (manual, initial or shallow multi-commit push)
+          # must run the guests as well.
           if [[ -z "$BEFORE" ]] || ! git diff --quiet "$BEFORE" HEAD -- \
             .github/workflows/demo.yml Dockerfile docker-compose.yml .dockerignore \
+            Cargo.toml Cargo.lock crates/ agent/jewel_agent/ web/ \
             scripts/{boot-install-vm.sh,guest-install.sh,load-runtime.sh,test-compose-install.py,test-deploy-recovery.py,e2e-demo.sh,compose-demo.yml,Dockerfile.demo-node,demo*}; then
             echo 'install=true' >> "$GITHUB_OUTPUT"
           fi

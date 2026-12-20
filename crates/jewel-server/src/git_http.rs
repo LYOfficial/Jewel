@@ -191,6 +191,9 @@ pub(super) async fn rpc(
     };
     drop(process);
     let mut output = ReaderStream::with_capacity(child.stdout.take().unwrap(), 65536);
+    let reader = token
+        .filter(|_| command == "upload-pack")
+        .map(|(store, grant)| (store.clone(), grant.clone()));
     let (sender, mut receiver) = mpsc::channel::<io::Result<Bytes>>(5);
     tokio::spawn(async move {
         // Keep the first-push reservation until the child has exited. A closed
@@ -212,11 +215,24 @@ pub(super) async fn rpc(
             }
         };
         let deliver = async {
+            let mut checked = None;
             while let Some(chunk) = output.next().await {
-                sender
-                    .send(Ok(chunk?))
+                let chunk = chunk?;
+                // Recheck after backpressure, including the first byte after a slow pack.
+                let permit = sender
+                    .reserve()
                     .await
                     .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                if let Some((store, grant)) = &reader {
+                    let now = tokio::time::Instant::now();
+                    if checked.is_none_or(|until| now >= until) {
+                        if !grant.check(store, false).await.unwrap_or(false) {
+                            return Err(io::ErrorKind::PermissionDenied.into());
+                        }
+                        checked = Some(now + Duration::from_secs(1));
+                    }
+                }
+                permit.send(Ok(chunk));
             }
             let status = child.wait().await?;
             pushes::Hook::finished(hook).await;

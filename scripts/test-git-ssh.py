@@ -3,12 +3,14 @@
 import base64
 import gzip
 import hashlib
+from http.client import HTTPConnection, IncompleteRead
 import json
 import os
 from contextlib import closing, contextmanager
 from pathlib import Path
 import runpy
 import secrets
+import shlex
 import socket
 import sqlite3
 import subprocess
@@ -22,6 +24,43 @@ from urllib.request import Request, urlopen
 
 fixture = runpy.run_path(str(Path(__file__).with_name('test-oauth.py')))
 api = fixture['api']
+
+
+@contextmanager
+def revoke_ssh_fetch(env, remote):
+    """Keep one real protocol-v2 upload-pack open across an access change."""
+    url = urlsplit(remote)
+    command = [*shlex.split(env['GIT_SSH_COMMAND']), '-T', '-o', 'SendEnv=GIT_PROTOCOL',
+               '-p', str(url.port), f'git@{url.hostname}', f"git-upload-pack '{url.path}'"]
+    with subprocess.Popen(command, env=dict(env, GIT_PROTOCOL='version=2'), stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc, ThreadPoolExecutor(1) as pool:
+        def response():
+            lines = []
+            while True:
+                header = proc.stdout.read(4)
+                if header == b'0000':
+                    return lines
+                assert len(header) == 4 and int(header, 16) >= 4, header
+                lines.append(proc.stdout.read(int(header, 16) - 4))
+
+        def ls_refs():
+            proc.stdin.write(b'0014command=ls-refs\n00010000')
+            proc.stdin.flush()
+            refs = pool.submit(response).result(timeout=10)
+            assert any(ref.split()[1:2] == [b'refs/heads/trunk'] for ref in refs), refs
+            assert proc.poll() is None
+
+        try:
+            assert pool.submit(response).result(timeout=10)[0] == b'version 2\n'
+            ls_refs()
+            yield ls_refs
+            # Leave stdin open: EOF, a new SSH handshake or a Git protocol error
+            # must not be what ends the previously authorized session.
+            assert proc.wait(timeout=5) == 1
+            assert not proc.stdout.read()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
 
 @contextmanager
@@ -49,6 +88,54 @@ def locked_push(hook, root, bare, env, url, spec):
                     proc.kill()
     finally:
         hook.write_bytes(original)
+
+
+def slow_http_fetch(http, token, bare, git, revoke):
+    # A single incompressible object outgrows the TCP and HTTP send queues.
+    size = 16 << 20
+    oid = git('-C', bare, 'hash-object', '-w', '--stdin', stdin=secrets.token_bytes(size)).decode().strip()
+    ref = 'refs/tags/slow-fetch'
+    git('-C', bare, 'update-ref', ref, oid)
+    url = urlsplit(http)
+    # Protocol v0 without side-band: NAK followed directly by an indexable pack.
+    want = f'want {oid} no-progress\n'.encode()
+    body = f'{len(want)+4:04x}'.encode() + want + b'00000009done\n'
+    headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/x-git-upload-pack-request'}
+    try:
+        for withdraw in (False, True):
+            with closing(HTTPConnection(url.hostname, url.port, timeout=30)) as client:
+                client.connect()
+                client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+                client.request('POST', url.path + '/git-upload-pack', body, headers)
+                with client.getresponse() as response:
+                    assert response.status == 200 and response.chunked
+                    prefix = response.read(65536)
+                    assert len(prefix) == 65536 and prefix.startswith(b'0008NAK\nPACK')
+                    time.sleep(1.2)  # Stall an established download across a renewal.
+                    if withdraw:
+                        revoke()
+                    time.sleep(1.2)  # Expire even a check just before the change.
+                    if not withdraw:
+                        pack = prefix[8:] + response.read()
+                        assert len(pack) >= size
+                        git('-C', 'via-team.git', 'index-pack', '--stdin', stdin=pack)
+                        assert int(git('-C', 'via-team.git', 'cat-file', '-s', oid)) == size
+                        continue
+                    # Already queued bytes may still arrive. A timeout or clean EOF is not a rejection.
+                    received = len(prefix)
+                    try:
+                        while chunk := response.read(65536):
+                            received += len(chunk)
+                    except IncompleteRead as error:
+                        received += len(error.partial)
+                    except ConnectionResetError:
+                        pass
+                    else:
+                        raise AssertionError('upload-pack completed after team read was revoked')
+                    assert received < size, received
+    finally:
+        git('-C', bare, 'update-ref', '-d', ref, oid)
+    print('HTTP upload-pack: slow team read indexed, final withdrawal interrupted the live pack OK')
 
 
 def revoke_upload(http, token, revoke, body=None):
@@ -386,7 +473,8 @@ def organization_push(data, admin, root, env, http, remote, git):
     def rename(name):
         api('auth/change-password', dict(username=name, password=secrets.token_hex(20)), admin)
 
-    locked_web_write(bare, path + 'commit', edit, admin, lambda: rename('renamed-admin'))
+    with revoke_ssh_fetch(env, remote):
+        locked_web_write(bare, path + 'commit', edit, admin, lambda: rename('renamed-admin'))
     rename('admin')
     assert git('-C', bare, 'show-ref') == before
     git('-C', bare, 'symbolic-ref', 'refs/heads/alias', 'refs/heads/trunk')
@@ -402,6 +490,174 @@ def organization_push(data, admin, root, env, http, remote, git):
     api(path + 'branches', branch, admin, 201)
     api(path + 'commit', edit, admin, 201)
     print('Web edits: upload downgrade, locked edit, topic and branch revocation, rename, aliases and retry OK')
+
+
+def team_push(data, admin, root, env, http, remote, git):
+    org = api('organizations', dict(name='Platform', slug='platform'), admin, 201)
+    other = api('organizations', dict(name='Operations', slug='operations'), admin, 201)
+    path = f"admin/organizations/{org['id']}"
+    outside = f"admin/organizations/{other['id']}"
+    teams = path + '/teams'
+    login = api('admin/members', dict(username='team-user'), admin, 201)
+    user = login['user']['id']
+    session = api('auth/login', dict(username='team-user', password=login['initial_password']))['token']
+    api('auth/change-password', dict(username='team-user', password=secrets.token_hex(20)), session)
+
+    def role(value, organization=path):
+        members = organization + '/members'
+        revision = api(members, token=admin)['revision']
+        api(members, dict(user_id=user, role=value, expected_revision=revision), admin)
+
+    def repository(owner, name):
+        spec = dict(owner=owner, name=name, visibility='private', default_branch='trunk')
+        return api('repositories', spec, admin, 201)['repository']['id']
+
+    repo = repository('platform', 'demo')
+    sibling = repository('platform', 'sibling')
+    foreign = repository('operations', 'demo')
+    url = http.replace('/admin/', '/platform/')
+    neighbor = url.replace('demo.git', 'sibling.git')
+    for address in (url, neighbor):
+        git('push', address, 'trunk')
+    bare = data / 'repos/platform/demo.git'
+    connection = dict(env, GIT_CONFIG_VALUE_0='Authorization: Bearer ' + session)
+    key = data / 'team-key'
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True)
+    api('git-keys', dict(title='team', public_key=key.with_suffix('.pub').read_text()), session, 201)
+    ssh = dict(env, GIT_SSH_COMMAND=env['GIT_SSH_COMMAND'].rsplit(' -i ', 1)[0] + f' -i "{key.as_posix()}"', GIT_CONFIG_COUNT='0')
+    ssh_url = remote.replace('/admin/', '/platform/')
+
+    def access(level):
+        visible = {r['id']: (r['can_push'], r['can_manage_members'], r['project_access'])
+                   for r in api('repositories', token=session)['items'] if r['owner'] == 'platform'}
+        assert visible == ({} if level is None else {repo: (level == 'write', False, False)})
+        refs = git('ls-remote', url, connection=connection, fail=level is None)
+        if level is None:
+            assert not refs
+        else:
+            assert b'refs/heads/trunk' in refs
+        if level != 'write':
+            git('push', url, 'HEAD:refs/heads/denied', connection=connection, fail=True)
+            git('-C', bare, 'show-ref', '--verify', '--quiet', 'refs/heads/denied', fail=True)
+
+    def invalid(endpoint, body):
+        request = Request(api.__globals__['base'] + '/api/v1/' + endpoint, json.dumps(body).encode(),
+                          {'Authorization': 'Bearer ' + admin, 'Content-Type': 'application/json'}, method='PUT')
+        try:
+            response = urlopen(request, timeout=15)
+        except HTTPError as error:
+            response = error
+        with response:
+            assert response.status in (400, 404), (endpoint, response.status)
+
+    read = dict(repository_id=repo, role='read')
+    write = dict(read, role='write')
+    empty = api(teams, token=admin)
+    assert not empty['members'] and not empty['items']
+    create = dict(expected_revision=empty['revision'], team_id=None, name='builders', user_ids=[user], grants=[read])
+    invalid(teams, create)  # A real account, but not a member of this organization.
+    assert api(teams, token=admin) == empty
+    role('team_only')
+    role('team_only', outside)
+    access(None)
+    initial = api(teams, token=admin)
+    assert initial['members'] == [dict(user_id=user, username='team-user')]
+    assert {r['id']: r['name'] for r in initial['repositories']} == {repo: 'demo', sibling: 'sibling'}
+    create['expected_revision'] = initial['revision']
+    for actor in (session, fixture['STATIC']):
+        api(teams, token=actor, status=403)
+        api(teams, create, actor, 403, method='PUT')
+    state = api(teams, create, admin, method='PUT')
+    team, = state['items']
+    assert team == dict(id=team['id'], name='builders', user_ids=[user], grants=[read])
+    access('read')
+    git('clone', '-q', '--bare', url, 'via-team.git', connection=connection)
+    assert git('-C', 'via-team.git', 'rev-parse', 'HEAD') == git('rev-parse', 'trunk')
+    api('git-tokens', dict(title='team', repository_id=repo, writable=True, days=1), session, 403)
+    update = dict(create, team_id=team['id'], expected_revision=state['revision'], grants=[write])
+    invalid(teams, dict(update, name='renamed'))
+    invalid(teams, dict(update, grants=[dict(write, role='admin')]))
+    invalid(teams, dict(update, grants=[write, dict(write, repository_id=foreign)]))
+    # Only the team ID is foreign; both the user and the target repo are local.
+    other_teams = outside + '/teams'
+    other_state = api(other_teams, token=admin)
+    invalid(other_teams, dict(update, expected_revision=other_state['revision'], grants=[dict(write, repository_id=foreign)]))
+    assert api(other_teams, token=admin) == other_state
+    assert api(teams, token=admin) == state
+    written = api(teams, update, admin, method='PUT')
+    assert written['items'] == [dict(team, grants=[write])]
+    api(teams, dict(update, grants=[]), admin, 409, method='PUT')
+    assert api(teams, token=admin) == written
+    access('write')
+    assert not git('ls-remote', neighbor, connection=connection, fail=True)
+    api('repositories/platform/sibling/branches', token=session, status=403)
+    collaborators = f'repositories/{repo}/members'
+    api(collaborators, token=session, status=403)
+    target = 'refs/heads/team-topic'
+    git('push', url, 'HEAD:' + target, connection=connection)
+    assert target.encode() in git('ls-remote', ssh_url, connection=ssh)
+
+    def direct(value):
+        revision = api(collaborators, token=admin)['revision']
+        api(collaborators, dict(username='team-user', role=value, expected_revision=revision), admin)
+
+    def replace(grants):
+        body = dict(update, expected_revision=api(teams, token=admin)['revision'], grants=grants)
+        return api(teams, body, admin, method='PUT')
+
+    with revoke_ssh_fetch(ssh, ssh_url) as ls_refs:
+        replace([read])
+        time.sleep(.6)  # Cross two renewal intervals with read access intact.
+        ls_refs()
+        replace([])
+    print('SSH upload-pack: live team downgrade preserved read, final withdrawal closed the same channel OK')
+
+    replace([read])
+    slow_http_fetch(url, session, bare, git, lambda: replace([]))
+    replace([write])
+
+    # Revoking team write must stop even a locked HTTP push, but preserve direct read.
+    direct('read')
+    before = api(collaborators, token=admin)
+    assert before['items'] == [dict(username='team-user', role='read', inherited='write')]
+    hook = max(data.glob('.receive-*'), key=lambda p: p.stat().st_mtime_ns) / 'capacity-only/reference-transaction'
+    with locked_push(hook, root, bare, connection, url, ':' + target):
+        revoked = replace([])
+    assert revoked['items'] == [dict(team, grants=[])]
+    api(collaborators, dict(username='team-user', role='none', expected_revision=before['revision']), admin, 409)
+    assert api(collaborators, token=admin)['items'] == [dict(username='team-user', role='read', inherited='none')]
+    access('read')
+    git('push', ssh_url, ':' + target, connection=ssh, fail=True)
+    git('-C', bare, 'show-ref', '--verify', '--quiet', target)
+    direct('none')
+    access(None)
+    restored = replace([write])
+    git('push', ssh_url, ':' + target, connection=ssh)
+    role('none')
+    removed = api(teams, token=admin)
+    assert not removed['members'] and removed['items'] == [dict(team, user_ids=[], grants=[write])]
+    role('team_only')
+    rejoined = api(teams, token=admin)
+    assert rejoined['members'] == initial['members'] and rejoined['items'] == removed['items']
+    api(teams, dict(update, expected_revision=restored['revision']), admin, 409, method='PUT')
+    access(None)
+    assert not git('ls-remote', ssh_url, connection=ssh, fail=True)
+    role('guest')
+    assert b'refs/heads/trunk' in git('ls-remote', neighbor, connection=connection)
+    git('push', url, 'HEAD:' + target, connection=connection, fail=True)
+    # Explicitly re-add the guest. A separate direct write survives team withdrawal.
+    replace([write])
+    git('push', url, 'HEAD:' + target, connection=connection)
+    direct('write')
+    replace([])
+    git('push', url, ':' + target, connection=connection)
+    direct('none')
+    role('none')
+    role('none', outside)
+    registered, = api('git-keys', token=session)['items']
+    api(f"git-keys/{registered['id']}/remove", {}, session, 204)
+    api('auth/logout', {}, session, 204)
+    print('Team Git: private isolation, read/write, scope, stale edits, locked revocation, direct read and rejoin OK')
 
 
 def personal_tokens(data, admin, repository, root, http, sha, git):
@@ -630,8 +886,8 @@ def exercise(root):
         env = dict(os.environ, GIT_SSH_COMMAND=ssh, GIT_SSH_VARIANT='ssh', GIT_TERMINAL_PROMPT='0',
                    GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.extraHeader', GIT_CONFIG_VALUE_0='Authorization: Bearer ' + admin)
 
-        def git(*args, fail=False, stdin=None):
-            p = subprocess.run(['git', *args], cwd=root, env=env, timeout=30, capture_output=True, input=stdin)
+        def git(*args, fail=False, stdin=None, connection=env):
+            p = subprocess.run(['git', *args], cwd=root, env=connection, timeout=30, capture_output=True, input=stdin)
             assert fail == bool(p.returncode), (args, p.returncode, p.stderr[:500])
             return p.stdout
 
@@ -682,7 +938,7 @@ jobs:
         revoke_upload(http, temporary, lambda: api('auth/logout', {}, temporary, 204))
         locked = max(data.glob('.receive-*'), key=lambda p: p.stat().st_mtime_ns) / 'capacity-only/reference-transaction'
         target = 'refs/heads/key-replaced'
-        with locked_push(locked, root, bare, env, remote, 'HEAD:' + target):
+        with revoke_ssh_fetch(env, remote), locked_push(locked, root, bare, env, remote, 'HEAD:' + target):
             api(f"git-keys/{item['id']}/remove", {}, admin, 204)
             api('git-keys', body, admin, 201)
             replacement, = api('git-keys', token=admin)['items']
@@ -738,6 +994,7 @@ jobs:
         git('push', remote, ':' + target)
         print('Live Git access: mid-upload sign-out and same-key re-registration after ref lock rejected OK')
         organization_push(data, admin, root, env, http, remote, git)
+        team_push(data, admin, root, env, http, remote, git)
         personal_tokens(data, admin, repository['id'], root, http, sha, git)
         git('clone', '-q', remote, 'via-ssh')
         git('clone', '-q', http, 'via-http')

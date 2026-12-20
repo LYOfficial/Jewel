@@ -225,6 +225,13 @@ fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
     router
         .routes(routes!(list_organizations, create_organization))
         .routes(routes!(server_access::roster, server_access::set_role))
+        .routes(
+            routes!(
+                server_access::organization_teams,
+                server_access::save_organization_team
+            )
+            .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .routes(routes!(list_repositories, create_repository))
         .routes(
             routes!(default_branch::preview, default_branch::change)

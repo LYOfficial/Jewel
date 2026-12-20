@@ -173,6 +173,44 @@ def check_oauth(call, directory, admin, member, extra_secrets):
     print('OAuth: real TLS callbacks, original session, stale settings and links, atomic audit and ABA OK')
 
 
+def check_organization_teams(call, spec, admin, alice, org, user_id):
+    path = f'admin/organizations/{org}/teams'
+    repo = call('repositories', dict(owner='team', name='engine'), 201)['repository']
+    initial = call(path)
+    assert initial['members'] == [dict(user_id=user_id, username='alice')]
+    assert initial['repositories'] == [dict(id=repo['id'], name='engine')] and initial['items'] == []
+    grant = dict(repository_id=repo['id'], role='read')
+    create = dict(expected_revision=initial['revision'], team_id=None, name='engineers', user_ids=[user_id], grants=[grant])
+    for token, status in ((None, 401), (alice, 403), (fixture['STATIC'], 403)):
+        call(path, status=status, token=token)
+        call(path, create, status, method='PUT', token=token)
+    call('admin/organizations/missing/teams', status=404)
+    schema = Draft202012Validator(spec).evolve(schema=spec['components']['schemas']['TeamChange'])
+    assert not schema.is_valid(dict(create, grants=[dict(grant, role='owner')]))
+    missing = {k: v for k, v in create.items() if k != 'team_id'}
+    assert not schema.is_valid(missing)
+    api(path, missing, admin, 422, method='PUT')
+    api(path, dict(create, extra=True), admin, 422, method='PUT')
+    api(path, dict(create, name='x' * 65536), admin, 413, method='PUT')
+
+    created = call(path, create, method='PUT')
+    team, = created['items']
+    assert team['id'] and team == dict(id=team['id'], name='engineers', user_ids=[user_id], grants=[grant])
+    assert created['revision'] != initial['revision'] and call(path) == created
+    write = dict(grant, role='write')
+    change = dict(create, expected_revision=created['revision'], team_id=team['id'], grants=[write])
+    call(path, dict(change, name='renamed'), 400, method='PUT')
+    updated = call(path, change, method='PUT')
+    assert updated['items'] == [dict(team, grants=[write])] and updated['revision'] != created['revision']
+    clear = dict(change, user_ids=[], grants=[])
+    assert call(path, clear, 409, method='PUT')['code'] == 'organization_teams_changed'
+    assert call(path) == updated
+    cleared = call(path, dict(clear, expected_revision=updated['revision']), method='PUT')
+    assert cleared['items'] == [dict(team, user_ids=[], grants=[])] and cleared['revision'] != updated['revision']
+    assert call(path) == cleared
+    print('Organization teams: human superadmin, create, immutable name, grant replacement, stale revision and removal OK')
+
+
 def check_default_branch(call, directory, admin, alice, repo, original, oid):
     rid = repo['id']
     bare = directory / 'repos/admin' / (repo['name']+'.git')
@@ -2443,6 +2481,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     call('organizations')
     members = 'admin/organizations/' + org['id'] + '/members'
     call(members, dict(role='guest', user_id=invite['user']['id'], expected_revision=call(members)['revision']))
+    check_organization_teams(call, spec, admin, alice, org['id'], invite['user']['id'])
     repo = call('repositories', dict(owner='admin', name='demo'), 201)['repository']
     call('repositories')
     prefix = 'repositories/' + repo['id']

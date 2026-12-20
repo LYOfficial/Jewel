@@ -107,6 +107,8 @@ pub use server_rotation::ServerRotation;
 mod schedules;
 mod ssh_keys;
 mod task_runs;
+mod teams;
+pub use teams::{TeamChange, TeamGrant, TeamRoster};
 mod usage;
 pub use usage::UsageReport;
 pub mod webhooks;
@@ -1107,6 +1109,7 @@ impl Store {
         }
         tx.commit().await?;
         organization_members::migrate(&pool).await?;
+        teams::migrate(&pool).await?;
         git_access::migrate(&pool).await?;
         repository_creation::migrate(&pool).await?;
         repository_members::migrate(&pool).await?;

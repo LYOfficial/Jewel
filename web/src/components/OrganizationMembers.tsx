@@ -4,17 +4,35 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { ApiError, useFeedback, useLanguage } from "../i18n";
 import type { Api } from "./JewelApp";
+import OrganizationTeams from "./OrganizationTeams";
 import { Empty } from "./RunShared";
 
 type Organization = { id: string; name: string; slug: string };
 type Props = { api: Api; organizations: Organization[]; refresh: () => Promise<void>; manage: boolean };
 type Roster = { revision: string; items: { user_id: string; username: string; role: string | null }[] };
-const roles = ["guest", "reporter", "developer", "maintainer", "owner"] as const;
+const roles = ["team_only", "guest", "reporter", "developer", "maintainer", "owner"] as const;
 type Role = (typeof roles)[number];
+
+function validRoster(data: Roster) {
+  return (
+    typeof data?.revision === "string" &&
+    !!data.revision &&
+    Array.isArray(data.items) &&
+    data.items.every(
+      (item) =>
+        typeof item?.user_id === "string" &&
+        !!item.user_id &&
+        typeof item.username === "string" &&
+        !!item.username &&
+        (item.role === null || typeof item.role === "string"),
+    ) &&
+    new Set(data.items.map((item) => item.user_id)).size === data.items.length
+  );
+}
 
 export default function OrganizationMembers({ api, organizations, refresh, manage }: Props) {
   const { tr } = useLanguage();
-  const [open, setOpen] = useState("");
+  const [open, setOpen] = useState<{ id: string; panel: "members" | "teams" }>();
   const [creating, setCreating] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useFeedback();
@@ -35,7 +53,7 @@ export default function OrganizationMembers({ api, organizations, refresh, manag
       });
       await refresh();
       setCreating(false);
-      setOpen(org.id);
+      setOpen({ id: org.id, panel: "members" });
     } catch (e) {
       setError(e instanceof ApiError && e.status === 400 ? "orgUnavailable" : "operationFailed");
     } finally {
@@ -53,7 +71,7 @@ export default function OrganizationMembers({ api, organizations, refresh, manag
             disabled={busy}
             aria-expanded={creating}
             onClick={() => {
-              setOpen("");
+              setOpen(undefined);
               setError("");
               setCreating(!creating);
             }}
@@ -90,30 +108,43 @@ export default function OrganizationMembers({ api, organizations, refresh, manag
         </form>
       )}
       {!creating && !organizations.length && <Empty title={tr("noOrganizations")} />}
-      {organizations.map((org) => (
-        <div className="border-b border-[var(--line2)] p-4 last:border-0" key={org.id}>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="min-w-0 flex-1">
-              <b>{org.name}</b>
-              <p className="j-muted text-xs">{org.slug}</p>
+      {organizations.map((org) => {
+        const active = open?.id === org.id ? open.panel : undefined;
+        return (
+          <div
+            className="border-b border-[var(--line2)] p-4 last:border-0"
+            key={org.id}
+            role="group"
+            aria-label={org.slug}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 flex-[1_1_8rem]">
+                <b>{org.name}</b>
+                <p className="j-muted text-xs">{org.slug}</p>
+              </div>
+              {manage &&
+                (["members", "teams"] as const).map((panel) => (
+                  <button
+                    key={panel}
+                    className="j-btn j-btn-sm"
+                    disabled={busy}
+                    aria-expanded={active === panel}
+                    onClick={() => {
+                      setCreating(false);
+                      setOpen(active === panel ? undefined : { id: org.id, panel });
+                    }}
+                  >
+                    {tr(active === panel ? "close" : panel === "members" ? "orgMembers" : "orgTeams")}
+                  </button>
+                ))}
             </div>
-            {manage && (
-              <button
-                className="j-btn j-btn-sm"
-                disabled={busy}
-                aria-expanded={open === org.id}
-                onClick={() => {
-                  setCreating(false);
-                  setOpen(open === org.id ? "" : org.id);
-                }}
-              >
-                {tr(open === org.id ? "close" : "orgMembers")}
-              </button>
+            {manage && active === "members" && <Members api={api} org={org} busy={busy} setBusy={setBusy} />}
+            {manage && active === "teams" && (
+              <OrganizationTeams api={api} org={org} busy={busy} setBusy={setBusy} />
             )}
           </div>
-          {manage && open === org.id && <Members api={api} org={org} busy={busy} setBusy={setBusy} />}
-        </div>
-      ))}
+        );
+      })}
     </section>
   );
 }
@@ -138,6 +169,7 @@ function Members({
   const [saved, setSaved] = useState("");
   const [error, setError] = useFeedback();
   const labels = {
+    team_only: tr("orgTeamOnly"),
     guest: tr("orgGuest"),
     reporter: tr("orgReporter"),
     developer: tr("orgDeveloper"),
@@ -152,9 +184,12 @@ function Members({
   const member = roster?.items.find((item) => item.user_id === user);
   useEffect(() => {
     const controller = new AbortController();
-    api<Roster>(url, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) })
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+    api<Roster>(url, { signal, cache: "no-store" }, 200)
       .then((data) => {
-        if (!controller.signal.aborted) setRoster(data);
+        signal.throwIfAborted();
+        if (!validRoster(data)) throw new Error();
+        setRoster(data);
       })
       .catch(() => {
         if (!controller.signal.aborted) setError("operationFailed");
@@ -171,16 +206,21 @@ function Members({
   async function apply(event: FormEvent) {
     event.preventDefault();
     if (!member || !roster || !role || busy || role === member.role) return;
-    if (!confirm(tr("orgConfirm", member.username, org.slug, label(member.role), label(role === "none" ? null : role))))
-      return;
+    const prompt = tr("orgConfirm", member.username, org.slug, label(member.role), label(role === "none" ? null : role));
+    if (!confirm(role === "none" ? `${prompt}\n${tr("orgTeamRemoval")}` : prompt)) return;
     setBusy(true);
     setSaved("");
     try {
-      const result = await api<Roster>(url, {
-        method: "POST",
-        signal: AbortSignal.timeout(15000),
-        body: JSON.stringify({ user_id: user, expected_revision: roster.revision, role }),
-      });
+      const signal = AbortSignal.timeout(15000);
+      const body = JSON.stringify({ user_id: user, expected_revision: roster.revision, role });
+      const result = await api<Roster>(url, { method: "POST", signal, body }, 200);
+      signal.throwIfAborted();
+      if (
+        !validRoster(result) ||
+        result.revision === roster.revision ||
+        result.items.find((item) => item.user_id === user)?.role !== (role === "none" ? null : role)
+      )
+        throw new Error();
       setRoster(result);
       choose("");
       setSaved(member.username);
@@ -193,7 +233,11 @@ function Members({
     }
   }
   return (
-    <form onSubmit={apply} className="mt-3 grid min-w-0 gap-3" aria-label={tr("orgMembers")}>
+    <form
+      onSubmit={apply}
+      className="mt-3 grid min-w-0 grid-cols-1 gap-3 max-[820px]:[&_.j-input]:h-11 max-[820px]:[&_.j-input]:text-base"
+      aria-label={tr("orgMembers")}
+    >
       <p className="j-muted text-xs leading-5">{tr("orgPolicy")}</p>
       {roster ? (
         <>
@@ -242,7 +286,9 @@ function Members({
                   <option value="">{tr("role")}</option>
                   {roles.map((value) => (
                     <option value={value} key={value}>
-                      {labels[value]} · {tr(value === "guest" || value === "reporter" ? "readOnly" : "gitTokenWrite")}
+                      {labels[value]}
+                      {value !== "team_only" &&
+                        ` · ${tr(value === "guest" || value === "reporter" ? "readOnly" : "gitTokenWrite")}`}
                     </option>
                   ))}
                   {member.role !== null && <option value="none">{tr("remove")}</option>}

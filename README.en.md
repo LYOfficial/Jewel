@@ -11,6 +11,8 @@ Start with the [Compose quick start](docs/OPERATIONS.md#compose-quick-start) or 
 [Offline backups](docs/OPERATIONS.md#backup-and-restore) include SQLite, Git and
 the effective server settings. Keep the master key separately.
 
+In [independent Ubuntu 22.04, Ubuntu 24.04 and Debian 12 guests](https://github.com/LYOfficial/Jewel/actions/runs/50265348533), `2ce17e1` took 8.16–9.69 seconds from local archive load to readiness, including key generation and startup. VM setup, downloads and Docker installation were timed separately. Each guest passed the private push, cross-volume restore and all 16 demo scenarios.
+
 The web interface is built with Next.js, React, TypeScript, and Tailwind CSS. It is statically exported during the Docker build and embedded in the Rust binary. Sign in with the bootstrap administrator account and change its password before managing infrastructure.
 
 The [Compose demo](scripts/e2e-demo.sh) exercises Git Smart HTTP, SSH workers, Agent review and rework, tested merges, deployment and rollback, Harness evaluation, Docker management, imports and HTTPS forwarding through an enrolled deployment node. It uses a scripted model and Pebble. For HTTPS, create a [personal Git token](docs/OPERATIONS.md#personal-git-tokens) scoped to one repository. [Git over SSH](docs/OPERATIONS.md#git-over-ssh) is optional and supports personal Ed25519 keys.

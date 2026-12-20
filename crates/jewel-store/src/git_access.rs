@@ -39,14 +39,25 @@ pub struct GitKey {
 }
 
 #[derive(sqlx::FromRow)]
-struct CodeRoles {
+pub(super) struct CodeRoles {
     git_role: String,
+    visibility: String,
+    team_role: Option<String>,
     direct_role: Option<String>,
 }
 
 impl CodeRoles {
+    pub(super) fn inherited(&self) -> RepositoryAccess {
+        // A team-only membership must not mask baseline signed-in visibility.
+        let org = match (self.git_role.as_str(), self.visibility.as_str()) {
+            ("team_only", "public" | "internal") => RepositoryAccess::Read,
+            _ => RepositoryAccess::inherited(&self.git_role),
+        };
+        org.max(RepositoryAccess::direct(self.team_role.as_deref()))
+    }
+
     fn effective(&self) -> RepositoryAccess {
-        RepositoryAccess::inherited(&self.git_role)
+        self.inherited()
             .max(RepositoryAccess::direct(self.direct_role.as_deref()))
     }
 }
@@ -171,7 +182,7 @@ impl Store {
                 .collect());
         };
         let rows = sqlx::query_as::<_, AccessRow>(
-            "SELECT * FROM repository_code_access WHERE user_id=? AND (git_role <> 'none' OR direct_role IS NOT NULL) ORDER BY created_at DESC, id DESC"
+            "SELECT * FROM repository_team_access WHERE user_id=? AND (git_role <> 'none' OR direct_role IS NOT NULL) ORDER BY created_at DESC, id DESC"
         )
         .bind(user)
         .fetch_all(db)
@@ -209,7 +220,7 @@ impl Store {
         write: bool,
     ) -> Result<bool, StoreError> {
         let resolved = sqlx::query_as::<_, CodeRoles>(
-            "SELECT git_role,direct_role FROM repository_code_access WHERE user_id=? AND owner=? AND name=?",
+            "SELECT git_role,visibility,team_role,direct_role FROM repository_team_access WHERE user_id=? AND owner=? AND name=?",
         )
         .bind(user)
         .bind(owner)
@@ -234,6 +245,45 @@ impl super::DashboardRead {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn team_access_unions_grants_without_crossing_namespaces() -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("jewel-teams-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await?;
+        sqlx::raw_sql("INSERT INTO users(id,username,display_name) VALUES('u','alice','Alice');
+            INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('u','unused',0);
+            INSERT INTO organizations(id,slug,name) VALUES('o','acme','Acme'),('b','beta','Beta');
+            INSERT INTO organization_memberships VALUES('o','u','team_only'),('b','u','team_only');
+            INSERT INTO repositories(id,owner,name,default_branch,visibility) VALUES
+                ('1','acme','site','main','private'),('2','acme','docs','main','internal'),
+                ('3','acme','api','main','public'),('4','acme','db','main','private');
+            INSERT INTO organization_teams(id,organization_id,name) VALUES ('r','o','readers'),('w','o','writers');
+            INSERT INTO team_members(team_id,user_id) VALUES ('r','u'),('w','u');
+            INSERT INTO team_grants(team_id,repository_id,role) VALUES ('r','1','read'),('w','1','write');
+            INSERT INTO repository_grants VALUES('1','u','read');")
+            .execute(&store.pool).await?;
+        let repos = Store::repositories_for(&mut *store.pool.acquire().await?, Some("u")).await?;
+        assert_eq!(repos.len(), 3);
+        for repo in repos {
+            assert!(!repo.can_manage_members && !repo.project_access);
+            assert_eq!(repo.can_push, repo.repository.id == "1");
+        }
+        assert!(store.git_access("u", "acme", "site", true).await?);
+        assert!(!store.git_access("u", "acme", "db", false).await?);
+        sqlx::raw_sql("DELETE FROM repository_grants; DELETE FROM team_members WHERE team_id='w';")
+            .execute(&store.pool)
+            .await?;
+        assert!(store.git_access("u", "acme", "site", false).await?);
+        assert!(!store.git_access("u", "acme", "site", true).await?);
+        // A restored or reassigned repository must not inherit its old owner's teams.
+        sqlx::query("UPDATE repositories SET owner='beta' WHERE id='1'")
+            .execute(&store.pool)
+            .await?;
+        assert!(!store.git_access("u", "beta", "site", false).await?);
+        store.pool.close().await;
+        crate::remove_fixture_files(path);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn git_access_respects_org_roles_visibility_and_account_kind() {
@@ -276,6 +326,7 @@ mod tests {
                 .is_empty()
         );
         for (name, read, write) in [
+            ("team_only", false, false),
             ("guest", true, false),
             ("read", true, false),
             ("reporter", true, false),

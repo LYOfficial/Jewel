@@ -55,6 +55,8 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 
 在已安装 Docker 与 Compose 插件的 Linux 上，从仓库根目录运行。新安装可以从源码构建；Linux amd64 也可[导入同一版本通过验收的镜像](docs/OPERATIONS.md#install-from-a-verified-archive)，跳过本机编译。
 
+Ubuntu 22.04、24.04 和 Debian 12 的[独立虚拟机验收](https://github.com/LYOfficial/Jewel/actions/runs/50265348533)中，`2ce17e1` 从加载本地归档到首次就绪耗时 8.16–9.69 秒。计时包含生成主密钥和启动，虚拟机准备、下载和 Docker 安装另计。三套系统均通过私有推送、跨卷恢复和 16 步演示。
+
 ```sh
 docker compose build jewel
 docker compose run --rm --no-deps --pull never jewel gen-master-key

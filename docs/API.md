@@ -348,6 +348,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/external-identities/{provider}/unlink` | `{expected_revision}` removes the caller's exact link and aliases while preserving a login method. Returns `{ok:true,provider,removed_revision}`. 4 KiB limit. |
 | GET/POST | `/api/v1/organizations` | List or create organization records |
 | GET/POST | `/api/v1/admin/organizations/{id}/members` | Human superadmin session: read candidates or change one organization-wide role using the current roster revision. |
+| GET/PUT | `/api/v1/admin/organizations/{id}/teams` | Human superadmin session: list teams or replace one team's membership and repository permissions. |
 | GET | `/api/v1/import-authorizations` | `{items}`: unclaimed, unexpired authorizations for this session, without provider tokens. |
 | POST | `/api/v1/import-authorizations/{id}/revoke` | No body. 204 discards an unused local authorization. Unknown, already claimed or another session: 404. |
 | POST | `/api/v1/import-jobs/discover` | Send `access` directly: `{provider,pat}` or `{provider,grant}` → accessible sources, destination owners and organization diagnostics |
@@ -672,6 +673,20 @@ POST `{user_id,role,expected_revision}` to the same endpoint. `guest` and `repor
 
 If an older database contains a user and an organization with the same name, the organization owns that namespace. The matching username grants neither personal project access nor a personal import destination. Authorized organization imports remain available.
 
+### Organization teams
+
+Use `team_only` on the membership endpoint for an organization member with no organization-wide Git grant. Removing membership (`none`) also drops all of that user's team memberships in this organization. Rejoining does not restore them. Changing a role without leaving keeps existing teams.
+
+`GET /api/v1/admin/organizations/{id}/teams` returns `{revision,members:[{user_id,username}],repositories:[{id,name}],items:[{id,name,user_ids,grants}]}`. Both methods require a signed-in human superadmin. Use the IDs and revision from this response.
+
+`PUT` creates one team with `team_id: null`. For an update pass the existing ID and unchanged name. Supply both complete arrays, including empty arrays to clear members or grants. For example:
+
+```json
+{"expected_revision":"<revision>","team_id":null,"name":"docs","user_ids":["<user-id>"],"grants":[{"repository_id":"<repository-id>","role":"read"}]}
+```
+
+Only `read` and `write` are valid. The 64 KiB request limit applies to the entire body. Success returns the new roster (200) and records `organization.team` with the previous state and new assignments in the same transaction. Reload on 409 (`organization_teams_changed`) or an uncertain response before considering another write. Team changes also invalidate stale organization and repository membership forms. The strongest applicable grant wins; teams cannot grant repository administration or personal project access.
+
 ### Repository members
 
 `GET /api/v1/repositories/{id}/members` uses the repository ID and returns `{revision,visibility,can_assign_admin,items:[{username,role,inherited}]}`. Only direct assignments appear. `inherited` is the code access remaining without the grant (`none`, `read` or `write`). Both methods require a human session after password setup and return `Cache-Control: no-store`.
@@ -682,7 +697,7 @@ POST `{username,role,expected_revision}` to the same endpoint. Use the exact log
 
 Personal owners and instance superadmins can POST `{visibility,expected_revision}` to `/api/v1/repositories/{id}/visibility` using a human session. Use the revision from `GET /api/v1/repositories/{id}/members`. Success returns the updated roster with recalculated inherited access. The change and `repository.visibility` audit commit together. Invalid visibility returns 400, insufficient access 403, unchanged or stale settings 409 (`repository_visibility_changed`). Read the roster again before retrying. Visibility and membership share a revision, including changes reverted to their original values.
 
-`private` removes the baseline read grant. Both `internal` and `public` allow all signed-in human members to browse and clone code, including history. Neither allows anonymous access. Direct grants and organization roles continue to apply.
+`private` removes the baseline read grant. Both `internal` and `public` allow all signed-in human members to browse and clone code, including history. Neither allows anonymous access. Direct grants, teams and organization roles continue to apply.
 
 ### Server permissions
 
@@ -697,7 +712,7 @@ write automatically. This comparison checks current values, not edit history.
 
 After first login, POST `{username,password}` to `/api/v1/auth/change-password`. Members keep their assigned username. Other sessions expire. Member bootstrap returns readable repositories, personal tasks, Runs and pull requests, bound models without endpoints or key suffixes, permitted servers (with `permissions`) and filtered deployments. Member Run detail includes `can_control` for their own dispatches. Delegated Jobs are presubmit only; access to Job details, logs, streams and artifacts requires a current grant.
 
-Repository discovery uses the Git read policy. Signed-in humans see their own repositories, direct and organization grants, and `internal` and `public` code. Both visibility levels require authentication. `can_push` allows code writes subject to branch protection; `can_manage_members` allows roster access; `project_access` marks the personal or instance administrator project view. These flags never replace server-side checks. Organization and repository roles alone do not grant Issue, pull request, task, Run, model or deployment access. The code-only view supports tree, blob, search, commits and branches. Read-only users can issue read-only personal Git tokens for these repositories.
+Repository discovery uses the Git read policy. Signed-in humans see their own repositories, direct, team and organization grants, and `internal` and `public` code. Both visibility levels require authentication. `can_push` allows code writes subject to branch protection; `can_manage_members` allows roster access; `project_access` marks the personal or instance administrator project view. These flags never replace server-side checks. Organization, team and repository roles alone do not grant Issue, pull request, task, Run, model or deployment access. The code-only view supports tree, blob, search, commits and branches. Read-only users can issue read-only personal Git tokens for these repositories.
 
 Notifications are a current view, not an audit history. Items contain `id,kind,resource,state,title,context,run_id,created_at,unread`. `resource` identifies a Run (`run`), PR (`review`, `signature`), Job (`job`), deployment (`deployment`) or server (`server`). An open local PR is not an assignment: only `signature` names a missing human approval from a checked automatic merge. Imported discussions and pending automated reviews are excluded. A host operator without repository access receives no Run link (`run_id: null`). Failed managed deliveries and rollbacks replace their corresponding Run alerts when the deployment is visible. Reads are personal and do not approve, retry or otherwise change the resource. Replacement occurrences have new IDs; the client must submit the IDs it displayed.
 

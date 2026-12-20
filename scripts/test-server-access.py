@@ -561,7 +561,7 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
     issue = api(path + 'issues', dict(title='Private issue', body='project only'), admin, 201)['id']
 
     def role(value):
-        lang = {'reporter': 'en', 'developer': 'zh-TW', None: 'zh-CN'}[value]
+        lang = {'team_only': 'zh-CN', 'reporter': 'en', 'developer': 'zh-TW', None: 'zh-CN'}[value]
         page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
         messages = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
         form.locator('select[name=user]').select_option(alice)
@@ -581,7 +581,7 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
         snapshot = api('bootstrap', token=user)
         assert snapshot['repositories'] == api('repositories', token=user)['items']
         seen = {r['id']: (r['can_push'], r['project_access']) for r in snapshot['repositories']}
-        assert seen.get(ids['code']) == ((value == 'developer', False) if value else None)
+        assert seen.get(ids['code']) == ((value == 'developer', False) if value in ('reporter', 'developer') else None)
         assert seen[ids['docs']] == seen[ids['team']] == (False, False)
         assert not any(r['owner'] == 'bob' and r['name'] == 'demo' for r in snapshot['repositories'])
         assert all(t['id'] != task for t in snapshot['tasks']) and all(r['id'] != run for r in snapshot['runs'])
@@ -591,6 +591,8 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
         api('pull-requests', dict(params, source_branch='topic'), user, 403)
         api(path+'issues', dict(title='denied'), user, 403)
 
+    role('team_only')
+    check_team_editor(page, base, admin, user, org, alice, ids['code'])
     role('reporter')
     check_code_refs(bare, git, path, user, head)
     assert api(path+'search', dict(branch='main', expected_head=head, query='shared'), user)['items']
@@ -669,7 +671,8 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
     with closing(sqlite3.connect(directory / 'jewel.db')) as db:
         changes = [json.loads(e) for e, in db.execute("SELECT event FROM audit_log WHERE event LIKE '%organization.role%' ORDER BY id")]
         assert [(e['previous'], e['role']) for e in changes] == [
-            (None, 'guest'), ('guest', None), (None, 'reporter'), ('reporter', 'developer'), ('developer', None)]
+            (None, 'guest'), ('guest', None), (None, 'team_only'), ('team_only', 'reporter'),
+            ('reporter', 'developer'), ('developer', None)]
         assert all(e['actor'] == manager and e['user_id'] == alice and e['organization_id'] == org for e in changes)
     print('Organization roles: three locales, superadmin session, cancelled changes, stale revision and audit OK')
     api(path+'branches', token=user, status=403)
@@ -715,6 +718,108 @@ def check_repository_visibility(directory, base, member, admin, user, alice, pag
     assert api('tasks/'+tid, token=user)['id'] == tid
     assert api('bootstrap', token=user)['models'] == allocated
     print('Legacy organization collision: personal listings, detail and mutations isolated OK')
+
+
+def check_team_editor(page, base, admin, user, org, alice, repo):
+    path = f'admin/organizations/{org}/teams'
+    url = base + '/api/v1/' + path
+    card = page.get_by_role('group', name='shared', exact=True)
+    form = card.locator('form:has(select[name=team_id])')
+    member = form.get_by_role('checkbox', name='@alice', exact=True)
+    grant = form.get_by_role('combobox', name='shared/code', exact=True)
+    submit = form.locator('[type=submit]')
+
+    def confirm():
+        page.once('dialog', lambda d: d.accept())
+        submit.click()
+
+    def visible():
+        return [(r['can_push'], r['project_access']) for r in api('bootstrap', token=user)['repositories'] if r['id'] == repo]
+
+    card.get_by_role('button', name=m['orgTeams']).click()
+    field = form.locator('[name=name]')
+    field.fill('..')
+    expect(submit).to_be_disabled()
+    field.fill('writers')
+    member.check()
+    grant.select_option('read')
+    page.once('dialog', lambda d: d.dismiss())
+    submit.click()
+    assert api(path, token=admin)['items'] == []
+    with page.expect_response(url) as created:
+        confirm()
+    assert created.value.status == 200 and 'no-store' in created.value.headers['cache-control']
+    state = created.value.json()
+    assert state == api(path, token=admin) and visible() == [(False, False)]
+    expect(form.get_by_role('status')).to_have_text(m['teamSaved'].format('writers'))
+    page.reload()
+    card.get_by_role('button', name=m['orgTeams']).click()
+    for lang, width in [('zh-CN', 390), ('zh-TW', 360), ('en', 1440)]:
+        page.set_viewport_size(dict(width=width, height=844))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        catalog = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        expect(form.get_by_text(catalog['teamPolicy'], exact=True)).to_be_visible()
+        expect(member).to_be_checked()
+        expect(grant).to_have_value('read')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+    # A competing edit invalidates this confirmation; the UI must require a fresh read.
+    grant.select_option('write')
+    changed = dict(team_id=state['items'][0]['id'], name='writers', user_ids=[alice], grants=[],
+                   expected_revision=state['revision'])
+    api(path, changed, admin, method='PUT')
+    with page.expect_response(url) as stale:
+        confirm()
+    assert stale.value.status == 409 and not visible()
+    expect(card.get_by_role('alert')).to_have_text(catalog['teamChanged'])
+    card.get_by_role('button', name=catalog['teamReload']).click()
+    expect(grant).to_have_value('')
+
+    # Commit a real PUT but drop its receipt. Reload must recover without a second PUT.
+    calls = []
+
+    def lost(route):
+        calls.append(route.request.method)
+        if route.request.method == 'PUT':
+            assert route.fetch().status == 200
+            route.abort()
+        else:
+            route.continue_()
+
+    grant.select_option('write')
+    page.route(url, lost)
+    try:
+        confirm()
+        expect(card.get_by_role('alert')).to_have_text(catalog['teamUnknown'])
+        expect(submit).to_have_count(0)
+        card.get_by_role('button', name=catalog['teamReload']).click()
+        expect(grant).to_have_value('write')
+        assert calls == ['PUT', 'GET'] and visible() == [(True, False)]
+    finally:
+        page.unroute(url, lost)
+
+    # Even a correct target and revision cannot authenticate a partial directory.
+    def partial(route):
+        response = route.fetch()
+        assert response.status == 200
+        route.fulfill(response=response, json=dict(response.json(), repositories=[]))
+
+    page.route(url, partial, times=1)
+    form.get_by_role('button', name=catalog['teamClearGrants']).click()
+    confirm()
+    expect(card.get_by_role('alert')).to_have_text(catalog['teamUnknown'])
+    card.get_by_role('button', name=catalog['teamReload']).click()
+    expect(grant).to_have_value('')
+    assert not visible()
+    form.get_by_role('button', name=catalog['teamClearMembers']).click()
+    with page.expect_response(url) as saved:
+        confirm()
+    assert saved.value.status == 200 and not visible()
+    expect(member).not_to_be_checked()
+    expect(grant).to_have_value('')
+    page.set_viewport_size(dict(width=375, height=812))
+    card.get_by_role('button', name=catalog['orgMembers']).click()
+    print('Team UI: create, reload, three locales, stale edits, lost receipt, clear and member readback OK')
 
 
 def check_collaborators(directory, base, page, member, admin, user, repo, org, alice):

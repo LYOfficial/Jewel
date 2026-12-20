@@ -42,7 +42,7 @@ pub struct Roster {
 pub struct RoleChange {
     pub user_id: String,
     pub expected_revision: String,
-    #[schema(pattern = "^(guest|reporter|developer|maintainer|owner|none)$")]
+    #[schema(pattern = "^(team_only|guest|reporter|developer|maintainer|owner|none)$")]
     pub role: String,
 }
 
@@ -88,7 +88,9 @@ impl Store {
         let actor = admin_session(&mut tx, session).await?;
         let role = match change.role.as_str() {
             "none" => None,
-            value @ ("guest" | "reporter" | "developer" | "maintainer" | "owner") => Some(value),
+            value @ ("team_only" | "guest" | "reporter" | "developer" | "maintainer" | "owner") => {
+                Some(value)
+            }
             _ => return Err(StoreError::InvalidValue("organization role".into())),
         };
         let current = roster(&mut tx, org).await?;

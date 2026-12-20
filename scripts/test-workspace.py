@@ -210,6 +210,27 @@ assert not queued['run_checks'] and queued['run_oid'] is None
 print('Human Git parent, private checkout, fresh attempt, combined review and single publication OK')
 
 
+def check_retry(page, url, shipped, job, worker):
+    from playwright.sync_api import expect
+
+    page.goto(f'{url}/#/run/{shipped}?job={job}')
+    page.locator('[data-job-attempts-toggle]').click()
+    expect(page.locator('[data-job-attempt]')).to_have_count(2)
+    select = page.locator('select[data-job-log-filter]')
+    for number, marker in [('1', 'retrying'), ('2', '[REDACTED]health version OK')]:
+        expect(page.locator(f'[data-job-attempt="{number}"] code')).to_have_text(worker)
+        select.select_option(number)
+        expect(select).to_have_value(number)
+        expect(page.locator(f'[data-job-log-attempt]:not([data-job-log-attempt="{number}"])')).to_have_count(0)
+        # The marker can span multiple worker polls. Omit the display labels.
+        rows = page.locator(f'[data-job-log-attempt="{number}"]')
+        page.wait_for_function('''([selector,marker]) => Array.from(document.querySelectorAll(selector),
+            row => Array.from(row.childNodes).filter(n => n.nodeType === 3).map(n => n.data).join('')
+        ).join('').includes(marker)''', arg=[f'[data-job-log-attempt="{number}"]', marker], timeout=10000)
+        assert all('mask-example' not in text for text in rows.all_text_contents())
+    print('Chromium: matched both worker assignments to the failed and successful sandbox logs OK')
+
+
 def browser_handoff(browser, account):
     from playwright.sync_api import expect
 
@@ -264,6 +285,7 @@ def browser_handoff(browser, account):
     expect(page.get_by_text(messages['relayReused'])).to_be_visible()
     expect(page.locator(f'.j-deployment-detail a[href="#/run/{shipped}"]')).to_be_visible()
     print('Chromium: cross-region fallback, exact managed deployment link and confirmed transfer OK')
+    check_retry(page, url, shipped, *sys.argv[4:6])
     page.goto(url + '/#/')
     page.locator('main > header').get_by_role('button', name=messages['newTask'], exact=True).click()
     form = page.locator('dialog.j-task')

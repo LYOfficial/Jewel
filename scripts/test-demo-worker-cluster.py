@@ -12,12 +12,13 @@ import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
+import demo_worker_jobs as compose
 import demo_worker_vms as vms
 from demo_worker_cluster import digest, enroll, runtime
 from demo_worker_merge import workflow
-from demo_worker_verify import MASK_CANARY, check_logs
+from demo_worker_verify import MASK_CANARY, check_logs, read_attempts
 
 
 SHA = 'a' * 40
@@ -114,22 +115,62 @@ status=$2
         proof = f'worker-sandbox-ok report {SHA} {revision}'
         mac = hmac.digest(secret.encode(), proof.encode(), 'sha256').hex()
         output = f'{proof}\ninjected {mac}\nmask [REDACTED]\n'
-        for fault in (None, 'mac', 'mask', 'fragment', 'order'):
+        for fault in (None, 'mac', 'mask', 'fragment', 'order', 'attempt'):
             with self.subTest(fault=fault):
                 content = output.replace(mac, '0' * 64) if fault == 'mac' else output
                 if fault == 'mask':
                     content = content.replace('[REDACTED]', MASK_CANARY)
-                rows = [dict(job_id='id', sequence=i, stream='stdout', content=part)
+                rows = [dict(job_id='id', sequence=i, stream='stdout', content=part, attempt=1)
                         for i, part in enumerate((content[:-5], content[-5:]))]
                 if fault == 'fragment':
-                    rows.append(dict(job_id='id', sequence=2, stream='stderr', content=secret[:14]))
+                    rows.append(dict(job_id='id', sequence=2, stream='stderr', content=secret[:14], attempt=1))
                 if fault == 'order':
                     rows.reverse()
+                if fault == 'attempt':
+                    rows[-1]['attempt'] = True
                 if fault is None:
-                    check_logs(rows, 'id', 'report', SHA, revision, secret)
+                    check_logs(rows, 'id', 'report', SHA, revision, secret, 1)
                 else:
                     with self.assertRaises(RuntimeError):
-                        check_logs(rows, 'id', 'report', SHA, revision, secret)
+                        check_logs(rows, 'id', 'report', SHA, revision, secret, 1)
+
+    def test_log_attempts(self):
+        job = dict(id='id', run_id='run', attempts=1, state_version=2, runner_server_id='worker',
+                   started_at='2026-01-01 00:00:00', finished_at='2026-01-01 00:00:01')
+        assignment = dict(attempt=1, server_id='worker', name='worker-a', role='worker',
+                          claimed_at=1767225600, ended_at=1767225601, state='succeeded')
+        request = Mock(return_value=dict(job_id='id', run_id='run', attempts=1, state_version=2, items=[assignment]))
+        receipt = read_attempts(request, {'linux': job})
+        request.assert_called_once_with('jobs/id/attempts')
+        attempt = receipt['linux']['items'][0]['attempt']
+        revision = 'b' * 40
+        for cluster in (True, False):
+            proof = f'worker-sandbox-ok linux {SHA} {revision}\n' if cluster else f'worker-sandbox-ok linux {revision}\n'
+            rows = [dict(job_id='id', sequence=i, attempt=1, stream=stream, content=content)
+                    for i, (stream, content) in enumerate((('stdout', proof[:10]), ('stderr', 'checkout\n'),
+                                                           ('stdout', proof[10:])))]
+            if cluster:
+                check_logs(rows, 'id', 'linux', SHA, revision, 'e' * 64, attempt)
+            else:
+                api = Mock(return_value=dict(items=rows))
+                compose.check_logs(api, 'id', 'linux', revision, job['attempts'])
+                self.assertEqual(api.call_args_list, [call('jobs/id/logs')] * 2)
+            for index in range(len(rows)):
+                for value in ('missing', None, True, False, 1.0, '1', 0, -1, 2):
+                    with self.subTest(cluster=cluster, index=index, value=value):
+                        bad = [row.copy() for row in rows]
+                        if value == 'missing':
+                            del bad[index]['attempt']
+                        else:
+                            bad[index]['attempt'] = value
+                        if cluster:
+                            with self.assertRaisesRegex(RuntimeError, 'invalid log attempt'):
+                                check_logs(bad, 'id', 'linux', SHA, revision, 'e' * 64, attempt)
+                        else:
+                            for pages in ([bad, rows], [rows, bad]):
+                                api = Mock(side_effect=[dict(items=page) for page in pages])
+                                with self.assertRaisesRegex(SystemExit, 'invalid log attempt'):
+                                    compose.check_logs(api, 'id', 'linux', revision, job['attempts'])
 
     def test_release_inputs(self):
         with tempfile.TemporaryDirectory() as temp:

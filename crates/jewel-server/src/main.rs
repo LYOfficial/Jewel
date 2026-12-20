@@ -4086,6 +4086,8 @@ fn default_artifact_chunk_size() -> u64 {
 }
 
 /// Read retained log segments in sequence order.
+/// The one-based attempt is null for legacy output and retention boundaries.
+/// Continue with the sequence cursor across attempts, including hidden segments.
 #[utoipa::path(get, path = "/api/v1/jobs/{id}/logs", tag = "Jobs", params(ReplayQuery),
     responses((status = 200, body = openapi::Items<jewel_store::JobLogRecord>), (status = 400), (status = 404)))]
 async fn get_job_logs(
@@ -4482,6 +4484,7 @@ async fn relay_artifact_remove(
 }
 
 /// SSE: each data field is one JobLogRecord, with its sequence as id.
+/// Attempt numbers match the JSON log. Filter after advancing the shared cursor.
 #[utoipa::path(get, path = "/api/v1/jobs/{id}/logs/stream", tag = "Jobs",
     params(ReplayQuery, ("Last-Event-ID" = Option<String>, Header, description = "Nonnegative sequence; nonempty values override after")),
     responses((status = 200, body = String, content_type = "text/event-stream"), (status = 400), (status = 404)))]

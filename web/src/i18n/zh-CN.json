@@ -547,6 +547,7 @@
   "workflowChanged": "默认分支已更新。请核对新版本后重新运行。",
   "workflowUncertain": "尚未收到回执。请重试原请求，已提交的作业不会重复创建。",
   "jobBudget": "已尝试 {0} 次 · 每次限时 {1} 分钟",
+  "jobAttempt": "领取次数",
   "workerHistory": "工作机分配历史",
   "assignmentHint": "分配记录不能证明作业已执行。",
   "historyGap": "历史不全",

@@ -380,6 +380,10 @@ CPU time and total jobs across batches need separate controls.
 
 ### Job log retention
 
+In **Run → Jobs**, expand a job and select an attempt number to compare its output with a retry. All log readers can do this. The menu lists attempts with retained output. When the log also contains older segments without an attempt number, select **Unknown** to isolate them. A log containing only legacy output shows each segment as unknown. Selecting a filter keeps the stream open. Select **All** to see messages that arrived for other attempts. Expiry clears the filter and earlier output together.
+
+The first upgrade adds a nullable column with a constraint. SQLite may scan existing `job_logs` while holding the write lock. For large logs, allow time for that check and take a backup before the maintenance window. Older controllers omit the column on write. Reopening the database with the new controller preserves previously recorded numbers and leaves unattributed output unknown.
+
 By default Jewel keeps job logs indefinitely (`jobs.log_retention_days = 0`).
 To expire logs 30 days after the job finishes, set `log_retention_days = 30`
 under `[jobs]` or set `JEWEL_JOBS_LOG_RETENTION_DAYS=30` in the Compose

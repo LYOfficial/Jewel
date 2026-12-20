@@ -19,12 +19,10 @@ import { subscribe, type ReplayState } from "./replay";
 import { requestId } from "./requestId";
 import ArtifactList, { type JobArtifact } from "./ArtifactList";
 import { useResource } from "./useResource";
-import { VirtualLog } from "./VirtualLog";
+import JobLogView, { type JobLog } from "./JobLogView";
 
 const RetryGroup = lazy(() => import("./RetryGroup"));
 const JobAttempts = lazy(() => import("./JobAttempts"));
-
-type JobLog = { job_id: string; sequence: number; stream: string; content: string; created_at: string };
 
 type WorkflowUsage = {
   running?: number;
@@ -810,6 +808,55 @@ function JobControls({ job, api, refresh }: { job: Job; api: Api; refresh: () =>
   );
 }
 
+// Mount one reader per expanded job. Closing or switching jobs discards both
+// the buffer and any pending updates from the previous subscription.
+function JobOutput({ api, job, admin, showHistory }: { api: Api; job: Job; admin: boolean; showHistory: boolean }) {
+  const { tr } = useLanguage();
+  const [logs, setLogs] = useState<JobLog[]>([]);
+  const [stream, setStream] = useState<ReplayState>();
+  useEffect(() => {
+    const expired = (row: JobLog) => row.stream === "expired" && row.content === "" && row.attempt == null;
+    return subscribe<JobLog>(
+      `/api/v1/jobs/${encodeURIComponent(job.id)}/logs/stream`,
+      -1,
+      (rows) => {
+        const boundary = rows.findLastIndex(expired);
+        setLogs((current) => (boundary < 0 ? current.concat(rows) : rows.slice(boundary)));
+      },
+      (state) => {
+        if (state === "stopped") setLogs([]);
+        setStream(state);
+      },
+      expired,
+      (row) =>
+        row.job_id === job.id &&
+        typeof row.created_at === "string" &&
+        !!row.created_at &&
+        typeof row.content === "string" &&
+        (expired(row) ||
+          (["stdout", "stderr", "system"].includes(row.stream) &&
+            (row.attempt == null || (Number.isSafeInteger(row.attempt) && row.attempt > 0)))),
+    );
+  }, [job.id]);
+  return (
+    <>
+      {admin && showHistory && stream !== "stopped" && (
+        <PageBoundary inline>
+          <JobAttempts key={`${job.run_id}:${job.state_version}:${job.attempts}`} api={api} job={job} />
+        </PageBoundary>
+      )}
+      <StreamNotice state={stream} />
+      {logs.length ? (
+        // Only a retention boundary changes the first sequence within a job.
+        <JobLogView key={logs[0].sequence} logs={logs} />
+      ) : stream === "live" ? (
+        <p className="j-muted py-3 text-xs">{tr("noLogSegmentsYet")}</p>
+      ) : null}
+      {stream !== "stopped" && <JobArtifacts key={String(admin)} api={api} job={job} admin={admin} />}
+    </>
+  );
+}
+
 export default function WorkflowJobs({
   history,
   api,
@@ -850,43 +897,11 @@ export default function WorkflowJobs({
     pendingAnchor.current = "";
     anchor.current?.scrollIntoView({ block: "center" });
   }, [page]);
-  const [logs, setLogs] = useState<JobLog[]>([]);
-  const [stream, setStream] = useState<ReplayState>();
-  function selectJob(id: string | null) {
-    setLogs([]);
-    setStream(undefined);
-    setSelected(id);
-  }
   const viewed = jobs.find((job) => job.id === selected);
   useEffect(() => {
     reading.current = viewed && page ? { query, first: page.items[0].id } : undefined;
-    if (selected && !viewed) selectJob(null);
+    if (selected && !viewed) setSelected(null);
   }, [selected, viewed, query, page, reading]);
-  useEffect(() => {
-    if (!selected) return;
-    const url = `/api/v1/jobs/${encodeURIComponent(selected)}`;
-    const expired = (row: JobLog) => row.job_id === selected && row.stream === "expired" && row.content === "";
-    const stop = subscribe<JobLog>(
-      `${url}/logs/stream`,
-      -1,
-      (rows) => {
-        const boundary = rows.findLastIndex(expired);
-        setLogs((current) => (boundary < 0 ? current.concat(rows) : rows.slice(boundary)));
-      },
-      (state) => {
-        if (state === "stopped") setLogs([]);
-        setStream(state);
-      },
-      expired,
-      (row) =>
-        row.job_id === selected &&
-        typeof row.created_at === "string" &&
-        !!row.created_at &&
-        typeof row.content === "string" &&
-        (expired(row) || ["stdout", "stderr", "system"].includes(row.stream)),
-    );
-    return stop;
-  }, [selected]);
   return (
     <div className="j-card mb-4">
       <CardHead icon="play" title={tr("workflowJobs")} link={total ? String(total) : undefined} />
@@ -983,8 +998,8 @@ export default function WorkflowJobs({
                 <button
                   ref={job.id === initial ? anchor : undefined}
                   aria-expanded={selected === job.id}
-                  className="flex w-full items-center gap-3 text-left max-[820px]:min-h-11"
-                  onClick={() => selectJob(selected === job.id ? null : job.id)}
+                  className="flex min-h-11 w-full items-center gap-3 text-left"
+                  onClick={() => setSelected(selected === job.id ? null : job.id)}
                 >
                   <IconBox kind={statusKind(job.state)}>
                     <Icon
@@ -1060,31 +1075,7 @@ export default function WorkflowJobs({
                     {!(job.trusted && page?.workflow_grant?.revoked) && (
                       <JobControls job={job} api={api} refresh={refresh} />
                     )}
-                    {admin && !failed && stream !== "stopped" && job.run_id === run && (
-                      <PageBoundary inline>
-                        <JobAttempts key={`${run}:${job.state_version}:${job.attempts}`} api={api} job={job} />
-                      </PageBoundary>
-                    )}
-                    <StreamNotice state={stream} />
-                    {logs.length ? (
-                      <VirtualLog
-                        rows={logs}
-                        height="mt-3 max-h-48 rounded-lg"
-                        render={(log) =>
-                          log.stream === "expired" ? (
-                            <span className="text-slate-300">{tr("jobLogsExpired", time(log.created_at))}</span>
-                          ) : (
-                            <>
-                              <span className="text-slate-400">{log.stream} </span>
-                              {log.content}
-                            </>
-                          )
-                        }
-                      />
-                    ) : stream === "live" ? (
-                      <p className="j-muted py-3 text-xs">{tr("noLogSegmentsYet")}</p>
-                    ) : null}
-                    {stream !== "stopped" && <JobArtifacts key={String(admin)} api={api} job={job} admin={admin} />}
+                    <JobOutput api={api} job={job} admin={admin} showHistory={!failed && job.run_id === run} />
                   </>
                 )}
               </div>

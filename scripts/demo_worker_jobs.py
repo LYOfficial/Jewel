@@ -95,9 +95,17 @@ def client(base):
     return api
 
 
-def check_logs(api, job_id, label, revision):
+def check_logs(api, job_id, label, revision, attempt):
     path = f'jobs/{job_id}/logs'
-    rows = api(path)['items']
+
+    def read_logs():
+        rows = api(path)['items']
+        require(all(isinstance(row, dict) and type(row.get('attempt')) is int and row['attempt'] == attempt
+                    for row in rows),
+                'invalid log attempt for ' + label)
+        return rows
+
+    rows = read_logs()
     require(all(row['job_id'] == job_id and row['sequence'] == i and row['stream'] in ('stdout', 'stderr')
                 for i, row in enumerate(rows)), 'invalid log sequence')
     stdout = ''.join(row['content'] for row in rows if row['stream'] == 'stdout')
@@ -107,7 +115,7 @@ def check_logs(api, job_id, label, revision):
             'credential marker in job output')
     proof = [line for line in stdout.splitlines() if line.startswith('worker-sandbox-ok ')]
     require(proof == [f'worker-sandbox-ok {label} {revision}'], 'missing or mismatched sandbox evidence')
-    require(api(path)['items'] == rows, 'log readback changed')
+    require(read_logs() == rows, 'log readback changed')
 
 
 def main(base, run, worker, secondary, trusted, revision):
@@ -159,9 +167,9 @@ def main(base, run, worker, secondary, trusted, revision):
             time.sleep(1)
         require(all(job[k] == queued[k] for k in ('id', 'run_id', 'workflow_name', 'job_key', 'trust_level',
                                                   'required_labels', 'needs', 'commands', 'env', 'step_env'))
-                and job['runner_server_id'] == runners[label] and job['attempts'] == 1
+                and job['runner_server_id'] == runners[label] and type(job['attempts']) is int and job['attempts'] == 1
                 and job['started_at'] and job['finished_at'] and job['error'] is None, 'unexpected runner or result')
-        check_logs(api, job_id, label, revision)
+        check_logs(api, job_id, label, revision, job['attempts'])
         page = api(f'{path}?focus={job_id}&limit=1')
         summary, = page['items']
         require(page['missing'] is False and 'trusted' not in summary

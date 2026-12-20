@@ -547,6 +547,7 @@
   "workflowChanged": "The default branch changed. Review the new commit before running again.",
   "workflowUncertain": "No receipt received. Retry the same request to avoid creating duplicate jobs.",
   "jobBudget": "Attempts: {0} · Limit: {1} min each",
+  "jobAttempt": "Attempt",
   "workerHistory": "Worker assignments",
   "assignmentHint": "Assignment does not prove execution.",
   "historyGap": "Incomplete history",

@@ -3458,7 +3458,9 @@ def exercise(spec, directory, admin, extra_secrets, password):
             assert call(artifacts) == dict(items=[])
             digest = 'a'*64
             with db:
-                db.executemany(insert, [(job, 0, 'first'), (job, 1, 'second\n续传')])
+                db.execute(insert, (job, 0, 'first'))
+                db.execute("INSERT INTO job_logs(job_id,sequence,stream,content,attempt) VALUES(?,1,'stdout',?,2)",
+                           (job, 'second\n续传'))
                 db.execute("INSERT INTO artifacts(digest,size,media_type,retention_until) VALUES(?,42,'text/plain',datetime('now','+1 day'))", (digest,))
                 db.executemany('INSERT INTO job_artifacts(job_id,digest,name) VALUES(?,?,?)', [(job, digest, name) for name in ['one', 'two']])
             item, = call(artifacts, token=fixture['STATIC'])['items']
@@ -3497,6 +3499,12 @@ def exercise(spec, directory, admin, extra_secrets, password):
                     call(url+'?after=no', status=400)
                 items = call(path)['items']
                 assert items and items == call(path+'?after=-1', token=fixture['STATIC'])['items']
+                if path.endswith('/logs'):
+                    assert [item['attempt'] for item in items] == [None, 2]
+                    schema = root.evolve(schema=spec['components']['schemas']['JobLogRecord'])
+                    assert not schema.is_valid({k: v for k, v in items[0].items() if k != 'attempt'})
+                    for bad in (False, 0, -1, 1.5, '2'):
+                        assert not schema.is_valid(dict(items[0], attempt=bad))
                 assert call(path+'?after=0')['items'] == items[1:]
                 headers = {'Authorization': 'Bearer '+token}
                 with urlopen(Request(base+path, headers=headers), timeout=5) as response:
@@ -3528,7 +3536,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
             for stream in streams:
                 assert stream.readline() == b''
             assert call('jobs/'+job+'/logs?after=1')['items'][0]['content'] == 'after logout'
-        print('JSON/SSE: exclusive cursors, header precedence, live frames, logout and other session isolation OK')
+        print('JSON/SSE: job attempt numbers, legacy nulls, exclusive cursors, header precedence, live frames and logout isolation OK')
 
     def check_imports(member):
         base = 'import-jobs'

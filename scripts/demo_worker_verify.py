@@ -163,7 +163,10 @@ def read_attempts(request, jobs):
     return receipts
 
 
-def check_logs(rows, job_id, label, base, merge, secret):
+def check_logs(rows, job_id, label, base, merge, secret, attempt):
+    require(all(isinstance(row, dict) and type(row.get('attempt')) is int and row['attempt'] == attempt
+                for row in rows),
+            'invalid log attempt for ' + label)
     require(all(row['job_id'] == job_id and row['sequence'] == i and row['content']
                 and row['stream'] in ('stdout', 'stderr') for i, row in enumerate(rows)), 'invalid log sequence')
     stdout = ''.join(row['content'] for row in rows if row['stream'] == 'stdout')
@@ -216,7 +219,7 @@ def verify(api, run, base, merge, runners, secret):
         endpoint = 'jobs/' + job['id']
         require(request(endpoint) == job, 'job detail changed')
         logs[endpoint] = request(endpoint + '/logs')
-        check_logs(logs[endpoint]['items'], job['id'], label, base, merge, secret)
+        check_logs(logs[endpoint]['items'], job['id'], label, base, merge, secret, job['attempts'])
 
     actor = request('auth/me').get('identity')
     require(isinstance(actor, dict) and actor.get('is_superadmin') is True
@@ -232,6 +235,10 @@ def verify(api, run, base, merge, runners, secret):
     require(read_attempts(request, jobs) == attempts, 'job assignments changed')
     require(request(path) == full and request(path + '?limit=3') == page
             and request(f'runs/{run}/workflow-grant') == preview, 'jobs, grant or revision changed')
-    for job in jobs.values():
+    for label, job in jobs.items():
         endpoint = 'jobs/' + job['id']
-        require(request(endpoint) == job and request(endpoint + '/logs') == logs[endpoint], 'job or log readback changed')
+        require(request(endpoint) == job, 'job or log readback changed')
+        readback = request(endpoint + '/logs')
+        # Equality alone would accept true or 1.0 in place of the recorded claim number.
+        check_logs(readback['items'], job['id'], label, base, merge, secret, attempts[label]['items'][0]['attempt'])
+        require(readback == logs[endpoint], 'job or log readback changed')

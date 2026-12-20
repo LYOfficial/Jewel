@@ -1505,6 +1505,7 @@ def check_log_retention(page, directory, admin, run):
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     marker, = api(route, token=admin)['items']
     assert marker['sequence'] == previous + 1 and marker['stream'] == 'expired' and marker['content'] == ''
+    assert marker['attempt'] is None
     assert api(route + '?after=0', token=admin)['items'] == [marker]
     assert not api(route + '?after=' + str(previous+1), token=admin)['items']
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
@@ -1691,12 +1692,15 @@ def check_reconnect(page, directory, admin, run):
         expect(job_log.locator(f'[data-sequence="{first+i+4}"]')).to_have_count(1)
     button.click()
     for status, body in [(200, frame(dict(rows[0], job_id='other'))), (200, 'id: 0\r\n'+frame(rows[0])),
+                         (200, frame(dict(rows[0], attempt=0))), (200, frame(dict(rows[0], attempt=True))),
+                         (200, frame(dict(rows[0], stream='expired', content='', attempt=1))),
                          (200, frame(dict(rows[0], stream='expired', content='invalid'))),
                          (202, frame(rows[0])), (200, frame(rows[0]).replace('id: 0', 'id: 1'))]:
         page.route(logs, lambda r, _, s=status, b=body: r.fulfill(status=s, content_type='text/event-stream', body=b), times=1)
         button.click()
         expect(notice).to_be_visible()
         expect(page.locator('[role=region]').filter(has_text=rows[0]['content'] or m['jobLogsExpired'].split('{0}')[0])).to_have_count(0)
+        expect(page.get_by_text(m['jobLogsExpired'].split('{0}')[0])).to_have_count(0)
         button.click()
     page.route(logs, lambda r: r.fulfill(status=403), times=1)
     button.click()

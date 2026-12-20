@@ -616,6 +616,9 @@ pub struct JobRecord {
 pub struct JobLogRecord {
     pub job_id: String,
     pub sequence: i64,
+    /// One-based claim number, or null for unattributed output and expiry markers.
+    #[schema(required = true, minimum = 1)]
+    pub attempt: Option<i64>,
     pub stream: String,
     pub content: String,
     pub created_at: String,
@@ -4154,21 +4157,24 @@ impl Store {
         if !matches!(stream, "stdout" | "stderr" | "system") || content.len() > 1_048_576 {
             return Err(StoreError::InvalidValue("job log segment".into()));
         }
-        let sequence: i64 = sqlx::query_scalar("INSERT INTO job_logs (job_id, sequence, stream, content) SELECT ?, COALESCE(MAX(sequence), -1) + 1, ?, ? FROM job_logs WHERE job_id = ? HAVING EXISTS(SELECT 1 FROM active_job_attempts WHERE id=? AND attempts=?) RETURNING sequence")
-            .bind(job_id)
-            .bind(stream)
-            .bind(content)
-            .bind(job_id)
-            .bind(job_id)
-            .bind(attempt)
-            .fetch_optional(&self.pool)
-            .await?.ok_or(StoreError::Conflict)?;
+        let sequence: i64 = sqlx::query_scalar(
+            "INSERT INTO job_logs (job_id, sequence, attempt, stream, content)
+             SELECT id, (SELECT COALESCE(MAX(sequence), -1) + 1 FROM job_logs WHERE job_id=?1), attempts, ?3, ?4
+             FROM active_job_attempts WHERE id=?1 AND attempts=?2 AND attempts>0 RETURNING sequence",
+        )
+        .bind(job_id)
+        .bind(attempt)
+        .bind(stream)
+        .bind(content)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StoreError::Conflict)?;
         self.job_log(job_id, sequence).await
     }
 
     pub async fn job_log(&self, job_id: &str, sequence: i64) -> Result<JobLogRecord, StoreError> {
         sqlx::query_as(
-            "SELECT job_id, sequence, stream, content, created_at FROM job_logs WHERE job_id=?1 AND sequence=?2
+            "SELECT job_id, sequence, attempt, stream, content, created_at FROM job_logs WHERE job_id=?1 AND sequence=?2
              AND sequence>=coalesce((SELECT purge_before FROM job_log_retention WHERE job_id=?1),0)",
         )
         .bind(job_id)
@@ -4194,7 +4200,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         reader.check_job(&mut tx, job_id).await?;
         let logs = sqlx::query_as(
-            "SELECT job_id, sequence, stream, content, created_at FROM job_logs WHERE job_id=?1
+            "SELECT job_id, sequence, attempt, stream, content, created_at FROM job_logs WHERE job_id=?1
              AND sequence>max(?2,coalesce((SELECT purge_before-1 FROM job_log_retention WHERE job_id=?1),-1))
              ORDER BY sequence LIMIT ?3",
         )
@@ -12312,6 +12318,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn job_logs_keep_claim_numbers_across_retry_and_restart() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("run", "task").await?;
+        ready_worker(&store, "worker", 1).await;
+        sqlx::query(r#"INSERT INTO jobs(id,run_id,workflow_name,job_key,commands,trust_level,max_attempts,workflow_deadline,auto_assign)
+            VALUES('j','run','CI','build','[["true"]]','presubmit',2,unixepoch()+3600,1)"#).execute(store.pool()).await?;
+
+        let first = store.claim_job("j").await?;
+        let failure = store
+            .append_job_log("j", first.attempts, "stderr", "failed")
+            .await?;
+        assert_eq!((failure.sequence, failure.attempt), (0, Some(1)));
+        let queued = store
+            .finish_job_attempt("j", first.attempts, false, Some("failed"))
+            .await?;
+        assert_eq!(queued.state, "queued");
+        let second = store.claim_job("j").await?;
+        assert_eq!(second.attempts, 2);
+        assert_eq!(first.runner_server_id, second.runner_server_id);
+        for stale in [-1, 0, first.attempts] {
+            assert!(matches!(
+                store.append_job_log("j", stale, "stdout", "late").await,
+                Err(StoreError::Conflict)
+            ));
+        }
+        let retry = store
+            .append_job_log("j", second.attempts, "system", "retry")
+            .await?;
+        let output = store
+            .append_job_log("j", second.attempts, "stdout", "done")
+            .await?;
+        assert_eq!((retry.sequence, retry.attempt), (1, Some(2)));
+        assert_eq!((output.sequence, output.attempt), (2, Some(2)));
+        store
+            .finish_job_attempt("j", second.attempts, true, None)
+            .await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let reader = ReplayReader::capture(None)?;
+        for record in [failure, retry, output] {
+            assert_eq!(store.job_log("j", record.sequence).await?, record);
+            assert_eq!(
+                store
+                    .job_log_page("j", record.sequence - 1, 1, &reader)
+                    .await?,
+                vec![record]
+            );
+        }
+        assert!(store.job_logs("j", 2).await?.is_empty());
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn job_logs_leave_old_writes_unattributed_across_upgrades() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        store.create_run("run", "task").await?;
+        ready_worker(&store, "worker", 1).await;
+        sqlx::query(r#"INSERT INTO jobs(id,run_id,workflow_name,job_key,commands,trust_level,workflow_deadline,auto_assign)
+            VALUES('j','run','CI','build','[["true"]]','presubmit',unixepoch()+3600,1)"#).execute(store.pool()).await?;
+        store.claim_job("j").await?;
+        // Even with exactly one known assignment, legacy output stays unknown.
+        sqlx::raw_sql(
+            "ALTER TABLE job_logs DROP COLUMN attempt;
+            INSERT INTO job_logs(job_id,sequence,stream,content) VALUES('j',0,'stdout','legacy');",
+        )
+        .execute(store.pool())
+        .await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let legacy = store.job_log("j", 0).await?;
+        assert_eq!(legacy.attempt, None);
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap().get("attempt"),
+            Some(&serde_json::Value::Null)
+        );
+        let known = store.append_job_log("j", 1, "stdout", "known").await?;
+        assert_eq!(known.attempt, Some(1));
+        // A downgraded writer still inserts by column name, omitting attempt.
+        sqlx::query("INSERT INTO job_logs(job_id,sequence,stream,content) VALUES('j',2,'stdout','downgraded')")
+            .execute(store.pool()).await?;
+        store.finish_job_attempt("j", 1, true, None).await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        let downgraded = store.job_log("j", 2).await?;
+        assert_eq!(downgraded.attempt, None);
+        assert_eq!(
+            store.job_logs("j", -1).await?,
+            vec![legacy, known, downgraded]
+        );
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn expired_job_logs_resume_without_reusing_sequences() -> Result<(), StoreError> {
         let (store, path) = dispatch_fixture().await?;
         store.create_run("run", "task").await?;
@@ -12348,6 +12449,8 @@ mod tests {
         let logs = store.job_logs("cancelled", -1).await?;
         assert_eq!(logs.len(), 1);
         assert_eq!((logs[0].sequence, logs[0].stream.as_str()), (40, "expired"));
+        assert_eq!(logs[0].attempt, None);
+        assert_eq!(store.job_log("cancelled", 40).await?, logs[0]);
         assert_eq!(
             store
                 .job_log_page("cancelled", 39, 16, &ReplayReader::capture(None)?)
@@ -12380,7 +12483,7 @@ mod tests {
         let fresh = store
             .append_job_log("cancelled", 2, "stdout", "new")
             .await?;
-        assert_eq!(fresh.sequence, 41);
+        assert_eq!((fresh.sequence, fresh.attempt), (41, Some(2)));
         store.finish_job_attempt("cancelled", 2, true, None).await?;
         assert!(store.maintain_job_logs(0).await?);
         assert!(!store.maintain_job_logs(0).await?);
@@ -12398,7 +12501,7 @@ mod tests {
         assert!(!a? && !b?);
         let logs = store.job_logs("cancelled", -1).await?;
         assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0].sequence, 42);
+        assert_eq!((logs[0].sequence, logs[0].attempt), (42, None));
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
                 "SELECT count(*) FROM audit_log WHERE event->>'$.kind'='job.logs_expired'"

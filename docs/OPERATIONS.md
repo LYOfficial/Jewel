@@ -603,6 +603,16 @@ and the repository volume, including hard links. Compare the corresponding
 recreate links or delete a repository based on its name. Restore a known
 consistent snapshot if ownership cannot be established.
 
+## Editing files on a phone
+
+Choose **Edit** on a writable text file. Open **Repository file tree** to switch
+files on narrow screens. Enter a line number starting at 1 and press Enter or
+use **Go** to place the cursor at the start of the line. Indent or outdent the
+current line or a selection. Each open file has its own undo and redo history.
+Switch to the diff to review your changes before committing. Check the full
+list of changed files: the commit includes edits in other tabs too. Commit to
+a branch before reloading; the editor keeps uncommitted text only in memory.
+
 ## Moving and deleting files in the browser
 
 Open an editable text file and choose **Edit**. **Rename file** takes a path

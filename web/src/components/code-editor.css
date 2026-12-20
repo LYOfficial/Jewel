@@ -122,17 +122,39 @@
 .j-editor .cm-editor.cm-merge-b .cm-changedLine {
   background: var(--ok-soft);
 }
+.j-ed-files .j-ed-browse {
+  display: none;
+}
 @media (width <= 1180px) {
   .j-ed-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+  .j-ed-files {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .j-ed-files .j-ed-browse {
+    display: inline-flex;
+  }
   .j-ed-files > .j-btn {
     width: auto;
+    max-width: 100%;
+    white-space: normal;
+    height: auto;
     min-height: 44px;
     margin-bottom: 0;
   }
   .j-edit-tree {
     display: none;
+  }
+  .j-ed-files[data-expanded="true"] .j-edit-tree {
+    display: block;
+    width: 100%;
+    max-height: min(38dvh, 360px);
+  }
+  .j-ed-files .j-tree-row {
+    min-height: 44px;
   }
 }
 .j-editor {

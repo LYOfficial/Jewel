@@ -293,6 +293,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
   const dirty = new Set(changed.map((t) => t.path));
   const treePaths = new Set([...dirty, ...changed.map(targetPath)]);
   const [preview, setPreview] = useState(false);
+  const [showFiles, setShowFiles] = useState(false);
   const activeTab = useRef<HTMLButtonElement>(null);
   const focusTab = useRef(false);
   const [stats, setStats] = useState(new Map<string, { added: number; removed: number; precise: boolean }>());
@@ -336,6 +337,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
     setOpening("");
     select(path);
     setPreview(false);
+    setShowFiles(false);
     setError("");
   }
   async function open(path: string, mode: string) {
@@ -513,7 +515,19 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
         {tr("mobileEditNote")}
       </p>
       <div className="j-ed-grid">
-        <div className="j-ed-files min-w-0">
+        <div className="j-ed-files min-w-0" data-expanded={showFiles}>
+          {!initial && (
+            <button
+              type="button"
+              className="j-btn j-ed-browse"
+              aria-expanded={showFiles}
+              disabled={busy}
+              onClick={() => setShowFiles(!showFiles)}
+            >
+              <Icon name="folder" size={15} />
+              {tr("editTree")}
+            </button>
+          )}
           <button
             className="j-btn mb-2 w-full"
             aria-haspopup="dialog"
@@ -674,7 +688,8 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
                 text={tab.draft}
                 base={tab.content}
                 label={editable(tab) ? tr("editFileContents") : tab.path}
-                busy={busy || tab.deleting}
+                actions={writable && selected === tab.path && !preview && !tab.deleting && !conflict && !adding}
+                busy={busy || tab.deleting || !writable}
                 onStats={(value) => setStats((prev) => new Map(prev).set(tab.path, value))}
                 onChange={
                   editable(tab)

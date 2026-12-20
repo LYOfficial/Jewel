@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ApiError, asError, useFeedback, useLanguage } from "../i18n";
+import { ApiError, asError, MessageError, useFeedback, useLanguage } from "../i18n";
+import { CodeDraftControls } from "./CodeDraftControls";
+import { UnconfirmedDraft, useCodeDraft } from "./useCodeDraft";
+import { oid } from "./workflowTriggers";
 import { CodeEditor, lineEnding } from "./CodeEditor";
 import { Icon } from "./Icon";
 import { EditorTree } from "./EditorTree";
@@ -25,6 +28,7 @@ const initialResult = ({ base, latest }: Pair) =>
   base.destination && base.draft === base.content ? latest.content : base.draft;
 type Conflict = { pairs: Pair[]; index: number; results: string[] };
 type Props = {
+  repository: string;
   file: SourceFile;
   branch: string;
   author: string;
@@ -269,7 +273,7 @@ export default function RepoFile(props: Props) {
   );
 }
 
-function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved, propose, writable }: Props) {
+function Workspace({ file, branch, repository, author, url, protectedRef, api, toggle, saved, propose, writable }: Props) {
   const { tr } = useLanguage();
   const [error, setError] = useFeedback();
   const [message, setMessage] = useState("");
@@ -278,7 +282,11 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
   const initial = !file.oid;
   const [create, setCreate] = useState(protectedRef && !initial);
   const [review, setReview] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [posting, setBusy] = useState(false);
+  const draftEnabled = writable && !initial && !file.added && editable(file);
+  const draft = useCodeDraft(api, repository, url, branch, file, draftEnabled);
+  const busy = posting || draft.working;
+  const preventCommit = draftEnabled && (!draft.status || draft.status === "uncertain");
   const [opening, setOpening] = useState("");
   const [adding, setAdding] = useState<"new" | "rename">();
   const [collision, setCollision] = useState<{ path: string; head: string }>();
@@ -287,6 +295,15 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
   const [tabs, setTabs] = useState<Draft[]>([{ ...file, draft: file.content }]);
   const [selected, select] = useState(file.path);
   const current = tabs.find((t) => t.path === selected)!;
+  const single = tabs.length === 1 && current.path === file.path && !current.destination && !current.deleting && !current.added;
+  const workspace = useRef<HTMLDivElement>(null);
+  const restored = useRef(false);
+  useLayoutEffect(() => {
+    if (!busy && restored.current) {
+      restored.current = false;
+      workspace.current?.querySelector<HTMLElement>('[role="tabpanel"]:not([hidden]) .cm-content')?.focus();
+    }
+  }, [busy]);
   const blocked = collision && tabs.find((t) => t.path === collision.path);
   const renaming = adding === "rename" ? (blocked ?? current) : undefined;
   const changed = tabs.filter(modifiedFile);
@@ -372,6 +389,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
       return;
     }
     if (dirty.has(tab.path) && !window.confirm(tr("discardUncommittedChanges"))) return;
+    if (tab.path === file.path) draft.detach();
     if (tab.path === collision?.path) setCollision(undefined);
     if (tab.path === selected) activate(tabs[index + 1]?.path ?? tabs[index - 1].path);
     setTabs((prev) => prev.filter((t) => t.path !== tab.path));
@@ -383,7 +401,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
   }
   async function save(batch: Draft[]) {
     if (!writable) return setError("accessDenied");
-    if (busy || !message.trim()) return;
+    if (busy || preventCommit || !message.trim()) return;
     setError("");
     const edits = batch.filter(modifiedFile);
     const focus = edits.find((t) => !t.deleting && t.path === selected) ?? edits.find((t) => !t.deleting) ?? batch[0];
@@ -418,9 +436,17 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
     }
     setBusy(true);
     try {
-      const result = await api<{ branch: string; commit_id: string }>(url + "/commit", {
-        method: "POST",
-        body,
+      const includesFile = edits.some((t) => t.path === file.path);
+      const result = await draft.commit(includesFile, target, async () => {
+        const receipt = await api<{ branch: string; commit_id: string; previous_head: string }>(
+          url + "/commit",
+          { method: "POST", body, signal: AbortSignal.timeout(60000) },
+          201,
+        );
+        if (receipt?.branch !== target || receipt.previous_head !== focus.oid || !oid(receipt.commit_id) ||
+            receipt.commit_id === focus.oid || (focus.oid && receipt.commit_id.length !== focus.oid.length))
+          throw new MessageError("codeDraftUnconfirmed");
+        return receipt;
       });
       saved(result.branch, view && { ...view, oid: result.commit_id }, result.commit_id);
       if (create && review && propose)
@@ -431,7 +457,9 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
           body: details.trim(),
         });
     } catch (e) {
-      if (initial && e instanceof ApiError && e.status === 409) {
+      if (e instanceof UnconfirmedDraft) {
+        setConflict(undefined);
+      } else if (initial && e instanceof ApiError && e.status === 409) {
         setError("initialConflict");
       } else if (e instanceof ApiError && e.status === 409 && e.code === "branch changed while editing") {
         const snapshot = e.details as {
@@ -514,7 +542,25 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
       <p className="mb-3 rounded-xl bg-[var(--warn-soft)] px-4 py-2 text-xs min-[820px]:hidden">
         {tr("mobileEditNote")}
       </p>
-      <div className="j-ed-grid">
+      {draftEnabled && draft.status && (single || draft.status === "uncertain") && (
+        <>
+          <CodeDraftControls
+            status={draft.status}
+            busy={busy || !!opening || !!adding || !!collision || !!conflict}
+            dirty={dirty.has(file.path)}
+            save={() => void draft.edit(current.draft)}
+            restore={() => void draft.edit(current.draft, (text) => {
+              restored.current = true;
+              setPreview(false);
+              setTabs((prev) => prev.map((t) => t === current && !modifiedFile(t) ? { ...t, draft: text } : t));
+            })}
+            discard={draft.discard}
+          />
+          {draft.feedback && <p className="mb-2 text-sm" role="status">{draft.feedback}</p>}
+          {draft.observed && <code className="mb-2 block text-xs break-all">{draft.observed}</code>}
+        </>
+      )}
+      <div className="j-ed-grid" ref={workspace}>
         <div className="j-ed-files min-w-0" data-expanded={showFiles}>
           {!initial && (
             <button
@@ -693,7 +739,10 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
                 onStats={(value) => setStats((prev) => new Map(prev).set(tab.path, value))}
                 onChange={
                   editable(tab)
-                    ? (draft) => setTabs((prev) => prev.map((t) => (t.path === tab.path ? { ...t, draft } : t)))
+                    ? (text) => {
+                        if (draft.feedback) draft.reset();
+                        setTabs((prev) => prev.map((t) => (t.path === tab.path ? { ...t, draft: text } : t)));
+                      }
                     : undefined
                 }
               />
@@ -714,7 +763,7 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
               <button
                 className="j-btn j-btn-sm"
                 aria-pressed={preview}
-                disabled={!dirty.has(selected)}
+                disabled={busy || !dirty.has(selected)}
                 onClick={() => setPreview(!preview)}
               >
                 <Icon name="eye" size={15} />
@@ -833,11 +882,11 @@ function Workspace({ file, branch, author, url, protectedRef, api, toggle, saved
             <button
               className="j-btn j-btn-primary w-full"
               disabled={
-                !message.trim() || busy || !!collision || !!opening || !changed.length || (create && !topic.trim())
+                !message.trim() || busy || preventCommit || !!collision || !!opening || !changed.length || (create && !topic.trim())
               }
               onClick={() => void save(changed)}
             >
-              {busy
+              {posting
                 ? tr("committing")
                 : initial
                   ? tr("firstCommit")

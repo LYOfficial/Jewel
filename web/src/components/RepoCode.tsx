@@ -294,7 +294,8 @@ export default function RepoCode({
         {file && (
           <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
             <RepoFile
-              key={file.path}
+              key={JSON.stringify([repo.id, refName, file.oid, file.path, author])}
+              repository={repo.id}
               file={file}
               api={api}
               url={repositoryUrl}

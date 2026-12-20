@@ -30,6 +30,13 @@ domain_rps = 0
 # Optional additional CA for release verification through the local HTTPS proxy.
 # health_root = "/etc/jewel/app-ca.pem"
 
+# Optional exact application host under suffixes. Match the direct TCP peer.
+# Include the source of local release checks. Replace the example networks.
+# [[proxy.access]]
+# hostname = "api.apps.example.org"
+# allow = ["127.0.0.1/32", "::1/128", "192.0.2.0/24"]
+# deny = ["192.0.2.5/32"]
+
 [acme]
 agree_tos = false
 # directory = "https://acme-staging-v02.api.letsencrypt.org/directory"

@@ -19,6 +19,7 @@ import { useResource } from "./useResource";
 type Entry = { host: string; port: number; tls: boolean };
 type Route = {
   hostname: string;
+  access: { allow: number; deny: number };
   port: number;
   server_id: string;
   deployment_id: string;
@@ -50,6 +51,8 @@ type Config =
     };
 const endpoint = "/api/v1/proxy";
 const port = (value: number) => count(value) && value >= 1024 && value < 32768;
+const ruleCount = (value: number) => count(value) && value <= 64;
+const hasRules = (route: Route) => route.access.allow > 0 || route.access.deny > 0;
 function hostname(value: string) {
   return (
     text(value) &&
@@ -95,6 +98,9 @@ function validConfig(value: Config) {
     value.items.every((r) => {
       if (
         !hostname(r?.hostname) ||
+        !ruleCount(r.access?.allow) ||
+        !ruleCount(r.access.deny) ||
+        Object.keys(r.access).length !== 2 ||
         !port(r.port) ||
         !uuid(r.generation) ||
         !text(r.deployment_id) ||
@@ -315,6 +321,9 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
               </span>
             )}
           </div>
+          {config.items.some(hasRules) && (
+            <p className="rounded-xl bg-[var(--bg2)] p-3">{tr("proxyAccessHint")}</p>
+          )}
           {!config.targets.length && <p>{tr("noTargetsAvailableCompleteAManagedRelease")}</p>}
           {adding && (
             <form
@@ -493,6 +502,9 @@ export function ProxyPanel({ api, servers }: { api: Api; servers: { id: string; 
                 </div>
                 <p className="break-all">
                   {server(r.server_id)} · 127.0.0.1:{r.port}
+                </p>
+                <p className="tabular-nums">
+                  {hasRules(r) ? tr("proxyAccessRules", r.access.allow, r.access.deny) : tr("proxyAccessOpen")}
                 </p>
                 {r.upstream_rtt_us != null && r.probed_at && (
                   <p className="text-[var(--muted)]">{tr("upstreamProbe", time(r.probed_at), ms(r.upstream_rtt_us))}</p>

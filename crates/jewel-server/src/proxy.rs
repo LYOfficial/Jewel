@@ -72,11 +72,10 @@ pub(super) async fn start(store: &Store) -> Result<Control> {
     };
     let manager = Arc::new(Manager {
         store: store.clone(),
-        engine: Arc::new(Engine::new(
-            proxy.global_rps,
-            proxy.domain_rps,
-            proxy.hsts_seconds,
-        )),
+        engine: Arc::new(
+            Engine::new(proxy.global_rps, proxy.domain_rps, proxy.hsts_seconds)
+                .with_access(proxy.access_lists()?),
+        ),
         key: configured_master_key()?,
         suffixes,
         reserved,
@@ -353,10 +352,19 @@ struct ProxyTraffic {
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
+struct AccessCounts {
+    #[schema(minimum = 0, maximum = 64)]
+    allow: usize,
+    #[schema(minimum = 0, maximum = 64)]
+    deny: usize,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
 struct ProxySite {
     #[serde(flatten)]
     route: ProxyRoute,
     active: bool,
+    access: AccessCounts,
     #[schema(required = true)]
     traffic: Option<ProxyTraffic>,
 }
@@ -416,11 +424,20 @@ pub(super) async fn list(
         return Ok(private_json(ProxySettings::Disabled { enabled: false }));
     };
     let (routes, targets) = store.proxy_snapshot(session).await.map_err(store_error)?;
+    let policy = &config::get().proxy;
     let items = routes
         .into_iter()
         .map(|r| {
             let traffic = manager.engine.traffic(&r.hostname, &r.generation);
+            let access = policy
+                .access
+                .iter()
+                .find(|entry| entry.hostname == r.hostname);
             ProxySite {
+                access: AccessCounts {
+                    allow: access.map_or(0, |entry| entry.allow.len()),
+                    deny: access.map_or(0, |entry| entry.deny.len()),
+                },
                 active: r.enabled && r.current && traffic.is_some(),
                 route: r,
                 traffic: traffic.map(|t| ProxyTraffic {
@@ -432,7 +449,6 @@ pub(super) async fn list(
             }
         })
         .collect::<Vec<_>>();
-    let policy = &config::get().proxy;
     Ok(private_json(ProxySettings::Enabled {
         enabled: true,
         suffixes: manager.suffixes.clone(),

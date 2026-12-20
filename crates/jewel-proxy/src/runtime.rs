@@ -3,7 +3,7 @@
 use crate::{
     policy::{Bucket, Hsts},
     traffic::Window,
-    validate_hostname, ProxyEngine, Totals, Traffic,
+    validate_hostname, AccessList, ProxyEngine, Totals, Traffic,
 };
 use anyhow::{ensure, Result};
 use axum::{
@@ -114,6 +114,7 @@ pub struct Engine {
     global_limit: Bucket,
     domain_rps: u32,
     hsts: Hsts,
+    access_lists: HashMap<String, AccessList>,
     snapshot: RwLock<Snapshot>,
     totals: std::sync::Mutex<Totals>,
     challenges: RwLock<HashMap<String, (String, String)>>,
@@ -133,6 +134,12 @@ impl Engine {
             hsts: Hsts::new(hsts_seconds),
             ..Self::default()
         }
+    }
+
+    /// Keys are exact, normalized hostnames. Lists survive route replacements.
+    pub fn with_access(mut self, lists: HashMap<String, AccessList>) -> Self {
+        self.access_lists = lists;
+        self
     }
 
     pub fn totals(&self) -> Totals {
@@ -317,7 +324,13 @@ impl Engine {
             .cloned()
             .ok_or(StatusCode::NOT_FOUND)?;
         let start = Instant::now();
-        let mut response = if route.limit.admit(&self.global_limit, start) {
+        let mut response = if self
+            .access_lists
+            .get(&host)
+            .is_some_and(|list| !list.permits(peer.ip()))
+        {
+            (StatusCode::FORBIDDEN, [(header::CACHE_CONTROL, "no-store")]).into_response()
+        } else if route.limit.admit(&self.global_limit, start) {
             Self::forward(req, peer, sni, &host, &route)
                 .await
                 .unwrap_or_else(IntoResponse::into_response)
@@ -540,5 +553,108 @@ fn strip(headers: &mut HeaderMap, websocket: bool) {
     if websocket {
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
         headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jewel_ssh::SshServer;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+    };
+
+    const HOST: &str = "app.example.com";
+
+    fn site(host: &str, ssh_port: u16) -> Site {
+        let server = SshServer {
+            id: "test".into(),
+            host: "127.0.0.1".into(),
+            port: ssh_port,
+            user: "test".into(),
+            host_key_fingerprint: "unused".into(),
+        };
+        Site {
+            hostname: host.into(),
+            generation: "v1".into(),
+            ssh: SshConnectOptions::with_default_timeout(server, Default::default()),
+            access: Arc::new(tokio::sync::RwLock::new(()))
+                .try_read_owned()
+                .unwrap(),
+            port: if ssh_port == 8080 { 8081 } else { 8080 },
+            certificate: None,
+        }
+    }
+
+    async fn get(addr: SocketAddr, host: &str, path: &str) -> String {
+        timeout(Duration::from_secs(5), async {
+            let mut socket = TcpStream::connect(addr).await.unwrap();
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\
+                 Forwarded: for=192.0.2.1\r\nX-Forwarded-For: 192.0.2.1\r\n\
+                 X-Real-IP: 192.0.2.1\r\nX-Forwarded-Host: public.example.com\r\n\r\n"
+            );
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).await.unwrap();
+            response
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn listener_checks_the_peer_before_limits_and_preserves_active_challenges() {
+        let ssh = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        ssh.set_nonblocking(true).unwrap();
+        let port = ssh.local_addr().unwrap().port();
+        let list = AccessList::parse(&["192.0.2.0/24".into()], &[]).unwrap();
+        let engine = Arc::new(
+            Engine::new(1, 1, Some(600)).with_access(HashMap::from([(HOST.into(), list)])),
+        );
+        engine.replace(vec![site(HOST, port)]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(engine.clone().listen(listener, false));
+
+        let before = Instant::now();
+        let denied = get(addr, "APP.Example.com.:80", "/").await;
+        assert!(denied.starts_with("HTTP/1.1 403 "));
+        assert!(denied.contains("\r\ncache-control: no-store\r\n"));
+        assert!(!denied.contains("strict-transport-security"));
+        assert_eq!(engine.traffic(HOST, "v1").unwrap().totals.requests, 1);
+        let route = engine.snapshot.read().unwrap().routes[HOST].clone();
+        // Check both budgets at the original instant, before any refill.
+        assert!(route.limit.admit(&engine.global_limit, before));
+
+        let path = "/.well-known/acme-challenge/token";
+        engine.challenge(HOST, "token", "proof");
+        let challenge = get(addr, HOST, path).await;
+        assert!(challenge.starts_with("HTTP/1.1 200 "));
+        assert!(challenge.ends_with("\r\n\r\nproof"));
+        engine.clear_challenge(HOST);
+        assert!(get(addr, HOST, path).await.starts_with("HTTP/1.1 404 "));
+        engine.replace(vec![]).unwrap();
+        assert!(get(addr, HOST, "/").await.starts_with("HTTP/1.1 404 "));
+
+        // Exhaust the global budget across the reload without depending on test speed.
+        assert!(route.limit.admit(
+            &engine.global_limit,
+            Instant::now() + Duration::from_secs(60)
+        ));
+        let child = "child.app.example.com";
+        engine
+            .replace(vec![site(HOST, port), site(child, port)])
+            .unwrap();
+        assert!(get(addr, HOST, "/").await.starts_with("HTTP/1.1 403 "));
+        assert!(get(addr, child, "/").await.starts_with("HTTP/1.1 429 "));
+        assert_eq!(engine.totals().requests, 3);
+        assert_eq!(engine.totals().errors_5xx, 0);
+        assert_eq!(
+            ssh.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        task.abort();
     }
 }

@@ -51,7 +51,11 @@ jobs:
       - run: python scripts/test-oauth.py
       - run: python -m pip install playwright==1.65.2 openapi-spec-validator==0.8.5 paramiko==5.1.0
       - run: python scripts/test-openapi.py
+      - run: python scripts/test-proxy-access.py
+        timeout-minutes: 3
       - run: python scripts/test-web-feedback.py
+      - run: python scripts/test-proxy-access-web.py
+        timeout-minutes: 3
       - run: python scripts/test-run-preview.py
         timeout-minutes: 3
       - run: python scripts/test-review-draft.py

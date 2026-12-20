@@ -44,7 +44,11 @@ fn size(path: &FsPath, live: bool) -> Result<u64> {
     }
     Ok(bytes)
 }
-async fn git(path: &FsPath, access: Option<(&Forge, u64)>, args: &[&str]) -> Result<String> {
+async fn git(
+    path: &FsPath,
+    access: Option<(&Forge, &mut budget::Charge<'_>)>,
+    args: &[&str],
+) -> Result<String> {
     let mut cmd = TokioCommand::new("git");
     cmd.current_dir(path).env_clear();
     for key in [
@@ -87,7 +91,7 @@ async fn git(path: &FsPath, access: Option<(&Forge, u64)>, args: &[&str]) -> Res
             "-c",
             "gc.auto=0",
         ]);
-    if let Some((forge, _)) = access {
+    if let Some((forge, _)) = &access {
         let exe = std::env::current_exe()?
             .to_string_lossy()
             .replace('\\', "/");
@@ -122,25 +126,25 @@ async fn git(path: &FsPath, access: Option<(&Forge, u64)>, args: &[&str]) -> Res
         ensure!(child.wait().await?.success());
         Ok::<String, anyhow::Error>(String::from_utf8(bytes)?)
     };
-    let Some((_, limit)) = access else {
+    let Some((_, charge)) = access else {
         return read.await;
     };
     let mut read = std::pin::pin!(read);
     loop {
         tokio::select! {
             done = &mut read => {
-                check_size(path, limit, false).await?;
+                check_size(path, charge, false).await?;
                 return done;
             }
-            _ = sleep(Duration::from_millis(250)) => { check_size(path, limit, true).await?; }
+            _ = sleep(Duration::from_millis(250)) => { check_size(path, charge, true).await?; }
         }
     }
 }
-async fn check_size(path: &FsPath, limit: u64, live: bool) -> Result<u64> {
+async fn check_size(path: &FsPath, charge: &mut budget::Charge<'_>, live: bool) -> Result<u64> {
     require_space(0)?;
     let path = path.to_owned();
     let bytes = tokio::task::spawn_blocking(move || size(&path, live)).await??;
-    ensure!(bytes <= limit, provider::Diagnostic(SIZE_ERROR));
+    charge.sample(bytes)?;
     Ok(bytes)
 }
 fn refs(lines: &str) -> Result<BTreeMap<String, String>> {
@@ -159,17 +163,16 @@ pub(super) async fn transfer(
     plan: &Plan,
     history: &[Discussion],
     repo: &FsPath,
-    limit: u64,
+    charge: &mut budget::Charge<'_>,
 ) -> Result<(Value, BTreeMap<String, u64>)> {
     validate_import_source(forge.provider, &plan.source)?;
     let url = format!("{}.git", plan.source);
-    let access = Some((forge, limit));
     fs::create_dir_all(repo)?;
     git(repo, None, &["init", "--bare", "--template="]).await?;
     let remote = refs(
         &git(
             repo,
-            access,
+            Some((forge, charge)),
             &["ls-remote", "--refs", &url, "refs/heads/*", "refs/tags/*"],
         )
         .await?,
@@ -178,7 +181,7 @@ pub(super) async fn transfer(
     ensure!(remote.contains_key(&branch));
     git(
         repo,
-        access,
+        Some((forge, charge)),
         &[
             "fetch",
             "--no-write-fetch-head",
@@ -240,7 +243,7 @@ pub(super) async fn transfer(
             {
                 git(
                     repo,
-                    access,
+                    Some((forge, charge)),
                     &[
                         "fetch",
                         "--no-write-fetch-head",
@@ -256,7 +259,7 @@ pub(super) async fn transfer(
         }
     }
     git(repo, None, &["fsck", "--connectivity-only"]).await?;
-    let bytes = check_size(repo, limit, false).await?;
+    let bytes = check_size(repo, charge, false).await?;
     let lfs = git(repo, None, &["ls-tree", "-r", "--name-only", "HEAD"])
         .await?
         .lines()

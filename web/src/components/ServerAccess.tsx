@@ -22,7 +22,48 @@ function sameGrant(a: Grant, b: Grant) {
   return a.user_id === b.user_id && rights.every((key) => a[key] === b[key]);
 }
 
-type DataVolume = DiskSample & { reserve_bytes: number };
+const MiB = 2 ** 20;
+const volumeFields = ["disk_available_bytes", "disk_total_bytes", "reserve_bytes", "import_quota"];
+type ImportQuota = { limit_bytes: number; used_bytes: number | null; reserved_bytes: number | null };
+type DataVolume = DiskSample & { reserve_bytes: number; import_quota?: ImportQuota };
+
+function validImportQuota(quota: ImportQuota | undefined) {
+  if (!quota || typeof quota !== "object" || Array.isArray(quota) || Object.keys(quota).length !== 3) return false;
+  const { limit_bytes: limit, used_bytes: used, reserved_bytes: reserved } = quota;
+  return (
+    count(limit) &&
+    limit >= MiB &&
+    limit <= 1_048_576 * MiB &&
+    limit % MiB === 0 &&
+    ((used === null && reserved === null) || (count(used) && count(reserved)))
+  );
+}
+
+function ImportUsage({ quota }: { quota: ImportQuota }) {
+  const { tr, locale } = useLanguage();
+  const { limit_bytes: limit, used_bytes: used, reserved_bytes: reserved } = quota;
+  const unknown = used === null || reserved === null;
+  const full = !unknown && reserved >= limit - used;
+  const format = (bytes: number) =>
+    bytes > 0 && bytes % MiB === 0
+      ? `${(bytes / MiB).toLocaleString(locale)} MiB`
+      : `${bytes.toLocaleString(locale)} B`;
+  return (
+    <div
+      data-import-quota={unknown ? "unknown" : full ? "full" : "available"}
+      className="space-y-1 text-xs tabular-nums"
+    >
+      <b>{tr("importQuotaLimit", format(limit))}</b>
+      {unknown ? (
+        <p className="text-[var(--warn)]">{tr("importQuotaUnknown")}</p>
+      ) : (
+        <p className="text-[var(--muted)]">{tr("importQuotaUsage", format(used), format(reserved))}</p>
+      )}
+      {full && <p className="text-[var(--bad)]">{tr("importQuotaFull")}</p>}
+    </div>
+  );
+}
+
 export function DataDisk({ api }: { api: Api }) {
   const { tr, locale } = useLanguage();
   const [sample, setSample] = useState<DataVolume>();
@@ -33,22 +74,23 @@ export function DataDisk({ api }: { api: Api }) {
   useEffect(() => {
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
-    void api<DataVolume>("/api/v1/admin/storage", { signal })
+    void api<DataVolume>("/api/v1/admin/storage", { signal }, 200)
       .then((next) => {
         signal.throwIfAborted();
         if (
           !validDisk(next) ||
+          Object.keys(next).some((key) => !volumeFields.includes(key)) ||
+          ("import_quota" in next && !validImportQuota(next.import_quota)) ||
           !count(next.reserve_bytes) ||
-          next.reserve_bytes < 2 ** 20 ||
-          next.reserve_bytes % 2 ** 20 !== 0 ||
+          next.reserve_bytes < MiB ||
+          next.reserve_bytes % MiB !== 0 ||
           next.disk_available_bytes === undefined ||
           next.disk_total_bytes === undefined ||
           (next.disk_available_bytes === null) !== (next.disk_total_bytes === null)
         )
           throw new Error();
         setError("");
-        const { reserve_bytes, disk_available_bytes, disk_total_bytes } = next;
-        setSample({ reserve_bytes, disk_available_bytes, disk_total_bytes });
+        setSample(next);
       })
       .catch(() => {
         if (controller.signal.aborted) return;
@@ -73,8 +115,9 @@ export function DataDisk({ api }: { api: Api }) {
             <NodeDisk sample={sample} />
           )}
           <p className="text-xs text-[var(--muted)]">
-            {tr("dataReserve", (sample.reserve_bytes / 2 ** 20).toLocaleString(locale))}
+            {tr("dataReserve", (sample.reserve_bytes / MiB).toLocaleString(locale))}
           </p>
+          {sample.import_quota && <ImportUsage quota={sample.import_quota} />}
         </>
       ) : error ? (
         <p role="alert" className="text-[var(--bad)]">

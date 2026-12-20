@@ -911,6 +911,44 @@ The offline test uses a temporary local CONNECT fixture and private CA scoped
 to forge requests (`JEWEL_FORGE_PROXY` and `JEWEL_FORGE_CA`); leave both unset
 in production.
 
+### Invite a new user through GitHub or Gitee
+
+Registration is closed by default. Verify the intended person's stable numeric
+account ID directly with the provider. A matching handle or email is insufficient.
+Choose a new local username and a short expiry. Add an entry to `jewel.toml` and
+restart Jewel. Replace every sample value below; the example has expired.
+
+```toml
+[[oauth.invitations]]
+provider = "github"
+external_id = "12345678"
+username = "new-reader"
+expires_at = 1700000000
+```
+
+At most 128 entries are accepted. Use `github` or `gitee`, a canonical positive
+decimal ID string and an expiry in UTC Unix seconds. Names are 3–39 ASCII
+characters, start with a lowercase letter and contain only lowercase letters,
+digits, `_` or `-`. `admin` and `root` are reserved. Each name and each
+provider/ID pair must be unique. Entries do not reserve names in advance.
+
+Enable the matching OAuth application. The invitee chooses the separate
+registration button on the login page, authorizes access, then sets a local
+password (at least 12 characters). A successful registration creates an ordinary
+human account with no administrator role. Check `oauth.register` in the audit log.
+If interrupted before setting the password, use a fresh registration flow with
+the same identity and invitation (`oauth.resume`). Keep the original expiry
+until it lapses. After expiry, verify the identity again, set a new expiry for
+that exact identity and local name, and restart. Once complete, use
+ordinary login. Unlinking does not make the invitation reusable.
+
+Remove completed or withdrawn entries and restart. The button follows unexpired
+configuration, including already used entries. Removing an invitation does not
+revoke an issued session, delete an account or undo a binding. The database
+backup retains accounts and consumption records. Invitations are omitted from
+`jewel.restored.toml`; review active local configuration before restoring or
+starting a copy, especially when the backup predates a registration.
+
 ## One-time repository imports
 
 Set `JEWEL_MASTER_KEY`, install Git and use HTTPS. In **仓库 → 迁入仓库**
@@ -932,9 +970,24 @@ the publication transaction. Revoking an organization role blocks unpublished
 items. Remote checks cannot be atomic with the local SQLite transaction.
 
 The single server processes one job at a time, up to 20 repositories per job.
+To process two repositories at once, set `parallelism = 2` in `[import]`
+or set `JEWEL_IMPORT_PARALLELISM=2`, then restart Jewel. The default is 1;
+values outside 1–4 fail startup. Start with 1 on small disks or when the
+provider limits requests. Each active repository can use its own Git process
+and history cache. Before downgrading, remove the new key and environment
+override. Snapshots omit this key at the default; restore snapshots with a
+non-default value using a version that supports it.
+
+Repositories can finish out of order. Open the report to see all states in
+selection order; the job cursor describes only the most recent step. A
+cancel stops unfinished work and keeps committed repositories. If actual
+sizes exceed the batch estimate, the first transfer that cannot fit fails
+with `import_size_limit`. Which repository finishes first is unspecified.
+
 `JEWEL_IMPORT_MAX_MIB` (1024) limits the declared and staged Git size;
 `JEWEL_IMPORT_BATCH_MIB` (4096) limits both the batch estimate and the sum
-of staged Git file lengths. Published items are charged at their recorded
+of the latest sampled Git file lengths and completed imports. Each transfer
+is measured again after Git finishes. Published items are charged at their recorded
 import size even after a restart. Skipped items do not count. `JEWEL_IMPORT_TIMEOUT`
 (3600 seconds) includes queue time. History pages are capped at 4 MiB each and 32 MiB per repository.
 
@@ -949,9 +1002,45 @@ does not roll back earlier imports. These are admission checks, not a hard
 filesystem quota: allow headroom for bursts, concurrent writes and SQLite
 growth. Monitor any separate mounts independently.
 
+To cap cumulative imports across users and jobs, set `total_mib` in `[import]`
+or `JEWEL_IMPORT_TOTAL_MIB` (0 disables the limit, otherwise 1–1048576 MiB).
+Restart Jewel and refresh the data volume card in `#/admin`. It shows the
+limit, the sum of successful Git sizes at publication and the estimated size
+of queued and running items. Existing successful imports count even if made
+while the limit was off. Later pushes, discussions and workspace files are
+outside this counter. Keep monitoring free space separately.
+
+Preview does not reserve capacity. Enqueue reserves each selected estimate
+except skips. Each publication replaces its own reservation with the actual
+Git size, preserving other reservations. Cancellation and failure release
+unfinished reservations. A retry needs room again. If the limit is exceeded,
+wait for pending work to finish or ask the administrator to review the limit.
+If usage is unknown, check the historical import reports and restore from a
+verified backup where needed. Never edit receipts to recover capacity.
+Restores retain the receipts. Review the inactive `jewel.restored.toml` and
+reapply the intended limit before serving traffic. A zero limit is omitted
+from snapshots. Older binaries require removing `total_mib` and its overrides;
+they cannot enforce the cap, so suspend imports during a downgrade.
+
 On restart, completed repositories and cached pages are reused; an incomplete
-Git transfer restarts. Cancellation keeps published repositories. For a retry,
-submit a fresh preview with **跳过** to skip existing destinations.
+Git transfer restarts. Cancellation keeps published repositories.
+
+To retry one failure, open the failed batch under `#/imports`, select the
+failed repository, and supply a PAT for the same provider account. Check the
+current default branch, size, history choice and private destination. Confirm
+copy permission again for a read-only source. Preview and submit just this
+item. The API also accepts a fresh one-use authorization from the same account.
+The server retains the provider account ID for comparison after discarding
+the job credential. It checks the original repository ID, URL, owner, target
+name and history choice. Retry previews can reflect a new branch or size.
+
+If the reply is lost, reload the original report. The failed row links to
+the new job once accepted, even across a restart. Each failed item can start
+one job; if that job fails, retry from its own report. `import.retry` records
+the actor, original job and item, and new job. The earlier report keeps its
+original counts. Older jobs without an account record, cancelled batches and
+changed destinations require a new import. If publication recovery is pending,
+resolve it before retrying. Never delete an existing repository to make room.
 
 Keep `imports/` and `repos/` on the same filesystem with hard-link support.
 Before fetching, Jewel records the staging intent in `import_installs`.

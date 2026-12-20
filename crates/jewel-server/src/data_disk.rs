@@ -11,6 +11,21 @@ pub(super) struct Sample {
     disk_total_bytes: Option<u64>,
     #[schema(minimum = 1048576)]
     reserve_bytes: u64,
+    /// Omitted when the instance has no cumulative Git import limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    import_quota: Option<ImportQuota>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct ImportQuota {
+    #[schema(minimum = 1048576, maximum = 1099511627776u64, multiple_of = 1048576)]
+    limit_bytes: u64,
+    /// Both usage counters are null if the historical ledger cannot be verified.
+    #[schema(required = true, minimum = 0)]
+    used_bytes: Option<u64>,
+    #[schema(required = true, minimum = 0)]
+    reserved_bytes: Option<u64>,
 }
 
 pub(super) fn sample() -> Sample {
@@ -24,6 +39,7 @@ fn measure(path: &FsPath, reserve_bytes: u64) -> Sample {
         disk_available_bytes: stats.as_ref().map(fs4::FsStats::available_space),
         disk_total_bytes: stats.as_ref().map(fs4::FsStats::total_space),
         reserve_bytes,
+        import_quota: None,
     }
 }
 
@@ -112,7 +128,24 @@ pub(super) async fn report(
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     let token = server_access::admin(&auth, &headers)?;
-    let volume = sample();
+    let mut volume = sample();
+    let limit_bytes = config::get().import.total_mib << 20;
+    if limit_bytes != 0 {
+        let usage = match store.import_quota_usage().await {
+            Ok((used, reserved)) => (Some(used), Some(reserved)),
+            Err(StoreError::InvalidValue(reason))
+                if reason == jewel_store::imports::IMPORT_QUOTA_UNKNOWN =>
+            {
+                (None, None)
+            }
+            Err(err) => return Err(store_error(err)),
+        };
+        volume.import_quota = Some(ImportQuota {
+            limit_bytes,
+            used_bytes: usage.0,
+            reserved_bytes: usage.1,
+        });
+    }
     store
         .check_admin_session(token)
         .await
@@ -131,6 +164,7 @@ mod tests {
             disk_available_bytes: None,
             disk_total_bytes: Some(40 * gib),
             reserve_bytes: 2 * gib,
+            import_quota: None,
         };
         assert!(s.unknown() && !s.low() && !s.allows(0));
         s.disk_available_bytes = Some(4 * gib);

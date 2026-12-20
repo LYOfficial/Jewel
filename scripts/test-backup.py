@@ -35,6 +35,8 @@ def exercise(root):
     api.__globals__['base'] = base
     config = root / 'instance.toml'
     config.write_text(f'[data]\ndir = {json.dumps(str(data))}\n[http]\nport = 1\n'
+                      '[[oauth.invitations]]\nprovider = "github"\nexternal_id = "850123456"\n'
+                      'username = "local-only-invite"\nexpires_at = 1900000000\n'
                       '[import]\nmax_mib = 32\n[bench]\nmax_cents = 7\n'
                       '[proxy]\nsuffixes = "apps.example.org"\n[[proxy.access]]\nhostname = "a.apps.example.org"\n'
                       'allow = ["192.0.2.0/24", "2001:db8::/32"]\ndeny = ["192.0.2.5/32"]\n'
@@ -45,6 +47,8 @@ def exercise(root):
     env.update(JEWEL_CONFIG=str(config), JEWEL_API_TOKEN=token, JEWEL_MASTER_KEY=key,
                JEWEL_HTTP_PORT='2', JEWEL__HTTP__PORT=str(port), JEWEL_PROXY_ENABLED='0',
                JEWEL_IMPORT_MAX_MIB='64', JEWEL__IMPORT__READONLY='false', JEWEL_DATA_RESERVE_MIB='256',
+               JEWEL_IMPORT_PARALLELISM='2', JEWEL__IMPORT__PARALLELISM='3',
+               JEWEL_IMPORT_TOTAL_MIB='64', JEWEL__IMPORT__TOTAL_MIB='128',
                JEWEL_JOBS_LOG_RETENTION_DAYS='10', JEWEL__JOBS__LOG_RETENTION_DAYS='3650',
                JEWEL_PROXY_GLOBAL_RPS='300', JEWEL__PROXY__DOMAIN_RPS='40', JEWEL__PROXY__HSTS_SECONDS='0')
     model_secret = secrets.token_hex(32)
@@ -329,7 +333,10 @@ def exercise(root):
     settings = tomllib.loads((backup / snapshot).read_text(encoding='utf8'))
     assert settings['http']['port'] == port and settings['bench']['max_cents'] == 7
     assert settings['import']['max_mib'] == 64 and not settings['import']['readonly']
+    assert settings['import']['parallelism'] == 3
     assert settings['jobs']['log_retention_days'] == 3650
+    assert settings['import']['total_mib'] == 128
+    assert 'oauth' not in settings
     assert 'registry_targets' not in settings['deploy']
     assert not settings['proxy']['enabled'] and Path(settings['data']['dir']) == data
     assert settings['data']['reserve_mib'] == 256

@@ -25,6 +25,53 @@ pub struct Settings {
     pub jobs: Jobs,
     pub bench: Bench,
     pub import: Import,
+    // Invitations grant admission on this instance only. Never export them.
+    #[serde(skip_serializing)]
+    pub oauth: OAuth,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OAuth {
+    pub invitations: Vec<Invitation>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Invitation {
+    pub provider: String,
+    pub external_id: String,
+    pub username: String,
+    pub expires_at: i64,
+}
+
+impl OAuth {
+    fn validate(&self) -> Result<()> {
+        ensure!(self.invitations.len() <= 128, "too many OAuth invitations");
+        let mut accounts = std::collections::BTreeSet::new();
+        let mut names = std::collections::BTreeSet::new();
+        for invite in &self.invitations {
+            let name = invite.username.as_str();
+            ensure!(
+                matches!(invite.provider.as_str(), "github" | "gitee")
+                    && invite
+                        .external_id
+                        .parse::<u64>()
+                        .is_ok_and(|id| id > 0 && id.to_string() == invite.external_id)
+                    && (3..=39).contains(&name.len())
+                    && name.as_bytes()[0].is_ascii_lowercase()
+                    && name.bytes().all(|c| c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || matches!(c, b'_' | b'-'))
+                    && !matches!(name, "admin" | "root")
+                    && (1..=253_402_300_799).contains(&invite.expires_at)
+                    && accounts.insert((&invite.provider, &invite.external_id))
+                    && names.insert(name),
+                "invalid or duplicate OAuth invitation"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -218,17 +265,34 @@ impl Default for Bench {
 #[derive(Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Import {
+    #[serde(skip_serializing_if = "quota_disabled")]
+    pub total_mib: u64,
     pub max_mib: u64,
     pub batch_mib: u64,
+    #[serde(skip_serializing_if = "Import::serial")]
+    pub parallelism: usize,
     pub timeout: u64,
     pub readonly: bool,
+}
+
+impl Import {
+    // Keep default snapshots readable on versions predating parallel imports.
+    fn serial(value: &usize) -> bool {
+        *value == 1
+    }
+}
+
+fn quota_disabled(mib: &u64) -> bool {
+    *mib == 0
 }
 
 impl Default for Import {
     fn default() -> Self {
         Self {
+            total_mib: 0,
             max_mib: 1024,
             batch_mib: 4096,
+            parallelism: 1,
             timeout: 3600,
             readonly: true,
         }
@@ -238,6 +302,7 @@ impl Default for Import {
 impl Settings {
     fn validate(&self) -> Result<()> {
         use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+        self.oauth.validate()?;
         let mut pairs = std::collections::BTreeSet::new();
         ensure!(
             self.deploy.registry_targets.len() <= 32,
@@ -341,6 +406,14 @@ impl Settings {
         );
         ensure!(self.bench.max_cents <= 100_000, "invalid bench.max_cents");
         ensure!(
+            (1..=4).contains(&self.import.parallelism),
+            "invalid import.parallelism"
+        );
+        ensure!(
+            self.import.total_mib <= 1_048_576,
+            "invalid import.total_mib"
+        );
+        ensure!(
             self.relay.archive_retention_days <= 3650,
             "invalid relay.archive_retention_days"
         );
@@ -395,8 +468,10 @@ const KEYS: &[&str] = &[
     "probes.interval_seconds",
     "jobs.log_retention_days",
     "bench.max_cents",
+    "import.total_mib",
     "import.max_mib",
     "import.batch_mib",
+    "import.parallelism",
     "import.timeout",
     "import.readonly",
 ];
@@ -485,6 +560,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn import_concurrency_is_bounded_and_opt_in() -> Result<()> {
+        let defaults = parse("[import]\nmax_mib=10", &BTreeMap::new())?;
+        assert_eq!(defaults.import.parallelism, 1);
+        assert!(!toml::to_string(&defaults)?.contains("parallelism"));
+        let input = "[import]\nparallelism=2";
+        assert_eq!(parse(input, &BTreeMap::new())?.import.parallelism, 2);
+        let vars = BTreeMap::from([("import.parallelism".into(), "4".into())]);
+        let snapshot = toml::to_string(&parse(input, &vars)?)?;
+        assert_eq!(parse(&snapshot, &BTreeMap::new())?.import.parallelism, 4);
+        for bad in ["0", "-1", "5", "1.5", "'private-value'"] {
+            assert!(check_snapshot(&format!("[import]\nparallelism={bad}")).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_invitations_are_local_explicit_and_unique() -> Result<()> {
+        let entry = "[[oauth.invitations]]\nprovider='github'\nexternal_id='123'\nusername='reader-1'\nexpires_at=1900000000\n";
+        let empty = toml::to_string(&Settings::default())?;
+        assert!(!empty.contains("oauth"));
+        let pair = format!(
+            "{entry}{}",
+            entry
+                .replace("github", "gitee")
+                .replace("reader-1", "reader-2")
+        );
+        let settings = parse(&pair, &BTreeMap::new())?;
+        assert_eq!(settings.oauth.invitations.len(), 2);
+        assert_eq!(settings.oauth.invitations[1].provider, "gitee");
+        let snapshot = toml::to_string(&settings)?;
+        assert!(!snapshot.contains("oauth"));
+        assert!(parse(&snapshot, &BTreeMap::new())?
+            .oauth
+            .invitations
+            .is_empty());
+        for invalid in [
+            "admin",
+            "root",
+            "UPPER",
+            "01user",
+            "ab",
+            "me.you",
+            "user@private.example",
+            &"a".repeat(40),
+        ] {
+            let err = check_snapshot(&entry.replace("reader-1", invalid)).unwrap_err();
+            assert!(!format!("{err:#}").contains(invalid));
+        }
+        for bad in [
+            pair.replace("gitee", "github"),
+            pair.replace("reader-2", "reader-1"),
+            entry.replace("github", "gitlab"),
+            entry.replace("123", "0123"),
+            entry.replace("123", "0"),
+            entry.replace("123", "18446744073709551616"),
+            entry.replace("1900000000", "0"),
+            entry.replace("1900000000", "1900000000000"),
+            entry.replace("expires_at", "expires"),
+            format!("{entry}admin=true"),
+        ] {
+            assert!(check_snapshot(&bad).is_err());
+        }
+        let entries = (1..=129)
+            .map(|i| {
+                entry
+                    .replace("123", &i.to_string())
+                    .replace("reader-1", &format!("r-{i}"))
+            })
+            .collect::<String>();
+        assert!(check_snapshot(&entries).is_err());
+        assert!(parse(
+            "",
+            &BTreeMap::from([("oauth.invitations".into(), entry.into())])
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
     fn settings_round_trip_with_optional_listeners_and_paths() -> Result<()> {
         let defaults = parse("", &BTreeMap::new())?;
         let example = parse(
@@ -525,6 +679,23 @@ mod tests {
             restored.git_ssh.host_key,
             Some(r"C:\Jewel data\host".into())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cumulative_import_quota_is_optional_and_bounded() -> Result<()> {
+        for text in ["", "[import]\ntotal_mib = 0"] {
+            let settings = parse(text, &BTreeMap::new())?;
+            assert_eq!(settings.import.total_mib, 0);
+            assert!(!toml::to_string(&settings)?.contains("total_mib"));
+        }
+        let vars = BTreeMap::from([("import.total_mib".into(), "1048576".into())]);
+        let settings = parse("[import]\ntotal_mib=1", &vars)?;
+        let restored = parse(&toml::to_string(&settings)?, &BTreeMap::new())?;
+        assert_eq!(restored.import.total_mib, 1_048_576);
+        for value in ["-1", "1048577", "0.5", "true"] {
+            assert!(check_snapshot(&format!("[import]\ntotal_mib={value}")).is_err());
+        }
         Ok(())
     }
 

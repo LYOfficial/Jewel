@@ -245,7 +245,7 @@ def exercise(directory, admin):
 
 
 @contextmanager
-def instance(handler=Provider, *, git_host_key=None, extra_secrets=()):
+def instance(handler=Provider, *, git_host_key=None, extra_secrets=(), config_text=''):
     global base
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0), handler) as provider:
         directory = Path(temp)
@@ -267,7 +267,7 @@ def instance(handler=Provider, *, git_host_key=None, extra_secrets=()):
             port = sock.getsockname()[1]
         base = f'http://127.0.0.1:{port}'
         config = directory / 'fixture.toml'
-        config.write_text('')
+        config.write_text(config_text, encoding='utf8')
         env = {k: v for k, v in os.environ.items() if not k.startswith('JEWEL_')}
         env.update(JEWEL_CONFIG=str(config), JEWEL_MASTER_KEY=base64.b64encode(secrets.token_bytes(32)).decode(),
                    JEWEL_PUBLIC_BASE_URL=base, JEWEL_HTTP_HOST='127.0.0.1', JEWEL_HTTP_PORT=str(port),
@@ -295,6 +295,23 @@ def instance(handler=Provider, *, git_host_key=None, extra_secrets=()):
             try:
                 restart()
                 handler.restart = staticmethod(restart)
+                def restore_fresh():
+                    # Exercise an offline snapshot into another empty data directory.
+                    # Keep the CA, listener, configuration and key in this fixture.
+                    nonlocal server
+                    server.terminate()
+                    server.wait(timeout=10)
+                    server = None
+                    snapshot = directory / 'offline-snapshot'
+                    fresh = directory / 'restored-data'
+                    subprocess.run([JEWEL, 'backup', '--output', snapshot], env=env, capture_output=True,
+                                   timeout=30, check=True)
+                    env['JEWEL_DATA_DIR'] = str(fresh)
+                    subprocess.run([JEWEL, 'restore', '--input', snapshot], env=env, capture_output=True,
+                                   timeout=30, check=True)
+                    restart()
+                    return fresh
+                handler.restore_fresh = staticmethod(restore_fresh)
                 def seal_server_key(server_id, private):
                     from nacl.bindings import crypto_aead_xchacha20poly1305_ietf_encrypt
                     nonce = secrets.token_bytes(24)

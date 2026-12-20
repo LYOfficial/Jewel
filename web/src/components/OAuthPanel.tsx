@@ -9,17 +9,25 @@ type Provider = "github" | "gitee";
 type Link = { provider: Provider; login: string; aliases: number; revision: string; external_id: string };
 type Client = { provider: Provider; callback: string | null; client_id: string | null; revision: string };
 type Items<T> = { items: T[] };
+type Providers = Items<Provider> & { registration?: Provider[] };
+type Intent = "link" | "login" | "register";
 const labels = { github: "GitHub", gitee: "Gitee" };
 const path = "/api/v1/oauth";
 const endpoints = { github: "https://github.com/login/oauth/authorize", gitee: "https://gitee.com/oauth/authorize" };
 const scopes = { github: "read:user user:email", gitee: "user_info" };
 const validRevision = (v: string) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
-function validProviders(value: Items<Provider>) {
+function validProviders(value: Providers) {
   return (
     Array.isArray(value?.items) &&
     value.items.length <= 2 &&
     new Set(value.items).size === value.items.length &&
-    value.items.every((p) => p === "github" || p === "gitee")
+    value.items.every((p) => p === "github" || p === "gitee") &&
+    (value.registration === undefined ||
+      (Array.isArray(value.registration) &&
+        value.registration.length > 0 &&
+        value.registration.length <= value.items.length &&
+        new Set(value.registration).size === value.registration.length &&
+        value.registration.every((p) => value.items.includes(p))))
   );
 }
 function validRows(value: Items<Client | Link>) {
@@ -82,7 +90,7 @@ function useOAuthChange() {
 async function begin(
   api: Api,
   provider: Provider,
-  action: "link" | "login" | { account: string; history: boolean },
+  action: Intent | { account: string; history: boolean },
   signal: AbortSignal,
 ) {
   const upgrade = typeof action === "object" ? action : undefined;
@@ -157,7 +165,7 @@ export function ImportAccess({
 }) {
   const { tr, time } = useLanguage();
   const { attempt, uncertain, error, setError, refresh, failed } = useOAuthChange();
-  const enabled = useResource<Items<Provider>>(api, `${path}/providers`, attempt, 12000, validProviders);
+  const enabled = useResource<Providers>(api, `${path}/providers`, attempt, 12000, validProviders);
   const available = enabled.value?.items.includes(provider);
   const accounts = useResource<Items<Link>>(
     api,
@@ -299,7 +307,7 @@ export function ImportAccess({
 export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }) {
   const { tr } = useLanguage();
   const { attempt, uncertain, error, setError, refresh, failed } = useOAuthChange();
-  const enabled = useResource<Items<Provider>>(api, `${path}/providers`, attempt, 12000, validProviders);
+  const enabled = useResource<Providers>(api, `${path}/providers`, attempt, 12000, validProviders);
   const accounts = useResource<Items<Link>>(
     api,
     link ? "/api/v1/external-identities" : undefined,
@@ -309,31 +317,32 @@ export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }
   );
   const ready = !!enabled.value && (!link || !!accounts.value);
   const providers = enabled.value?.items ?? [];
+  const registration = link ? undefined : enabled.value?.registration;
   const links = accounts.value?.items ?? [];
   const problem = enabled.error || accounts.error;
   const [busy, setBusy] = useState(false);
   const pending = useRef<AbortController | null>(null);
   useEffect(() => () => pending.current?.abort(), []);
-  async function act(provider: Provider, linked?: Link) {
+  async function act(provider: Provider, action: Intent | Link) {
     if (!ready || uncertain || pending.current) return;
-    if (linked && !confirm(tr("unlinkPrompt", labels[provider]))) return;
+    if (typeof action === "object" && !confirm(tr("unlinkPrompt", labels[provider]))) return;
     const controller = new AbortController();
     pending.current = controller;
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
     setError("");
     setBusy(true);
     try {
-      if (!linked) return await begin(api, provider, link ? "link" : "login", signal);
+      if (typeof action === "string") return await begin(api, provider, action, signal);
       const receipt = await api<{ ok: boolean; provider: string; removed_revision: string }>(
         `/api/v1/external-identities/${provider}/unlink`,
-        { method: "POST", body: JSON.stringify({ expected_revision: linked.revision }), signal },
+        { method: "POST", body: JSON.stringify({ expected_revision: action.revision }), signal },
         200,
       );
-      if (receipt?.ok !== true || receipt.provider !== provider || receipt.removed_revision !== linked.revision)
+      if (receipt?.ok !== true || receipt.provider !== provider || receipt.removed_revision !== action.revision)
         throw new MessageError("oauthUnconfirmed");
       refresh();
     } catch (e) {
-      if (linked) failed(e);
+      if (typeof action === "object") failed(e);
       else setError(asError(e));
     } finally {
       pending.current = null;
@@ -380,7 +389,7 @@ export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }
               className={link ? "j-btn j-btn-sm" : "j-btn w-full"}
               type="button"
               disabled={busy || uncertain}
-              onClick={() => void act(provider, existing)}
+              onClick={() => void act(provider, existing ?? (link ? "link" : "login"))}
             >
               {link
                 ? `${existing ? tr("unlink") : tr("link")} ${labels[provider]}`
@@ -389,6 +398,26 @@ export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }
           </div>
         );
       })}
+      {registration && (
+        <div className="mt-2 grid min-w-0 gap-2 border-t border-[var(--line2)] pt-3">
+          <p id="registration-help" className="text-sm text-[var(--muted)]">
+            {tr("registrationHelp")}
+          </p>
+          {registration.map((provider) => (
+            <button
+              key={provider}
+              type="button"
+              data-register={provider}
+              aria-describedby="registration-help"
+              className="j-btn w-full min-w-0 whitespace-normal"
+              disabled={busy || uncertain}
+              onClick={() => void act(provider, "register")}
+            >
+              {tr("providerRegister", labels[provider])}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

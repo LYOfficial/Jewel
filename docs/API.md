@@ -90,13 +90,27 @@ with a probe receipt indicates success. Check the installed digest if disconnect
 ### OAuth sessions and revisions
 
 For GitHub and Gitee, start (4 KiB) and finish (16 KiB) use the same intent:
-omit Authorization throughout login, or use the same human session throughout
+omit Authorization throughout login or registration, or use the same human session throughout
 linking or import authorization. Store `browser` only in the initiating tab. A flow expires after ten
 minutes; the matching callback consumes it before the code exchange. Changing
 application credentials invalidates pending flows. Unlinking or replacing a link
 also invalidates its pending link flows. Login uses the stable provider ID and
 requires an existing linked human account with the initial password changed.
-Login and linking request no repository scope. Successful OAuth responses are `private, no-store`.
+Login, invited registration and linking request no repository scope. Successful OAuth responses are `private, no-store`.
+
+`register` is a separate anonymous intent. The optional `registration` list names
+enabled providers with unexpired local invitation settings. A provider may still
+appear after a user has completed registration. No names, IDs or invitation counts
+are returned. Start returns 404 without a configured, unexpired invitation for the
+provider. Finish checks the provider's authenticated numeric ID and the expiry
+again. An absent or expired match returns 403 (`oauth_invitation_required`);
+an unavailable local name, existing binding or completed invitation returns 409
+(`oauth_registration_conflict`). Only the server selects the local username.
+Use the returned token for `auth/me`, `auth/change-password` or `auth/logout`.
+Keep the assigned username when setting the password. On interruption, check
+the current session first. An unfinished registration can resume through a fresh
+authorization for the same invited identity while the invitation remains valid.
+After setting the password, use `login`. Unlinking never resets consumption.
 
 Read the provider's `revision` from the appropriate settings or identity list
 and send it as `expected_revision` for configuration or unlinking. This is
@@ -137,6 +151,20 @@ returned `confirmation`. Verify that the 202 receipt echoes this digest. On
 409, preview again. On an uncertain result, inspect the job list and reports
 before starting another import; the digest is not an idempotency key.
 
+For a failed item with `retry.job_id:null`, set `retry_item` to `item.id`
+on **both** preview and submission. Send one selection with the original
+`source_url` as `source`, `target_owner` as `owner`, `target_name` as `name`,
+`history` from `retry`, and `collision:"fail"`. Use fresh access for the
+same provider account. Review the new branch and size, and explicitly consent
+to copying a read-only source. The digest binds the failed item and new plan.
+Unknown or foreign items return 404; a changed identity, changed mapping or
+consumed item returns 409. An occupied destination or missing read-only
+consent returns 400. Loss of destination access returns 403. Only one new
+job can link to an item. Re-read the
+original report before acting on a 409 or interrupted response; follow the
+linked job for any subsequent attempts. Jobs missing a source account record
+have no retry option.
+
 The server rechecks the initiating session and destination permissions after
 provider access and inside the queue transaction. Accepted jobs run independently
 of the browser session. Only the submitting account can read or cancel them;
@@ -146,6 +174,9 @@ another account receives 404, including a superadmin. Successful responses use
 nonempty `Last-Event-ID` (0 through 9007199254740990). Reconnection returns
 the latest snapshot, not missed intermediate states. A revoked session loses
 the stream. Read the final report after cancellation or a terminal snapshot.
+When parallel imports are enabled, multiple items can be `running`. The
+job's `cursor` tracks the latest update from any item. Read `items` in the
+report for per-repository states in request order, regardless of finish order.
 
 ### Repository webhooks
 
@@ -366,16 +397,16 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/auth/change-password` | `{username,password}` with current session. Members retain their username. On success, other sessions are revoked. Password work at capacity: 429 and `Retry-After`. |
 | GET | `/api/v1/auth/me` | Session identity (`user`, `is_superadmin`, `must_change_password`) under `identity`, or `identity: null` for a deployment token. Available during initial password rotation. |
 | POST | `/api/v1/admin/members` | Superadmin session: `{username}` creates a personal login. Returns 201 `{user,initial_password}` once, with `Cache-Control: no-store`. Occupied namespace: 409. |
-| GET | `/api/v1/admin/storage` | Human superadmin session only, rechecked after measurement, `no-store`. All three fields are required: `{disk_available_bytes,disk_total_bytes,reserve_bytes}`. Unavailable measurements are both `null`; the reserve is a positive whole number of MiB expressed in bytes. No host path is returned. |
+| GET | `/api/v1/admin/storage` | Human superadmin session only, rechecked after measurement, `no-store`. Three required fields: `{disk_available_bytes,disk_total_bytes,reserve_bytes}`. Unavailable measurements are both `null`; the reserve is a positive whole number of MiB expressed in bytes. When the global import limit is enabled, `import_quota` contains `limit_bytes`, cumulative published Git `used_bytes` and pending estimate `reserved_bytes`. If the history cannot be verified, both counters are `null`. No host path is returned. |
 | POST | `/api/v1/audit` | Human superadmin or automation token. Append a `client.submitted` event after rechecking the caller under the write lock. The supplied JSON (up to 16 KiB) is nested under `payload`; the server sets the actor. Returns 202 `{accepted:true}`. |
 | POST | `/api/v1/admin/audit/search` | Human superadmin session: `{q?,before?}` → `{items,next}`. Metadata only, newest first, at most 25 records. |
 | GET | `/api/v1/admin/usage` | Human superadmin session: `{days,repositories,models}`. Current UTC day and 29 previous days of model gateway usage. |
 | GET/POST | `/api/v1/users` | List or create local user records |
-| GET | `/api/v1/oauth/providers` | Enabled login providers, `items` of `github` or `gitee` |
+| GET | `/api/v1/oauth/providers` | Enabled login providers, `items` of `github` or `gitee`; optional `registration` subset for invited registration |
 | GET | `/api/v1/admin/oauth` | Human superadmin: `{items:[{provider,callback,client_id,revision}]}`. Disabled providers have `client_id:null`. |
 | POST | `/api/v1/admin/oauth/{provider}` | Human superadmin: `{expected_revision,enabled:true,client_id,client_secret}` or `{expected_revision,enabled:false}` to discard credentials. Returns `{ok:true,provider,enabled,revision}` with a new revision. 32 KiB limit. |
-| POST | `/api/v1/oauth/start` | `{provider,intent}` with `login` (no Authorization), `link` (local session) or `import` (linked session, add required `history` boolean). Navigate to `url`, keep `browser` in the initiating tab only. |
-| POST | `/api/v1/oauth/finish` | `{provider,state,code,browser}` with original session for links and imports. Returns a Jewel session token only for login; imports return authorization metadata. |
+| POST | `/api/v1/oauth/start` | `{provider,intent}` with `login` or `register` (no Authorization), `link` (local session) or `import` (linked session, add required `history` boolean). Navigate to `url`, keep `browser` in the initiating tab only. |
+| POST | `/api/v1/oauth/finish` | `{provider,state,code,browser}` with original session for links and imports. Returns a Jewel session token for login or registration; imports return authorization metadata. |
 | GET | `/api/v1/external-identities` | Human session: verified links, including disabled providers. `{items:[{provider,external_id,login,linked_at,aliases,revision}]}`. |
 | POST | `/api/v1/external-identities/{provider}/unlink` | `{expected_revision}` removes the caller's exact link and aliases while preserving a login method. Returns `{ok:true,provider,removed_revision}`. 4 KiB limit. |
 | GET/POST | `/api/v1/organizations` | List or create organization records |
@@ -384,9 +415,9 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/api/v1/import-authorizations` | `{items}`: unclaimed, unexpired authorizations for this session, without provider tokens. |
 | POST | `/api/v1/import-authorizations/{id}/revoke` | No body. 204 discards an unused local authorization. Unknown, already claimed or another session: 404. |
 | POST | `/api/v1/import-jobs/discover` | Send `access` directly: `{provider,pat}` or `{provider,grant}` → accessible sources, destination owners and organization diagnostics |
-| POST | `/api/v1/import-jobs/preview` | `{access,repositories:[{source,owner,name,allow_readonly}],history,collision}` → private plan, estimated KiB and confirmation digest; `collision` is `skip`, `rename` or `fail`. The digest binds read-only consent only for sources actually reported as read-only. |
-| GET/POST | `/api/v1/import-jobs` | List own jobs or enqueue the preview request plus `confirmation`; 202 with `{id,confirmation}`, 409 for changed plans, 507 `import_storage_full` before enqueue if free space cannot cover the estimate and reserve. During execution the item can fail with `import_storage_full` or `import_size_limit` (per-repository or remaining batch limit). |
-| GET | `/api/v1/import-jobs/{id}` | Own job, items, contributor mappings and exclusions. A changed provider account, repository identity, default branch or unconfirmed read-only access blocks publication. `server_access_denied` on an item indicates loss of destination permission. |
+| POST | `/api/v1/import-jobs/preview` | `{access,repositories:[{source,owner,name,allow_readonly}],history,collision,retry_item?}` → private plan, estimated KiB and confirmation digest; `collision` is `skip`, `rename` or `fail`. The digest binds read-only consent only for sources currently reported as read-only. For a retry, include the failed item's ID, exactly one repository and `collision:"fail"`. |
+| GET/POST | `/api/v1/import-jobs` | List own jobs or enqueue the preview request plus `confirmation`; 202 with `{id,confirmation}`, 409 for changed plans, 507 `import_storage_full` before enqueue if free space cannot cover the estimate and reserve. With a global limit, 507 `import_quota_exceeded` or `import_quota_unknown` refuses admission without claiming the authorization. These three codes can also appear on a failed item, as can `import_size_limit` (per-repository or remaining batch limit). |
+| GET | `/api/v1/import-jobs/{id}` | Own job, items, contributor mappings and exclusions. Eligible failed rows include `retry:{history,remote_id,job_id}` alongside `item` and `summary`. `job_id` is null until a retry is accepted; read it after a lost 202. A changed provider account, repository identity, default branch or unconfirmed read-only access blocks publication. `server_access_denied` indicates loss of destination permission. |
 | GET | `/api/v1/import-jobs/{id}/events` | Authenticated SSE snapshots until terminal state; reconnect reads the latest snapshot |
 | POST | `/api/v1/import-jobs/{id}/cancel` | No body. 204 stops unpublished work and discards the job credential; already published repositories remain. 409 if already finished. |
 | GET | `/api/v1/pull-requests/{id}/history` | `{pr_id,items}` in chronological order. Each archived comment, inline note or provider review includes its own `id` and `pull_request_id`. The same read transaction checks the original session and project access. Local requests return an empty array. Responses are `private, no-store`; these entries never count as Jewel approvals. |

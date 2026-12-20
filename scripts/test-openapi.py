@@ -95,7 +95,11 @@ def check_oauth(call, directory, admin, member, extra_secrets):
         receipt = call(configure, body)
         assert receipt == dict(ok=True, enabled=True, provider='github', revision=current()['revision'])
         call(configure, body, 409)
-        assert call('oauth/providers', token=None)['items'] == ['github']
+        assert call('oauth/providers', token=None) == {'items': ['github']}
+        register = dict(provider='github', intent='register')
+        call(start, register, 404, token=None)
+        call(start, register, 409)
+        call(start, dict(register, history=False), 400, token=None)
         call(start, dict(provider='github', intent='login'), 409)
         call(start, dict(provider='github', intent='link'), 403, token=None)
         deny()
@@ -3458,6 +3462,31 @@ def exercise(spec, directory, admin, extra_secrets, password):
         imports['wait'](path, admin, lambda j: j['state'] not in ('queued', 'running'))
         report = call(path)
         assert report['job']['imported'] == 1 and len(report['items'][0]['summary']['contributors']) == 3
+        row, = report['items']
+        assert 'retry' not in row
+        retry = dict(plan, retry_item=row['item']['id'], collision='fail')
+        for endpoint in [preview, base]:
+            call(endpoint, dict(retry, collision='skip'), 400)
+            call(endpoint, retry, 404, token=member)
+            call(endpoint, retry, 409)
+        assert 'retry_item' in spec['components']['schemas']['ImportRequest']['properties']
+        assert 'retry' in spec['components']['schemas']['ImportResult']['properties']
+        assert set(spec['components']['schemas']['ImportRetry']['required']) == {'history', 'remote_id', 'job_id'}
+        failed = dict(plan, collision='fail', repositories=[dict(selection, name='retry-schema')])
+        confirmed = call(preview, failed)['confirmation']
+        Forge.on_fetch = lambda: setattr(Forge, 'account', imports['OTHER'])
+        parent = base + '/' + call(base, dict(failed, confirmation=confirmed), 202)['id']
+        imports['wait'](parent, admin, lambda j: j['state'] not in ('queued', 'running'))
+        Forge.account = imports['WRITER']
+        failed_row, = call(parent)['items']
+        assert failed_row['retry'] == dict(history=True, remote_id=snapshot['items'][0]['remote_id'], job_id=None)
+        retry = dict(failed, retry_item=failed_row['item']['id'])
+        ticket = call(base, dict(retry, confirmation=call(preview, retry)['confirmation']), 202)
+        assert call(parent)['items'][0]['retry']['job_id'] == ticket['id']
+        child = base + '/' + ticket['id']
+        imports['wait'](child, admin, lambda j: j['state'] not in ('queued', 'running'))
+        assert call(child)['job']['state'] == 'succeeded'
+        call(base, dict(retry, confirmation=ticket['confirmation']), 409)
         assert {'contributors', 'unclaimed'} <= set(spec['components']['schemas']['ImportSummary']['required'])
         print('Imports: TLS, Git publication, account logout during provider I/O, SSE, owner scope and audit rollback OK')
 
@@ -3480,6 +3509,14 @@ def exercise(spec, directory, admin, extra_secrets, password):
     storage = root.evolve(schema=spec['components']['schemas']['DataVolume'])
     assert storage.is_valid(dict(volume, disk_available_bytes=None, disk_total_bytes=None))
     assert not storage.is_valid(dict(volume, reserve_bytes=0))
+    quota = dict(limit_bytes=1 << 20, used_bytes=1025, reserved_bytes=2048)
+    assert storage.is_valid(dict(volume, import_quota=quota))
+    assert storage.is_valid(dict(volume, import_quota=dict(quota, used_bytes=None, reserved_bytes=None)))
+    for bad in [None, {}, dict(quota, used_bytes=-1), dict(quota, reserved_bytes=-1),
+                dict(quota, limit_bytes=1048577), dict(quota, limit_bytes=1 << 41)]:
+        assert not storage.is_valid(dict(volume, import_quota=bad))
+    for field in quota:
+        assert not storage.is_valid(dict(volume, import_quota={k: v for k, v in quota.items() if k != field}))
     for key in volume:
         assert not storage.is_valid({k: v for k, v in volume.items() if k != key})
     empty = call('admin/usage')

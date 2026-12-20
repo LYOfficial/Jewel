@@ -5,7 +5,10 @@ use super::*;
 use anyhow::{bail, ensure};
 use jewel_core::{validate_import_repository_name as valid_name, validate_import_source};
 use jewel_store::{
-    imports::{Credential, GrantOwner, ImportAuthorization, Job, Plan, Publication},
+    imports::{
+        Credential, GrantOwner, ImportAuthorization, Job, Plan, Publication, IMPORT_QUOTA_EXCEEDED,
+        IMPORT_QUOTA_UNKNOWN, OCCUPIED_DESTINATION,
+    },
     ImportItemRecord, ImportJobRecord,
 };
 use serde_json::Value;
@@ -13,6 +16,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashSet, fs};
 use tokio::time::sleep;
 
+mod budget;
 mod git;
 pub(super) mod install;
 mod provider;
@@ -29,6 +33,7 @@ const STORAGE_ERROR: &str = "import_storage_full";
 const SIZE_ERROR: &str = "import_size_limit";
 const READ_ONLY: &str = "只读仓库需确认复制权限，且实例策略必须允许";
 const CHANGED: &str = "清单已变化，请重新预览并确认";
+const OCCUPIED: &str = "目标仓库重名，请调整名称或选择跳过";
 
 fn require_space(bytes: u64) -> Result<()> {
     ensure!(
@@ -47,7 +52,19 @@ fn reader(auth: &server_access::Session, headers: &HeaderMap) -> Result<ReplayRe
     ReplayReader::capture(Some(server_access::member_session(auth, headers)?)).map_err(store_error)
 }
 
+fn quota_error(err: &StoreError) -> Option<&'static str> {
+    match err {
+        StoreError::InvalidValue(reason) => [IMPORT_QUOTA_EXCEEDED, IMPORT_QUOTA_UNKNOWN]
+            .into_iter()
+            .find(|code| reason == code),
+        _ => None,
+    }
+}
+
 fn failure(err: StoreError) -> Response {
+    if let Some(code) = quota_error(&err) {
+        return api_error::response(StatusCode::INSUFFICIENT_STORAGE, code);
+    }
     match err {
         StoreError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         StoreError::Conflict => StatusCode::CONFLICT.into_response(),
@@ -241,7 +258,48 @@ pub(super) struct RequestPlan {
     repositories: Vec<Selection>,
     history: bool,
     collision: Collision,
+    /// Retry one failed item from the caller's completed report, keeping its destination.
+    retry_item: Option<String>,
     confirmation: Option<String>,
+}
+
+fn retry_failure(err: StoreError) -> Response {
+    match err {
+        StoreError::InvalidValue(reason) if reason == OCCUPIED_DESTINATION => error(OCCUPIED),
+        StoreError::Conflict => api_error::response(StatusCode::CONFLICT, CHANGED),
+        other => failure(other),
+    }
+}
+
+async fn retry_source(
+    store: &Store,
+    reader: &ReplayReader,
+    request: &RequestPlan,
+) -> Result<Option<(String, String)>, Response> {
+    let Some(item) = &request.retry_item else {
+        return Ok(None);
+    };
+    if request.repositories.len() != 1 || !matches!(request.collision, Collision::Fail) {
+        return Err(error(CHANGED));
+    }
+    let (provider, account, original) = store
+        .import_retry_source(reader, item)
+        .await
+        .map_err(retry_failure)?;
+    let selection = &request.repositories[0];
+    let requested_provider = match &request.access {
+        Access::Personal { provider, .. } | Access::Authorized { provider, .. } => *provider,
+    };
+    if provider != oauth::name(requested_provider)
+        || original.source != selection.source
+        || original.owner != selection.owner
+        || original.name != selection.name
+        || original.history != request.history
+        || original.skip
+    {
+        return Err(retry_failure(StoreError::Conflict));
+    }
+    Ok(Some((account, original.remote_id)))
 }
 
 async fn prepare(
@@ -252,6 +310,7 @@ async fn prepare(
     if !(1..=20).contains(&request.repositories.len()) {
         return Err(error("每次请选择 1–20 个仓库"));
     }
+    let retry = retry_source(store, reader, request).await?;
     let owners = store.import_destinations(reader).await.map_err(failure)?;
     let forge = request
         .access
@@ -269,6 +328,12 @@ async fn prepare(
         }
     }
     let account = forge.account().await.map_err(provider::failure)?;
+    if retry
+        .as_ref()
+        .is_some_and(|(expected, _)| *expected != account)
+    {
+        return Err(retry_failure(StoreError::Conflict));
+    }
     let mut plans = Vec::new();
     let mut taken: HashSet<_> = store
         .occupied_import_paths()
@@ -282,6 +347,9 @@ async fn prepare(
             .repository(&s.source, &account)
             .await
             .map_err(provider::failure)?;
+        if retry.as_ref().is_some_and(|(_, id)| *id != repo.id) {
+            return Err(retry_failure(StoreError::Conflict));
+        }
         if repo.permission == "read" && (!s.allow_readonly || !config::get().import.readonly) {
             return Err(error(READ_ONLY));
         }
@@ -290,9 +358,11 @@ async fn prepare(
         for n in 2..=1001 {
             let key = format!("{}/{name}", s.owner).to_ascii_lowercase();
             if taken.insert(key)
-                && !bare_repo_path(&directory(), &s.owner, &name)
-                    .map_err(|_| error("无效仓库名"))?
-                    .exists()
+                && !install::present(
+                    &bare_repo_path(&directory(), &s.owner, &name)
+                        .map_err(|_| error("无效仓库名"))?,
+                )
+                .map_err(|_| error(OCCUPIED))?
             {
                 break;
             }
@@ -301,7 +371,7 @@ async fn prepare(
                     skip = true;
                     break;
                 }
-                Collision::Fail => return Err(error("目标仓库重名，请调整名称或选择跳过")),
+                Collision::Fail => return Err(error(OCCUPIED)),
                 Collision::Rename => {
                     name = format!("{}-{n}", s.name);
                     if n == 1001 || valid_name(&name).is_err() {
@@ -332,6 +402,10 @@ async fn prepare(
     if let Access::Authorized { grant, .. } = &request.access {
         confirmation.as_array_mut().unwrap().push(json!(grant));
     }
+    // A normal import of the same repository cannot confirm a retry, or vice versa.
+    if let Some(item) = &request.retry_item {
+        confirmation = json!({"retry_item": item, "plan": confirmation});
+    }
     let digest = hex::encode(Sha256::digest(confirmation.to_string()));
     Ok((account, plans, digest))
 }
@@ -346,7 +420,7 @@ struct ImportPreview {
 
 /// Preview the exact sources, permissions and destination names. Does not reserve names.
 #[utoipa::path(post,path="/api/v1/import-jobs/preview",operation_id="preview_import",tag="Imports",request_body=RequestPlan,
-    responses((status=200,body=ImportPreview),(status=400),(status=409),(status=413),(status=422)))]
+    responses((status=200,body=ImportPreview),(status=400),(status=403),(status=404),(status=409),(status=413),(status=422)))]
 pub(super) async fn preview(
     State(store): State<Store>,
     auth: server_access::Session,
@@ -356,6 +430,8 @@ pub(super) async fn preview(
     let reader = reader(&auth, &headers)?;
     let _guard = input.access.acquire(&store, &reader).await?;
     let (_, plans, confirmation) = prepare(&store, &reader, &input).await?;
+    // Another tab can finish a retry while we are fetching provider metadata.
+    retry_source(&store, &reader, &input).await?;
     let allowed = store.import_destinations(&reader).await.map_err(failure)?;
     input.access.recheck(&store, &reader).await?;
     if plans.iter().any(|p| !allowed.contains(&p.owner)) {
@@ -378,7 +454,7 @@ struct ImportTicket {
 
 /// Submit the preview request with its confirmation. Only the owner may inspect or cancel it.
 #[utoipa::path(post,path="/api/v1/import-jobs",operation_id="submit_import",tag="Imports",request_body=RequestPlan,
-    responses((status=202,body=ImportTicket),(status=400),(status=409),(status=413),(status=422),(status=500),(status=507)))]
+    responses((status=202,body=ImportTicket),(status=400),(status=403),(status=404),(status=409),(status=413),(status=422),(status=500),(status=507)))]
 pub(super) async fn submit(
     State(store): State<Store>,
     auth: server_access::Session,
@@ -412,10 +488,19 @@ pub(super) async fn submit(
         secret,
         seconds: config::get().import.timeout as i64,
     };
-    store
-        .enqueue_import(&reader, job, &configured_master_key().map_err(store_error)?)
-        .await
-        .map_err(failure)?;
+    let key = configured_master_key().map_err(store_error)?;
+    let total_bytes = config::get().import.total_mib << 20;
+    if let Some(item) = input.retry_item {
+        store
+            .enqueue_import_retry_with_quota(&reader, job, &key, &item, total_bytes)
+            .await
+            .map_err(retry_failure)?;
+    } else {
+        store
+            .enqueue_import_with_quota(&reader, job, &key, total_bytes)
+            .await
+            .map_err(failure)?;
+    }
     Ok((
         StatusCode::ACCEPTED,
         private_json(ImportTicket {
@@ -623,6 +708,8 @@ pub(super) async fn scheduler(store: Store) {
     }
 }
 async fn run(store: &Store, id: &str) -> Result<()> {
+    use futures_util::{stream, StreamExt};
+
     let job = store.import_job(id).await?;
     let (pat, account, seconds) = store.import_access(id, &configured_master_key()?).await?;
     ensure!(seconds > 0);
@@ -640,46 +727,55 @@ async fn run(store: &Store, id: &str) -> Result<()> {
             let bytes = store.import_git_bytes(&item.id).await?;
             remaining = remaining.saturating_sub(bytes);
         }
-        for item in items {
-            if !matches!(item.state.as_str(), "queued" | "running") {
-                continue;
-            }
-            let plan = store.import_plan(&item.id).await?;
-            store.import_progress(&item, "核对来源").await?;
-            let result = tokio::select! {
-                outcome = migrate(store, &item, &plan, &job.user_id, &account, &forge, remaining.min(max_size())) => outcome,
-                _ = async {
-                    loop {
-                        sleep(Duration::from_millis(500)).await;
-                        if !store.import_active(id).await.unwrap_or(false) {
-                            break;
-                        }
-                    }
-                } => Err(anyhow::anyhow!("cancelled")),
-            };
-            match result {
-                Ok(bytes) => remaining = remaining.saturating_sub(bytes),
-                Err(e) => {
-                    let message = if let Some(d) = e.downcast_ref::<provider::Diagnostic>() {
-                        d.0
-                    } else if matches!(e.downcast_ref::<StoreError>(), Some(StoreError::Forbidden))
-                    {
-                        "server_access_denied"
-                    } else {
-                        "迁入失败，请检查 Git 读取权限、来源版本、历史完整性与体积限额"
-                    };
-                    // Preserve the actual refusal even if cleanup encounters a
-                    // transient file lock. A committed item cannot be failed.
-                    store.fail_import_item(&item.id, message).await?;
-                }
-            }
-            install::finish(store, &item.id).await?;
+        let budget = budget::Budget::new(remaining, max_size());
+        let pending = items
+            .into_iter()
+            .filter(|i| matches!(i.state.as_str(), "queued" | "running"));
+        // Borrow the same Forge and budget. Drop every in-flight future before
+        // scheduler recovery, including on timeout. No detached worker may
+        // race with recovery of its installation intent.
+        let mut work = stream::iter(pending)
+            .map(|item| run_item(store, item, &job.user_id, &account, &forge, &budget))
+            .buffer_unordered(config::get().import.parallelism);
+        while let Some(result) = work.next().await {
+            result?;
         }
         Ok::<(), anyhow::Error>(())
     };
-    let result = timeout(Duration::from_secs(seconds as u64), work).await;
-    result??;
-    Ok(())
+    tokio::select! {
+        outcome = timeout(Duration::from_secs(seconds as u64), work) => outcome?,
+        _ = async {
+            loop {
+                sleep(Duration::from_millis(500)).await;
+                if !store.import_active(id).await.unwrap_or(false) {
+                    break;
+                }
+            }
+        } => bail!("import cancelled or expired"),
+    }
+}
+
+async fn run_item(
+    store: &Store,
+    item: ImportItemRecord,
+    actor: &str,
+    account: &str,
+    forge: &Forge,
+    budget: &budget::Budget,
+) -> Result<()> {
+    store.import_progress(&item, "核对来源").await?;
+    if let Err(e) = migrate(store, &item, actor, account, forge, budget).await {
+        let message = if let Some(d) = e.downcast_ref::<provider::Diagnostic>() {
+            d.0
+        } else if matches!(e.downcast_ref::<StoreError>(), Some(StoreError::Forbidden)) {
+            "server_access_denied"
+        } else {
+            "迁入失败，请检查 Git 读取权限、来源版本、历史完整性与体积限额"
+        };
+        // Record the refusal even if a file lock prevents immediate cleanup.
+        store.fail_import_item(&item.id, message).await?;
+    }
+    install::finish(store, &item.id).await
 }
 async fn verify_source(forge: &Forge, plan: &Plan, account: &str, limit: u64) -> Result<u64> {
     ensure!(
@@ -705,12 +801,12 @@ async fn verify_source(forge: &Forge, plan: &Plan, account: &str, limit: u64) ->
 async fn migrate(
     store: &Store,
     item: &ImportItemRecord,
-    plan: &Plan,
     actor: &str,
     account: &str,
     forge: &Forge,
-    limit: u64,
-) -> Result<u64> {
+    budget: &budget::Budget,
+) -> Result<()> {
+    let plan = &store.import_plan(&item.id).await?;
     ensure!(
         plan.owner == item.target_owner
             && plan.name == item.target_name
@@ -723,7 +819,7 @@ async fn migrate(
     let (stage, nonce) = install::begin(store, item).await?;
     let repo = stage.join("repo");
     require_space(0)?;
-    let estimate = verify_source(forge, plan, account, limit).await?;
+    let estimate = verify_source(forge, plan, account, budget.limit()).await?;
     require_space(estimate)?;
     let history = if plan.history {
         forge.discussions(store, item, plan).await?
@@ -734,8 +830,8 @@ async fn migrate(
         .import_progress(item, "抓取分支、标签与校验对象")
         .await?;
     require_space(estimate)?;
-    let (summary, authors) = git::transfer(forge, plan, &history, &repo, limit).await?;
-    let bytes = summary["bytes"].as_u64().context("import size")?;
+    let mut charge = budget.start();
+    let (summary, authors) = git::transfer(forge, plan, &history, &repo, &mut charge).await?;
     let publication = Publication {
         branch: plan.branch.clone(),
         discussions: history,
@@ -744,8 +840,9 @@ async fn migrate(
     };
     // History pagination and Git transfer can run for minutes. Recheck the
     // live provider without the history cache before taking the writer lock.
-    verify_source(forge, plan, account, limit).await?;
+    verify_source(forge, plan, account, budget.limit()).await?;
     store.import_progress(item, "发布私有仓库").await?;
     install::publish(store, item, &nonce, publication).await?;
-    Ok(bytes)
+    charge.commit();
+    Ok(())
 }

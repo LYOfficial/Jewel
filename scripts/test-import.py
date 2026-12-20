@@ -495,7 +495,30 @@ def check_upgrade(directory, admin):
         with sqlite3.connect(directory/'jewel.db') as db:
             assert not db.execute('SELECT 1 FROM import_grants').fetchall()
         db.close()
-    print('OAuth imports: exact account, limited history, one-shot claim, Gitee refresh across restart, rotation and cleanup OK')
+    # Retry the interrupted migration with a new one-shot grant. The failed
+    # job's credential was removed by rotation. Its account ID remains pinned.
+    Forge.pause, Forge.expire_pulls, Forge.retry_after = False, False, 1
+    row, = report['items']
+    assert row['retry'] == dict(remote_id='11', history=True, job_id=None)
+    retry = dict(body, retry_item=row['item']['id'], access=authorize('gitee', False))
+    retry.pop('confirmation')
+    api('import-jobs/preview', retry, admin, 403)
+    retry['access'] = authorize('gitee', True)
+    ordinary = {k: v for k, v in retry.items() if k != 'retry_item'}
+    plain = api('import-jobs/preview', ordinary, admin)['confirmation']
+    api('import-jobs', dict(retry, confirmation=plain), admin, 409)
+    fresh = api('import-jobs/preview', retry, admin)['confirmation']
+    assert fresh != plain
+    api('import-jobs', dict(ordinary, confirmation=fresh), admin, 409)
+    child = queue(retry)
+    completed = wait(child, admin, lambda j: j['state'] not in ('queued', 'running'))
+    assert completed['job']['imported'] == 1 and completed['items'][0]['summary']['history']
+    old = api(path, token=admin)
+    assert old['job'] == report['job'] and old['items'][0]['retry']['job_id'] == completed['job']['id']
+    with sqlite3.connect(directory/'jewel.db') as db:
+        assert not db.execute('SELECT 1 FROM import_grants').fetchall()
+    db.close()
+    print('OAuth imports: account, one-shot claim, Gitee refresh, rotation, failed-item retry and cleanup OK')
 
 
 def exercise(directory, admin):

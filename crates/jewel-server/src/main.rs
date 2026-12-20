@@ -3995,6 +3995,23 @@ async fn get_job(
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(job)))
 }
 
+/// Read worker assignments at claim time as a human superadmin.
+/// Attempts predating recording are omitted. Assignment alone does not prove execution.
+#[utoipa::path(get, path = "/api/v1/jobs/{id}/attempts", tag = "Jobs", responses(
+    (status = 200, body = jewel_store::JobAttempts), (status = 404)))]
+async fn get_job_attempts(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    store
+        .job_attempts(server_access::admin(&auth, &headers)?, &id)
+        .await
+        .map(private_json)
+        .map_err(store_error)
+}
+
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct JobStateRequest {

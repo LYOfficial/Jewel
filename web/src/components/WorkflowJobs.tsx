@@ -3,6 +3,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { ApiError, type Message, type Translator, useFeedback, useLanguage } from "../i18n";
 import { Icon } from "./Icon";
 import type { Api, Job, JobHistory, JobList, JobPage, WorkflowPreview } from "./JewelApp";
+import { PageBoundary } from "./PageBoundary";
 import {
   count,
   matchesManual,
@@ -21,6 +22,7 @@ import { useResource } from "./useResource";
 import { VirtualLog } from "./VirtualLog";
 
 const RetryGroup = lazy(() => import("./RetryGroup"));
+const JobAttempts = lazy(() => import("./JobAttempts"));
 
 type JobLog = { job_id: string; sequence: number; stream: string; content: string; created_at: string };
 
@@ -1057,6 +1059,11 @@ export default function WorkflowJobs({
                     )}
                     {!(job.trusted && page?.workflow_grant?.revoked) && (
                       <JobControls job={job} api={api} refresh={refresh} />
+                    )}
+                    {admin && !failed && stream !== "stopped" && job.run_id === run && (
+                      <PageBoundary inline>
+                        <JobAttempts key={`${run}:${job.state_version}:${job.attempts}`} api={api} job={job} />
+                      </PageBoundary>
                     )}
                     <StreamNotice state={stream} />
                     {logs.length ? (

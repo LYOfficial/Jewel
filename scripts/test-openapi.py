@@ -3158,6 +3158,8 @@ def check_job_controls(call, run, job, admin, member):
     call(path+'/cancel', start, 409)
     legacy = call(path+'/state', dict(state='cancelled', expected_version=queued['state_version']), token=fixture['STATIC'])
     assert legacy['state'] == 'cancelled' and legacy == call(path)
+    assert call(path+'/attempts') == dict(job_id=job['id'], run_id=run, state_version=legacy['state_version'],
+                                          attempts=0, items=[])
     workflow = 'jobs:\n  verify:\n    strategy:\n      matrix:\n        variant: [a, b, c]\n    steps: [{run: echo ok}]'
     url = 'runs/'+run+'/jobs'
     body = dict(workflow=workflow, workflow_name='Matrix', labels=['linux'])
@@ -3430,6 +3432,26 @@ def exercise(spec, directory, admin, extra_secrets, password):
             db = stack.enter_context(closing(sqlite3.connect(directory/'jewel.db')))
             insert = "INSERT INTO job_logs(job_id,sequence,stream,content) VALUES(?,?,'stdout',?)"
             artifacts = 'jobs/'+job+'/artifacts'
+            attempts = 'jobs/'+job+'/attempts'
+            for actor, status in ((None, 401), (member, 403), (fixture['STATIC'], 403)):
+                for path in (attempts, 'jobs/missing/attempts'):
+                    call(path, token=actor, status=status)
+            call('jobs/missing/attempts', status=404)
+            queued = call('jobs/'+job)
+            empty = dict(job_id=job, run_id=run, state_version=queued['state_version'], attempts=0, items=[])
+            assert call(attempts, token=token) == empty
+            with urlopen(Request(base+attempts, headers={'Authorization': 'Bearer '+token}), timeout=5) as response:
+                assert response.headers['Cache-Control'] == 'private, no-store' and json.load(response) == empty
+            validator = root.evolve(schema=spec['components']['schemas']['JobAttempts'])
+            row = dict(attempt=1, server_id='worker', name='first', role='worker', claimed_at=1700000000,
+                       ended_at=None, state='running')
+            sample = dict(empty, attempts=1, state_version=1, items=[row])
+            assert validator.is_valid(sample)
+            assert validator.is_valid(dict(sample, items=[dict(row, ended_at=1700000001, state='requeued')]))
+            for key in row:
+                assert not validator.is_valid(dict(sample, items=[{k: v for k, v in row.items() if k != key}]))
+            for bad in (dict(role='deploy'), dict(state='queued'), dict(ended_at='unknown')):
+                assert not validator.is_valid(dict(sample, items=[dict(row, **bad)]))
             call(artifacts, token=None, status=401)
             call(artifacts, token=member, status=403)
             call('jobs/missing/artifacts', status=404)
@@ -3498,6 +3520,9 @@ def exercise(spec, directory, admin, extra_secrets, password):
                 streams.append(response)
                 seen.add(op['operationId'])
             call('auth/logout', method='POST', token=token, status=204)
+            call(attempts, token=token, status=401)
+            assert call(attempts) == empty
+            print('Job assignments: private snapshot, required nullable end, session, member and static denials OK')
             with db:
                 db.execute(insert, (job, 2, 'after logout'))
             for stream in streams:

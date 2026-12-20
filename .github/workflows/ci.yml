@@ -64,6 +64,8 @@ jobs:
         timeout-minutes: 3
       - run: python scripts/test-workflow-usage-web.py
         timeout-minutes: 4
+      - run: python scripts/test-job-attempts.py
+        timeout-minutes: 4
       - run: python scripts/test-worker-readiness.py
         timeout-minutes: 4
       - run: python scripts/test-proxy-access.py

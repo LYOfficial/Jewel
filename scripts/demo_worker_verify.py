@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Independent HTTP receipts for the disposable three-worker merge demo."""
+from calendar import timegm
 import hmac
 import json
 import re
@@ -9,6 +10,7 @@ import time
 
 WORKFLOW = '.github/workflows/ci.yml'
 LABELS = {'linux': 'linux', 'secondary': 'secondary', 'report': 'linux'}
+WORKERS = {'linux': 'worker-a', 'secondary': 'worker-d', 'report': 'trusted-c'}
 ID = re.compile('[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}')
 MASK_CANARY = 'jewel-mask-probe'
 
@@ -110,7 +112,9 @@ def check_plan(rows, run, merge, runners):
                 and json.loads(job['commands']) == commands and json.loads(job['env']) == {}
                 and json.loads(job['step_env']) == [{}, {}, {'MASK_CANARY': MASK_CANARY} if report else {}],
                 'unexpected pinned plan for ' + label)
-        require(job['runner_server_id'] == runners[label] and job['attempts'] == 1 and job['state_version'] == 2
+        require(job['runner_server_id'] == runners[label]
+                and type(job['attempts']) is int and job['attempts'] == 1
+                and type(job['state_version']) is int and job['state_version'] == 2
                 and job['created_at'] and job['created_at'] <= job['started_at'] <= job['finished_at']
                 and (report or job['finished_at'] <= jobs['report']['started_at']), 'unexpected execution for ' + label)
     return jobs
@@ -132,6 +136,31 @@ def check_history(page, jobs, base, runners):
     require(len(page['items']) == 3 and {j['id']: j for j in page['items']} == expected
             and [j['id'] for j in page['items'] if j.get('trusted') is True] == [jobs['report']['id']],
             'history differs from saved jobs or trusted membership')
+
+
+def read_attempts(request, jobs):
+    receipts = {}
+    for label, job in jobs.items():
+        page = request('jobs/' + job['id'] + '/attempts')
+        rows = page.get('items')
+        require(isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict),
+                'expected one assignment for ' + label)
+        row = rows[0]
+        claimed, ended = row.get('claimed_at'), row.get('ended_at')
+        # SQLite CURRENT_TIMESTAMP is UTC. Adjacent statements can straddle a second boundary.
+        started, finished = (timegm(time.strptime(job[key], '%Y-%m-%d %H:%M:%S'))
+                             for key in ('started_at', 'finished_at'))
+        require(all(type(n) is int for n in (page.get('state_version'), page.get('attempts'),
+                                             row.get('attempt'), claimed, ended))
+                and claimed <= ended and abs(claimed - started) <= 1 and abs(ended - finished) <= 1,
+                'invalid assignment numbers or times for ' + label)
+        expected = dict(attempt=1, server_id=job['runner_server_id'], name=WORKERS[label],
+                        role='trusted' if label == 'report' else 'worker', claimed_at=claimed,
+                        ended_at=ended, state='succeeded')
+        require(page == dict(job_id=job['id'], run_id=job['run_id'], state_version=job['state_version'],
+                             attempts=job['attempts'], items=[expected]), 'unexpected assignment for ' + label)
+        receipts[label] = page
+    return receipts
 
 
 def check_logs(rows, job_id, label, base, merge, secret):
@@ -189,11 +218,18 @@ def verify(api, run, base, merge, runners, secret):
         logs[endpoint] = request(endpoint + '/logs')
         check_logs(logs[endpoint]['items'], job['id'], label, base, merge, secret)
 
+    actor = request('auth/me').get('identity')
+    require(isinstance(actor, dict) and actor.get('is_superadmin') is True
+            and isinstance(actor.get('user'), dict) and actor['user'].get('kind') == 'human',
+            'expected a human superadministrator session')
+    attempts = read_attempts(request, jobs)
+
     # An unknown server also returns 404. Use the ID proven by the trusted execution above.
     denied = request(path, dict(workflow='jobs:\n  denied:\n    runs-on: linux\n    steps: [{run: "true"}]\n',
                                 runner_server_id=runners['report']), 404)
     require(denied['code'] == 'record_not_found' and denied['details'] == {'http_status': 404},
             'ordinary job could select the trusted worker')
+    require(read_attempts(request, jobs) == attempts, 'job assignments changed')
     require(request(path) == full and request(path + '?limit=3') == page
             and request(f'runs/{run}/workflow-grant') == preview, 'jobs, grant or revision changed')
     for job in jobs.values():

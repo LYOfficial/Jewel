@@ -1411,7 +1411,6 @@ if [ "${JEWEL_E2E_BROWSER:-0}" = 1 ]; then
 else
   test "$(inspect_target "$docs_head")" = 200
 fi
-unset account
 test "$(inspect_target "$docs_head")" = 409
 wait_release "$docs_run" NeedsHuman | grep -q '"follow_up_task_id":"'
 check_metric 'jewel_releases_interrupted 0'
@@ -1515,7 +1514,14 @@ test "${after%% *}" = "$delivery" && test "${after#* }" != "${before#* }" || fai
 docker compose exec -T jewel curl -fsS --retry 3 --retry-delay 1 --cacert /data/demo-root.pem \
   --connect-to app.test:443:127.0.0.1:8443 https://app.test/healthz | python3 -c 'import json,sys; assert json.load(sys.stdin)==dict(status="ok",version=1)'
 echo 'Proxy verification: forwarded-only 503 rolled back; HTTPS passed and lost verdict reconciled without a second switch OK'
-printf '%s\n' "$session" "$account" | python3 scripts/test-proxy.py sites "$BASE_URL" "$deployment_id" "$rolled_deployment" "$delivery" "$candidate" "$deploy_id" "$revision"
+# Only the browser signs in again to open the verified release.
+{
+  printf '%s\n' "$session"
+  if [ "${JEWEL_E2E_BROWSER:-0}" = 1 ]; then
+    printf '%s\n' "$account"
+  fi
+} | python3 scripts/test-proxy.py sites "$BASE_URL" "$deployment_id" "$rolled_deployment" "$delivery" "$candidate" "$deploy_id" "$revision"
+unset account
 # Keep earlier agent placement and deliberate single-worker outages deterministic.
 # The second ordinary worker joins after the single-worker checks.
 docker compose up -d --no-deps --no-build --pull never --wait sshd-secondary >/dev/null

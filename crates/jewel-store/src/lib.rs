@@ -53,6 +53,7 @@ pub use handoff::{PendingHandoff, WorkspaceReturn};
 pub mod imports;
 mod issues;
 pub use issues::{IssueLink, IssuePage, IssuePin, IssueQuery};
+mod job_attempts;
 mod job_control;
 mod job_history;
 mod job_retention;
@@ -60,6 +61,7 @@ pub use agents::{
     AgentClaim, PublicationIntent, PublicationSnapshot, PullPublication, RunChecks, TakeoverPreview,
 };
 pub use git_access::{GitKey, VisibleRepository};
+pub use job_attempts::{JobAttempt, JobAttempts};
 pub use job_control::{JobAction, JobVersion, ReplayReader, RetryGroup};
 pub use job_history::{FullJobs, JobHistory, JobQuery};
 mod merge_pool;
@@ -1174,6 +1176,7 @@ impl Store {
         notifications::migrate(&pool).await?;
         path_approvals::migrate_teams(&pool).await?;
         job_retention::migrate(&pool).await?;
+        job_attempts::migrate(&pool).await?;
         // Rank only eligible workers. The region is a preference, never a requirement.
         sqlx::query("CREATE VIEW IF NOT EXISTS job_dispatch_v10 AS SELECT j.id,
             EXISTS (SELECT need.key FROM json_each(j.needs) need

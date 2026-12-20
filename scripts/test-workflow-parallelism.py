@@ -99,6 +99,20 @@ def exercise(directory, admin, db):
 
     initial = jobs()
     holder = initial['holder']
+    receipts = {}
+
+    def assignments(job):
+        url = 'jobs/' + job['id'] + '/attempts'
+        data = api(url, token=admin)
+        assert data == dict(job_id=job['id'], run_id=job['run_id'], state_version=job['state_version'],
+                            attempts=job['attempts'], items=data['items'])
+        if url in receipts:
+            assert receipts[url] == data
+        return data['items']
+
+    # The synthetic in-flight rows have no historical claim snapshot. In
+    # particular, the current worker name cannot fill in an earlier attempt.
+    assert assignments(holder) == assignments(initial['legacyholder']) == []
 
     def artifacts(key):
         return api(f"jobs/{initial[key]['id']}/artifacts", token=admin)
@@ -120,6 +134,13 @@ def exercise(directory, admin, db):
         assert current['id'] == before['id'] and current['runner_server_id'] == 'worker'
         assert current['state'] == 'failed' and current['attempts'] == 1
         assert current['state_version'] == before['state_version'] + 2  # claim and finish
+        row, = assignments(current)
+        assert row == dict(attempt=1, server_id='worker', name='fixture', role='worker', state='failed',
+                           claimed_at=row['claimed_at'], ended_at=row['ended_at'])
+        assert type(row['claimed_at']) is type(row['ended_at']) is int and 0 < row['claimed_at'] <= row['ended_at']
+        url = 'jobs/' + current['id'] + '/attempts'
+        receipts[url] = api(url, token=admin)
+        assert receipts[url]['items'] == [row]
         if manual:
             assert current['error'] == 'manual execution interrupted'
             assert audit(current) == [(1, before['state_version'] + 1)]
@@ -136,6 +157,7 @@ def exercise(directory, admin, db):
             assert response['code'] == response['error'] == 'job_not_claimable'
             assert current == before, (key, current['state'], current['attempts'], current['state_version'])
             assert not audit(before), key
+            assert assignments(current) == []
         else:
             assert response['code'] == 'job_execution_interrupted'
             check_attempt(current, manual=True)
@@ -184,10 +206,19 @@ def exercise(directory, admin, db):
     assert observed['holder'] == stopped and observed['legacyholder'] == initial['legacyholder']
     assert not db.execute('PRAGMA foreign_key_check').fetchall()
     print('Default, explicit zero, environment override, cancellation, manual and scheduler resumption OK (no SSH)')
+    return receipts
 
 
 if __name__ == '__main__':
     with (patch.dict(os.environ, NO_PROXY='127.0.0.1', no_proxy='127.0.0.1'),
-          fixture['instance'](config_text=LIMIT) as (directory, admin, _),
-          closing(sqlite3.connect(directory / 'jewel.db', timeout=10)) as db):
-        exercise(directory, admin, db)
+          fixture['instance'](config_text=LIMIT) as (directory, admin, _)):
+        with closing(sqlite3.connect(directory / 'jewel.db', timeout=10)) as db:
+            receipts = exercise(directory, admin, db)
+        restored = fixture['Provider'].restore_fresh()
+        with closing(sqlite3.connect(restored / 'jewel.db', timeout=10)) as db:
+            assert not db.execute('PRAGMA foreign_key_check').fetchall()
+            with db:
+                assert db.execute("UPDATE servers SET name='renamed' WHERE id='worker'").rowcount == 1
+        assert receipts and all(api(path, token=admin) == data for path, data in receipts.items())
+        print('Job assignments: manual and scheduler, no claim on 409, offline restore and worker rename OK')
+    assert not directory.exists()

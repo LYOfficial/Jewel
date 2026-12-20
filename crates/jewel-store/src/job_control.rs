@@ -349,6 +349,7 @@ impl Store {
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?.ok_or(StoreError::Conflict)?;
+        super::job_attempts::record(&mut tx, &job).await?;
         if let Some(request) = manual {
             super::schedules::audit(
                 &mut tx,

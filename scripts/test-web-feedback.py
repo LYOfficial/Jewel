@@ -1111,6 +1111,18 @@ def check_lazy_routes(page):
     expect(page.get_by_role('textbox', name=m['filterRuns'], exact=True)).to_be_visible()
     print('Deferred run list: missing script and explicit refresh recovery OK')
 
+    dashboard, = [p.name for p in files.glob('*.js') if p.name not in initial and b'needsAttention' in p.read_bytes()
+                  and b'recentDeployments' in p.read_bytes()]
+    route = base + '/_next/static/chunks/' + dashboard + '*'
+    page.route(route, lambda r: r.fulfill(status=404, body=''))
+    page.goto(base + '/#/')
+    expect(alert).to_be_visible(timeout=10000)
+    page.unroute(route)
+    alert.get_by_role('button', name=m['refresh']).click()
+    expect(page.locator('#view h1')).to_have_text(m['dashboard'])
+    expect(page.get_by_role('heading', name=m['recentRuns'], exact=True)).to_be_visible()
+    print('Deferred dashboard: missing script and explicit refresh recovery OK')
+
     def chunk(marker):
         filename, = [p.name for p in files.glob('*.js') if marker in p.read_bytes()]
         assert filename not in initial

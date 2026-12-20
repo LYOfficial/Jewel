@@ -12,8 +12,15 @@ export type ReviewDraft = {
   pending?: boolean;
 };
 
+export type SummaryDraft = {
+  source: string;
+  target: string;
+  revision: number;
+  body: string;
+  pending?: boolean;
+};
+
 const lifetime = 24 * 60 * 60 * 1000;
-const domain = "jewel:review-draft:v1";
 const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const encoder = new TextEncoder();
 // JSON escaping can expand each input byte to six bytes. Bound work before atob/JSON.parse.
@@ -25,11 +32,10 @@ function text(s: string, limit: number) {
   return typeof s === "string" && s.length <= limit && !/[\0\ud800-\udfff]/u.test(s) && encoder.encode(s).length <= limit;
 }
 
-// Snapshot just the fields we persist, including the nested anchor, before any await.
-function checked(value: ReviewDraft): ReviewDraft {
-  const { source, target, revision, anchor, body, severity, suggestion } = value;
+// Snapshot just the fields we persist before any await, both on save and after decryption.
+function checkedFields(value: SummaryDraft) {
+  const { source, target, revision, body } = value;
   const pending = "pending" in value ? value.pending : false;
-  const { path, side, line } = anchor;
   if (
     typeof source !== "string" ||
     !oid.test(source) ||
@@ -38,6 +44,27 @@ function checked(value: ReviewDraft): ReviewDraft {
     source.length !== target.length ||
     !Number.isSafeInteger(revision) ||
     revision < 0 ||
+    !text(body, 100000) ||
+    typeof pending !== "boolean"
+  )
+    throw new Error("Invalid review draft");
+  return { source, target, revision, body, pending };
+}
+
+function checkedSummary(value: SummaryDraft): SummaryDraft {
+  const draft = checkedFields(value);
+  // Rust str::trim also treats NEXT LINE (U+0085) as whitespace. Preserve the original body.
+  const trimmed = draft.body.replace(/\u0085/g, " ").trim();
+  if (!trimmed || ["/hold", "/unhold", "/retest"].includes(trimmed) || "decision" in value || "command" in value)
+    throw new Error("Invalid summary draft");
+  return draft;
+}
+
+function checkedReview(value: ReviewDraft): ReviewDraft {
+  const { source, target, revision, body, pending } = checkedFields(value);
+  const { anchor, severity, suggestion } = value;
+  const { path, side, line } = anchor;
+  if (
     !text(path, 4096) ||
     !path.trim() ||
     /[\\\r\n]|^[a-z]:\//i.test(path) ||
@@ -46,11 +73,9 @@ function checked(value: ReviewDraft): ReviewDraft {
     !Number.isSafeInteger(line) ||
     line < 1 ||
     line > 0xffffffff ||
-    !text(body, 100000) ||
     !text(suggestion, 2000) ||
     (!body.trim() && !suggestion.trim()) ||
-    !["", "info", "warning", "error", "critical"].includes(severity) ||
-    typeof pending !== "boolean"
+    !["", "info", "warning", "error", "critical"].includes(severity)
   )
     throw new Error("Invalid review draft");
   return { source, target, revision, anchor: { path, side, line }, body, severity, suggestion, pending };
@@ -68,9 +93,17 @@ function encode(bytes: Uint8Array) {
   return btoa(binary);
 }
 
-export async function openReviewDraft(pr: string, token: string): Promise<{
-  read: () => Promise<ReviewDraft | null>;
-  save: (v: ReviewDraft) => Promise<void>;
+export function openReviewDraft(pr: string, token: string) {
+  return openDraft(pr, token, "jewel:review-draft:v1", checkedReview);
+}
+
+export function openSummaryDraft(pr: string, token: string) {
+  return openDraft(pr, token, "jewel:summary-draft:v1", checkedSummary);
+}
+
+async function openDraft<T>(pr: string, token: string, domain: string, checked: (value: T) => T): Promise<{
+  read: () => Promise<T | null>;
+  save: (v: T) => Promise<void>;
   clear: () => void;
 }> {
   // Jewel issues 32 random bytes as unpadded base64url session tokens.

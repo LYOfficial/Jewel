@@ -1010,6 +1010,8 @@
   "reviewDraftUnavailable": "无法暂存草稿。",
   "reviewDraftFailed": "暂存失败，已保留输入。",
   "reviewDraftUnconfirmed": "回执未确认，请核对审校记录，勿重发。",
+  "summaryDraftHint": "总评仅在此标签页和当前会话中暂存，最多保留 24 小时，不会发布。",
+  "summaryDraftRestored": "总评已恢复，只能作为普通评论发送。清除草稿也会清空已恢复的总评。",
   "refreshDiff": "刷新差异",
   "noFileDifferencesBetweenTheseBranches": "源分支与目标分支没有文件差异。",
   "loadingBranchDiff": "正在读取分支差异…",

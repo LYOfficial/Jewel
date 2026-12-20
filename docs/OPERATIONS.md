@@ -2344,6 +2344,30 @@ Open **Issues** as the personal repository owner or a superadmin. Search by titl
 
 An edit, close, reopen or link change invalidates older previews. Compare the latest version and copy any draft text you need before cancelling an edit. Drafts do not survive reload. Comments do not invalidate edits. The audit events `issue.created`, `issue.updated`, `issue.commented`, `issue.linked` and `issue.unlinked` record the actor and revision without copying discussion text.
 
+## Save an overall review while checking a job
+
+Sign in with a human account and open a local pull request. Under **Reviews**,
+enter a comment and choose **Save draft**. The text box clears. You can now
+inspect a job, return in the same tab and reload. Each open request has one
+encrypted overall comment per login, separate from its inline draft. Saving
+or replacing a draft stores it in browser session storage for up to 24 hours.
+It sends no comment to the server. Use HTTPS or localhost. Closing the tab,
+changing login or clearing site data can make the draft unavailable.
+
+With the text box empty, choose **Restore draft**. Jewel reads the request
+and diff again and checks the edit revision and both Git commits. A mismatch
+blocks recovery. If verification fails due to connectivity, reconnect and
+choose **Restore draft** again. Restoring does not replace text you have typed.
+**Replace draft** overwrites the saved copy. **Discard draft** also clears
+the restored text, including any changes made since restoring it.
+
+Review the text and choose **Comment**. A restored draft cannot approve,
+request changes, merge or run `/hold`, `/unhold` or `/retest`. The limit is
+100,000 UTF-8 bytes. Before sending, Jewel marks the draft as pending. It
+clears the draft after the response and the review history agree. If delivery
+is unconfirmed, check the review history for the author, text and revision
+before discarding the local record. Refreshing the page cannot resend it.
+
 ## Resume an inline review
 
 On an open pull request, use the plus button on an added or removed line.

@@ -1010,6 +1010,8 @@
   "reviewDraftUnavailable": "無法暫存草稿。",
   "reviewDraftFailed": "暫存失敗，已保留輸入。",
   "reviewDraftUnconfirmed": "回執未確認，請核對審校紀錄，勿重傳。",
+  "summaryDraftHint": "總評僅在此分頁和目前的工作階段中暫存，最多保留 24 小時，不會發佈。",
+  "summaryDraftRestored": "總評已恢復，只能作為一般評論發佈。清除草稿也會清空已恢復的總評。",
   "refreshDiff": "重新整理差異",
   "noFileDifferencesBetweenTheseBranches": "源分支與目標分支沒有檔案差異。",
   "loadingBranchDiff": "正在讀取分支差異…",

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 "use client";
 
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { asError, useErrorText, useFeedback, useLanguage } from "../i18n";
 import ApprovalList from "./ApprovalList";
 import { Icon } from "./Icon";
@@ -12,6 +12,8 @@ import { ReviewBody, ReviewDiff, type DiffFile, type DiffJump, type Review } fro
 import { CardHead, Chip, Empty, shortId } from "./RunShared";
 import { mergePull, samePull, sendReview, validPullDiff, type ReloadPull } from "./pullRequests";
 import { useResource } from "./useResource";
+import { useSummaryDraft } from "./useReviewDraft";
+import { SummaryDraftControls } from "./SummaryDraftControls";
 
 const PullRequestActions = lazy(() => import("./PullRequestActions"));
 const RepositoryChecks = lazy(() => import("./RepositoryChecks"));
@@ -104,6 +106,7 @@ function CopyTeamLink({ id }: { id: string }) {
 export default function PullRequestPage({
   detail,
   admin,
+  human,
   username,
   reload,
   onMerged,
@@ -111,6 +114,7 @@ export default function PullRequestPage({
 }: {
   detail: PrDetailState;
   admin: boolean;
+  human: boolean;
   username?: string;
   reload: ReloadPull;
   onMerged: () => Promise<void>;
@@ -126,24 +130,13 @@ export default function PullRequestPage({
   const [busy, setBusy] = useState(false);
   const [revision, refresh] = useState(0);
   const [comment, setComment] = useState("");
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const [restored, setRestored] = useState(false);
   const [method, setMethod] = useState<MergeMethod>("merge");
   const pool = detail?.pool;
   const auto = !!pool?.run_id;
   const candidate = pool?.candidate;
   const open = detail?.pullRequest.state === "open";
-  useEffect(() => {
-    if (!auto || !open || !pullRequestId || busy || editing) return;
-    let stopped = false;
-    async function poll() {
-      if (!document.hidden) await reload(pullRequestId!);
-      if (!stopped) timer = window.setTimeout(poll, 5000);
-    }
-    let timer = window.setTimeout(poll, 5000);
-    return () => {
-      stopped = true;
-      window.clearTimeout(timer);
-    };
-  }, [auto, open, pullRequestId, busy, editing, reload]);
   const { id, edit_revision, source_branch, target_branch, state } = detail?.pullRequest ?? {};
   const validate = useCallback(
     (value: DiffSummary) =>
@@ -173,6 +166,25 @@ export default function PullRequestPage({
     15000,
     validate,
   );
+  const draftId = open && human && username ? pullRequestId : undefined;
+  const scope = draftId && diff ? {
+    id: draftId, source: diff.source_oid, target: diff.target_oid, revision: diff.edit_revision,
+  } : undefined;
+  const summary = useSummaryDraft(draftId, scope);
+  const working = busy || summary.working;
+  useEffect(() => {
+    if (!auto || !open || !pullRequestId || working || editing) return;
+    let stopped = false;
+    async function poll() {
+      if (!document.hidden) await reload(pullRequestId!);
+      if (!stopped) timer = window.setTimeout(poll, 5000);
+    }
+    let timer = window.setTimeout(poll, 5000);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [auto, open, pullRequestId, working, editing, reload]);
   useEffect(() => {
     setJump(undefined);
     setEditing(false);
@@ -194,14 +206,66 @@ export default function PullRequestPage({
   const ordinary = !auto && !publication && !pr.source_branch.startsWith("agent/");
   const chooseMethod = !signatureOnly && ordinary;
   const blocked = ordinary && gate?.conflict;
-  const reserved = ["/hold", "/unhold", "/retest"].includes(comment.trim());
+  const trimmed = comment.replace(/\u0085/g, " ").trim();
+  const reserved = ["/hold", "/unhold", "/retest"].includes(trimmed);
   const canSign = pending.some((r) => r.username === username);
-  const locked = busy || !!detail.refreshError;
+  const locked = working || !!detail.refreshError;
+  const uncertain = summary.status === "uncertain";
+  const preventDecision = restored || uncertain || summary.loading;
+  const invalidComment = reserved || !trimmed || /[\0\ud800-\udfff]/u.test(comment) ||
+    comment.length > 100000 || new TextEncoder().encode(comment).length > 100000;
+  const preventComment = invalidComment || uncertain || summary.loading || (restored && !summary.saved);
+  const verifyDraft = async () => {
+    if (!diff) return false;
+    const path = `/api/v1/pull-requests/${encodeURIComponent(pr.id)}`;
+    const options = { cache: "no-store", signal: AbortSignal.timeout(15000) } as const;
+    const [current, fresh] = await Promise.all([
+      api<PullRequest>(path, options, 200),
+      api<DiffSummary>(path + "/diff", options, 200),
+    ]);
+    return (
+      samePull(current, pr) && !current.source_provider && current.state === "open" &&
+      current.edit_revision === pr.edit_revision && validate(fresh) &&
+      fresh.source_oid === diff.source_oid && fresh.target_oid === diff.target_oid && fresh.patch === diff.patch
+    );
+  };
+  const saveSummary = async () => {
+    if (!scope || locked || editing || changing || preventComment || !["none", "ready"].includes(summary.status)) return;
+    setActionError(null);
+    if (await summary.save({ source: scope.source, target: scope.target, revision: scope.revision, body: comment })) {
+      setComment("");
+      setRestored(false);
+      requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('[data-testid="summary-draft-restore"]')?.focus());
+    }
+  };
+  const restoreSummary = () => {
+    if (comment || restored || locked || editing || changing) return;
+    setActionError(null);
+    void summary.restore(verifyDraft, (draft) => {
+      if (!editor.current || editor.current.value) return;
+      setRestored(true);
+      setComment(draft.body);
+      requestAnimationFrame(() => editor.current?.focus());
+    });
+  };
   const decide = async (decision: string, command?: string) => {
     if (!diff || locked || editing || changing) return;
+    const plain = decision === "comment" && !command;
+    if (plain ? preventComment : preventDecision) return;
     setBusy(true);
     try {
       setActionError(null);
+      if (restored) {
+        if (!plain || !scope) return;
+        const value = { source: scope.source, target: scope.target, revision: scope.revision, body: comment };
+        if (await summary.publish(value, async () => {
+          await sendReview(api, reload, pr, username, "comment", comment, diff);
+        })) {
+          setRestored(false);
+          setComment("");
+        }
+        return;
+      }
       const current = await sendReview(api, reload, pr, username, decision, command ?? comment, diff);
       if (!command) setComment("");
       if (decision === "approve") {
@@ -320,23 +384,7 @@ export default function PullRequestPage({
                   ? { id: pr.id, revision: pr.edit_revision, source: diff.source_oid, target: diff.target_oid }
                   : undefined
               }
-              verifyDraft={async () => {
-                const path = `/api/v1/pull-requests/${encodeURIComponent(pr.id)}`;
-                const options = { cache: "no-store", signal: AbortSignal.timeout(15000) } as const;
-                const [current, fresh] = await Promise.all([
-                  api<PullRequest>(path, options, 200),
-                  api<DiffSummary>(path + "/diff", options, 200),
-                ]);
-                return (
-                  samePull(current, pr) &&
-                  current.state === "open" &&
-                  current.edit_revision === pr.edit_revision &&
-                  validate(fresh) &&
-                  fresh.source_oid === diff.source_oid &&
-                  fresh.target_oid === diff.target_oid &&
-                  fresh.patch === diff.patch
-                );
-              }}
+              verifyDraft={verifyDraft}
               reviews={reviews.filter(current)}
               jump={jump}
               busy={locked || changing}
@@ -467,14 +515,14 @@ export default function PullRequestPage({
                     <div className="flex flex-wrap gap-2">
                       <button
                         className="j-btn j-btn-sm"
-                        disabled={!diff || locked || editing}
+                        disabled={!diff || locked || editing || preventDecision}
                         onClick={() => void decide("comment", pool?.held ? "/unhold" : "/hold")}
                       >
                         {pool?.held ? tr("releaseHold") : tr("hold")}
                       </button>
                       <button
                         className="j-btn j-btn-sm"
-                        disabled={!diff || locked || editing || !candidate?.job_id}
+                        disabled={!diff || locked || editing || preventDecision || !candidate?.job_id}
                         onClick={() => void decide("comment", "/retest")}
                       >
                         {tr("retest")}
@@ -525,18 +573,37 @@ export default function PullRequestPage({
           {pr.state === "open" && (
             <>
               <textarea
+                ref={editor}
                 className="j-input min-h-24 py-2 text-sm"
                 aria-label={tr("reviews")}
-                disabled={changing || busy}
+                disabled={changing || working || uncertain}
                 placeholder={tr("writeAReview")}
                 value={comment}
                 onChange={(event) => setComment(event.target.value)}
               />
               {reserved && <p className="text-sm text-[var(--warn)]">{tr("reservedReviewCommand")}</p>}
+              {draftId && !summary.loading && (scope || summary.status === "uncertain") && (
+                <SummaryDraftControls
+                  status={restored && summary.saved ? "restored" : summary.status}
+                  busy={locked || editing || changing}
+                  canSave={!preventComment && !!scope}
+                  canRestore={!comment && !restored && !!summary.saved}
+                  save={() => void saveSummary()}
+                  restore={restoreSummary}
+                  discard={() => {
+                    if (!summary.discard()) return;
+                    if (restored) setComment("");
+                    setRestored(false);
+                    setActionError(null);
+                    requestAnimationFrame(() => editor.current?.focus());
+                  }}
+                  failure={summary.failure}
+                />
+              )}
               {(!auto || canSign) && (
                 <button
                   className="j-btn min-h-11 self-end"
-                  disabled={reserved || editing || changing || !comment.trim() || !diff || locked}
+                  disabled={preventComment || editing || changing || !diff || locked}
                   onClick={() => void decide("comment")}
                 >
                   {tr("comment")}
@@ -554,7 +621,7 @@ export default function PullRequestPage({
                     className="j-input"
                     aria-label={tr("mergeMethod")}
                     value={method}
-                    disabled={editing || changing || busy || !diff || blocked}
+                    disabled={editing || changing || working || preventDecision || !diff || blocked}
                     onChange={(e) => setMethod(e.target.value as MergeMethod)}
                   >
                     {Object.entries(mergeLabels).map(([value, label]) => (
@@ -569,7 +636,7 @@ export default function PullRequestPage({
               <fieldset disabled={locked || editing || changing} className="j-review-actions flex min-w-0 gap-2">
                 <button
                   className="j-btn j-btn-danger flex-1"
-                  disabled={!diff || busy}
+                  disabled={!diff || busy || preventDecision}
                   onClick={() => void decide("request_changes")}
                 >
                   <Icon name="alert" size={15} />
@@ -578,7 +645,7 @@ export default function PullRequestPage({
                 {auto && !canSign ? (
                   <button
                     className="j-btn flex-1"
-                    disabled={reserved || !comment.trim() || !diff || busy}
+                    disabled={preventComment || !diff || busy}
                     onClick={() => void decide("comment")}
                   >
                     {tr("comment")}
@@ -586,7 +653,7 @@ export default function PullRequestPage({
                 ) : (
                   <button
                     className="j-btn flex-1 bg-[var(--ok-fill)] text-white hover:bg-[var(--ok-fill)] hover:brightness-95"
-                    disabled={!diff?.patch || busy || !!gate?.invalid || blocked || (signatureOnly && !canSign)}
+                    disabled={!diff?.patch || busy || preventDecision || !!gate?.invalid || blocked || (signatureOnly && !canSign)}
                     onClick={() => void decide("approve")}
                   >
                     <Icon name="check" size={15} />

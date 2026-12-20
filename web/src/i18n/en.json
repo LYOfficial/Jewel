@@ -1010,6 +1010,8 @@
   "reviewDraftUnavailable": "Draft storage unavailable.",
   "reviewDraftFailed": "Save failed. Input preserved.",
   "reviewDraftUnconfirmed": "Delivery unconfirmed. Check review history. Do not resend.",
+  "summaryDraftHint": "Save your review without posting it. It stays in this tab and session for up to 24 hours.",
+  "summaryDraftRestored": "You can post the restored review only as a comment. Discarding the draft also clears the restored text.",
   "refreshDiff": "Refresh diff",
   "noFileDifferencesBetweenTheseBranches": "No file differences between these branches.",
   "loadingBranchDiff": "Loading branch diff…",

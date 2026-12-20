@@ -179,7 +179,7 @@ def api(port, path, token=None, data=None, expected=200):
     status, cache, body = request(port, '/api/v1/' + path, headers, json.dumps(data).encode() if data else None)
     check(status == expected, f'{path}: expected {expected}, got {status}')
     result = json.loads(body)
-    if path == 'proxy':
+    if path == 'proxy' or path.endswith('/sites'):
         text = json.dumps(result).lower()
         check(not any(addr in text.encode() for addr in NETWORK_MARKERS), 'proxy disclosed network')
         if status == 200:
@@ -204,11 +204,17 @@ def sessions(directory, port):
 
 
 def settings(port, admin, member, static, rules):
+    sites = 'deployments/deployment/sites'
     for token, status in ((None, 401), (member, 403), (static, 403)):
         api(port, 'proxy', token, expected=status)
+        api(port, sites, token, expected=status)
     result = api(port, 'proxy', admin)
     check(result['enabled'] is True and result['acme'] is False, 'unexpected proxy mode')
     rows = result['items']
+    tls, = (row for row in rows if row['hostname'] == TLS)
+    expected_sites = dict(deployment_id='deployment', run_id='run', server_id=tls['server_id'], revision='a'*40,
+                          items=[dict(hostname=TLS, expires=tls['expires'])])
+    check(api(port, sites, admin) == expected_sites, 'incorrect deployment HTTPS sites or extra fields')
     check(sorted(row['hostname'] for row in rows) == sorted(SITES), 'incorrect route set')
     for row in rows:
         check(row['active'] is True and row['current'] is True, 'inactive approved route')
@@ -358,9 +364,20 @@ def main():
             peer.allowed(B)
             peer.allowed(TLS, tls=(tls_port, context))
             peer.denied(CHILD)
+            # A generation change invalidates the previous link. Check both the
+            # empty list and the new loaded certificate without opening SSH.
+            path = 'deployments/deployment/sites'
+            initial = api(api_port, path, admin)
+            for action in ('disable', 'enable'):
+                tls, = (row for row in api(api_port, 'proxy', admin)['items'] if row['hostname'] == TLS)
+                api(api_port, 'proxy/'+TLS, admin, dict(action=action, generation=tls['generation']))
+                expected = initial if action == 'enable' else dict(initial, items=[])
+                check(api(api_port, path, admin) == expected, 'stale TLS site after route change')
+                peer.quiet()
             responses += peer.responses
             rejections += peer.rejections
     print('Proxy access: deny precedence, allow mismatch, forged headers, exact hosts, restart, private counts and roles OK')
+    print('Deployment sites: exact TLS target, no HTTP sites, disable, re-enable and no extra SSH traffic OK')
     print(f'IPv4 HTTP, IPv6 HTTPS with HSTS: {responses} verified 200s; {rejections} non-cacheable 403s without SSH contact')
 
 

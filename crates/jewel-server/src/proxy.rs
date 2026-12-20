@@ -508,6 +508,67 @@ pub(super) async fn list(
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
+struct DeploymentSite {
+    hostname: String,
+    /// Earlier of the stored and loaded certificate expiry, in Unix seconds.
+    #[schema(minimum = 1)]
+    expires: i64,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct DeploymentSites {
+    deployment_id: String,
+    run_id: String,
+    server_id: String,
+    revision: String,
+    items: Vec<DeploymentSite>,
+}
+
+/// List loaded, approved HTTPS domains for the current release as a human superadmin.
+/// This snapshot neither probes the application nor grants access to it.
+#[utoipa::path(get, path = "/api/v1/deployments/{id}/sites", tag = "Proxy",
+    responses((status = 200, body = DeploymentSites),
+        (status = 404, description = "No unambiguous current managed release for this deployment")))]
+pub(super) async fn deployment_sites(
+    State(store): State<Store>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    Extension(control): Extension<Control>,
+    Path(id): Path<String>,
+) -> Result<Response, Response> {
+    let session = server_access::admin(&auth, &headers)?;
+    let (target, routes) = store
+        .deployment_sites(session, &id)
+        .await
+        .map_err(store_error)?;
+    let now = jiff::Timestamp::now().as_second();
+    let items = routes
+        .into_iter()
+        .filter_map(|route| {
+            let manager = control.as_ref()?;
+            let port = u16::try_from(route.port).ok()?;
+            let hostname = validate_hostname(&route.hostname).ok()?;
+            if hostname != route.hostname || !manager.allowed(&hostname, port) {
+                return None;
+            }
+            let loaded =
+                manager
+                    .engine
+                    .tls_expiry(&hostname, &route.generation, &target.server_id, port)?;
+            let expires = loaded.min(route.expires?);
+            (expires > now).then_some(DeploymentSite { hostname, expires })
+        })
+        .collect();
+    Ok(private_json(DeploymentSites {
+        deployment_id: target.id,
+        run_id: target.run_id,
+        server_id: target.server_id,
+        revision: target.revision,
+        items,
+    }))
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
 struct ProxyDeclaration {
     host: String,
     #[schema(minimum = 1024, maximum = 32767)]

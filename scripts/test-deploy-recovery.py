@@ -362,7 +362,7 @@ os.kill(parent, signal.SIGKILL)'''
     print('Interrupted rollback: first receipt durable, partial step not repeated, third step not started')
 
 
-def inspect_in_browser(base, deployment, revision=None):
+def inspect_in_browser(base, deployment, revision=None, *, task=None, rollback=None):
     from playwright.sync_api import expect, sync_playwright
 
     assert urlsplit(base).hostname in ('127.0.0.1', 'localhost', '::1')
@@ -377,9 +377,48 @@ def inspect_in_browser(base, deployment, revision=None):
             page.locator('[autocomplete=current-password]').fill(account['password'])
             page.get_by_role('button', name=messages['signIn'], exact=True).click()
             page.locator('aside nav').wait_for(state='attached')
-            page.goto(base + '/#/deploys/' + deployment)
+            if rollback:
+                page.goto(base + '/#/deploys')
+                page.locator('[data-deploy-outcome]').select_option('rolled_back')
+                prefix = rollback[:12].upper()
+                page.locator('[data-deploy-prefix]').fill(prefix)
+                history = base + '/api/v1/deployments?limit=25&outcome=rolled_back&prefix=' + prefix
+                with page.expect_response(history) as results:
+                    page.locator('[data-deploy-search]').click()
+                assert results.value.status == 200
+                row, = [r for r in results.value.json()['items'] if r['id'] == deployment]
+                assert row['state'] == 'rolled_back' and row['rollback_revision'] == rollback
+                card = page.locator('#view .j-card[aria-busy=false]')
+                expect(card.locator('.j-card-head bdi')).to_have_text(prefix)
+                card.locator(f'a[href="#/deploys/{deployment}"]').click()
+                print('Chromium: found the rolled-back deployment by rollback revision in history')
+            else:
+                page.goto(base + '/#/deploys/' + deployment)
             detail = page.locator('.j-deployment-detail')
             expect(detail.get_by_text(messages['gitTransport'])).to_be_visible()
+            if rollback:
+                endpoint = base + '/api/v1/deployments/' + deployment + '/follow-up'
+                with page.expect_response(endpoint) as read:
+                    detail.locator('[data-follow-up-toggle]').click()
+                preview = read.value.json()
+                assert read.value.status == 200 and preview['task_id'] == task
+                assert preview['result'] == 'RolledBack' and preview['rollback_revision'] == rollback
+                assert preview['investigation_run_id'] is None
+                detail.locator('[data-follow-up-start]').click()
+                with page.expect_response(endpoint) as created:
+                    detail.locator('[data-follow-up-confirm]').click()
+                assert created.value.status == 200 and created.value.request.method == 'POST'
+                run = created.value.json()['investigation_run_id']
+                assert run and created.value.json() == dict(preview, investigation_run_id=run)
+                page.reload()
+                detail.locator('[data-follow-up-toggle]').click()
+                link = detail.locator('[data-follow-up-open]')
+                expect(link).to_have_attribute('href', '#/run/' + run)
+                with page.expect_response(base + '/api/v1/runs/' + run) as opened:
+                    link.click()
+                assert opened.value.json()['task_id'] == task and opened.value.json()['state'] == 'Created'
+                print('Chromium: after HTTP 503 rollback, refreshed and opened one undispatched investigation Run')
+                return
             if revision:
                 expect(detail.get_by_text(messages['deploymentApprovalHold'])).to_be_visible()
                 expect(detail.locator('aside')).to_contain_text(revision)
@@ -536,6 +575,8 @@ if __name__ == '__main__':
         check_compose(sys.argv[2])
     elif sys.argv[1] == 'manual':
         check_manual(*sys.argv[2:])
+    elif sys.argv[1] == 'investigate':
+        inspect_in_browser(*sys.argv[2:4], task=sys.argv[4], rollback=sys.argv[5])
     elif sys.argv[1] in ('inspect', 'approve'):
         inspect_in_browser(*sys.argv[2:])
     else:

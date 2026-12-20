@@ -2699,6 +2699,11 @@ def check_proxy(call, spec, admin, member):
     assert source.is_valid('acme-dns01') and not source.is_valid('dns01')
     settings = Draft202012Validator(spec).evolve(schema=schemas['ProxySettings'])
     assert not settings.is_valid({'enabled': True})
+    sites = Draft202012Validator(spec).evolve(schema=schemas['DeploymentSites'])
+    pins = dict(deployment_id='deployment', run_id='run', server_id='target', revision='a'*40)
+    assert sites.is_valid(dict(pins, items=[dict(hostname='app.test', expires=2000000000)]))
+    assert not sites.is_valid(dict(pins, items=[dict(hostname='app.test', expires=0)]))
+    assert not sites.is_valid(dict(pins, items=[dict(hostname='app.test')]))
     assert call('proxy') == {'enabled': False}
     approval = dict(hostname='app.test', deployment_id='missing', port=8080, source='none')
     change = dict(generation='original', action='disable')
@@ -2708,6 +2713,7 @@ def check_proxy(call, spec, admin, member):
         call('proxy', approval, code, token=token)
         call('proxy/app.test', change, code, token=token)
         call('deployments/missing/expose', token=token, status=code)
+        call('deployments/missing/sites', token=token, status=404 if token == admin else code)
     api('proxy', dict(approval, chain='x' * 262144), admin, 413)
     api('proxy/app.test', dict(change, generation='x' * 4096), admin, 413)
     api('proxy/app.test', dict(change, extra=True), admin, 422)
@@ -2753,7 +2759,10 @@ def check_deployment_history(call, directory, admin, member, actor, task):
             item = call('deployments/b', token=token)
             assert item['run_id'] == full[0]['run_id'] and item['transfer']['confirmed'] == 50
             assert item['port_audit'] == dict(block=True, complete=True, exposed=0)
-        for query in ('limit=0', 'limit=101', 'before=b&after=a', 'after=', 'unknown=1'):
+        for query in ('limit=0', 'limit=101', 'before=b&after=a', 'after=', 'unknown=1',
+                      'outcome=', 'outcome=deploying', 'outcome=failed&outcome=succeeded',
+                      'prefix=', 'prefix=a&prefix=b', 'prefix=+a', 'prefix=a+', 'prefix=a%00b',
+                      'prefix=' + '%E7%95%8C' * 43):
             call('deployments?' + query, status=400)
         for key, action, fields, state in [('a', 'decision', dict(decision='reject'), 'rejected'),
                                            ('b', 'inspection', dict(reason='verified target'), 'failed')]:
@@ -2780,11 +2789,73 @@ def check_deployment_history(call, directory, admin, member, actor, task):
             assert receipt == call(path) and receipt['state'] == state and receipt['release_phase'] == 'finished'
             call(endpoint, body, 409)
         assert call('runs/run-b')['state'] == 'NeedsHuman'
+        empty = dict(items=[], counts=dict(total=0, finished=0, succeeded=0), older=False, newer=False, missing=False)
+        call('deployments?outcome=failed', token=None, status=401)
+        for query in ('prefix=%25', 'prefix=_', 'prefix=' + '%E7%95%8C' * 42 + 'ab',
+                      'outcome=rolled_back', 'outcome=succeeded', 'prefix=aa&outcome=failed'):
+            assert call('deployments?' + query) == empty
+        for token in (admin, member, static):
+            rows = call('deployments', token=token)['items']
+            failed = dict(empty, items=rows[:1], counts=dict(total=1, finished=1, succeeded=0))
+            assert failed['items'][0]['id'] == 'b'
+            assert call('deployments?outcome=failed', token=token) == failed
+            assert call('deployments?prefix=BB&outcome=failed', token=token) == failed
+            assert call('deployments?prefix=RUN-B', token=token) == (empty if token == member else failed)
+            # A cursor outside the matching set has the same semantics as an unknown one.
+            for cursor in ('a', 'gone'):
+                assert call('deployments?outcome=failed&before=' + cursor, token=token) == dict(failed, missing=True)
+            assert call('bootstrap', token=token)['deploymentCounts'] == dict(total=2, finished=1, succeeded=0)
+        assert call('deployments?prefix=run-&before=b', token=member) == dict(empty, missing=True)
+        assert call('deployments?prefix=run-&before=b')['items'] == call('deployments?prefix=aa')['items']
+        # Use the actual task created by the inspection transaction. The
+        # deployment history grant above must not authorize an investigation.
+        endpoint = 'deployments/b/follow-up'
+        call('deployments/a/follow-up', status=404)
+        call('deployments/b/sites', status=404)
+        call('deployments/b/sites', token=member, status=403)
+        call('deployments/missing/follow-up', status=404)
+        preview = call(endpoint)
+        follow_up = call('runs/run-b/release')['follow_up_task_id']
+        linked = call('tasks/'+follow_up)
+        assert preview == dict(deployment_id='b', run_id='run-b', server_id='target', revision='b'*40,
+                               task_id=follow_up, repository_owner=linked['repository_owner'],
+                               repository_name=linked['repository_name'], result='Failed',
+                               rollback_revision=None, investigation_run_id=None)
+        pin = {key: preview[key] for key in ('run_id', 'server_id', 'revision', 'task_id')}
+        confirm = dict(pin, confirm=True)
+        for token, status in [(None, 401), (member, 403), (static, 403)]:
+            call(endpoint, token=token, status=status)
+            call(endpoint, confirm, status, token=token)
+        api(endpoint, dict(confirm, padding='x'*4096), admin, 413)
+        api(endpoint, dict(confirm, actor='admin'), admin, 422)
+        api(endpoint, pin, admin, 422)
+        call(endpoint, dict(pin, confirm=False), 400)
+        for key in pin:
+            call(endpoint, {**confirm, key: 'stale'}, 409)
+        db.executescript("""CREATE TRIGGER reject_investigation BEFORE INSERT ON audit_log
+            WHEN NEW.event->>'$.event' = 'release.investigation_created'
+            BEGIN SELECT RAISE(ABORT,'fixture'); END;""")
+        api(endpoint, confirm, admin, 500)
+        db.executescript('DROP TRIGGER reject_investigation;')
+        assert call(endpoint) == preview
+        before = call('deployments/b')
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, other = pool.map(lambda _: api(endpoint, confirm, admin, 200), range(2))
+        investigation = first['investigation_run_id']
+        assert investigation and first == other == dict(preview, investigation_run_id=investigation)
+        assert call(endpoint, confirm) == call(endpoint) == first
+        assert call('deployments/b') == before and call('runs/run-b')['state'] == 'NeedsHuman'
+        assert db.execute('SELECT id,state FROM runs WHERE task_id=?', (follow_up,)).fetchall() == [(investigation, 'Created')]
+        assert db.execute("SELECT count(*) FROM audit_log WHERE event->>'$.event'='release.investigation_created' "
+                          "AND event->>'$.investigation_run_id'=?", (investigation,)).fetchone() == (1,)
+        assert not db.execute('SELECT 1 FROM agent_dispatch WHERE run_id=?', (investigation,)).fetchall()
+        print('Deployment follow-up: human admin, exact pins, atomic audit and concurrent first Run recovery OK')
         with db:
             db.execute("DELETE FROM server_grants WHERE server_id='target'")
         call('deployments/a', token=member, status=404)
+        assert call('deployments?outcome=failed&after=b', token=member) == dict(empty, missing=True)
         assert not call('bootstrap', token=member)['deployments']
-    print('Deployment history: cursors, hidden run links, revocation, audited rejection and inspection OK')
+    print('Deployment history: scoped filters, cursors, hidden run links, revocation, audited rejection and inspection OK')
 
 
 def check_release(call, directory, spec, admin, member, model):
@@ -3304,6 +3375,9 @@ def exercise(spec, directory, admin, extra_secrets, password):
                 security = [{'gateway': []}]
             assert op.get('security', spec['security']) == security
             assert public or {'401', '403'} <= op['responses'].keys()
+            if path == '/api/v1/deployments' and method == 'get':
+                assert {p['name'] for p in op['parameters'] if p['in'] == 'query' and not p.get('required')} == {
+                    'limit', 'before', 'after', 'outcome', 'prefix'}
             assert 'default' in op['responses']
             for status, response in op['responses'].items():
                 if status == 'default' or status.startswith(('4', '5')):
@@ -3830,7 +3904,8 @@ def exercise(spec, directory, admin, extra_secrets, password):
     check_checkpoints(call, directory, run['id'], admin, fresh, alice)
     call('tasks/' + task['id'], token=fresh, status=403)
     for endpoint in ('bootstrap', 'notifications', 'tasks', 'tasks/'+task['id'], 'runs', children,
-                     'users', 'organizations', 'servers', 'repositories', 'deployments', 'deployments?limit=4'):
+                     'users', 'organizations', 'servers', 'repositories', 'deployments', 'deployments?limit=4',
+                     'deployments?outcome=failed&prefix=abc'):
         req = Request(api.__globals__['base'] + '/api/v1/' + endpoint, headers={'Authorization': 'Bearer ' + admin})
         with urlopen(req, timeout=10) as response:
             assert response.headers['Cache-Control'] == 'private, no-store', endpoint

@@ -98,7 +98,7 @@ impl Backend {
 struct Route {
     generation: String,
     backend: Arc<Backend>,
-    tls: bool,
+    tls_expires: Option<i64>,
     window: Arc<Window>,
     limit: Arc<Bucket>,
 }
@@ -151,6 +151,17 @@ impl Engine {
         (route.generation == generation).then(|| route.window.snapshot())
     }
 
+    /// The currently loaded leaf can differ from the stored one during ACME renewal.
+    pub fn tls_expiry(&self, host: &str, generation: &str, server: &str, port: u16) -> Option<i64> {
+        let snapshot = self.snapshot.read().unwrap();
+        let route = snapshot.routes.get(host)?;
+        route.tls_expires.filter(|_| {
+            route.generation == generation
+                && route.backend.ssh.server.id == server
+                && route.backend.port == port
+        })
+    }
+
     pub fn replace(&self, sites: Vec<Site>) -> Result<()> {
         let mut next = Snapshot::default();
         let mut resolver = ResolvesServerCertUsingSni::new();
@@ -162,7 +173,7 @@ impl Engine {
                 "reserved port"
             );
             site.ssh.server.validate()?;
-            let tls = site.certificate.is_some();
+            let tls_expires = site.certificate.as_ref().map(|cert| cert.expires);
             if let Some(cert) = site.certificate {
                 resolver.add(&host, cert.key)?;
             }
@@ -187,7 +198,7 @@ impl Engine {
                 .get(&host)
                 .filter(|r| {
                     r.generation == site.generation
-                        && r.tls == tls
+                        && r.tls_expires.is_some() == tls_expires.is_some()
                         && Arc::ptr_eq(&r.backend, &backend)
                 })
                 .map(|r| r.window.clone())
@@ -200,7 +211,7 @@ impl Engine {
                     .unwrap_or_else(|| Arc::new(Bucket::new(self.domain_rps))),
                 generation: site.generation,
                 backend,
-                tls,
+                tls_expires,
                 window,
             };
             ensure!(
@@ -344,8 +355,10 @@ impl Engine {
             )
                 .into_response()
         };
-        self.hsts
-            .apply(response.headers_mut(), route.tls && sni.is_some());
+        self.hsts.apply(
+            response.headers_mut(),
+            route.tls_expires.is_some() && sni.is_some(),
+        );
         let status = response.status();
         let elapsed = start.elapsed();
         let failed = status.is_server_error();
@@ -366,7 +379,7 @@ impl Engine {
         host: &str,
         route: &Route,
     ) -> Result<Response, StatusCode> {
-        let tls = route.tls;
+        let tls = route.tls_expires.is_some();
         let backend = &route.backend;
         if tls && sni.is_none() {
             let target = format!(

@@ -78,7 +78,7 @@ node transfer. HEAD responses have no body.
 
 After `cargo build --workspace --locked`, run `uv run --no-project --with
 openapi-spec-validator==0.8.5 --with paramiko==5.1.0 python scripts/test-openapi.py` to validate the
-document, exercise the local operations and check denial paths for 21 remote
+document, exercise the local operations and check denial paths for 22 remote
 operations. For the latter's successful requests and responses, install
 `jsonschema==4.26.0` for Python 3 and run `JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`
 on a Linux Compose host. CI runs both suites. The Compose checks use the live
@@ -530,7 +530,10 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/deployments/{id}/renew` | Renew the node deployment lease |
 | POST | `/api/v1/deployments/{id}/decision` | A signed-in human superadmin can approve or reject a held deployment once. JSON limit: 16 KiB. The write transaction rechecks the original administrator session. The updated detail requires a separately authorized read. |
 | POST | `/api/v1/deployments/{id}/inspection` | Signed-in human superadmin only. Close a managed inspection hold as failed after checking the target. JSON limit: 16 KiB. Rechecks the original administrator session under the write lock and reads the updated detail with current permissions. |
+| GET | `/api/v1/deployments/{id}/follow-up` | Human superadmin only. Read the linked investigation task and its first Run after a managed deployment failure or rollback. |
+| POST | `/api/v1/deployments/{id}/follow-up` | Human superadmin only. Find or create the first investigation Run after confirming the original deployment and task. JSON limit: 4 KiB. |
 | GET | `/api/v1/deployments/{id}/expose` | Read permitted `{host, port, tls}` entries from the current healthy managed release |
+| GET | `/api/v1/deployments/{id}/sites` | Check approved HTTPS applications loaded for the current managed release |
 | GET/POST | `/api/v1/proxy` | List targets and domain status or approve one deployment declaration |
 | POST | `/api/v1/proxy/{host}` | Enable, disable or delete an approved hostname by generation |
 | GET | `/git/{owner}/{repo}[.git]/info/refs?service=git-upload-pack` | Git Smart HTTP advertisement |
@@ -601,7 +604,11 @@ missing result is inconclusive. These flags do not grant scheduling eligibility.
 
 `GET /api/v1/deployments?limit=25` returns `{items,counts,older,newer,missing}` ordered by `(created_at,id)` descending. Pass the last ID as `before` for older results or the first ID as `after` for newer ones. Cursors are exclusive and mutually exclusive. `limit` defaults to 25 when a cursor is supplied and accepts 1–100. Empty or oversized cursors (over 128 bytes), invalid limits and unknown parameters return 400. Missing and inaccessible IDs both return the latest page with `missing:true`. Without any query parameters the legacy response is still `{items}` containing all visible deployments.
 
-`counts` and bootstrap `deploymentCounts` are `{total,finished,succeeded}` across all visible records, independent of the page. Only `succeeded`, `failed` and `rolled_back` count as finished. The dashboard displays `—` when none have finished. Each page, its cursor lookup and its counts use a single read snapshot. Responses are `private, no-store`.
+Use `outcome=failed`, `outcome=rolled_back` or `outcome=succeeded` for an exact deployment state. Omit `outcome` to include every state. `prefix` matches the start of a deployment ID, visible Run ID, revision or rollback revision. The comparison ignores ASCII case and treats `%` and `_` literally. Supply 1–128 UTF-8 bytes without control characters or leading or trailing whitespace. Invalid filters return 400. Either filter alone enables pagination with a default limit of 25.
+
+For example, `GET /api/v1/deployments?outcome=rolled_back&prefix=abc123&limit=25` returns only matching rollbacks. Repeat both filters with `before` or `after`. A cursor outside the matching set has the same effect as a missing cursor. Hidden Run IDs never participate in matching.
+
+`counts` is `{total,finished,succeeded}` for all visible matches, independent of the page. Bootstrap `deploymentCounts` always covers all visible deployments. Only `succeeded`, `failed` and `rolled_back` count as finished. The dashboard displays `—` when none have finished. Each page, its cursor lookup and its counts use a single read snapshot. Responses are `private, no-store`.
 
 ### Manual deployment recovery
 
@@ -652,6 +659,8 @@ If the binding has `require_approval:true`, the merge creates an `awaiting_appro
 
 During `inspection` the deployment stays `deploying` and the Run stays `Deploying` to reserve the server. The `release_interrupted` notification replaces any stall alert. No retries run. `POST .../status` reads the target journal. After verifying the host, submit `{"server_id":"<target ID>","revision":"<full deployment revision>","reason":"<findings>","confirm":true}` to `.../inspection`. The reason must be nonempty and at most 2000 UTF-8 bytes after trimming. It is visible in the Run and follow-up task. A false confirmation or invalid reason returns 400, a member or static credential gets 403, and a different target, revision, phase or repeated confirmation gets 409. Success records `release_inspected`, marks the deployment failed, moves the Run to `NeedsHuman`, creates a follow-up task and releases the queue in one transaction. No plan, rollback or proxy promotion is issued. If the reply is lost, read the detail again before acting.
 
+For a finished managed failure, `GET .../follow-up` returns `deployment_id`, the original `run_id`, `server_id`, `revision`, nullable `rollback_revision`, `result` (`Failed`, `RolledBack` or `RollbackFailed`), `repository_owner`, `repository_name`, `task_id` and nullable `investigation_run_id`. This receipt omits the raw failure reason. To open an investigation when the last field is null, POST the four values `run_id`, `server_id`, `revision` and `task_id` from this receipt with `"confirm":true` to the same path. Both methods return 200 with the same shape and `private, no-store`. After a lost reply, GET again. The write transaction checks the active human administrator session and the linked task, then returns its first Run or creates one in `Created` with a `release.investigation_created` audit event. Concurrent confirmations return the same ID. This action never dispatches an agent or retries the deployment. A false confirmation returns 400, a member or static token gets 403, an inapplicable deployment returns 404, and stale identifiers or inconsistent links return 409.
+
 `retry` is null outside a retry episode. Otherwise it contains `failures`, `since` (first failure, UTC), `retry_at` (earliest scheduled retry, UTC) and `alerted` (boolean). After five minutes of repeated failures the inbox shows a `deployment` item with state `release_stalled` under the usual deployment access rules. Reading it does not cancel retries. The alert retires on recovery or completion. A terminal failure or rollback has its own unread receipt. An `executing` retry checks the existing journal; it never submits another plan.
 
 `transport` is `relay`, `git-build` or null for an unmanaged deployment. `transfer.confirmed` and `total` count uncompressed tar bytes for relay and Git bundle bytes for git-build. An already verified final tar satisfies the entire Git transfer. Sending a chunk does not advance the offset. Each validated manifest increments `manifests` and sets `resumed_at` and `confirmed` to the target's verified prefix, which can decrease after a target reset. `rtt_us` and `bytes_per_second` are the last link measurement. `estimate_ms` is for one chunk; `elapsed_ms` is null until its acknowledgement. Both times reset on a fresh manifest. `updated_at` is the UTC time of the latest transfer event. A complete transfer can still fail verification or roll back: check `state` and `health` separately.
@@ -689,7 +698,11 @@ The ordinary API request limit remains 2 MiB.
 
 ### Domains and certificates
 
-All four operations require a human superadmin session after password rotation. Successful replies use `Cache-Control: private, no-store`. `GET /api/v1/proxy` returns `{"enabled":false}` when disabled (other operations return 503). When enabled, it includes `suffixes`, `directory`, `acme`, `targets` and `items`. Routes and eligible targets share one authorized database snapshot. `current` refers to the deployment; `active` requires the current enabled generation to be loaded by the proxy, not a successful upstream request. `expires` and `retry_at` are Unix seconds. Private keys and encrypted blobs are omitted.
+All five operations require a human superadmin session after password rotation. Successful replies use `Cache-Control: private, no-store`. `GET /api/v1/proxy` returns `{"enabled":false}` when disabled (approval, route changes and `expose` return 503). When enabled, it includes `suffixes`, `directory`, `acme`, `targets` and `items`. Routes and eligible targets share one authorized database snapshot. `current` refers to the deployment; `active` requires the current enabled generation to be loaded by the proxy, not a successful upstream request. `expires` and `retry_at` are Unix seconds. Private keys and encrypted blobs are omitted.
+
+`GET /api/v1/deployments/{id}/sites` returns `{"deployment_id":"…","run_id":"…","server_id":"…","revision":"…","items":[{"hostname":"api.apps.example.org","expires":1829000000}]}`. Compare all four identifiers with the deployment detail before offering `https://<hostname>/`. Only enabled approvals matching the loaded TLS generation, server, upstream port and current domain policy qualify. `expires` is the earlier of the stored and loaded leaf expiry (Unix seconds). A disabled proxy or no eligible routes yields an empty list for a qualifying deployment.
+
+Missing, stale or ambiguous targets return 404. The deployment must be a finished healthy success on a ready, pinned deploy node with the same successful Run. Execution on that node or a later failure blocks the lookup. A later verified rollback to this revision can preserve the result. Anonymous requests receive 401; members and static credentials receive 403. Reading sites does not contact DNS, SSH or the application. A route may change immediately after this snapshot.
 
 `GET /api/v1/deployments/{id}/expose` checks the approved configuration digest at the release revision and returns `{"items":[{"host":"api.apps.example.org","port":8080,"tls":true}]}` filtered by ingress policy. It rechecks the original session after reading Git. A stale target or unavailable manifest returns 409.
 

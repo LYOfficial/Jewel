@@ -39,10 +39,19 @@ class Connection(paramiko.ServerInterface):
         self.offers = []
         self.commands = []
         client = stack.enter_context(listener.accept()[0])
-        self.transport = stack.enter_context(paramiko.Transport(client))
+        self.transport = paramiko.Transport(client)
+        stack.callback(self.close)
         self.transport.add_server_key(host)
         # The client intentionally aborts during key exchange on a changed pin.
         self.transport.start_server(event=threading.Event(), server=self)
+
+    def close(self):
+        # One session per transport. Closing the transport unlinks its channels
+        # locally; Channel.close() could write to a client that already left.
+        self.transport.close()
+        if self.transport.ident is not None:
+            self.transport.join(timeout=5)
+            assert not self.transport.is_alive(), 'SSH fixture did not stop'
 
     def get_allowed_auths(self, username):
         return 'password' if self.password else 'publickey'
@@ -67,7 +76,6 @@ class Connection(paramiko.ServerInterface):
     def channel(self, stack):
         channel = self.transport.accept(6)
         assert channel is not None, 'Expected authenticated SSH session'
-        stack.enter_context(channel)
         channel.settimeout(5)
         return channel, stack.enter_context(channel.makefile('rb'))
 

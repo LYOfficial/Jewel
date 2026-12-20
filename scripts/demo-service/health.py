@@ -42,7 +42,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'\x81\x05ready')
             return
-        if self.path != "/healthz":
+        if self.path not in ("/", "/healthz"):
             self.send_error(404)
             return
         self.send_response(200)

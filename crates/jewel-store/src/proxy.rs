@@ -141,6 +141,48 @@ impl Store {
         Ok((routes, targets))
     }
 
+    /// Return approved HTTPS candidates; the proxy still needs to confirm the
+    /// loaded generation. A current deployment can have no eligible sites.
+    pub async fn deployment_sites(
+        &self,
+        session: &str,
+        id: &str,
+    ) -> Result<(super::DeploymentRecord, Vec<ProxyRoute>), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        super::admin_session(&mut tx, session).await?;
+        // Match the view's insertion order, but also exclude uncertain outcomes.
+        // An older queued deployment may have claimed the server in the meantime.
+        let deployment = sqlx::query_as(
+            "SELECT d.* FROM deployments d JOIN current_proxy_targets c ON c.id=d.id
+             JOIN run_releases b ON b.deployment_id=d.id AND b.run_id=d.run_id AND b.server_id=d.server_id
+             JOIN runs r ON r.id=d.run_id AND r.state='Succeeded'
+             WHERE d.id=? AND trim(d.revision)<>'' AND NOT EXISTS (
+                SELECT 1 FROM deployments a WHERE a.server_id=d.server_id AND (
+                    a.state IN ('deploying','verifying') OR
+                    (a.rowid>d.rowid AND a.state NOT IN ('awaiting_approval','queued','rejected')
+                     AND (a.state<>'rolled_back' OR a.rollback_revision IS NOT d.revision))))",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        let sites = sqlx::query_as(
+            "SELECT p.*,d.server_id,1 AS current,
+                json_extract(s.last_probe,'$.link.rtt_us') AS upstream_rtt_us,s.probed_at
+             FROM proxy_hosts p JOIN deployments d ON d.id=p.deployment_id
+             LEFT JOIN server_probes s ON s.server_id=d.server_id
+             WHERE p.deployment_id=? AND p.enabled=1 AND p.source IN ('custom','acme-http01','acme-dns01')
+               AND typeof(p.certificate)='blob' AND length(p.certificate)>0
+               AND typeof(p.expires)='integer' AND p.expires>unixepoch()
+             ORDER BY p.hostname",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((deployment, sites))
+    }
+
     pub async fn proxy_routes(&self) -> Result<Vec<ProxyRoute>, StoreError> {
         routes(&mut *self.pool.acquire().await?).await
     }

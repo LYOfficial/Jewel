@@ -34,6 +34,7 @@ pub use checkpoints::CheckpointIntent;
 mod dashboard;
 pub mod default_branch;
 pub use dashboard::{DashboardRead, RunList};
+pub mod deployment_follow_up;
 mod deployment_history;
 pub use deployment_history::{DeploymentCounts, DeploymentPage, DeploymentQuery};
 mod manual_deployments;

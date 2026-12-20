@@ -1325,6 +1325,26 @@ credential, restores the controller configuration and removes the CA and helpers
 No Docker login or host daemon configuration is required. The guest receipt
 filter requires the private registry result before accepting step 16.
 
+### Investigate a failed managed deployment
+
+1. Check the live service and target journal. A recorded rollback means the
+   previous version passed the rollback check at that time. If rollback failed
+   or the target is uncertain, verify the host and restore service first.
+2. Sign in as a human superadmin. In deployment history, select failed or
+   rolled back. Enter the start of a deployment ID, visible Run ID, failed
+   revision or rollback revision and submit the search. Matching records can
+   span multiple pages. Clear the filters to include pending releases again.
+   Open the deployment and expand the investigation. Compare the target,
+   failed revision and rollback revision with the incident. Check the repository
+   and task ID before confirming.
+3. Open the linked Run. If none exists, confirm creation once. The new Run
+   stays in `Created`; no agent starts and the target stays untouched. If the
+   response is lost, reopen the panel to recover the first Run for this task.
+   Keep the deployment ID and investigation Run ID with the incident report.
+4. Review the task and current repository state before any separate dispatch.
+   This task requires human approval. The original deployment and original
+   Run retain their outcomes.
+
 ### Deployment deadline and health stability
 
 Upgrade deployment nodes before sending generated plans. The controller requires `deployment_policy: 1` in `node.info`, even for the default 1800-second budget. Reconciliation of already dispatched plans does not require an upgrade.
@@ -2045,6 +2065,10 @@ Keep `JEWEL_MASTER_KEY` stable across restarts and restores. Servers registered
 without a login still need the `JEWEL_SSH_PRIVATE_KEY` file on the forge.
 
 ## Application domains
+
+To check a published application, sign in as a human superadmin, open its successful managed deployment and expand **Published apps**. Compare the revision and full hostname before opening a new tab. Configure public HTTPS on port 443, DNS and a certificate chain trusted by the browser. The listing checks the loaded route without testing public reachability. The application can still require its own sign-in or reject the client's address. Keep application and console cookies host-only.
+
+Refresh the list after a release or certificate change. Links expire within 60 seconds, or sooner at certificate expiry. If the list is empty, check proxy enablement, domain approval, TLS and the loaded generation. If the deployment is unavailable, check the active release and any interrupted execution on that server. Resolve uncertain state through the deployment journal and verify a new managed release before relying on a link.
 
 The application proxy is off by default. It has its own listeners, separate from the forge. Set `JEWEL_PUBLIC_BASE_URL` to the forge URL, provide a stable `JEWEL_MASTER_KEY`, and allow SSH forwarding to the intended loopback port on the pinned deployment node. Example Compose override for the Jewel service:
 

@@ -73,7 +73,7 @@ inside an already opened SSE stream or the final inner receipt of an HTTP 202
 node transfer. HEAD responses have no body.
 
 After `cargo build --workspace --locked`, run `uv run --no-project --with
-openapi-spec-validator==0.8.5 python scripts/test-openapi.py` to validate the
+openapi-spec-validator==0.8.5 --with paramiko==5.1.0 python scripts/test-openapi.py` to validate the
 document, exercise the local operations and check denial paths for 21 remote
 operations. For the latter's successful requests and responses, install
 `jsonschema==4.26.0` for Python 3 and run `JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`
@@ -782,6 +782,39 @@ a full catalog 409 `registry_changed`; unexpected fields 422. After a missing or
 uncertain response, GET the catalog. Check the operation ID, revision and the
 exact entry's changed version or absence. A later operation can supersede that
 receipt. Do not replay a POST. See [operational guidance](OPERATIONS.md#registry-pull-credentials).
+
+### Registry pulls
+
+All four operations require a human superadmin session. Successful replies are
+200, `private, no-store`. Both POST bodies are JSON objects up to 4096 bytes.
+
+* `GET /api/v1/admin/registry-pulls` returns `{targets,items}`. Each target is
+  `{server_id,name,repository}`. Only currently configured, ready destinations
+  with a dedicated key and either a saved credential or a pending operation
+  appear. Only the latter's status can be checked after credential removal.
+  The list is advisory;
+  the server checks node capability over pinned SSH before admission. `items`
+  contains pending receipts and up to 20 recent completed operations.
+* `POST /api/v1/admin/registry-pulls` accepts
+  `{operation_id,server_id,repository,digest,version,revision,confirm:true}`.
+  Use a fresh canonical lowercase UUIDv4, an exact target pair, the credential
+  `version` and the same session's catalog `revision`. `digest` is a manifest
+  digest (`sha256:` and 64 lowercase hex characters), never a tag or image ID.
+  Missing local authorization returns 403. Changed pins, a busy target or
+  replay return 409. An unavailable or incompatible node can return 502.
+* `GET /api/v1/admin/registry-pulls/{operation_id}` reads the durable receipt
+  without contacting a node. If a reply is lost, read this first. A 404 does
+  not prove that an in-flight request cannot still be admitted. Do not resend.
+* `POST /api/v1/admin/registry-pulls/{operation_id}/check` accepts `{}`. For
+  pending work it requests the node journal with no registry credential. The
+  node can fence late delivery by sealing a missing operation as failed. A
+  terminal receipt is returned locally. This never initiates another pull.
+
+A receipt contains `{operation_id,server_id,repository,digest,version,state,
+created_at,image_id}`. Only `verified` includes a non-null `image_id` (the full
+image configuration digest). `failed` means the pull could not be verified;
+some data may remain cached. `pending` requires further reconciliation. See
+[target setup and recovery](OPERATIONS.md#pre-pull-an-image-by-digest).
 
 ### Container operations
 

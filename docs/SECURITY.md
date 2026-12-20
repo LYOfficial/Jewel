@@ -79,6 +79,17 @@ packages in the runtime image; Rust and Web dependencies require separate checks
   key or contact the provider. The path and operation ID are audit metadata;
   never put secrets in either. Removing an entry cannot revoke a provider token
   or erase earlier backups.
+* [Digest-pinned pre-pulls](OPERATIONS.md#pre-pull-an-image-by-digest) require
+  separate local authorization for a server UUID, host key and exact repository.
+  The trust boundary includes the SSH account, node binary, Docker daemon,
+  registry and its authentication service. The node's local Unix socket and
+  disabled HTTP redirects/proxies constrain only the node-to-Engine request.
+  They do not constrain the daemon's DNS, network egress, mirrors, redirects or
+  token exchanges. Use a dedicated, least-privilege token and enforce those
+  restrictions outside Jewel. Authorization is committed before the single
+  SSH delivery. Revoking access after admission cannot recall those bytes.
+  A journal receipt is evidence from a trusted node, not attestation of the
+  node, provenance of the image or approval to run it.
 * [Repository webhooks](API.md#repository-webhooks) are an outbound data channel
   controlled by human superadmins. The URL and signing key are encrypted with
   the repository ID, hook ID and hostname as associated data. The host and event

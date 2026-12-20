@@ -5,6 +5,8 @@ import { useCallback, useLayoutEffect, useRef, useState, type FormEvent } from "
 import { ApiError, MessageError, useLanguage, type Message } from "../i18n";
 import type { Api } from "./JewelApp";
 import { confirmed, limit, validCatalog, validRepository, type Catalog, type Operation } from "./registryCatalog";
+import { useRegistryPulls } from "./RegistryPullPanel";
+import { denied as accessFailure } from "./registryPulls";
 import { Empty, Field } from "./RunShared";
 import { sessionToken } from "./session";
 
@@ -14,9 +16,9 @@ type Target = { action: "registryAdd" } | { action: "registryRotate" | "registry
 type Credentials = { username: string; secret: string };
 
 function rejection(error: unknown): Message | undefined {
-  if (error instanceof MessageError && error.key === "sessionChanged") return "sessionChanged";
+  const reason = accessFailure(error);
+  if (reason) return reason;
   if (!(error instanceof ApiError)) return;
-  if (error.status === 403 || error.status === 401) return "accessDenied";
   if (error.status === 400) return "registryInvalid";
   if (error.status === 404) return "registryMissing";
   if (error.status === 409 && (error.code === "registry_changed" || error.identifier === "registry_changed"))
@@ -36,9 +38,23 @@ export default function RegistriesPage({ api }: { api: Api }) {
   const feedback = useRef<HTMLDivElement>(null);
   const secure = typeof window !== "undefined" && window.isSecureContext && typeof crypto.randomUUID === "function";
 
-  function checkSession() {
+  const checkSession = useCallback(() => {
     if (!session.current || sessionToken() !== session.current) throw new MessageError("sessionChanged");
-  }
+  }, []);
+
+  const invalidate = useCallback((reason: "sessionChanged" | "accessDenied" = "sessionChanged") => {
+    active.current?.abort();
+    session.current = null;
+    setTarget(undefined);
+    setCatalog(undefined);
+    setPending(undefined);
+    setSuccess(undefined);
+    setFailure(reason);
+    setBusy(false);
+  }, []);
+
+  const pullReady = secure && !busy && !pending && !!catalog;
+  const pulls = useRegistryPulls(api, pullReady ? catalog : undefined, checkSession, invalidate);
 
   // Only metadata survives dispatch. An uncertain write is followed by a fresh
   // GET, and subsequent checks keep the original operation and catalog pinned.
@@ -89,20 +105,10 @@ export default function RegistriesPage({ api }: { api: Api }) {
         }
       }
     },
-    [api],
+    [api, checkSession],
   );
 
   useLayoutEffect(() => {
-    function invalidate() {
-      active.current?.abort();
-      session.current = null;
-      setTarget(undefined);
-      setCatalog(undefined);
-      setPending(undefined);
-      setSuccess(undefined);
-      setFailure("sessionChanged");
-      setBusy(false);
-    }
     function changed(event: StorageEvent) {
       if (event.key === "jewel_token" || event.key === null) invalidate();
     }
@@ -118,13 +124,13 @@ export default function RegistriesPage({ api }: { api: Api }) {
       active.current?.abort();
       session.current = null;
     };
-  }, [run]);
+  }, [run, invalidate]);
 
   useLayoutEffect(() => {
     if (!busy && (success || pending || failure)) feedback.current?.focus();
   }, [busy, success, pending, failure]);
 
-  const locked = !!pending || busy || !catalog || !secure;
+  const locked = !pullReady || pulls.busy;
   function submit(repository: string, credentials?: Credentials) {
     if (locked || !target || !catalog || active.current || location.hash.split("?")[0] !== "#/servers/registries")
       return;
@@ -171,7 +177,7 @@ export default function RegistriesPage({ api }: { api: Api }) {
         <h1 className="text-xl font-bold">{tr("registryCredentials")}</h1>
         {!denied && (
           <div className="ml-auto flex flex-wrap gap-2">
-            <button className="j-btn" disabled={busy} onClick={() => void run(pending)}>
+            <button className="j-btn" disabled={busy || pulls.busy} onClick={() => void run(pending)}>
               {tr(pending ? "registryCheck" : "refresh")}
             </button>
             <button
@@ -219,34 +225,36 @@ export default function RegistriesPage({ api }: { api: Api }) {
           <Empty title={tr("registryEmpty")} />
         </div>
       )}
-      {catalog?.items.map(({ repository, updated_at }) => (
+      {catalog?.items.map((item) => (
         <section
-          key={repository}
+          key={item.repository}
           className="j-card flex flex-wrap items-center justify-between gap-3 p-4"
-          aria-label={repository}
+          aria-label={item.repository}
         >
           <div className="min-w-0 flex-[1_1_16rem]">
-            <h2 className="break-all font-mono font-semibold">{repository}</h2>
-            <p className="j-muted mt-1 text-xs">{tr("registryUpdated", time(updated_at))}</p>
+            <h2 className="break-all font-mono font-semibold">{item.repository}</h2>
+            <p className="j-muted mt-1 text-xs">{tr("registryUpdated", time(item.updated_at))}</p>
           </div>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex min-w-0 flex-wrap gap-2">
+            {pullReady && pulls.button(item)}
             <button
               className="j-btn"
               disabled={locked}
-              onClick={() => setTarget({ action: "registryRotate", repository })}
+              onClick={() => setTarget({ action: "registryRotate", repository: item.repository })}
             >
               {tr("registryRotate")}
             </button>
             <button
               className="j-btn j-btn-danger"
               disabled={locked}
-              onClick={() => setTarget({ action: "registryRemove", repository })}
+              onClick={() => setTarget({ action: "registryRemove", repository: item.repository })}
             >
               {tr("registryRemove")}
             </button>
           </div>
         </section>
       ))}
+      {pulls.panel}
       {target && catalog && !locked && (
         <RegistryDialog target={target} catalog={catalog} submit={submit} close={() => setTarget(undefined)} />
       )}

@@ -38,10 +38,12 @@ jobs:
       - run: python scripts/test-node-install.py crates/jewel-ssh/src/install-node.sh
       - run: python scripts/test-authorized-keys.py crates/jewel-ssh/src/authorized-keys.sh
       - run: cargo build --workspace --locked
+      - run: python scripts/test-registry-pull.py
+        timeout-minutes: 3
       - run: cargo run --locked -p jewel-core --example run-state-machine -- --check
       - run: python scripts/test-agent-gateway.py
       - run: python scripts/test-oauth.py
-      - run: python -m pip install playwright==1.65.2 openapi-spec-validator==0.8.5
+      - run: python -m pip install playwright==1.65.2 openapi-spec-validator==0.8.5 paramiko==5.1.0
       - run: python scripts/test-openapi.py
       - run: python scripts/test-web-feedback.py
       - run: python scripts/test-server-access.py

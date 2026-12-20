@@ -44,6 +44,13 @@ archive_retention_days = 30
 # Roll back new non-loopback binds and fail closed on incomplete inventories.
 block_exposed_ports = false
 
+# Optional local authorization for a dedicated deploy host with restricted
+# registry egress. One exact repository per entry. Never put passwords here.
+# [[deploy.registry_targets]]
+# server_id = "<server UUID>"
+# fingerprint = "SHA256:<verified SSH host key fingerprint>"
+# repository = "registry.example.org/team/site"
+
 [probes]
 # 0 disables automatic checks; otherwise 30 to 86400 seconds.
 interval_seconds = 300

@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 mod health;
 pub mod policy;
+pub mod registry;
 pub use health::{HealthCheck, HealthProbe};
 mod schedule;
 pub use schedule::Schedule;

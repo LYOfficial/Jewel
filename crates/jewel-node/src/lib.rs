@@ -24,6 +24,8 @@ mod git_build;
 mod job_artifacts;
 mod listeners;
 pub use listeners::{Inventory as ListenerInventory, PortAudit, PortPolicy};
+#[cfg(any(target_os = "linux", test))]
+mod registry_pull;
 mod release_archives;
 mod runtime;
 mod sandbox;
@@ -455,6 +457,8 @@ pub struct NodeInfo {
     pub docker_rootless: Option<bool>,
     #[serde(default)]
     pub docker_rpc: u8,
+    #[serde(default)]
+    pub registry_pull: u8,
     #[serde(default)]
     pub image_retention: u8,
     #[serde(default)]
@@ -935,6 +939,7 @@ pub async fn node_info() -> NodeInfo {
         docker: docker_rootless.is_some(),
         docker_rootless,
         docker_rpc: 2,
+        registry_pull: u8::from(cfg!(target_os = "linux")),
         image_retention: 1,
         docker_df: 1,
         cache_probe: u8::from(cfg!(unix)),
@@ -1396,6 +1401,10 @@ pub async fn dispatch_request(
         .map_err(|error| NodeRequestError::InvalidParams(error.to_string())),
         "node.info" => serde_json::to_value(node_info().await)
             .map_err(|error| NodeRequestError::InvalidParams(error.to_string())),
+        #[cfg(target_os = "linux")]
+        "registry.pull" | "registry.status" => {
+            registry_pull::dispatch(&request.method, request.params).await
+        }
         "node.build_cache" if cfg!(unix) && request.params == serde_json::json!({}) => {
             engine::cache_probe()
                 .await
@@ -3092,6 +3101,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!((node.docker_rpc, node.compose_preflight), (0, 0));
+        assert_eq!(node.registry_pull, 0);
         assert_eq!(node.image_retention, 0);
         assert_eq!(node.docker_df, 0);
         assert_eq!(node.cache_probe, 0);

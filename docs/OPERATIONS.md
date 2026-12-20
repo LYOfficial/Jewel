@@ -1108,6 +1108,54 @@ an older snapshot can bring back a removed or superseded entry: reconcile the
 catalog with the provider before using it. For rollback use a pre-upgrade
 snapshot and review credentials again when re-enabling this feature.
 
+## Pre-pull an image by digest
+
+This optional operation sends a pull-only credential to one trusted Linux
+deployment host. It does not run the image or route traffic to it. Start with
+a dedicated account on a server with the `deploy` role, a managed SSH key,
+a confirmed host fingerprint, a current Jewel node and a local Docker Engine
+supporting API v1.44. Restrict the daemon's outbound
+DNS and HTTPS access, including token endpoints and blob storage. Check its CA
+trust, mirrors, proxies, logging and disk headroom before granting access. Do
+not enable insecure registries or share this host with untrusted jobs.
+
+In the controller's **local** `jewel.toml`, authorize the exact pair. Replace
+the example values with the enrolled server UUID, the console-verified OpenSSH
+SHA-256 fingerprint and the saved repository path. Restart the controller.
+
+```toml
+[[deploy.registry_targets]]
+server_id = "<server UUID>"
+fingerprint = "SHA256:<unpadded base64 host key fingerprint>"
+repository = "registry.example.org/team/site"
+```
+
+The list defaults to empty. Up to 32 distinct pairs are allowed. No wildcards,
+ports, Docker Hub aliases (`docker.io`, `index.docker.io`, `registry-1.docker.io`)
+or environment overrides. Authorization is omitted from generated configuration
+snapshots. When restoring on the same machine, also check the existing local
+configuration: it remains effective until edited and the controller restarted.
+
+At `#/servers/registries`, choose the target for the saved path. Supply the
+manifest digest from a trusted publication record and confirm the destination.
+Keep the operation ID. A verified result requires both a successful pull and
+an independent inspection of the requested repository digest. The reported
+image ID identifies the local configuration, not the manifest. The image can
+later be removed by normal retention or administrative actions. Pull and
+inspection together must finish within 110 seconds. The node stores receipts
+under `registry-pulls/` in its state directory (by default `~/.jewel`).
+
+If interrupted, read the operation again. `jewel_registry_pulls_pending` counts
+all unresolved operations. Search the audit log by operation ID for
+`registry.pull_admitted`, `registry.pull_verified` or `registry.pull_failed`.
+Checking a pending operation still works after credential removal. Use the
+explicit check after the host and its original journal are available. Do not
+delete node state to unblock it. Verification failure does not guarantee that
+the daemon stopped fetching or that its cache is empty. Reconcile pending work
+before removing the authorized pair, replacing the node or rolling back. Use a
+paired pre-upgrade snapshot and configuration for rollback. Neither controller
+restore nor credential removal undoes an issued request or clears the host cache.
+
 ## Enroll an SSH server
 
 As a super administrator, open Servers over HTTPS or through a local SSH tunnel.

@@ -88,21 +88,21 @@ fn valid_id(value: &str) -> bool {
     })
 }
 
-fn valid_revision(value: &str) -> bool {
+pub(super) fn valid_revision(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn valid_credentials(username: &str, secret: &str) -> bool {
+pub(super) fn valid_credentials(username: &str, secret: &str) -> bool {
     (1..=128).contains(&username.len())
         && username.bytes().all(|b| b.is_ascii_graphic() && b != b':')
         && (1..=4096).contains(&secret.len())
         && secret.bytes().all(|b| b.is_ascii_graphic())
 }
 
-fn context(repository: &str, id: &str, version: &str) -> Vec<u8> {
+pub(super) fn context(repository: &str, id: &str, version: &str) -> Vec<u8> {
     json!(["registry-credential-v1", repository, id, version])
         .to_string()
         .into_bytes()
@@ -150,7 +150,7 @@ pub(super) async fn diagnose(
     Ok(true)
 }
 
-async fn catalog(
+pub(super) async fn catalog(
     tx: &mut Transaction<'_, Sqlite>,
     session: &str,
 ) -> Result<RegistryCatalog, StoreError> {

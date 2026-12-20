@@ -1180,6 +1180,116 @@ def check_code_refs(bare, git, path, user, head):
     print('Code reads: direct refs, exact commits, hidden checkpoints, aliases and replace refs OK')
 
 
+def check_registry_pulls(browser, directory, admin, extra_secrets):
+    from registry_fixture import registry_peer
+
+    base = api.__globals__['base']
+    endpoint = base + '/api/v1/admin/registry-pulls'
+    storage = dict(cookies=[], origins=[dict(origin=base, localStorage=[dict(name='jewel_token', value=admin)])])
+    errors, writes, reads = [], [], []
+    with registry_peer(directory, fixture['Provider'], extra_secrets) as peer:
+        peer.save(api, admin)
+        context = browser.new_context(storage_state=storage, viewport=dict(width=390, height=844))
+        page = context.new_page()
+        page.on('pageerror', lambda e: errors.append(type(e).__name__))
+        page.on('request', lambda r: (writes if r.method == 'POST' else reads).append(r.url)
+                if r.url.startswith(endpoint) else None)
+        page.goto(base + '/#/servers')
+        page.locator('a[href="#/servers/registries"]').press('Enter')
+        start = page.locator(f'[data-registry-pull="{peer.repository}"]')
+        dialog = page.locator('#registry-pull-dialog[open]')
+        field = dialog.locator('#registry-pull-digest')
+        confirm = dialog.locator('#registry-pull-confirm')
+        panel = page.locator('#registry-pulls')
+
+        def review(words=m):
+            start.press('Enter')
+            expect(field).to_be_focused()
+            expect(dialog.locator('select')).to_have_value(peer.server_id)
+            for invalid in ['latest', peer.digest.upper(), peer.digest[:-1]]:
+                field.fill(invalid)
+                expect(dialog.locator('#registry-pull-next')).to_be_disabled()
+            field.fill(peer.digest)
+            field.press('Enter')
+            expect(dialog.get_by_text(words['registryPullSend'], exact=True)).to_be_visible()
+            for value in (peer.server_id, peer.name, peer.repository, peer.digest):
+                expect(dialog.get_by_text(value, exact=True)).to_be_visible()
+            assert dialog.evaluate('el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= innerWidth')
+            return dialog.locator('code').last.inner_text()
+
+        for locale, width in [('en', 360), ('zh-TW', 1440), ('zh-CN', 390)]:
+            words = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+            page.set_viewport_size(dict(width=width, height=900 if width > 820 else 844))
+            page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+            expect(start).to_have_text(words['registryPull'])
+            review(words)
+            if width < 820:
+                assert min(start.bounding_box()['height'], confirm.bounding_box()['height']) >= 44
+            page.keyboard.press('Escape')
+            expect(dialog).to_have_count(0)
+        assert not writes
+        review()
+        peer.save(api, admin)
+        with page.expect_response(endpoint) as response:
+            confirm.click()
+        assert response.value.status == 409 and not peer.calls
+        expect(panel.get_by_role('alert')).to_have_text(m['registryChanged'])
+        page.locator('main').get_by_role('button', name=m['refresh'], exact=True).click()
+        expect(start).to_be_enabled()
+
+        def lose(route):
+            assert route.request.method == 'POST' and route.fetch().status == 200
+            route.abort()
+
+        operation = review()
+        detail = endpoint + '/' + operation
+        result = panel.locator(f'[data-operation-id="{operation}"]')
+        page.route(endpoint, lose, times=1)
+        page.route(detail, lambda route: route.abort(), times=1)
+        confirm.press('Enter')
+        expect(result).to_have_attribute('data-state', 'unknown')
+        expect(start).to_be_disabled()
+        result.locator('[data-pull-read]').press('Enter')
+        expect(result).to_have_attribute('data-state', 'verified')
+        expect(result.get_by_text(peer.image, exact=True)).to_be_visible()
+        assert reads.count(detail) == 2 and peer.calls == [('registry.pull', operation)]
+        peer.mode = 'disconnect'
+        second = review()
+        confirm.click()
+        pending = panel.locator(f'[data-operation-id="{second}"]')
+        expect(pending).to_have_attribute('data-state', 'pending')
+        page.reload()
+        expect(result).to_have_attribute('data-state', 'verified')
+        expect(pending).to_have_attribute('data-state', 'pending')
+        expect(start).to_be_disabled()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        catalog = api('admin/registries', token=admin)
+        api('admin/registries', dict(action='remove', repository=peer.repository, operation_id=str(uuid4()),
+                                     expected_revision=catalog['revision']), admin)
+        page.reload()
+        expect(pending.locator('[data-pull-check]')).to_be_enabled()
+        expect(start).to_have_count(0)
+        peer.mode = 'failed'
+        check = endpoint + '/' + second + '/check'
+        page.route(check, lose, times=1)
+        pending.locator('[data-pull-check]').press('Enter')
+        expect(pending).to_have_attribute('data-state', 'failed')
+        expect(pending.get_by_text(m['registryPullFailed'], exact=True)).to_be_visible()
+        assert peer.calls == [('registry.pull', operation), ('registry.pull', second), ('registry.status', second)]
+        peer.save(api, admin)
+        page.reload()
+        review()
+        other = context.new_page()
+        other.goto(base + '/readyz')
+        other.evaluate('token => localStorage.setItem("jewel_token", token)', fixture['STATIC'])
+        expect(page.get_by_text(m['superAdministratorAccessRequired'], exact=True)).to_be_visible()
+        expect(dialog).to_have_count(0)
+        expect(panel).to_have_count(0)
+        assert writes == [endpoint, endpoint, endpoint, check] and not errors
+        context.close()
+    print('Pre-pull: keyboard, locales, cancel, CAS, lost POST and GET, pending refresh, status only and session switch OK')
+
+
 def check_registries(browser, admin, extra_secrets):
     base = api.__globals__['base']
     path = 'admin/registries'
@@ -5853,6 +5963,7 @@ def exercise(directory, admin, password, browser, extra_secrets):
     check_model_revoke(page, member, base, admin, user, alice)
     check_account_change(member, base, password)
     assert not errors, errors
+    check_registry_pulls(browser, directory, admin, extra_secrets)
 
 
 if __name__ == '__main__':
@@ -5866,6 +5977,8 @@ if __name__ == '__main__':
                 check_repository_trash(chrome, instance[1])
             elif sys.argv[1:] == ['--registries']:
                 check_registries(chrome, instance[1], extra_secrets)
+            elif sys.argv[1:] == ['--registry-pulls']:
+                check_registry_pulls(chrome, instance[0], instance[1], extra_secrets)
             else:
                 exercise(*instance, chrome, extra_secrets)
         finally:

@@ -78,6 +78,7 @@ mod probes;
 mod proxy;
 mod pushes;
 mod registries;
+mod registry_pulls;
 mod relay;
 mod releases;
 mod repository_creation;

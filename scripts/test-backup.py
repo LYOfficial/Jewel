@@ -35,7 +35,10 @@ def exercise(root):
     api.__globals__['base'] = base
     config = root / 'instance.toml'
     config.write_text(f'[data]\ndir = {json.dumps(str(data))}\n[http]\nport = 1\n'
-                      '[import]\nmax_mib = 32\n[bench]\nmax_cents = 7\n', encoding='utf8')
+                      '[import]\nmax_mib = 32\n[bench]\nmax_cents = 7\n'
+                      '[[deploy.registry_targets]]\nserver_id = "0192fe06-3509-7746-81f1-f46da83ea2b2"\n'
+                      'repository = "registry.example.org/acme/site"\nfingerprint = "SHA256:' + 'A'*43 + '"\n',
+                      encoding='utf8')
     env = {k: v for k, v in os.environ.items() if not k.startswith('JEWEL_')}
     env.update(JEWEL_CONFIG=str(config), JEWEL_API_TOKEN=token, JEWEL_MASTER_KEY=key,
                JEWEL_HTTP_PORT='2', JEWEL__HTTP__PORT=str(port), JEWEL_PROXY_ENABLED='0',
@@ -325,6 +328,7 @@ def exercise(root):
     assert settings['http']['port'] == port and settings['bench']['max_cents'] == 7
     assert settings['import']['max_mib'] == 64 and not settings['import']['readonly']
     assert settings['jobs']['log_retention_days'] == 3650
+    assert 'registry_targets' not in settings['deploy']
     assert not settings['proxy']['enabled'] and Path(settings['data']['dir']) == data
     assert settings['data']['reserve_mib'] == 256
     assert settings['proxy']['global_rps'] == 300 and settings['proxy']['domain_rps'] == 40

@@ -154,6 +154,7 @@ def api(path, data=None, token=None, status=200, *, method=None):
         raw = response.read()
         assert response.status == status, (path, response.status, status)
         if status == 200 and (path in ('git-keys', 'git-tokens', 'admin/agent-git-tokens', 'admin/registries', 'proxy') or
+                              path.startswith('admin/registry-pulls') or
                               re.fullmatch(r'servers/[^/]+/probe-history', path) or
                               re.fullmatch(r'runs/[^/]+/release(?:/preview)?', path) or
                               re.fullmatch(r'models/[^/]+/(usage|adaptation-reports|adapt|harness)|runs/[^/]+/(edits|children/diff)/\d+', path)):
@@ -294,6 +295,12 @@ def instance(handler=Provider, *, git_host_key=None, extra_secrets=()):
             try:
                 restart()
                 handler.restart = staticmethod(restart)
+                def seal_server_key(server_id, private):
+                    from nacl.bindings import crypto_aead_xchacha20poly1305_ietf_encrypt
+                    nonce = secrets.token_bytes(24)
+                    return nonce + crypto_aead_xchacha20poly1305_ietf_encrypt(
+                        private, f'server-key:{server_id}'.encode(), nonce, base64.b64decode(env['JEWEL_MASTER_KEY']))
+                handler.seal_server_key = staticmethod(seal_server_key)
                 handler.doctor = staticmethod(lambda: subprocess.run(
                     [JEWEL, 'doctor'], env=env, capture_output=True, timeout=15))
                 credentials = dict(line.split('=', 1) for line in (directory / 'bootstrap-admin.txt').read_text().splitlines())

@@ -4,22 +4,24 @@ use jewel_store::registries::{RegistryCatalog, RegistryChange};
 
 // An internally tagged enum also accepts positional sequences. Require a
 // JSON object, forwarding the map directly so duplicate fields stay visible.
-pub(super) struct Object(RegistryChange);
+pub(super) struct Object<T>(pub(super) T);
 
-impl<'de> Deserialize<'de> for Object {
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = Object;
+        struct Visitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visitor<T> {
+            type Value = Object<T>;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("registry change object")
             }
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Object, A::Error> {
-                RegistryChange::deserialize(serde::de::value::MapAccessDeserializer::new(map))
-                    .map(Object)
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Object<T>, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
             }
         }
-        deserializer.deserialize_map(Visitor)
+        deserializer.deserialize_map(Visitor(std::marker::PhantomData))
     }
 }
 
@@ -58,7 +60,7 @@ pub(super) async fn change(
     State(store): State<Store>,
     auth: server_access::Session,
     headers: HeaderMap,
-    Json(Object(change)): Json<Object>,
+    Json(Object(change)): Json<Object<RegistryChange>>,
 ) -> Result<Response, Response> {
     let session = server_access::admin(&auth, &headers)?;
     let key = configured_master_key().map_err(store_error)?;

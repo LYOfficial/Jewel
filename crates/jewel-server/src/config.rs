@@ -117,6 +117,18 @@ pub struct Jobs {
 #[serde(default, deny_unknown_fields)]
 pub struct Deploy {
     pub block_exposed_ports: bool,
+    // Deliberately absent from portable snapshots: a restored instance must
+    // explicitly re-authorize the destination before it can send credentials.
+    #[serde(skip_serializing)]
+    pub registry_targets: Vec<RegistryTarget>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryTarget {
+    pub server_id: String,
+    pub fingerprint: String,
+    pub repository: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -183,6 +195,27 @@ impl Default for Import {
 
 impl Settings {
     fn validate(&self) -> Result<()> {
+        use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+        let mut pairs = std::collections::BTreeSet::new();
+        ensure!(
+            self.deploy.registry_targets.len() <= 32,
+            "too many registry targets"
+        );
+        for target in &self.deploy.registry_targets {
+            ensure!(
+                uuid::Uuid::parse_str(&target.server_id)
+                    .is_ok_and(|id| !id.is_nil() && id.to_string() == target.server_id)
+                    && jewel_core::registry::pull_repository(&target.repository)
+                    && target.fingerprint.strip_prefix("SHA256:").is_some_and(|s| {
+                        s.len() == 43
+                            && STANDARD_NO_PAD
+                                .decode(s)
+                                .is_ok_and(|bytes| bytes.len() == 32)
+                    })
+                    && pairs.insert((&target.server_id, &target.repository)),
+                "invalid or duplicate registry target"
+            );
+        }
         ensure!(!self.data.dir.as_os_str().is_empty(), "empty data.dir");
         ensure!(
             (1..=u32::MAX as u64).contains(&self.data.reserve_mib),
@@ -444,6 +477,36 @@ mod tests {
             restored.git_ssh.host_key,
             Some(r"C:\Jewel data\host".into())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn registry_targets_are_local_explicit_and_exact() -> Result<()> {
+        let input = format!(
+            r#"[[deploy.registry_targets]]
+            server_id = "0192fe06-3509-7746-81f1-f46da83ea2b2"
+            fingerprint = "SHA256:{}"
+            repository = "registry.example.org/team/site"
+        "#,
+            "A".repeat(43)
+        );
+        let settings = parse(&input, &BTreeMap::new())?;
+        assert_eq!(settings.deploy.registry_targets.len(), 1);
+        let snapshot = toml::to_string(&settings)?;
+        assert!(!snapshot.contains("registry_targets"));
+        assert!(parse(&snapshot, &BTreeMap::new())?
+            .deploy
+            .registry_targets
+            .is_empty());
+        for bad in [
+            input.repeat(2),
+            input.replace("SHA256:", "sha256:"),
+            input.replace("team/site", "team/*"),
+            input.replace("registry.example.org", "docker.io"),
+            input.replace("0192fe06", "abc"),
+        ] {
+            assert!(parse(&bad, &BTreeMap::new()).is_err());
+        }
         Ok(())
     }
 

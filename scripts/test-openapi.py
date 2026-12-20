@@ -1085,6 +1085,145 @@ def check_registries(call, spec, admin, alice, password, extra_secrets, director
     print('Registry credentials: session fencing, strict forms, CAS, replay, ABA, capacity, audit, redaction and restart OK')
 
 
+def check_registry_pulls(call, directory, admin, alice, extra):
+    from registry_fixture import registry_peer
+
+    path = 'admin/registry-pulls'
+    empty = dict(targets=[], items=[])
+    assert call(path) == empty
+
+    def pending(count):
+        with urlopen(api.__globals__['base'] + '/metrics', timeout=5) as response:
+            assert f'jewel_registry_pulls_pending {count}' in response.read().decode().splitlines()
+
+    with registry_peer(directory, Forge, extra) as peer:
+        target = dict(server_id=peer.server_id, repository=peer.repository)
+        catalog = peer.save(api, admin)
+
+        def form():
+            item, = [i for i in catalog['items'] if i['repository'] == peer.repository]
+            return dict(target, operation_id=str(uuid4()), version=item['version'], digest=peer.digest,
+                        revision=catalog['revision'], confirm=True)
+
+        assert call(path) == dict(targets=[dict(target, name=peer.name)], items=[])
+        body = form()
+        detail = path + '/' + body['operation_id']
+        check = detail + '/check'
+        for actor, status in [(None, 401), (alice, 403), (fixture['STATIC'], 403)]:
+            for endpoint, data in [(path, None), (path, body), (detail, None), (check, {})]:
+                call(endpoint, data, status, token=actor)
+        call(detail, status=404)
+        call(check, {}, 404)
+        call(path, dict(body, server_id=str(uuid4())), 403)
+        call(path, dict(body, version='c'*64), 409)
+        for change in [dict(confirm=False), dict(digest='latest'), dict(digest=peer.digest.upper()),
+                       dict(repository='docker.io/acme/site'), dict(operation_id='not-an-id')]:
+            api(path, dict(body, **change), admin, 400)
+        for endpoint, data in [(path, body), (check, {})]:
+            api(endpoint, list(data.values()), admin, 422)
+            api(endpoint, dict(data, secret='not-allowed'), admin, 422)
+            api(endpoint, dict(data, padding='x'*4096), admin, 413)
+        host = urlsplit(api.__globals__['base'])
+
+        def raw(endpoint, payload, expected_status):
+            with closing(HTTPConnection(host.hostname, host.port, timeout=5)) as http:
+                http.request('POST', '/api/v1/' + endpoint, payload,
+                             {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + admin})
+                with http.getresponse() as response:
+                    assert response.status == expected_status, (endpoint, response.status, expected_status)
+
+        raw(path, b'{"confirm":true,' + json.dumps(body).encode()[1:], 422)
+        for endpoint, payload, status in [(path, json.dumps(dict(body, confirm=False)).encode(), 400),
+                                          (check, b'{}', 404)]:
+            raw(endpoint, payload.ljust(4096), status)
+            raw(endpoint, payload.ljust(4097), 413)
+
+        def update(sql, *args):
+            with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+                assert db.execute(sql, args).rowcount == 1
+
+        fingerprint = 'UPDATE servers SET host_key_fingerprint=? WHERE id=?'
+        update(fingerprint, 'SHA256:' + 'A'*43, peer.server_id)
+        assert call(path) == empty
+        call(path, body, 409)
+        update(fingerprint, peer.host.fingerprint, peer.server_id)
+        peer.mode = 'legacy'
+        call(path, body, 502)
+        peer.mode = 'duplicate_info'
+        call(path, body, 502)
+        peer.mode = 'verified'
+        key_change = 'UPDATE server_keys SET ciphertext=? WHERE server_id=?'
+        peer.before_info = lambda: update(key_change, Forge.seal_server_key(peer.server_id, peer.key), peer.server_id)
+        call(path, body, 409)
+        demote = "UPDATE users SET is_superadmin=? WHERE username='admin'"
+        peer.before_info = lambda: update(demote, 0)
+        try:
+            call(path, body, 403)
+        finally:
+            peer.before_info = None
+            update(demote, 1)
+        with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+            db.executescript("""CREATE TRIGGER deny_admission BEFORE INSERT ON audit_log
+                WHEN NEW.event->>'$.event'='registry.pull_admitted' BEGIN SELECT RAISE(ABORT,'no audit'); END;""")
+            try:
+                call(path, body, 500)
+                call(detail, status=404)
+                pending(0)
+            finally:
+                db.execute('DROP TRIGGER deny_admission')
+        # Rotate the credential while the real SSH connection is open. A stale
+        # form must not send the old OR the new value, even after node.info.
+        peer.before_info = lambda: peer.save(api, admin)
+        call(path, body, 409)
+        peer.before_info = None
+        assert not peer.calls and call(path)['items'] == []
+        catalog = call('admin/registries')
+        expected = []
+        for mode in ('verified', 'failed', 'disconnect', 'mismatch', 'extra', 'duplicate'):
+            peer.mode = mode
+            body = form()
+            operation = body['operation_id']
+            detail = path + '/' + operation
+            check = detail + '/check'
+            result = call(path, body)
+            expected.append(('registry.pull', operation))
+            assert peer.calls == expected
+            assert result == call(detail) and all(result[k] == body[k] for k in (
+                'server_id', 'repository', 'digest', 'operation_id', 'version'))
+            if mode in ('verified', 'failed'):
+                assert result['state'] == mode
+            else:
+                assert result['state'] == 'pending' and result['image_id'] is None
+                if mode == 'disconnect':
+                    Forge.restart()
+                    pending(1)
+                    assert call(detail) == result and result in call(path)['items']
+                    call(path, form(), 409)
+                    peer.mode = 'pending'
+                    assert call(check, {}) == result
+                    expected.append(('registry.status', operation))
+                peer.mode = 'verified'
+                result = call(check, {})
+                expected.append(('registry.status', operation))
+                assert result['state'] == 'verified'
+            assert result['image_id'] == (None if mode == 'failed' else peer.image)
+            assert call(check, {}) == call(detail) == result
+            call(path, body, 409)
+            assert peer.calls == expected
+        assert len(call(path)['items']) == 6
+        pending(0)
+        events = call('admin/audit/search', dict(q=operation))['items']
+        assert [e['event'] for e in events] == ['registry.pull_verified', 'registry.pull_admitted']
+        assert not any(marker in json.dumps(call(path)) for marker in (peer.secret, peer.username))
+        with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+            assert db.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
+            assert not db.execute('PRAGMA foreign_key_check').fetchall()
+    Forge.restart()
+    assert not call(path)['targets'] and call(detail) == result
+    call(path, form(), 403)
+    print('Registry pulls: pinned SSH, legacy denial, rotated credentials, strict forms, replay, restart and status-only recovery OK')
+
+
 def check_creation(directory, admin, alice, actor):
     database = directory / 'jewel.db'
     parent = directory / 'repos' / 'alice'
@@ -3589,6 +3728,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     check_rename(call, spec, admin, fresh, password, extra_secrets)
     check_repository_trash(call, spec, admin, fresh, password, extra_secrets, org['id'])
     check_registries(call, spec, admin, fresh, password, extra_secrets, directory)
+    check_registry_pulls(call, directory, admin, fresh, extra_secrets)
     call('audit', {}, 403, token=fresh)
     # Creation recovery deliberately revokes all of Alice's sessions.
     check_creation(directory, admin, fresh, invite['user']['id'])

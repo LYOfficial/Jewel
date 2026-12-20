@@ -85,6 +85,7 @@ pub use models::{CodingOption, ModelBindings, ModelSelection, RepositoryModels};
 pub use proxy::ProxyRoute;
 pub mod registries;
 mod registry_path;
+pub mod registry_pulls;
 mod release_archives;
 pub use release_archives::ReleaseArchive;
 mod releases;
@@ -485,6 +486,7 @@ pub struct ActivityCounts {
     pub unresolved_import_installs: i64,
     pub pending_repository_creations: i64,
     pub pending_repository_renames: i64,
+    pub pending_registry_pulls: i64,
     pub pending_default_branches: i64,
     pub pending_pushes: i64,
     pub unconfirmed_pushes: i64,
@@ -1231,6 +1233,7 @@ impl Store {
         repository_trash::migrate(&pool).await?;
         git_access::migrate_access(&pool).await?;
         registries::migrate(&pool).await?;
+        registry_pulls::migrate(&pool).await?;
         Ok(Self {
             pool,
             password_workers: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
@@ -1326,6 +1329,7 @@ impl Store {
              CROSS JOIN (SELECT count(receipt) release_archive_receipts FROM release_archives)
              CROSS JOIN (SELECT count(*) pending_repository_creations FROM repository_creations)
              CROSS JOIN (SELECT count(*) pending_repository_renames FROM repository_rename_intents)
+             CROSS JOIN (SELECT count(*) pending_registry_pulls FROM registry_pulls WHERE state='pending')
              CROSS JOIN (SELECT count(*) pending_default_branches FROM default_branch_intents)
              CROSS JOIN (SELECT count(*) unresolved_import_installs FROM import_installs p
                          JOIN import_items i ON p.item_id=i.id LEFT JOIN import_queue q ON i.job_id=q.job_id

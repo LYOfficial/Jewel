@@ -39,6 +39,15 @@ fn import_routes(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(imports::cancel))
 }
 
+fn registry_routes(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
+    router
+        .routes(
+            routes!(registry_pulls::list, registry_pulls::start).layer(DefaultBodyLimit::max(4096)),
+        )
+        .routes(routes!(registry_pulls::read))
+        .routes(routes!(registry_pulls::check).layer(DefaultBodyLimit::max(4096)))
+}
+
 fn accounts_and_servers(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
     router
         .routes(routes!(auth_status))
@@ -297,6 +306,7 @@ fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
 pub(super) fn routes() -> (Router<Store>, OpenApi) {
     let router = accounts_and_servers(OpenApiRouter::default());
     let router = oauth_routes(router);
+    let router = registry_routes(router);
     let router = import_routes(router);
     let router = dashboard_routes(router);
     let router = deployment_routes(router);

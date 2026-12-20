@@ -22,6 +22,7 @@ jobs:
       - run: npm run check:locales
       - run: node --test scripts/test-static-document.mjs
       - run: node --test scripts/test-preview-files.mjs
+      - run: node --test scripts/test-review-rounds.mjs
       - run: node --test scripts/test-review-draft.mjs
       - run: node --test scripts/test-code-draft.mjs
       - run: node --test scripts/test-editor-commands.mjs
@@ -79,6 +80,8 @@ jobs:
       - run: python scripts/test-run-preview.py
         timeout-minutes: 3
       - run: python scripts/test-change-preview.py
+        timeout-minutes: 4
+      - run: python scripts/test-review-rounds.py
         timeout-minutes: 4
       - run: python scripts/test-review-draft.py
         timeout-minutes: 3

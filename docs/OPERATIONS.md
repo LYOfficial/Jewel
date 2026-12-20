@@ -2187,6 +2187,23 @@ or a commit is no longer reachable from a branch or tag, check the PR and
 your repository access. Retrying reads the same commit. Reload the page to
 obtain a fresh diff. The same static preview limits apply as in the live view.
 
+### Trace a request for changes through a Run
+
+In **Changes**, select **Combined** if the Run has role patches. Expand
+**Agent review history** to see the findings, suggested fixes and verdicts
+in event order. Expand a pair of short commit IDs to read the full target
+and source IDs. **Current diff** means both commits match the displayed
+diff. A target branch update can make a review historical even if the agent
+has made no more edits. Check the pull request for human approvals, required
+checks and merge eligibility.
+
+Choose **View logs** for a round to focus its completion event. This stops
+automatic following and clears the role filter. Reopen **Changes** to read
+the diff again. The history is available for a published agent version with
+a recorded review. If the review records cannot be matched to this Run and
+its pull request, retry the read or reload the Run. Neither action submits
+a review or dispatches the agent.
+
 ## Interrupted Agent publications
 
 Before publishing a native Agent attempt, Jewel reserves its PR ID, base,

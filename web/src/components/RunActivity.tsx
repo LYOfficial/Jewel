@@ -18,6 +18,7 @@ const Checkpoints = lazy(() => import("./Checkpoints"));
 const GroupHistory = lazy(() => import("./GroupHistory").then((m) => ({ default: m.GroupHistory })));
 const ReviewDiff = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewDiff })));
 const ChangePreview = lazy(() => import("./ChangePreview"));
+const RunReviews = lazy(() => import("./RunReviews"));
 
 function activityLabel(kind: string, state: string, { tr, term }: Translator) {
   if (kind === "ui.transition") return tr("uiAction", term(state));
@@ -62,6 +63,8 @@ export default function RunActivity({
   const [jump, setJump] = useState<{ index: number }>();
   const [side, setSide] = useState<"timeline" | "info">();
   const panel = useRef<HTMLDivElement>(null);
+  const log = useRef<HTMLDivElement>(null);
+  const focusReview = useRef(false);
   function replayFrom(position: { index: number }) {
     setBrowsing("");
     setRoleFilter("");
@@ -77,7 +80,11 @@ export default function RunActivity({
     if (seek) replayFrom(seek);
   }, [seek]);
   useEffect(() => {
-    if (jump) panel.current?.scrollIntoView({ block: "nearest" });
+    if (focusReview.current && log.current) {
+      focusReview.current = false;
+      log.current.focus({ preventScroll: true });
+      log.current.scrollIntoView({ block: "nearest" });
+    } else if (jump) panel.current?.scrollIntoView({ block: "nearest" });
   }, [jump]);
   const guidance = useMemo(
     () =>
@@ -148,7 +155,7 @@ export default function RunActivity({
   );
   // A child patch or a newer push on the agent branch cannot stand in for
   // the commit recorded by this run's latest publication event.
-  const previewable =
+  const publishedDiff =
     !contribution &&
     task?.id === run.task_id &&
     !!published?.pull_request_id &&
@@ -156,8 +163,9 @@ export default function RunActivity({
     published.pull_request_id === diff.value.pr_id &&
     published.source_oid === diff.value.source_oid &&
     diff.value.source_branch === `agent/${run.id}` &&
-    diff.value.source_oid !== diff.value.target_oid &&
-    diff.value.files.some((file) => !file.binary && /\.html?$/i.test(file.path));
+    diff.value.source_oid !== diff.value.target_oid;
+  const review = publishedDiff && activity.findLast((e) => e.info.kind === "review.completed");
+  const publishedKey = publishedDiff && JSON.stringify([repo, run.id, pr, diff.value?.source_oid, diff.value?.target_oid]);
   const { tools: allTools, checkout } = useMemo(() => collectTools(activity), [activity]);
   const first = attempt[0]?.sequence ?? 0;
   const tools = roleFilter
@@ -374,6 +382,7 @@ export default function RunActivity({
         ))}
       {["live", "logs"].includes(tab) && (
         <VirtualLog
+          ref={log}
           key={`${tab}:${roleFilter}`}
           rows={logRows}
           follow={follow}
@@ -426,8 +435,27 @@ export default function RunActivity({
           <Empty title={tr("noLinkedPullRequest")} />
         ) : diff.value ? (
           <Suspense fallback={<p className="j-muted p-4 text-sm">{tr("loadingDiff")}</p>}>
-            {previewable && repo && (
-              <PageBoundary inline key={JSON.stringify([repo, run.id, pr, diff.value.source_oid, diff.value.target_oid])}>
+            {review && repo && pr && (
+              <PageBoundary inline key={`reviews:${publishedKey}`}>
+                <RunReviews
+                  api={api}
+                  events={activity}
+                  run={run.id}
+                  pr={pr}
+                  source={diff.value.source_oid}
+                  target={diff.value.target_oid}
+                  revision={review.sequence}
+                  replay={(sequence) => {
+                    const index = activity.findIndex((row) => row.sequence === sequence);
+                    if (index < 0) return;
+                    focusReview.current = true;
+                    replayFrom({ index });
+                  }}
+                />
+              </PageBoundary>
+            )}
+            {publishedDiff && repo && diff.value.files.some((file) => !file.binary && /\.html?$/i.test(file.path)) && (
+              <PageBoundary inline key={`preview:${publishedKey}`}>
                 <ChangePreview api={api} repo={repo} diff={diff.value} />
               </PageBoundary>
             )}

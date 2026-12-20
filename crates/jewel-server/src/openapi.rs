@@ -234,6 +234,10 @@ fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         )
         .routes(routes!(list_repositories, create_repository))
         .routes(routes!(repository_rename::rename).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(repository_trash::list))
+        .routes(routes!(repository_trash::state))
+        .routes(routes!(repository_trash::trash).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(repository_trash::restore).layer(DefaultBodyLimit::max(4096)))
         .routes(
             routes!(default_branch::preview, default_branch::change)
                 .layer(DefaultBodyLimit::max(4096)),

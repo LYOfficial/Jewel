@@ -102,7 +102,7 @@ impl GitGrant {
             }
             return Ok(sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM agent_git_tokens t
-                JOIN eligible_git_agents u ON u.id=t.user_id JOIN repositories r ON r.id=t.repository_id
+                JOIN eligible_git_agents u ON u.id=t.user_id JOIN active_repositories r ON r.id=t.repository_id
                 JOIN users i ON i.id=t.issuer JOIN auth_accounts a ON a.user_id=t.issuer
                 WHERE t.id=? AND t.user_id=? AND r.owner=? AND r.name=? AND t.prefix=?
                 AND i.kind='human' AND i.is_superadmin AND NOT a.must_change_password AND t.expires_at>CURRENT_TIMESTAMP)",
@@ -127,7 +127,7 @@ impl GitGrant {
             ).bind(&self.id).bind(&self.user_id).fetch_one(&mut *db).await?,
             Credential::Token => sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM git_tokens t
-                 JOIN auth_accounts a ON a.user_id=t.user_id JOIN repositories r ON r.id=t.repository_id
+                 JOIN auth_accounts a ON a.user_id=t.user_id JOIN active_repositories r ON r.id=t.repository_id
                  WHERE t.id=? AND t.user_id=? AND r.owner=? AND r.name=? AND NOT a.must_change_password
                  AND expires_at>CURRENT_TIMESTAMP AND (NOT ? OR t.writable))",
             ).bind(&self.id).bind(&self.user_id).bind(&self.owner).bind(&self.name)
@@ -216,7 +216,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         let user = human_session(&mut tx, session, false).await?;
         Ok(sqlx::query_as("SELECT t.id,t.title,r.owner,r.name,t.writable,t.expires_at FROM git_tokens t
-            JOIN repositories r ON r.id=t.repository_id WHERE t.user_id=? AND t.expires_at>CURRENT_TIMESTAMP
+            JOIN active_repositories r ON r.id=t.repository_id WHERE t.user_id=? AND t.expires_at>CURRENT_TIMESTAMP
             ORDER BY t.rowid DESC").bind(user).fetch_all(&mut *tx).await?)
     }
 
@@ -239,7 +239,7 @@ impl Store {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let user = human_session(&mut tx, session, false).await?;
         let (owner, name): (String, String) =
-            sqlx::query_as("SELECT owner,name FROM repositories WHERE id=?")
+            sqlx::query_as("SELECT owner,name FROM active_repositories WHERE id=?")
                 .bind(repo)
                 .fetch_optional(&mut *tx)
                 .await?
@@ -290,12 +290,12 @@ impl Store {
     ) -> Result<Option<GitGrant>, StoreError> {
         if secret.starts_with("jewel_bot_") {
             return Ok(sqlx::query_as("SELECT t.id,t.user_id,r.owner,r.name,t.prefix AS agent_prefix
-                FROM agent_git_tokens t JOIN users u ON u.id=t.user_id JOIN repositories r ON r.id=t.repository_id
+                FROM agent_git_tokens t JOIN users u ON u.id=t.user_id JOIN active_repositories r ON r.id=t.repository_id
                 WHERE t.token_hash=? AND t.expires_at>CURRENT_TIMESTAMP AND (? IS NULL OR u.username=?) AND u.kind='agent'")
                 .bind(hash_token(secret)).bind(username).bind(username).fetch_optional(&self.pool).await?);
         }
         Ok(sqlx::query_as("SELECT t.id,t.user_id,r.owner,r.name,NULL AS agent_prefix FROM git_tokens t JOIN users u ON u.id=t.user_id
-            JOIN repositories r ON r.id=t.repository_id WHERE t.token_hash=? AND t.expires_at>CURRENT_TIMESTAMP
+            JOIN active_repositories r ON r.id=t.repository_id WHERE t.token_hash=? AND t.expires_at>CURRENT_TIMESTAMP
             AND (? IS NULL OR u.username=?) AND u.kind='human'")
             .bind(hash_token(secret)).bind(username).bind(username).fetch_optional(&self.pool).await?)
     }

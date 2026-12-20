@@ -645,6 +645,220 @@ def check_rename(call, spec, admin, alice, password, extra_secrets):
     print('Repository rename: original admin, strict JSON, conflicts, Git clone, grants, issues, audit and restart OK')
 
 
+def check_repository_trash(call, spec, admin, alice, password, extra_secrets, org):
+    root = 'admin/repository-trash'
+    draft = dict(owner='admin', name='trash-code', default_branch='next/start', visibility='internal')
+    rid = call('repositories', draft, 201)['repository']['id']
+    detail = root + '/' + rid
+    trash, restore = detail + '/trash', detail + '/restore'
+    code, members = 'repositories/admin/trash-code/', f'repositories/{rid}/members'
+    change = dict(branch=draft['default_branch'], initialize=True, expected_head='', message='Keep this commit',
+                  changes=[dict(path='proof.txt', content='preserved\n', create_only=True)])
+    oid = call(code + 'commit', change, 201)['commit_id']
+    grant = dict(username='alice', role='admin', expected_revision=call(members)['revision'])
+    roster = call(members, grant)
+    neighbor = call('repositories', dict(owner='admin', name='trash-neighbor'), 201)['repository']
+    personal = dict(title='trash', repository_id=rid, writable=True, days=1)
+    agents = 'admin/agent-git-tokens'
+    bot = dict(username='trash-bot', scope='docs', repository_id=rid, days=1)
+    writer = call('git-tokens', personal, 201, token=alice)
+    agent = call(agents, bot, 201)
+    control = call('git-tokens', dict(personal, repository_id=neighbor['id']), 201)
+    extra_secrets.extend([writer['token'], agent['token'], control['token']])
+    static = fixture['STATIC']
+    server = urlsplit(api.__globals__['base'])
+
+    def pin(entry):
+        return {key: entry[key] for key in ('owner', 'name', 'revision')}
+
+    def conflict(path, body):
+        assert call(path, body, 409)['code'] == 'repository_trash_conflict'
+
+    def request(path, token, statuses, body=None):
+        headers = {'Authorization': 'Bearer ' + token}
+        if isinstance(body, dict):
+            body = json.dumps(body).encode()
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+        with closing(HTTPConnection(server.hostname, server.port, timeout=10)) as http:
+            http.request('GET' if body is None else 'POST', path, body, headers)
+            with http.getresponse() as response:
+                assert response.status in statuses, (path, response.status, statuses)
+                return response.status, response.read()
+
+    def refs(token, statuses, suffix='.git', service='git-upload-pack'):
+        return request(f'/git/admin/trash-code{suffix}/info/refs?service={service}', token, statuses)[1]
+
+    def race(path, form):
+        with ThreadPoolExecutor(2) as pool:
+            attempts = [pool.submit(request, '/api/v1/' + path, admin, (200, 409), form) for _ in range(2)]
+            winner, loser = sorted(attempt.result() for attempt in attempts)
+        assert (winner[0], loser[0]) == (200, 409)
+        assert json.loads(loser[1])['code'] == 'repository_trash_conflict'
+        return json.loads(winner[1])
+
+    def revoked_credentials():
+        assert writer['item']['id'] not in {r['id'] for r in call('git-tokens', token=alice)['items']}
+        assert agent['item']['id'] not in {r['id'] for r in call(agents)['items']}
+        assert control['item'] in call('git-tokens')['items']
+        for token in (writer['token'], agent['token']):
+            refs(token, (401, 403, 404))
+
+    def visible(token):
+        rows = [r for r in call('repositories', token=token)['items'] if r['id'] == rid]
+        assert rows == [r for r in call('bootstrap', token=token)['repositories'] if r['id'] == rid]
+        return rows
+
+    revisions = set()
+
+    def state(entry, deleted):
+        assert entry == dict(repository_id=rid, owner=draft['owner'], name=draft['name'],
+                             revision=entry['revision'], deleted_at=entry['deleted_at'])
+        assert isinstance(entry['revision'], str) and entry['revision'] and entry['revision'] not in revisions
+        revisions.add(entry['revision'])
+        if deleted:
+            assert isinstance(entry['deleted_at'], str) and entry['deleted_at']
+        else:
+            assert entry['deleted_at'] is None
+        assert call(detail) == entry and call(root) == dict(items=[entry] if deleted else [])
+        conflict(trash if deleted else restore, pin(entry))
+        return pin(entry)
+
+    def guard(action, form):
+        path = detail + '/' + action
+        op = spec['paths']['/api/v1/admin/repository-trash/{id}/' + action]['post']
+        assert op['requestBody']['required']
+        schema = Draft202012Validator(spec).evolve(schema=op['requestBody']['content']['application/json']['schema'])
+        missing = [{k: v for k, v in form.items() if k != field} for field in form]
+        for bad in [dict(form, repository_id=rid), dict(form, revision=0), list(form.values()), *missing]:
+            assert not schema.is_valid(bad)
+            api(path, bad, admin, 422)
+        for field, value in [('owner', 'alice'), ('name', neighbor['name'])]:
+            conflict(path, dict(form, **{field: value}))
+        stale = json.dumps(dict(form, name=neighbor['name'])).encode()
+        for size, status in [(4096, 409), (4097, 413)]:
+            _, error = request('/api/v1/' + path, admin, (status,), stale.ljust(size))
+            assert json.loads(error)['details'] == dict(http_status=status)
+
+        # Revoke the initiating admin after the server starts reading the body.
+        # The other, still-live session of the same user cannot authorize it.
+        revoked = call('auth/login', dict(username='admin', password=password), token=None)['token']
+        extra_secrets.append(revoked)
+        body = json.dumps(form).encode()
+        with socket.create_connection((server.hostname, server.port), timeout=10) as sock, sock.makefile('rb') as stream:
+            sock.sendall((f'POST /api/v1/{path} HTTP/1.1\r\nHost: {server.netloc}\r\n'
+                          f'Authorization: Bearer {revoked}\r\nContent-Length: {len(body)}\r\n'
+                          'Content-Type: application/json\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n').encode())
+            assert stream.readline().startswith(b'HTTP/1.1 100 ')
+            while stream.readline().strip():
+                pass
+            call('auth/logout', method='POST', token=revoked, status=204)
+            sock.sendall(body)
+            assert stream.readline().startswith(b'HTTP/1.1 403 ')
+        for token, status in [(None, 401), (revoked, 401), (writer['token'], 401), (agent['token'], 401),
+                              (alice, 403), (static, 403)]:
+            call(root, status=status, token=token)
+            call(detail, status=status, token=token)
+            call(path, form, status, token=token)
+        assert pin(call(detail)) == form
+
+    owned = call('repositories', dict(owner='alice', name='trash-code'), 201, token=alice)['repository']
+    own = root + '/' + owned['id']
+    call(own + '/trash', pin(call(own)), 403, token=alice)
+    original = state(call(detail), False)
+    guard('trash', original)
+    before = [visible(token) for token in (admin, alice, static)]
+    assert all(len(rows) == 1 for rows in before) and before[1][0]['can_manage_members']
+    for token in (writer['token'], agent['token'], static):
+        assert oid.encode() in refs(token, (200,))
+    removed = call(trash, original)
+    deleted = state(removed, True)
+    conflict(trash, original)
+    guard('restore', deleted)
+    for token in (admin, alice, static):
+        assert visible(token) == []
+        for route in ('tree', 'blob?path=proof.txt'):
+            request('/api/v1/' + code + route, token, (403, 404))
+    request('/api/v1/' + members, admin, (403, 404))
+    request(f'/api/v1/repositories/{rid}/visibility', admin, (403, 404, 409),
+            dict(visibility='public', expected_revision=roster['revision']))
+    request('/api/v1/' + code + 'branches', admin, (403, 404, 409), dict(name='hidden'))
+    request('/api/v1/git-tokens', alice, (403, 404, 409), dict(personal, title='hidden'))
+    for suffix in ('.git', ''):
+        for service in ('git-upload-pack', 'git-receive-pack'):
+            refs(static, (403, 404), suffix, service)
+    for owner in ('ADMIN', 'admin.'):
+        request(f'/git/{owner}/trash-code.git/info/refs?service=git-upload-pack', static, (403, 404))
+    revoked_credentials()
+
+    Forge.restart()
+    assert call(root) == dict(items=[removed]) and call(detail) == removed
+    assert visible(admin) == visible(alice) == []
+    assert call('repositories/alice/trash-code/tree', token=alice)['empty_repository']
+    for name in (draft['name'], draft['name'].upper()):
+        request('/api/v1/repositories', admin, (400, 409), dict(draft, name=name))
+        call('repositories/admin/trash-neighbor/rename', dict(repository_id=neighbor['id'], new_name=name), 409)
+    refs(static, (403, 404))
+    restored = state(call(restore, deleted), False)
+    assert oid.encode() in refs(static, (200,))
+    revoked_credentials()
+    conflict(restore, deleted)
+    # Run a second cycle to reject stale forms in both directions even when
+    # owner, name, state and the entire Git history match the first cycle.
+    conflict(trash, original)
+    again = state(race(trash, restored), True)
+    conflict(restore, deleted)
+    final = race(restore, again)
+    state(final, False)
+    Forge.restart()
+    assert call(detail) == final and call(root) == dict(items=[])
+    assert [visible(token) for token in (admin, alice, static)] == before
+    current = call(members, token=alice)
+    assert current['items'] == roster['items'] and current['visibility'] == draft['visibility']
+    assert call(code + 'commits', token=alice)['head'] == oid
+    assert call(code + 'blob?path=proof.txt', token=alice)['content'] == 'preserved\n'
+    revoked_credentials()
+    fresh = call('git-tokens', personal, 201, token=alice)
+    extra_secrets.append(fresh['token'])
+    assert oid.encode() in refs(fresh['token'], (200,))
+    for token, receipt in [(alice, fresh), (admin, control)]:
+        call('git-tokens/' + receipt['item']['id'] + '/revoke', method='POST', status=204, token=token)
+
+    # Use isolated repositories so no other association can mask a missing fence.
+    for kind in ('task', 'issue', 'pull', 'webhook', 'team'):
+        owner = 'team' if kind == 'team' else 'admin'
+        name = 'trash-' + kind
+        linked = call('repositories', dict(owner=owner, name=name), 201)['repository']['id']
+        path = f'repositories/{owner}/{name}/'
+        project = dict(owner=owner, repository=name, title='Block deletion')
+        if kind == 'task':
+            call('tasks', project, 201)
+        elif kind == 'issue':
+            call(path + 'issues', dict(title=project['title']), 201)
+        elif kind == 'pull':
+            call(path + 'commit', dict(change, branch='main'), 201)
+            call(path + 'branches', dict(name='topic'), 201)
+            call('pull-requests', dict(project, source_branch='topic'), 201)
+        elif kind == 'webhook':
+            hook = call(f'repositories/{linked}/webhooks', dict(url='https://hooks.invalid/trash', events=['push']), 201)
+            extra_secrets.append(hook['secret'])
+        else:
+            teams = f'admin/organizations/{org}/teams'
+            user = call('auth/me', token=alice)['identity']['user']['id']
+            call(teams, dict(expected_revision=call(teams)['revision'], team_id=None, name='keepers', user_ids=[user],
+                             grants=[dict(repository_id=linked, role='read')]), method='PUT')
+        endpoint = root + '/' + linked
+        active = call(endpoint)
+        conflict(endpoint + '/trash', pin(active))
+        assert call(endpoint) == active and active['deleted_at'] is None
+    assert call(root) == dict(items=[])
+    actor = call('auth/me')['identity']['user']['id']
+    for event in ('repository.trashed', 'repository.restored'):
+        rows = call('admin/audit/search', dict(q=event))['items']
+        assert [(r['event'], r['actor'], r['resource_id']) for r in rows] == [(event, actor, rid)] * 2
+    print('Repository trash: original session, strict forms, association fences, ABA, Git revocation, restart and audit OK')
+
+
 def check_creation(directory, admin, alice, actor):
     database = directory / 'jewel.db'
     parent = directory / 'repos' / 'alice'
@@ -3145,6 +3359,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     check_release(call, directory, spec, admin, fresh, model)
     check_team_approvals(call, spec, admin, fresh, extra_secrets)
     check_rename(call, spec, admin, fresh, password, extra_secrets)
+    check_repository_trash(call, spec, admin, fresh, password, extra_secrets, org['id'])
     call('audit', {}, 403, token=fresh)
     # Creation recovery deliberately revokes all of Alice's sessions.
     check_creation(directory, admin, fresh, invite['user']['id'])

@@ -295,7 +295,7 @@ async fn platform_and_tree_rules_accumulate_and_recheck_revisions() -> Result<()
 type Tx<'a> = Transaction<'a, Sqlite>;
 
 async fn policy(tx: &mut Tx<'_>, owner: &str, name: &str) -> Result<(String, i64), StoreError> {
-    sqlx::query_as("SELECT r.id,coalesce(p.revision,0) FROM repositories r LEFT JOIN path_policies p ON p.repository_id=r.id WHERE r.owner=? AND r.name=?")
+    sqlx::query_as("SELECT r.id,coalesce(p.revision,0) FROM active_repositories r LEFT JOIN path_policies p ON p.repository_id=r.id WHERE r.owner=? AND r.name=?")
         .bind(owner).bind(name).fetch_optional(&mut **tx).await?.ok_or(StoreError::NotFound)
 }
 
@@ -373,7 +373,7 @@ async fn team_rules(
 
 // Only principals allowed to reach this repository's PR review endpoint.
 async fn eligible(tx: &mut Tx<'_>, repo: &str) -> Result<Vec<(String, String)>, StoreError> {
-    Ok(sqlx::query_as("SELECT u.username,u.id FROM users u JOIN repositories r ON r.id=?
+    Ok(sqlx::query_as("SELECT u.username,u.id FROM users u JOIN active_repositories r ON r.id=?
         WHERE u.kind='human' AND (u.is_superadmin OR (u.username=r.owner AND NOT EXISTS (SELECT 1 FROM organizations WHERE slug=r.owner)))")
         .bind(repo).fetch_all(&mut **tx).await?)
 }

@@ -3,7 +3,7 @@ use super::{human_session, RepositoryRecord, SqlitePool, Store, StoreError};
 use jewel_core::policy::RepositoryAccess;
 use serde::Serialize;
 
-pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
+pub(super) async fn migrate_keys(pool: &SqlitePool) -> Result<(), StoreError> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS git_keys (
         id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
@@ -12,21 +12,28 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     )
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+pub(super) async fn migrate_access(pool: &SqlitePool) -> Result<(), StoreError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     // Filter on user_id in both callers. A repository role grants code access
     // independently of personal Run ownership.
-    sqlx::query(
-        "CREATE VIEW IF NOT EXISTS repository_git_access AS
+    sqlx::raw_sql(
+        "DROP VIEW IF EXISTS repository_git_access;
+        CREATE VIEW repository_git_access AS
         SELECT u.id AS user_id, r.*, CASE
         WHEN u.is_superadmin OR (o.id IS NULL AND u.username=r.owner) THEN 'owner'
         WHEN m.role IS NOT NULL THEN m.role WHEN r.visibility IN ('public','internal') THEN 'guest'
         ELSE 'none' END AS git_role,
         (u.is_superadmin OR (o.id IS NULL AND u.username=r.owner)) AS project_access
-        FROM repositories r JOIN users u ON u.kind='human'
+        FROM active_repositories r JOIN users u ON u.kind='human'
         LEFT JOIN organizations o ON o.slug=r.owner
         LEFT JOIN organization_memberships m ON m.organization_id=o.id AND m.user_id=u.id",
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 

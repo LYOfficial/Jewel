@@ -1780,11 +1780,43 @@ receipt, missing target or unverifiable history needs operator review. Restore
 a consistent snapshot if necessary. Do not fabricate a receipt or delete the
 intent to force startup. This protocol applies to new PR merges only.
 
+## Repository trash
+
+As a human superadmin, open repository settings, select **Move to trash**,
+type the full case-sensitive `owner/name` and confirm. To undo this, open
+**Repositories → Repository trash**, check the original address and confirm
+restoration. A conflict requires a fresh check. If a receipt is missing, use
+**Check repository status** before taking another action.
+
+Only idle code-only repositories qualify. Even closed tasks, issues or pull
+requests, team grants, model bindings or repository-scoped profiles, path
+policies, webhooks, workflow settings, imports and pending operations can
+block removal. Finish active Git or web transfers first. No linked data is
+deleted to make a repository eligible.
+
+The original address stays reserved and the bare repository remains in the
+data directory, including in backups. This does not free disk space. The
+repository disappears from normal listings, and web, HTTP Git and SSH Git
+access stop. Restoration preserves the ID, refs, visibility and individual
+grants. Review who will regain access. Reissue any needed personal or agent
+Git tokens: revoked credentials are never reactivated by this operation.
+
+Take a **pre-upgrade snapshot** before enabling this feature. Before committing
+the first removal, Jewel seals the volume for v4, even if the final database
+commit then fails. The seal remains after restoration. Older versions reject
+the volume and v4 backups. To downgrade, use the matching pre-upgrade snapshot
+on a fresh volume; reconcile any intervening changes and credentials separately.
+Never remove or edit `.restore-in-progress`: the exact v4 receipt at this path
+protects against older binaries serving hidden repositories. An empty or invalid
+receipt still indicates interrupted activation. Keep the volume for diagnosis
+if the receipt is missing or invalid, or a recycled repository fails its HEAD
+or directory checks. Recover from a verified snapshot on a fresh volume.
+
 ## Backup and restore
 
 Use a maintenance window. Stop the server and any external writers before
 backup, migration or restore. These commands and `serve` take an exclusive
-data-directory lock. v3 backups contain a consistent SQLite snapshot (including
+data-directory lock. v3 and v4 backups contain a consistent SQLite snapshot (including
 committed WAL records and configuration stored in the database), all bare Git
 repositories including internal refs, the effective non-secret server settings
 of the **backup process** and a SHA-256 manifest. Supply the same configuration
@@ -1809,7 +1841,8 @@ them to the source. Allow space for an extra database. To roll back, stop the
 new instance and use the previous image with the pre-upgrade snapshot. Restore
 requires an empty target volume and verifies files, SQLite integrity and Git
 connectivity before activation. v1 backups lack checksums; v1 and v2 have no
-separate settings snapshot. Use a v3-aware binary to restore a v3 backup.
+separate settings snapshot. A [sealed volume](#repository-trash) produces a v4
+backup, which requires a trash-aware binary to restore. Other backups remain v3.
 For a local Docker
 installation with a fresh named volume and a readable snapshot:
 

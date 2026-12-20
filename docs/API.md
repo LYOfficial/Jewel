@@ -257,6 +257,23 @@ After a timeout, a malformed receipt or `500 repository_rename_unconfirmed`,
 read `GET /api/v1/repositories` and match the immutable ID, owner and name.
 Never replay an uncertain POST. See [rename recovery](OPERATIONS.md#rename-a-repository).
 
+Repository trash requires the original human superadmin session. Under
+`/api/v1/admin/repository-trash`, `GET` returns `{items:[...]}` for recycled
+repositories. `GET /{id}` returns one active or recycled repository:
+`{repository_id,owner,name,revision,deleted_at}`. The timestamp is UTC or
+`null` when active. The opaque revision is session-specific. Read it again
+after login, even with the same account.
+
+`POST /{id}/trash` and `POST /{id}/restore` under that prefix accept exactly
+`{"owner":"admin","name":"site","revision":"<from GET>"}` (4096 bytes max).
+Success returns the updated entry (200, `private, no-store`) and records
+`repository.trashed` or `repository.restored`. An invalid confirmation shape
+returns 422, insufficient authority 403, unknown ID 404, low disk 507, and
+stale state, linked resources or an occupied path `409 repository_trash_conflict`.
+After a timeout, invalid receipt or `500 repository_trash_unconfirmed`, read
+the entry by ID to verify the address, changed revision and desired state.
+Do not replay the POST. See [eligibility and rollback](OPERATIONS.md#repository-trash).
+
 `POST /api/v1/repositories` reserves the owner and name together, ignoring
 ASCII case for collisions with existing repositories and pending creations
 or imports, renames and retired names (400). The server rechecks the original session, password-change

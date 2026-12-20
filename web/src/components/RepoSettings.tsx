@@ -10,6 +10,7 @@ import Webhooks from "./Webhooks";
 import { useResource } from "./useResource";
 import { validBranches } from "./repositoryRead";
 import RepositoryRename from "./RepositoryRename";
+import { TrashSettings } from "./RepositoryTrash";
 import { policyReviewer } from "./pathApprovals";
 
 type Policy = { revision: number; rules: string };
@@ -404,12 +405,14 @@ export default function RepoSettings({
   api,
   refresh,
   onRenamed,
+  onTrashed,
 }: {
   repo: Repository;
   data: Pick<DataState, "identity" | "organizations">;
   api: Api;
   refresh: () => Promise<void>;
   onRenamed: (next: Repository) => void;
+  onTrashed: () => void;
 }) {
   const { tr } = useLanguage();
   const endpoint = `/api/v1/repositories/${repo.owner}/${repo.name}/models`;
@@ -419,7 +422,7 @@ export default function RepoSettings({
   const [receipt, setReceipt] = useState<Bindings>();
   const [attempt, retry] = useState(0);
   const admin = !!data.identity?.is_superadmin;
-  const canRename = data.identity?.is_superadmin === true && data.identity.user.kind === "human";
+  const humanAdmin = data.identity?.is_superadmin === true && data.identity.user.kind === "human";
   const [error, setError] = useFeedback();
   const validate = useCallback((value: Bindings) => validBindings(value, repo.id), [repo.id]);
   const snapshot = useResource(api, endpoint, attempt, 15000, validate);
@@ -524,7 +527,7 @@ export default function RepoSettings({
   }
   const sections = [
     ["repo-general", tr("repositorySettings")],
-    ...(canRename ? [["repo-rename", tr("renameRepository")]] : []),
+    ...(humanAdmin ? [["repo-rename", tr("renameRepository")]] : []),
     ["repo-models", tr("agentModels")],
     ...(admin
       ? [
@@ -532,6 +535,7 @@ export default function RepoSettings({
           ["repo-hooks", tr("hooksTitle")],
         ]
       : []),
+    ...(humanAdmin ? [["repo-trash", tr("trashRepository")]] : []),
     ...(repo.can_manage_members
       ? [
           ["repo-access", tr("visibility")],
@@ -571,7 +575,7 @@ export default function RepoSettings({
             </div>
           </div>
         </div>
-        {canRename && <RepositoryRename repo={repo} api={api} onRenamed={onRenamed} />}
+        {humanAdmin && <RepositoryRename repo={repo} api={api} onRenamed={onRenamed} />}
         <form
           id="repo-models"
           tabIndex={-1}
@@ -689,6 +693,14 @@ export default function RepoSettings({
           />
         )}
         {admin && <Webhooks key={repo.id} api={api} repository={repo.id} />}
+        {humanAdmin && (
+          <TrashSettings
+            key={JSON.stringify([data.identity?.user.id, repo.id, repo.owner, repo.name])}
+            repo={repo}
+            api={api}
+            onTrashed={onTrashed}
+          />
+        )}
       </div>
     </>
   );

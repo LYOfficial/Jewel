@@ -167,7 +167,7 @@ impl Store {
         }
         let mut tx = self.pool.begin().await?;
         let repo_id: String =
-            sqlx::query_scalar("SELECT id FROM repositories WHERE owner=? AND name=?")
+            sqlx::query_scalar("SELECT id FROM active_repositories WHERE owner=? AND name=?")
                 .bind(owner)
                 .bind(repo)
                 .fetch_optional(&mut *tx)
@@ -212,7 +212,7 @@ impl Store {
         validate(input.title, input.body)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let repo: String =
-            sqlx::query_scalar("SELECT id FROM repositories WHERE owner=? AND name=?")
+            sqlx::query_scalar("SELECT id FROM active_repositories WHERE owner=? AND name=?")
                 .bind(input.owner)
                 .bind(input.repository)
                 .fetch_optional(&mut *tx)

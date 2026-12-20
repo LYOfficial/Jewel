@@ -96,7 +96,7 @@ pub(super) async fn snapshot(
 ) -> Result<Snapshot, StoreError> {
     let mut row: Snapshot = sqlx::query_as(
         "SELECT r.owner,r.name,r.default_branch,
-        json_array(r.id,r.owner,r.name,r.default_branch,v.version) AS revision FROM repositories r
+        json_array(r.id,r.owner,r.name,r.default_branch,v.version) AS revision FROM active_repositories r
         LEFT JOIN default_branch_versions v ON v.repository_id=r.id WHERE r.id=?",
     )
     .bind(id)

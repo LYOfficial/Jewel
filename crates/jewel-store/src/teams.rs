@@ -177,7 +177,7 @@ async fn roster(tx: &mut Transaction<'_, Sqlite>, org: &str) -> Result<TeamRoste
     .fetch_all(&mut **tx)
     .await?;
     let repositories = sqlx::query_as(
-        "SELECT r.id,r.name FROM repositories r JOIN organizations o ON o.slug=r.owner
+        "SELECT r.id,r.name FROM active_repositories r JOIN organizations o ON o.slug=r.owner
          WHERE o.id=? ORDER BY r.name",
     )
     .bind(org)

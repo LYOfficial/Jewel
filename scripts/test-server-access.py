@@ -1179,6 +1179,135 @@ def check_code_refs(bare, git, path, user, head):
     print('Code reads: direct refs, exact commits, hidden checkpoints, aliases and replace refs OK')
 
 
+def check_repository_trash(browser, admin):
+    base = api.__globals__['base']
+    owner, name = 'admin', 'recover-code'
+    path = f'{owner}/{name}'
+    repo = api('repositories', dict(owner=owner, name=name), admin, 201)['repository']
+    rid = repo['id']
+    route = f'#/r/{owner}~{name}'
+    settings = base + '/' + route + '/settings'
+    listing = base + '/#/repos'
+    state = 'admin/repository-trash/' + rid
+    detail = base + '/api/v1/' + state
+    errors, writes = [], []
+
+    def visit(token):
+        storage = dict(cookies=[], origins=[dict(origin=base, localStorage=[dict(name='jewel_token', value=token)])])
+        page = browser.new_page(storage_state=storage, viewport=dict(width=390, height=844))
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        page.goto(settings)
+        expect(page.locator('#repo-general')).to_be_visible()
+        return page
+
+    automated = visit(fixture['STATIC'])
+    expect(automated.locator('#repo-trash')).to_have_count(0)
+    automated.goto(listing)
+    expect(automated.locator(f'a[href="{route}"]')).to_be_visible()
+    expect(automated.locator('#repository-trash')).to_have_count(0)
+    automated.close()
+    page = visit(admin)
+    page.on('request', lambda r: writes.append((r.url, r.post_data_json))
+            if r.method == 'POST' and r.url.startswith(detail) else None)
+    card = page.locator('#repo-trash')
+    field = page.locator('#repo-trash-path')
+    submit = page.locator('#repo-trash-submit')
+    check = page.locator('#repo-trash-check')
+    expect(field).to_be_editable()
+    for bad in (name, path.upper(), path + ' '):
+        field.fill(bad)
+        expect(submit).to_be_disabled()
+    field.fill(path)
+    locales = [('en', 360), ('zh-TW', 1440), ('zh-CN', 390)]
+
+    def language(locale, width):
+        page.set_viewport_size(dict(width=width, height=900 if width > 820 else 844))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        return json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+
+    for locale, width in locales:
+        words = language(locale, width)
+        nav = page.get_by_role('navigation', name=words['repositorySettings'], exact=True)
+        nav.get_by_role('button', name=words['trashRepository'], exact=True).press('Enter')
+        expect(card).to_be_focused()
+        page.keyboard.press('Tab')
+        expect(field).to_be_focused()
+        expect(card).to_contain_text(words['trashScope'])
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if width < 820:
+            assert min(field.bounding_box()['height'], submit.bounding_box()['height']) >= 44
+        prompts = []
+        page.once('dialog', lambda d, log=prompts: (log.append(d.message), d.dismiss()))
+        field.press('Enter')
+        assert prompts == [words['trashConfirm'].format(path) + '\n' + words['trashAccess']]
+    assert not writes
+
+    # Another session completed both actions. A stale form must not remove the repo again.
+    def action(verb):
+        key = api(state, token=admin)['revision']
+        return api(state + '/' + verb, dict(owner=owner, name=name, revision=key), admin)
+
+    action('trash')
+    current = action('restore')
+    page.once('dialog', lambda d: d.accept())
+    with page.expect_response(detail + '/trash') as conflict:
+        submit.click()
+    assert conflict.value.status == 409
+    expect(card.get_by_role('alert')).to_have_text(m['errors']['repository_trash_conflict'])
+    check.press('Enter')
+    expect(field).to_be_editable()
+    field.fill(path)
+
+    def lose_receipt(route):
+        response = route.fetch()
+        assert response.status == 200 and response.json()['repository_id'] == rid
+        route.abort()
+
+    page.route(detail + '/trash', lose_receipt, times=1)
+    page.route(detail, lambda r: r.fulfill(status=200, json=current), times=1)
+    page.once('dialog', lambda d: d.accept())
+    field.press('Enter')
+    expect(card.get_by_role('alert')).to_have_text(m['trashUnconfirmed'])
+    expect(field).not_to_be_editable()
+    expect(submit).to_have_count(0)
+    check.press('Enter')
+    expect(page).to_have_url(listing)
+    trash = page.locator('#repository-trash')
+    restore = page.locator('#repo-restore-' + rid)
+    link = page.locator(f'a[href="{route}"]')
+    expect(restore).to_be_visible()
+    expect(link).to_have_count(0)
+    page.reload()
+    expect(restore).to_be_visible()
+    for locale, width in locales:
+        words = language(locale, width)
+        page.locator('#repository-trash-open').press('Enter')
+        expect(trash).to_be_focused()
+        expect(trash).to_contain_text(words['restoreImpact'])
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if width < 820:
+            assert restore.bounding_box()['height'] >= 44
+        prompts = []
+        page.once('dialog', lambda d, log=prompts: (log.append(d.message), d.dismiss()))
+        restore.press('Enter')
+        assert prompts == [words['restoreConfirm'].format(path) + '\n' + words['restoreImpact']]
+    removed = api(state, token=admin)
+    page.route(detail + '/restore', lose_receipt, times=1)
+    page.once('dialog', lambda d: d.accept())
+    restore.press('Enter')
+    expect(trash).to_contain_text(m['repositoryRestored'].format(path))
+    expect(trash).to_contain_text(m['trashEmpty'])
+    expect(link).to_be_visible()
+    page.reload()
+    expect(link).to_be_visible()
+    assert len(writes) == 3 and writes[0][0] == detail + '/trash'
+    assert writes[1:] == [(detail + '/' + verb, dict(owner=owner, name=name, revision=item['revision']))
+                          for verb, item in [('trash', current), ('restore', removed)]]
+    assert not errors, errors
+    page.close()
+    print('Trash: admin-only, three languages, keyboard, cancellation, stale pin, lost receipts and refresh OK')
+
+
 def check_repository_rename(browser, admin):
     base = api.__globals__['base']
     listing = base + '/api/v1/repositories'
@@ -5545,6 +5674,7 @@ def exercise(directory, admin, password, browser, extra_secrets):
     check_team_signatures(base, page, member, admin, user, alice)
     check_default_branch(page, base, admin, directory)
     check_repository_rename(browser, admin)
+    check_repository_trash(browser, admin)
     check_model_revoke(page, member, base, admin, user, alice)
     check_account_change(member, base, password)
     assert not errors, errors
@@ -5557,6 +5687,8 @@ if __name__ == '__main__':
         try:
             if sys.argv[1:] == ['--repository-rename']:
                 check_repository_rename(chrome, instance[1])
+            elif sys.argv[1:] == ['--repository-trash']:
+                check_repository_trash(chrome, instance[1])
             else:
                 exercise(*instance, chrome, extra_secrets)
         finally:

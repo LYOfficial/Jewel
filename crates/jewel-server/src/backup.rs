@@ -7,14 +7,54 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
 const LOCK: &str = ".jewel.lock";
 const CONFIG: &str = "jewel.restored.toml";
-pub(super) const RESTORE: &str = ".restore-in-progress";
+const RESTORE: &str = ".restore-in-progress";
+// Older servers refuse *any* file at this path before they open SQLite. An
+// empty file still means interrupted restore. Only an atomic, exact format
+// receipt permits new servers to open a volume with recycle-bin history.
+const FORMAT4: &[u8] = b"Jewel volume v4: repository trash\n";
+
+pub(super) fn volume_v4(root: &Path) -> Result<bool> {
+    let path = root.join(RESTORE);
+    if !super::imports::install::present(&path)? {
+        return Ok(false);
+    }
+    let meta = fs::symlink_metadata(&path)?;
+    ensure!(
+        meta.is_file()
+            && meta.len() == FORMAT4.len() as u64
+            && fs::read(path)? == FORMAT4
+            && fs::symlink_metadata(root.join("jewel.db"))?.is_file(),
+        "incomplete restore; preserve this directory and restore to a fresh volume"
+    );
+    Ok(true)
+}
+
+fn publish_v4(root: &Path, restoring: bool) -> Result<()> {
+    let mut receipt = tempfile::NamedTempFile::new_in(root)?;
+    receipt.write_all(FORMAT4)?;
+    receipt.as_file().sync_all()?;
+    let target = root.join(RESTORE);
+    if restoring {
+        receipt.persist(target)?;
+    } else {
+        receipt.persist_noclobber(target)?;
+    }
+    super::repository_rename::sync(root)
+}
+
+pub(super) fn seal_volume(root: &Path) -> Result<()> {
+    if volume_v4(root)? {
+        return super::repository_rename::sync(root);
+    }
+    publish_v4(root, false)
+}
 
 pub fn lock_data() -> Result<File> {
     ensure_data_dir()?;
@@ -28,10 +68,7 @@ pub fn lock_data() -> Result<File> {
         .open(root.join(LOCK))?;
     lock.try_lock()
         .context("data directory in use; stop Jewel first")?;
-    ensure!(
-        !root.join(RESTORE).try_exists()?,
-        "incomplete restore; preserve this directory and restore to a fresh volume"
-    );
+    volume_v4(root)?;
     Ok(lock)
 }
 
@@ -159,6 +196,10 @@ pub async fn preflight() -> Result<()> {
         let stage = Stage::new(db.parent().unwrap())?;
         let temp = stage.0.join("jewel.db");
         Store::offline_snapshot(&db, Some(&temp)).await?;
+        ensure!(
+            volume_v4(db.parent().unwrap())? || !Store::has_trash_history(&temp).await?,
+            "missing v4 volume receipt"
+        );
         Store::preflight_migrations(&temp)
             .await
             .context("migration preflight failed; original database not migrated")?;
@@ -187,6 +228,11 @@ pub async fn create(output: &Path) -> Result<()> {
     }
     let snapshot = stage.0.join("jewel.db");
     let repos = Store::offline_snapshot(&db, Some(&snapshot)).await?;
+    let sealed = volume_v4(root)?;
+    ensure!(
+        sealed || !Store::has_trash_history(&snapshot).await?,
+        "missing v4 volume receipt"
+    );
     let mut sha256 = BTreeMap::from([("jewel.db".to_owned(), hash(&snapshot)?)]);
     let settings = config::snapshot()?;
     config::check_snapshot(&settings)?;
@@ -197,7 +243,7 @@ pub async fn create(output: &Path) -> Result<()> {
     }
     verify_repos(&stage.0, &repos)?;
     let manifest = Manifest {
-        format: 3,
+        format: if sealed { 4 } else { 3 },
         database: "jewel.db".into(),
         repositories,
         sha256,
@@ -232,7 +278,7 @@ pub async fn restore(input: &Path) -> Result<()> {
     );
     let manifest: Manifest = serde_json::from_slice(&fs::read(path)?)?;
     ensure!(
-        matches!(manifest.format, 1..=3)
+        matches!(manifest.format, 1..=4)
             && manifest.database == "jewel.db"
             && manifest.repositories == input.join("repos").try_exists()?,
         "unrecognized or incomplete backup"
@@ -243,7 +289,7 @@ pub async fn restore(input: &Path) -> Result<()> {
     if manifest.repositories {
         copy_tree(input, &stage.0, Path::new("repos"), &mut files)?;
     }
-    if manifest.format == 3 {
+    if manifest.format >= 3 {
         ensure!(
             fs::symlink_metadata(input.join(CONFIG))?.is_file(),
             "invalid configuration snapshot"
@@ -255,31 +301,40 @@ pub async fn restore(input: &Path) -> Result<()> {
     } else {
         eprintln!("legacy v1 snapshot has no checksums; checking SQLite and Git integrity");
     }
-    if manifest.format == 3 {
+    if manifest.format >= 3 {
         config::check_snapshot(&fs::read_to_string(stage.0.join(CONFIG))?)?;
     }
     let snapshot = stage.0.join("jewel.db");
     let repos = Store::offline_snapshot(&snapshot, None).await?;
+    ensure!(
+        manifest.format == 4 || !Store::has_trash_history(&snapshot).await?,
+        "repository trash requires format 4"
+    );
     verify_repos(&stage.0, &repos)?;
     Store::preflight_migrations(&snapshot).await?;
     Store::pause_restored_webhooks(&snapshot).await?;
     // Fail closed across the activation renames, including after an abrupt exit.
     let marker = root.join(RESTORE);
     File::create_new(&marker)?.sync_all()?;
+    super::repository_rename::sync(root)?;
     if manifest.repositories {
         fs::rename(stage.0.join("repos"), root.join("repos"))?;
     }
     // Keep the old host's listeners and paths inert until an operator reviews them.
-    if manifest.format == 3 {
+    if manifest.format >= 3 {
         fs::rename(stage.0.join(CONFIG), root.join(CONFIG))?;
     }
-    fs::rename(snapshot, db)?;
-    fs::remove_file(marker)?;
+    fs::rename(snapshot, &db)?;
+    if manifest.format == 4 {
+        publish_v4(root, true)?;
+    } else {
+        fs::remove_file(marker)?;
+    }
     println!(
         "restored {} repositories; supply the original master key before startup",
         repos.len()
     );
-    if manifest.format == 3 {
+    if manifest.format >= 3 {
         println!("review {CONFIG} in the data directory; it is not activated automatically");
     }
     Ok(())

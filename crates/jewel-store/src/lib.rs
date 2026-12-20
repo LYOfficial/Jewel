@@ -92,7 +92,9 @@ pub use releases::{
 mod repository_creation;
 pub use repository_creation::RepositoryCreation;
 mod repository_members;
+mod repository_paths;
 pub mod repository_rename;
+pub mod repository_trash;
 pub use repository_members::{RepositoryRoleChange, RepositoryRoster, VisibilityChange};
 mod reviewer;
 mod run_control;
@@ -1112,7 +1114,7 @@ impl Store {
         tx.commit().await?;
         organization_members::migrate(&pool).await?;
         teams::migrate(&pool).await?;
-        git_access::migrate(&pool).await?;
+        git_access::migrate_keys(&pool).await?;
         repository_creation::migrate(&pool).await?;
         repository_members::migrate(&pool).await?;
         default_branch::migrate(&pool).await?;
@@ -1224,6 +1226,8 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        repository_trash::migrate(&pool).await?;
+        git_access::migrate_access(&pool).await?;
         Ok(Self {
             pool,
             password_workers: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
@@ -1922,7 +1926,7 @@ impl Store {
     }
 
     pub async fn repository(&self, id: &str) -> Result<RepositoryRecord, StoreError> {
-        sqlx::query_as("SELECT id, owner, name, default_branch, visibility, created_at FROM repositories WHERE id = ?")
+        sqlx::query_as("SELECT id, owner, name, default_branch, visibility, created_at FROM active_repositories WHERE id = ?")
             .bind(id).fetch_optional(&self.pool).await?.ok_or(StoreError::NotFound)
     }
 
@@ -1933,7 +1937,7 @@ impl Store {
     async fn repositories_in(
         db: &mut sqlx::SqliteConnection,
     ) -> Result<Vec<RepositoryRecord>, StoreError> {
-        Ok(sqlx::query_as("SELECT id, owner, name, default_branch, visibility, created_at FROM repositories ORDER BY created_at DESC")
+        Ok(sqlx::query_as("SELECT id, owner, name, default_branch, visibility, created_at FROM active_repositories ORDER BY created_at DESC")
             .fetch_all(db).await?)
     }
 
@@ -1972,7 +1976,7 @@ impl Store {
             return Err(StoreError::InvalidValue("max rework".into()));
         }
         let repository: String =
-            sqlx::query_scalar("SELECT id FROM repositories WHERE owner = ? AND name = ?")
+            sqlx::query_scalar("SELECT id FROM active_repositories WHERE owner = ? AND name = ?")
                 .bind(input.owner)
                 .bind(input.repository)
                 .fetch_optional(&mut **tx)
@@ -2021,7 +2025,7 @@ impl Store {
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let (repository_id, default): (String, String) = sqlx::query_as(
-            "SELECT id, default_branch FROM repositories WHERE owner = ? AND name = ?",
+            "SELECT id, default_branch FROM active_repositories WHERE owner = ? AND name = ?",
         )
         .bind(input.owner)
         .bind(input.repository)
@@ -2984,6 +2988,11 @@ impl Store {
         if let Some(session) = session {
             admin_session(&mut tx, session).await?;
         }
+        if input.scope.starts_with("repository:") && sqlx::query_scalar::<_,bool>(
+            "SELECT EXISTS(SELECT 1 FROM trashed_repository_paths WHERE ?='repository:'||owner||'/'||name)",
+        ).bind(input.scope).fetch_one(&mut *tx).await? {
+            return Err(StoreError::NotFound);
+        }
         if let Some(user) = input.scope.strip_prefix("personal:") {
             if session.is_none() {
                 return Err(StoreError::Forbidden);
@@ -3584,7 +3593,7 @@ impl Store {
             return Ok(false);
         }
         let found: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM job_tokens jt JOIN active_job_attempts j ON j.id = jt.job_id JOIN runs ru ON ru.id = j.run_id JOIN tasks t ON t.id = ru.task_id JOIN repositories r ON r.id = t.repository_id WHERE jt.token_hash = ? AND jt.expires_at > CURRENT_TIMESTAMP AND r.owner = ? AND r.name = ?",
+            "SELECT 1 FROM job_tokens jt JOIN active_job_attempts j ON j.id = jt.job_id JOIN runs ru ON ru.id = j.run_id JOIN tasks t ON t.id = ru.task_id JOIN active_repositories r ON r.id = t.repository_id WHERE jt.token_hash = ? AND jt.expires_at > CURRENT_TIMESTAMP AND r.owner = ? AND r.name = ?",
         )
         .bind(hash_token(token))
         .bind(owner)

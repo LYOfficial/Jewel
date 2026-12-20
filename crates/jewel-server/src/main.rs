@@ -81,6 +81,7 @@ mod relay;
 mod releases;
 mod repository_creation;
 mod repository_rename;
+mod repository_trash;
 use repository_rename::RepositoryPath;
 mod reviewer;
 mod schedules;
@@ -175,6 +176,9 @@ async fn serve() -> Result<()> {
     let store = Store::connect(data_path())
         .await
         .context("connect database")?;
+    repository_trash::recover(&store)
+        .await
+        .context("secure recycled repositories")?;
     repository_rename::recover(&store)
         .await
         .context("reconcile repository renames")?;
@@ -1183,8 +1187,11 @@ fn browse_repository_path(owner: &str, repo: &str) -> Result<RepositoryPath, Sta
         .parent()
         .unwrap_or_else(|| FsPath::new("data"));
     let path = bare_repo_path(data_dir, owner, repo).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if owner.ends_with('.') || repository_trash::hidden(&path) {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let path = RepositoryPath::open(path).ok_or(StatusCode::CONFLICT)?;
-    if path.is_dir()
+    if repository_trash::physical_path(&path)
         && default_branch::visible(&path)
         && matches!(std::fs::symlink_metadata(path.join(imports::MARKER)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
     {

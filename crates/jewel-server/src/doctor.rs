@@ -84,13 +84,16 @@ pub(super) async fn check() -> Result<()> {
         },
         Err(_) => false,
     };
+    let complete = match super::backup::volume_v4(root) {
+        Ok(false) if sqlite && database.is_file() => {
+            matches!(Store::has_trash_history(&database).await, Ok(false))
+        }
+        result => result.is_ok(),
+    };
     let checks = [
         ("git >= 2.38 (merge-tree --write-tree)", git),
         ("data directory writable", writable),
-        (
-            "restore complete",
-            matches!(root.join(super::backup::RESTORE).try_exists(), Ok(false)),
-        ),
+        ("restore complete", complete),
         ("SQLite database", sqlite),
         ("master key (JEWEL_MASTER_KEY)", valid_key),
         (

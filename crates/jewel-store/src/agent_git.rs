@@ -24,7 +24,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         admin_session(&mut tx, session).await?;
         Ok(sqlx::query_as("SELECT t.id,u.username,r.owner,r.name,t.prefix,t.expires_at
-            FROM agent_git_tokens t JOIN users u ON u.id=t.user_id JOIN repositories r ON r.id=t.repository_id
+            FROM agent_git_tokens t JOIN users u ON u.id=t.user_id JOIN active_repositories r ON r.id=t.repository_id
             WHERE t.expires_at>CURRENT_TIMESTAMP ORDER BY t.rowid DESC").fetch_all(&mut *tx).await?)
     }
 
@@ -43,7 +43,7 @@ impl Store {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let actor = admin_session(&mut tx, session).await?;
         let (owner, name): (String, String) =
-            sqlx::query_as("SELECT owner,name FROM repositories WHERE id=?")
+            sqlx::query_as("SELECT owner,name FROM active_repositories WHERE id=?")
                 .bind(repo)
                 .fetch_optional(&mut *tx)
                 .await?

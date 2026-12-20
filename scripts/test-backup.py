@@ -457,6 +457,54 @@ def exercise(root):
         cli('restore', '--input', backup)
         assert (target / 'jewel.db').is_file() and not (target / snapshot).exists()
     print('Legacy v1 and v2 restores OK')
+    # Keep the v1-v3 compatibility checks independent of a v4-only volume.
+    env.update(JEWEL_DATA_DIR=str(data))
+    server = serve()
+    try:
+        path = 'admin/repository-trash/' + empty_id
+        repo_path = 'repositories/admin/moved/'
+        change = dict(branch='main', initialize=True, expected_head='', message='offline',
+                      changes=[dict(path='original', content='retained', create_only=True)])
+        oid = api(repo_path + 'commit', change, admin, 201)['commit_id']
+        entry = api(path, token=admin)
+        form = {key: entry[key] for key in ('owner', 'name', 'revision')}
+        receipt = api(path + '/trash', form, admin)
+        api(repo_path + 'tree', token=token, status=404)
+    finally:
+        server.kill()
+        server.wait(timeout=10)
+    snapshot4 = root/'trash-snapshot'
+    cli('backup', '--output', snapshot4)
+    manifest4 = json.loads((snapshot4/'manifest.json').read_text())
+    assert manifest4['format'] == 4 and 'repos/admin/moved.git/HEAD' in manifest4['sha256']
+    volume = root/'trash-restored'
+    env.update(JEWEL_DATA_DIR=str(volume))
+    (snapshot4/'manifest.json').write_text(json.dumps(dict(manifest4, format=3)))
+    cli('restore', '--input', snapshot4, error='requires format 4')
+    (snapshot4/'manifest.json').write_text(json.dumps(manifest4))
+    cli('restore', '--input', snapshot4)
+    doctor()
+    fence = volume/'.restore-in-progress'
+    content = fence.read_bytes()
+    fence.unlink()
+    doctor('restore complete')
+    cli('migrate', error='missing v4 volume receipt')
+    cli('serve', error='missing v4 volume receipt')
+    fence.write_bytes(content + b'corrupt')
+    cli('serve', error='incomplete restore')
+    fence.write_bytes(content)
+    server = serve()
+    try:
+        assert api(path, token=admin) == receipt
+        api(repo_path + 'tree', token=token, status=404)
+        assert all(r['id'] != empty_id for r in api('bootstrap', token=admin)['repositories'])
+        assert api(path + '/restore', dict(form, revision=receipt['revision']), admin)['deleted_at'] is None
+        assert api(repo_path + 'commits', token=admin)['head'] == oid
+        assert api(repo_path + 'blob?path=original', token=token)['content'] == 'retained'
+    finally:
+        server.kill()
+        server.wait(timeout=10)
+    print('Offline v4: hidden Git retained, format downgrade and missing/corrupt fences refused, original commit restored OK')
 
 
 if __name__ == '__main__':

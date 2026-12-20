@@ -16,7 +16,7 @@ use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 // Data root ownership is exclusive. A retired address is never reused. Fold
 // both components even on case-sensitive volumes, and lock both addresses.
-fn gate(path: &FsPath) -> Arc<RwLock<()>> {
+pub(super) fn gate(path: &FsPath) -> Arc<RwLock<()>> {
     static GATES: LazyLock<Mutex<HashMap<PathBuf, Weak<RwLock<()>>>>> =
         LazyLock::new(Mutex::default);
     let key = PathBuf::from(path.as_os_str().to_ascii_lowercase());
@@ -77,13 +77,13 @@ struct Move {
 // marker itself was lost. Only the installer or recovery may take these locks.
 static QUARANTINE: LazyLock<Mutex<HashMap<String, Move>>> = LazyLock::new(Mutex::default);
 
-fn sync(_dir: &FsPath) -> Result<()> {
+pub(super) fn sync(_dir: &FsPath) -> Result<()> {
     #[cfg(unix)]
     fs::File::open(_dir)?.sync_all()?;
     Ok(())
 }
 
-fn bare(dir: &FsPath, branch: &str) -> Result<()> {
+pub(super) fn bare(dir: &FsPath, branch: &str) -> Result<()> {
     for path in [dir.to_owned(), dir.join("objects"), dir.join("refs")] {
         ensure!(fs::symlink_metadata(path)?.is_dir());
     }

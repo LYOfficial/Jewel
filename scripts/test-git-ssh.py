@@ -1023,6 +1023,40 @@ jobs:
         git('-C', 'transfer.git', 'push', 'origin', 'HEAD:refs/heads/renamed')
         assert git('ls-remote', http.replace('/demo.git', '/transfer-new.git'), 'refs/heads/renamed').split()[0] == sha
         print('SSH clone and remote set-url: old URL denied, HEAD preserved, pushed branch verified by HTTP OK')
+        recycle = 'admin/repository-trash/' + sample['id']
+        catalog = api(recycle, token=admin)
+        form = {k: catalog[k] for k in ('owner', 'name', 'revision')}
+        transfer = http.replace('/demo.git', '/transfer-new.git')
+
+        def reject_busy_trash():
+            assert api(recycle + '/trash', form, admin, 409)['code'] == 'repository_trash_conflict'
+            assert api(recycle, token=admin) == catalog
+
+        slow = api('auth/login', dict(username='admin', password=password))['token']
+
+        def revoke_staged():
+            reject_busy_trash()
+            api('auth/logout', {}, slow, 204)
+
+        revoke_upload(transfer, slow, revoke_staged)
+        with revoke_ssh_fetch(env, new_url) as read:
+            reject_busy_trash()
+            read()
+            api(f"git-keys/{item['id']}/remove", {}, admin, 204)
+        api('git-keys', body, admin, 201)
+        item, = api('git-keys', token=admin)['items']
+        recycled = api(recycle + '/trash', form, admin)
+        for url in [new_url, transfer]:
+            git('ls-remote', url, fail=True)
+            git('push', url, 'HEAD:refs/heads/hidden', fail=True)
+        git('ls-remote', transfer, connection=dict(env, GIT_CONFIG_VALUE_0='Authorization: Bearer '+fixture['STATIC']), fail=True)
+        assert not git('-C', bare.parent/'transfer-new.git', 'branch', '--list', 'hidden')
+        form['revision'] = recycled['revision']
+        assert api(recycle + '/restore', form, admin)['deleted_at'] is None
+        assert git('ls-remote', new_url, 'HEAD').split() == [sha, b'HEAD']
+        git('push', new_url, 'HEAD:refs/heads/restored')
+        assert git('ls-remote', transfer, 'refs/heads/restored').split()[0] == sha
+        print('Trash: busy HTTP staging and SSH reads blocked removal, both protocols denied, restored push and HEAD OK')
         git('push', remote, ':' + target)
         print('Live Git access: mid-upload sign-out and same-key re-registration after ref lock rejected OK')
         organization_push(data, admin, root, env, http, remote, git)
@@ -1408,7 +1442,8 @@ jobs:
                 JOIN users u ON u.id=json_extract(a.event,'$.actor')
                 WHERE json_extract(a.event,'$.kind') LIKE 'git.key.%' ORDER BY a.id""").fetchall()
             lifecycle = ['git.key.add', 'git.key.remove']
-            assert [kind for name, kind in events if name == 'admin'] == lifecycle * 2
+            # Initial key, locked push replacement, then the in-flight trash read replacement.
+            assert [kind for name, kind in events if name == 'admin'] == lifecycle * 3
             assert [kind for name, kind in events if name == 'contributor'] == lifecycle
         print('Git SSH and HTTP: pinned host, key lifecycle, 3 MiB push, clones, protected branches and hidden refs OK')
 

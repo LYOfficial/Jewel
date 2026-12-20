@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashSet, fs};
 use tokio::time::sleep;
 
+mod budget;
 mod git;
 pub(super) mod install;
 mod provider;
@@ -693,6 +694,8 @@ pub(super) async fn scheduler(store: Store) {
     }
 }
 async fn run(store: &Store, id: &str) -> Result<()> {
+    use futures_util::{stream, StreamExt};
+
     let job = store.import_job(id).await?;
     let (pat, account, seconds) = store.import_access(id, &configured_master_key()?).await?;
     ensure!(seconds > 0);
@@ -710,46 +713,55 @@ async fn run(store: &Store, id: &str) -> Result<()> {
             let bytes = store.import_git_bytes(&item.id).await?;
             remaining = remaining.saturating_sub(bytes);
         }
-        for item in items {
-            if !matches!(item.state.as_str(), "queued" | "running") {
-                continue;
-            }
-            let plan = store.import_plan(&item.id).await?;
-            store.import_progress(&item, "核对来源").await?;
-            let result = tokio::select! {
-                outcome = migrate(store, &item, &plan, &job.user_id, &account, &forge, remaining.min(max_size())) => outcome,
-                _ = async {
-                    loop {
-                        sleep(Duration::from_millis(500)).await;
-                        if !store.import_active(id).await.unwrap_or(false) {
-                            break;
-                        }
-                    }
-                } => Err(anyhow::anyhow!("cancelled")),
-            };
-            match result {
-                Ok(bytes) => remaining = remaining.saturating_sub(bytes),
-                Err(e) => {
-                    let message = if let Some(d) = e.downcast_ref::<provider::Diagnostic>() {
-                        d.0
-                    } else if matches!(e.downcast_ref::<StoreError>(), Some(StoreError::Forbidden))
-                    {
-                        "server_access_denied"
-                    } else {
-                        "迁入失败，请检查 Git 读取权限、来源版本、历史完整性与体积限额"
-                    };
-                    // Preserve the actual refusal even if cleanup encounters a
-                    // transient file lock. A committed item cannot be failed.
-                    store.fail_import_item(&item.id, message).await?;
-                }
-            }
-            install::finish(store, &item.id).await?;
+        let budget = budget::Budget::new(remaining, max_size());
+        let pending = items
+            .into_iter()
+            .filter(|i| matches!(i.state.as_str(), "queued" | "running"));
+        // Borrow the same Forge and budget. Drop every in-flight future before
+        // scheduler recovery, including on timeout. No detached worker may
+        // race with recovery of its installation intent.
+        let mut work = stream::iter(pending)
+            .map(|item| run_item(store, item, &job.user_id, &account, &forge, &budget))
+            .buffer_unordered(config::get().import.parallelism);
+        while let Some(result) = work.next().await {
+            result?;
         }
         Ok::<(), anyhow::Error>(())
     };
-    let result = timeout(Duration::from_secs(seconds as u64), work).await;
-    result??;
-    Ok(())
+    tokio::select! {
+        outcome = timeout(Duration::from_secs(seconds as u64), work) => outcome?,
+        _ = async {
+            loop {
+                sleep(Duration::from_millis(500)).await;
+                if !store.import_active(id).await.unwrap_or(false) {
+                    break;
+                }
+            }
+        } => bail!("import cancelled or expired"),
+    }
+}
+
+async fn run_item(
+    store: &Store,
+    item: ImportItemRecord,
+    actor: &str,
+    account: &str,
+    forge: &Forge,
+    budget: &budget::Budget,
+) -> Result<()> {
+    store.import_progress(&item, "核对来源").await?;
+    if let Err(e) = migrate(store, &item, actor, account, forge, budget).await {
+        let message = if let Some(d) = e.downcast_ref::<provider::Diagnostic>() {
+            d.0
+        } else if matches!(e.downcast_ref::<StoreError>(), Some(StoreError::Forbidden)) {
+            "server_access_denied"
+        } else {
+            "迁入失败，请检查 Git 读取权限、来源版本、历史完整性与体积限额"
+        };
+        // Record the refusal even if a file lock prevents immediate cleanup.
+        store.fail_import_item(&item.id, message).await?;
+    }
+    install::finish(store, &item.id).await
 }
 async fn verify_source(forge: &Forge, plan: &Plan, account: &str, limit: u64) -> Result<u64> {
     ensure!(
@@ -775,12 +787,12 @@ async fn verify_source(forge: &Forge, plan: &Plan, account: &str, limit: u64) ->
 async fn migrate(
     store: &Store,
     item: &ImportItemRecord,
-    plan: &Plan,
     actor: &str,
     account: &str,
     forge: &Forge,
-    limit: u64,
-) -> Result<u64> {
+    budget: &budget::Budget,
+) -> Result<()> {
+    let plan = &store.import_plan(&item.id).await?;
     ensure!(
         plan.owner == item.target_owner
             && plan.name == item.target_name
@@ -793,7 +805,7 @@ async fn migrate(
     let (stage, nonce) = install::begin(store, item).await?;
     let repo = stage.join("repo");
     require_space(0)?;
-    let estimate = verify_source(forge, plan, account, limit).await?;
+    let estimate = verify_source(forge, plan, account, budget.limit()).await?;
     require_space(estimate)?;
     let history = if plan.history {
         forge.discussions(store, item, plan).await?
@@ -804,8 +816,8 @@ async fn migrate(
         .import_progress(item, "抓取分支、标签与校验对象")
         .await?;
     require_space(estimate)?;
-    let (summary, authors) = git::transfer(forge, plan, &history, &repo, limit).await?;
-    let bytes = summary["bytes"].as_u64().context("import size")?;
+    let mut charge = budget.start();
+    let (summary, authors) = git::transfer(forge, plan, &history, &repo, &mut charge).await?;
     let publication = Publication {
         branch: plan.branch.clone(),
         discussions: history,
@@ -814,8 +826,9 @@ async fn migrate(
     };
     // History pagination and Git transfer can run for minutes. Recheck the
     // live provider without the history cache before taking the writer lock.
-    verify_source(forge, plan, account, limit).await?;
+    verify_source(forge, plan, account, budget.limit()).await?;
     store.import_progress(item, "发布私有仓库").await?;
     install::publish(store, item, &nonce, publication).await?;
-    Ok(bytes)
+    charge.commit();
+    Ok(())
 }

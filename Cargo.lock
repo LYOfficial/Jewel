@@ -1655,6 +1655,7 @@ dependencies = [
  "clap",
  "figment",
  "fs4",
+ "futures-util",
  "hex",
  "hmac",
  "instant-acme",

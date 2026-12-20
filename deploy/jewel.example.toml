@@ -72,6 +72,8 @@ max_cents = 100
 [import]
 max_mib = 1024
 batch_mib = 4096
+# Concurrent repositories within one import job (1–4). Restart after changes.
+parallelism = 1
 timeout = 3600
 readonly = true
 

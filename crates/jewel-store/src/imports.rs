@@ -478,7 +478,7 @@ impl Store {
     pub async fn import_active(&self, job: &str) -> Result<bool, StoreError> {
         Ok(sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM import_queue q JOIN import_jobs j ON j.id=q.job_id
-            WHERE j.id=? AND j.state='running' AND q.deadline>unixepoch())",
+            WHERE j.id=? AND j.state IN ('queued','running') AND q.deadline>unixepoch())",
         )
         .bind(job)
         .fetch_one(&self.pool)

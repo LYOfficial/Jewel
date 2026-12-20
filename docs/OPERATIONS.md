@@ -970,9 +970,24 @@ the publication transaction. Revoking an organization role blocks unpublished
 items. Remote checks cannot be atomic with the local SQLite transaction.
 
 The single server processes one job at a time, up to 20 repositories per job.
+To process two repositories at once, set `parallelism = 2` in `[import]`
+or set `JEWEL_IMPORT_PARALLELISM=2`, then restart Jewel. The default is 1;
+values outside 1–4 fail startup. Start with 1 on small disks or when the
+provider limits requests. Each active repository can use its own Git process
+and history cache. Before downgrading, remove the new key and environment
+override. Snapshots omit this key at the default; restore snapshots with a
+non-default value using a version that supports it.
+
+Repositories can finish out of order. Open the report to see all states in
+selection order; the job cursor describes only the most recent step. A
+cancel stops unfinished work and keeps committed repositories. If actual
+sizes exceed the batch estimate, the first transfer that cannot fit fails
+with `import_size_limit`. Which repository finishes first is unspecified.
+
 `JEWEL_IMPORT_MAX_MIB` (1024) limits the declared and staged Git size;
 `JEWEL_IMPORT_BATCH_MIB` (4096) limits both the batch estimate and the sum
-of staged Git file lengths. Published items are charged at their recorded
+of the latest sampled Git file lengths and completed imports. Each transfer
+is measured again after Git finishes. Published items are charged at their recorded
 import size even after a restart. Skipped items do not count. `JEWEL_IMPORT_TIMEOUT`
 (3600 seconds) includes queue time. History pages are capped at 4 MiB each and 32 MiB per repository.
 

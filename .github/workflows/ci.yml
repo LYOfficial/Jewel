@@ -77,6 +77,10 @@ jobs:
         timeout-minutes: 4
       - run: python scripts/test-import-retry-web.py
         timeout-minutes: 4
+      - run: python scripts/test-import-parallel.py
+        timeout-minutes: 4
+      - run: python scripts/test-import-parallel-grants.py
+        timeout-minutes: 4
       - run: python scripts/test-backup.py
       - run: python scripts/test-git-ssh.py
       - run: cargo test --workspace --locked

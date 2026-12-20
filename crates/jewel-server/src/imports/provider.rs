@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use jewel_store::imports::{Discussion, Record};
-use std::fmt;
+use jewel_store::imports::{Discussion, Grant, GrantToken, Record};
+use std::{fmt, ops::AsyncFnOnce};
+use tokio::sync::Mutex;
+
+#[cfg(test)]
+mod tests;
+
+const INVALID_TOKEN: &str = "令牌无效或已过期，请重新授权";
 
 #[derive(Debug)]
 pub(super) struct Diagnostic(pub &'static str);
@@ -25,8 +31,74 @@ pub(super) struct Forge {
     token: Option<String>,
     account: Option<String>,
     grant: Option<(Store, GrantOwner)>,
+    rotation: Mutex<Rotation>,
     http: reqwest::Client,
 }
+
+#[derive(Default)]
+struct Rotation {
+    revision: u64,
+    short_lived: bool,
+    unconfirmed: bool,
+}
+
+// Tie a 401 to the exchange that issued the credential, even if the provider
+// returns the same bearer string with a new refresh token.
+struct AccessToken {
+    value: String,
+    revision: u64,
+}
+
+fn expires_within(token: &GrantToken, seconds: i64) -> bool {
+    token
+        .expires
+        .is_some_and(|t| t <= jiff::Timestamp::now().as_second() + seconds)
+}
+
+fn valid_access(token: GrantToken, revision: u64) -> Result<AccessToken> {
+    ensure!(!expires_within(&token, 0), Diagnostic(INVALID_TOKEN));
+    Ok(AccessToken {
+        value: token.access,
+        revision,
+    })
+}
+
+// Only the grant read, refresh and commit are serialized on the shared Forge.
+// Read *after* locking: waiters must see rotation or revocation.
+async fn gitee_credential(
+    rotation: &Mutex<Rotation>,
+    read: impl AsyncFnOnce() -> Result<Grant>,
+    force: bool,
+    rejected: Option<&AccessToken>,
+    rotate: impl AsyncFnOnce(Grant) -> Result<GrantToken>,
+) -> Result<AccessToken> {
+    let mut state = rotation.lock().await;
+    let grant = read().await?;
+    ensure!(!state.unconfirmed, Diagnostic(INVALID_TOKEN));
+    let forced = force
+        || rejected
+            .is_some_and(|old| old.revision == state.revision && old.value == grant.token.access);
+    // A fresh token may itself have a lifetime shorter than the 30s margin.
+    // A late 401 should also reuse any still-valid replacement.
+    let margin = if state.short_lived || rejected.is_some() {
+        0
+    } else {
+        30
+    };
+    if !forced && (grant.token.refresh.is_none() || !expires_within(&grant.token, margin)) {
+        return valid_access(grant.token, state.revision);
+    }
+    ensure!(grant.token.refresh.is_some(), Diagnostic(INVALID_TOKEN));
+    // A failed or cancelled exchange may already have consumed the refresh
+    // token. Fail closed for this Forge until a rotation is known to commit.
+    state.unconfirmed = true;
+    let token = rotate(grant).await?;
+    state.unconfirmed = false;
+    state.revision += 1;
+    state.short_lived = expires_within(&token, 30);
+    valid_access(token, state.revision)
+}
+
 #[derive(Serialize, utoipa::ToSchema)]
 #[schema(as = ImportRepository)]
 pub(super) struct Repository {
@@ -67,6 +139,7 @@ impl Forge {
             token: Some(token.to_owned()),
             account: None,
             grant: None,
+            rotation: Mutex::default(),
             http: oauth::http_client()?,
         })
     }
@@ -81,47 +154,52 @@ impl Forge {
             token: None,
             account: Some(account.to_owned()),
             grant: Some((store.clone(), owner)),
+            rotation: Mutex::default(),
             http: oauth::http_client()?,
         })
     }
 
-    // Session operations are exclusive per grant, and the scheduler runs one
-    // migration at a time. Re-read the binding even after rate-limit waits.
     pub async fn credential(&self, force: bool) -> Result<String> {
+        Ok(self.read_credential(force, None).await?.value)
+    }
+
+    async fn read_credential(
+        &self,
+        force: bool,
+        rejected: Option<&AccessToken>,
+    ) -> Result<AccessToken> {
         let Some((store, owner)) = &self.grant else {
-            return self.token.clone().context("missing credential");
+            return Ok(AccessToken {
+                value: self.token.clone().context("missing credential")?,
+                revision: 0,
+            });
         };
         let key = configured_master_key()?;
-        let mut grant = store.import_grant(owner, &key).await?;
-        ensure!(
-            grant.info.provider == oauth::name(self.provider)
-                && Some(&grant.info.external_id) == self.account.as_ref()
-        );
-        if !self.github()
-            && grant.token.refresh.is_some()
-            && (force
-                || grant
-                    .token
-                    .expires
-                    .is_some_and(|t| t <= jiff::Timestamp::now().as_second() + 30))
-        {
+        let read = async || {
+            let grant = store.import_grant(owner, &key).await?;
+            ensure!(
+                grant.info.provider == oauth::name(self.provider)
+                    && Some(&grant.info.external_id) == self.account.as_ref()
+            );
+            Ok(grant)
+        };
+        if self.github() {
+            let grant = read().await?;
+            ensure!(!force, Diagnostic(INVALID_TOKEN));
+            return valid_access(grant.token, 0);
+        }
+        gitee_credential(&self.rotation, read, force, rejected, async |mut grant| {
             let client = store
                 .oauth_client("gitee")
                 .await?
                 .context("disabled provider")?;
             oauth::refresh_gitee(&self.http, &client, &mut grant)
                 .await
-                .map_err(|_| Diagnostic("令牌无效或已过期，请重新授权"))?;
+                .map_err(|_| Diagnostic(INVALID_TOKEN))?;
             store.rotate_import_grant(owner, &grant, &key).await?;
-        } else if force
-            || grant
-                .token
-                .expires
-                .is_some_and(|t| t <= jiff::Timestamp::now().as_second())
-        {
-            bail!(Diagnostic("令牌无效或已过期，请重新授权"));
-        }
-        Ok(grant.token.access)
+            Ok(grant.token)
+        })
+        .await
     }
     fn github(&self) -> bool {
         self.provider == ExternalProvider::Github
@@ -141,12 +219,15 @@ impl Forge {
             "https://gitee.com/api/v5"
         };
         let mut refreshed = false;
+        let mut rejected = None;
         for attempt in 0..=3 {
-            let token = self.credential(false).await?;
+            let token = self
+                .read_credential(false, rejected.take().as_ref())
+                .await?;
             let mut response = self
                 .http
                 .get(format!("{root}{path}"))
-                .bearer_auth(&token)
+                .bearer_auth(&token.value)
                 .send()
                 .await?;
             let status = response.status();
@@ -186,11 +267,11 @@ impl Forge {
             }
             if status == StatusCode::UNAUTHORIZED {
                 if !self.github() && self.grant.is_some() && !refreshed && attempt < 3 {
-                    self.credential(true).await?;
+                    rejected = Some(token);
                     refreshed = true;
                     continue;
                 }
-                bail!(Diagnostic("令牌无效或已过期，请重新授权"))
+                bail!(Diagnostic(INVALID_TOKEN))
             }
             ensure!(status.is_success());
             let mut bytes = vec![];
@@ -199,7 +280,7 @@ impl Forge {
                 bytes.extend(chunk)
             }
             let raw = std::str::from_utf8(&bytes)?;
-            ensure!(!raw.contains(&token));
+            ensure!(!raw.contains(&token.value));
             let value = serde_json::from_str(raw)?;
             if let Some((store, item)) = cache {
                 require_space(bytes.len() as u64)?;

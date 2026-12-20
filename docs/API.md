@@ -174,6 +174,9 @@ another account receives 404, including a superadmin. Successful responses use
 nonempty `Last-Event-ID` (0 through 9007199254740990). Reconnection returns
 the latest snapshot, not missed intermediate states. A revoked session loses
 the stream. Read the final report after cancellation or a terminal snapshot.
+When parallel imports are enabled, multiple items can be `running`. The
+job's `cursor` tracks the latest update from any item. Read `items` in the
+report for per-repository states in request order, regardless of finish order.
 
 ### Repository webhooks
 

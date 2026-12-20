@@ -267,8 +267,17 @@ impl Default for Bench {
 pub struct Import {
     pub max_mib: u64,
     pub batch_mib: u64,
+    #[serde(skip_serializing_if = "Import::serial")]
+    pub parallelism: usize,
     pub timeout: u64,
     pub readonly: bool,
+}
+
+impl Import {
+    // Keep default snapshots readable on versions predating parallel imports.
+    fn serial(value: &usize) -> bool {
+        *value == 1
+    }
 }
 
 impl Default for Import {
@@ -276,6 +285,7 @@ impl Default for Import {
         Self {
             max_mib: 1024,
             batch_mib: 4096,
+            parallelism: 1,
             timeout: 3600,
             readonly: true,
         }
@@ -389,6 +399,10 @@ impl Settings {
         );
         ensure!(self.bench.max_cents <= 100_000, "invalid bench.max_cents");
         ensure!(
+            (1..=4).contains(&self.import.parallelism),
+            "invalid import.parallelism"
+        );
+        ensure!(
             self.relay.archive_retention_days <= 3650,
             "invalid relay.archive_retention_days"
         );
@@ -445,6 +459,7 @@ const KEYS: &[&str] = &[
     "bench.max_cents",
     "import.max_mib",
     "import.batch_mib",
+    "import.parallelism",
     "import.timeout",
     "import.readonly",
 ];
@@ -531,6 +546,22 @@ pub fn init() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_concurrency_is_bounded_and_opt_in() -> Result<()> {
+        let defaults = parse("[import]\nmax_mib=10", &BTreeMap::new())?;
+        assert_eq!(defaults.import.parallelism, 1);
+        assert!(!toml::to_string(&defaults)?.contains("parallelism"));
+        let input = "[import]\nparallelism=2";
+        assert_eq!(parse(input, &BTreeMap::new())?.import.parallelism, 2);
+        let vars = BTreeMap::from([("import.parallelism".into(), "4".into())]);
+        let snapshot = toml::to_string(&parse(input, &vars)?)?;
+        assert_eq!(parse(&snapshot, &BTreeMap::new())?.import.parallelism, 4);
+        for bad in ["0", "-1", "5", "1.5", "'private-value'"] {
+            assert!(check_snapshot(&format!("[import]\nparallelism={bad}")).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn oauth_invitations_are_local_explicit_and_unique() -> Result<()> {

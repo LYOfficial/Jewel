@@ -3,6 +3,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -20,6 +21,33 @@ DIGEST = '@sha256:' + '0123456789abcdef' * 4
 PYTHON = ECR + 'python:3.11-slim' + DIGEST
 PRIMARY, SECONDARY, LAST = [prefix + 'python' + DIGEST for prefix in (ECR, MIRROR, HUB)]
 DIAGNOSTIC = 'private-docker-diagnostic'
+
+
+class SiteHandoff(unittest.TestCase):
+    def test_site_credentials(self):
+        script = (SCRIPTS / 'e2e-demo.sh').read_text(encoding='utf-8')
+        start = script.index('\n{\n', script.index('echo \'Proxy verification:'))
+        stop = script.index('# Keep earlier agent placement', start)
+        self.assertEqual(script.count('unset account'), 1)
+        self.assertNotIn('unset account', script[:start])
+        # Exercise the actual pipeline under nounset without starting Compose.
+        stub = '''set -eu
+session=fixture-session
+account='{"username":"fixture"}'
+BASE_URL=base deployment_id=old rolled_deployment=rollback delivery=current
+candidate=run deploy_id=target revision=head
+python3() {
+  test "$*" = 'scripts/test-proxy.py sites base old rollback current run target head'
+  cat
+}
+'''
+        for browser in ('0', '1'):
+            with self.subTest(browser=browser):
+                result = subprocess.run(['bash', '--posix', '-c', stub + script[start:stop] + 'test -z "${account+x}"'],
+                                        env={**os.environ, 'JEWEL_E2E_BROWSER': browser}, capture_output=True,
+                                        text=True, timeout=10, check=True)
+                self.assertEqual(result.stderr, '')
+                self.assertEqual(result.stdout.splitlines(), ['fixture-session'] + ['{"username":"fixture"}'] * int(browser))
 
 
 class Fixtures(unittest.TestCase):

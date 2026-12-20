@@ -5,6 +5,21 @@ use sqlx::SqlitePool;
 
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    // Older writers omit this column. Neither the current claim nor a timestamp
+    // can reliably attribute their output, including writes during a downgrade.
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('job_logs') WHERE name='attempt')",
+    )
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        sqlx::query(
+            "ALTER TABLE job_logs ADD COLUMN attempt INTEGER CHECK(attempt IS NULL OR
+                (typeof(attempt)='integer' AND attempt>0 AND stream<>'expired'))",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
     let installed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_log_retention')",
     ).fetch_one(&mut *tx).await?;

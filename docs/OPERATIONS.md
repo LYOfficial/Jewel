@@ -152,6 +152,12 @@ Confirm physical separation and run real jobs before signing off. Freshness of
 the stored probe, key usability, labels, permissions, workflow quotas and the
 exact merge grant still matter at dispatch. The panel leaves scheduling unchanged.
 
+### Check which worker was assigned
+
+As a human superadmin, open **Run → Jobs**, select the job, then expand its worker history. Compare the server IDs and roles across attempts. A retry can land on another worker. Names are captured when the controller claims the job and may differ from today's server pool. Use the IDs to distinguish reused names. Refresh the job if its status changes while you read the history.
+
+The controller records an assignment before opening SSH. A failed connection can therefore leave a record without any command output. To verify the multi-host exercise, compare the two ordinary assignments and the trusted assignment with the merged revision, job logs and trusted report. Check physical host separation separately. An unavailable historical assignment stays unknown after upgrade. Back up the data volume before upgrading and keep scheduling stopped if temporarily running an older binary, which cannot record new claims.
+
 ### Workflow settings
 
 In **管理 → 工作流密钥与变量**, a signed-in human superadmin can select one repository, organization or the whole instance. Each save uses a fresh data key wrapped by `JEWEL_MASTER_KEY`. Both XChaCha20-Poly1305 envelopes authenticate the scope, type, name and revision. Names, timestamps and revision IDs are visible to administrators. Values cannot be displayed or exported. Keep originals in a separate password manager. If a save or deletion loses its response, refresh and check the revision before submitting again.
@@ -373,6 +379,10 @@ claim consumes no attempt. This setting limits concurrent jobs; disk space,
 CPU time and total jobs across batches need separate controls.
 
 ### Job log retention
+
+In **Run → Jobs**, expand a job and select an attempt number to compare its output with a retry. All log readers can do this. The menu lists attempts with retained output. When the log also contains older segments without an attempt number, select **Unknown** to isolate them. A log containing only legacy output shows each segment as unknown. Selecting a filter keeps the stream open. Select **All** to see messages that arrived for other attempts. Expiry clears the filter and earlier output together.
+
+The first upgrade adds a nullable column with a constraint. SQLite may scan existing `job_logs` while holding the write lock. For large logs, allow time for that check and take a backup before the maintenance window. Older controllers omit the column on write. Reopening the database with the new controller preserves previously recorded numbers and leaves unattributed output unknown.
 
 By default Jewel keeps job logs indefinitely (`jobs.log_retention_days = 0`).
 To expire logs 30 days after the job finishes, set `log_retention_days = 30`

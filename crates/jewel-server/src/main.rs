@@ -3995,6 +3995,23 @@ async fn get_job(
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(job)))
 }
 
+/// Read worker assignments at claim time as a human superadmin.
+/// Attempts predating recording are omitted. Assignment alone does not prove execution.
+#[utoipa::path(get, path = "/api/v1/jobs/{id}/attempts", tag = "Jobs", responses(
+    (status = 200, body = jewel_store::JobAttempts), (status = 404)))]
+async fn get_job_attempts(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    store
+        .job_attempts(server_access::admin(&auth, &headers)?, &id)
+        .await
+        .map(private_json)
+        .map_err(store_error)
+}
+
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct JobStateRequest {
@@ -4069,6 +4086,8 @@ fn default_artifact_chunk_size() -> u64 {
 }
 
 /// Read retained log segments in sequence order.
+/// The one-based attempt is null for legacy output and retention boundaries.
+/// Continue with the sequence cursor across attempts, including hidden segments.
 #[utoipa::path(get, path = "/api/v1/jobs/{id}/logs", tag = "Jobs", params(ReplayQuery),
     responses((status = 200, body = openapi::Items<jewel_store::JobLogRecord>), (status = 400), (status = 404)))]
 async fn get_job_logs(
@@ -4465,6 +4484,7 @@ async fn relay_artifact_remove(
 }
 
 /// SSE: each data field is one JobLogRecord, with its sequence as id.
+/// Attempt numbers match the JSON log. Filter after advancing the shared cursor.
 #[utoipa::path(get, path = "/api/v1/jobs/{id}/logs/stream", tag = "Jobs",
     params(ReplayQuery, ("Last-Event-ID" = Option<String>, Header, description = "Nonnegative sequence; nonempty values override after")),
     responses((status = 200, body = String, content_type = "text/event-stream"), (status = 400), (status = 404)))]

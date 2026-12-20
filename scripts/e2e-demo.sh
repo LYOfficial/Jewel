@@ -911,7 +911,14 @@ wait_job
 test "$(printf '%s' "$job" | json_field '["attempts"]')" = 2
 printf '%s' "$job" | python3 -c 'import json,sys
 j=json.load(sys.stdin); assert j["timeout_minutes"]==30 and j["attempt_deadline"]<j["workflow_deadline"],j'
-api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys; out="".join(x["content"] for x in json.load(sys.stdin)["items"]); assert "retrying" in out and "[REDACTED]health version OK" in out and "mask-example" not in out'
+retry_job=$job_id
+api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys
+rows=json.load(sys.stdin)["items"]
+assert all(r["job_id"]==sys.argv[1] and r["sequence"]==i and type(r["attempt"]) is int for i,r in enumerate(rows))
+assert [r["attempt"] for r in rows]==sorted(r["attempt"] for r in rows) and {r["attempt"] for r in rows}=={1,2}
+first,second=("".join(r["content"] for r in rows if r["attempt"]==n) for n in (1,2))
+assert "retrying" in first and "retrying" not in second and "health version OK" not in first
+assert "[REDACTED]health version OK" in second and "mask-example" not in first+second' "$retry_job"
 docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'
 echo 'Postsubmit private checkout, clean retry, split log masking and workspace cleanup OK'
 
@@ -1197,7 +1204,7 @@ assert {c["role"]:c["state"] for c in json.load(sys.stdin)["items"]}==dict(coder
   docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'
   check_child_diffs "$scenario"
 done
-printf '%s\n' "$session" "$account" | python3 scripts/test-workspace.py "$BASE_URL" "$run_id" "$deployment_id"
+printf '%s\n' "$session" "$account" | python3 scripts/test-workspace.py "$BASE_URL" "$run_id" "$deployment_id" "$retry_job" "$worker_id"
 echo "[12/16] benchmark pinned Harness candidates against the scripted HTTP provider"
 # Run a real one-minute job deadline alongside the benchmark. This disposable
 # workflow has no permissions or dependencies on the benchmark itself.
@@ -1411,7 +1418,6 @@ if [ "${JEWEL_E2E_BROWSER:-0}" = 1 ]; then
 else
   test "$(inspect_target "$docs_head")" = 200
 fi
-unset account
 test "$(inspect_target "$docs_head")" = 409
 wait_release "$docs_run" NeedsHuman | grep -q '"follow_up_task_id":"'
 check_metric 'jewel_releases_interrupted 0'
@@ -1515,7 +1521,14 @@ test "${after%% *}" = "$delivery" && test "${after#* }" != "${before#* }" || fai
 docker compose exec -T jewel curl -fsS --retry 3 --retry-delay 1 --cacert /data/demo-root.pem \
   --connect-to app.test:443:127.0.0.1:8443 https://app.test/healthz | python3 -c 'import json,sys; assert json.load(sys.stdin)==dict(status="ok",version=1)'
 echo 'Proxy verification: forwarded-only 503 rolled back; HTTPS passed and lost verdict reconciled without a second switch OK'
-printf '%s\n' "$session" "$account" | python3 scripts/test-proxy.py sites "$BASE_URL" "$deployment_id" "$rolled_deployment" "$delivery" "$candidate" "$deploy_id" "$revision"
+# Only the browser signs in again to open the verified release.
+{
+  printf '%s\n' "$session"
+  if [ "${JEWEL_E2E_BROWSER:-0}" = 1 ]; then
+    printf '%s\n' "$account"
+  fi
+} | python3 scripts/test-proxy.py sites "$BASE_URL" "$deployment_id" "$rolled_deployment" "$delivery" "$candidate" "$deploy_id" "$revision"
+unset account
 # Keep earlier agent placement and deliberate single-worker outages deterministic.
 # The second ordinary worker joins after the single-worker checks.
 docker compose up -d --no-deps --no-build --pull never --wait sshd-secondary >/dev/null

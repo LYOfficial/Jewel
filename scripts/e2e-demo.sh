@@ -96,12 +96,12 @@ cleanup() {
   trap '' HUP INT TERM
   set +e
   failed=0
+  python3 scripts/demo_lease.py helpers "$COMPOSE_PROJECT_NAME" || failed=1
   rm -rf -- "$demo_dir" || failed=1
   if [ -n "$builder" ]; then
     docker buildx rm "$builder" || failed=1
   fi
-  if [ "${KEEP_JEWEL_E2E:-0}" != 1 ]; then
-    python3 scripts/demo_lease.py helpers "$COMPOSE_PROJECT_NAME" || failed=1
+  if [ "${KEEP_JEWEL_E2E:-0}" != 1 ] || [ -e "$lease/owner" ]; then
     docker compose --profile demo down --volumes --remove-orphans || failed=1
     # Only owner-labelled tags for this lease, never the borrowed image ID.
     python3 scripts/demo_lease.py images "$COMPOSE_PROJECT_NAME" || failed=1
@@ -126,13 +126,16 @@ echo "Disposable Compose project: $COMPOSE_PROJECT_NAME"
 # the CLI in Buildx does not populate the host Engine's image store for dind.
 prepare_fixtures() {
   set -- mock-llm demo-engine pebble
+  registry=$(python3 scripts/demo_registry.py image)
   if [ "${JEWEL_E2E_BENCH_PROXY:-0}" = 1 ]; then set -- "$@" bench-nginx; fi
   for delay in 10 30 60; do
-    if docker compose --profile demo pull --policy missing "$@"; then return 0; fi
+    if docker compose --profile demo pull --policy missing "$@" &&
+       { docker image inspect "$registry" >/dev/null 2>&1 || docker pull "$registry"; }; then return 0; fi
     echo "Fixture pull failed; retrying missing images in ${delay}s" >&2
     sleep "$delay"
   done
   docker compose --profile demo pull --policy missing "$@"
+  docker image inspect "$registry" >/dev/null 2>&1 || docker pull "$registry"
 }
 prepare_fixtures
 # Keep all layers and cache mounts out of the host's shared builder. Remove
@@ -1416,6 +1419,10 @@ docker save "$JEWEL_DEMO_PYTHON" | docker compose exec -T demo-engine docker loa
 docker compose exec -T demo-engine docker tag "$JEWEL_DEMO_PYTHON" python:3.11-slim
 printf '%s\n' "$session" | python3 scripts/test-containers.py "$BASE_URL" "$deploy_id" "$worker_id" "$revision"
 python3 scripts/test-deploy-recovery.py compose "$revision"
+printf '%s\n' "$session" | timeout -k 10s 4m python3 scripts/demo_registry.py "$BASE_URL" "$deploy_id"
+verify_runtime
+python3 scripts/demo_endpoint.py verify
+check_metric 'jewel_registry_pulls_pending 0'
 echo "[15/16] import signed personal and organization repositories via offline GitHub/Gitee"
 # The fixture kills and restarts its Jewel process. Use the same built binary
 # in a separate networkless container, leaving the live deployment intact.

@@ -46,6 +46,7 @@ esac
 printf 'Guest: %s %s (%s) amd64 kernel=%s virt=%s commit=%s UTC=%s\n' \
   "$ID" "$VERSION_ID" "$suite" "$(uname -r)" "$virt" "$sha" "$(date -u +%FT%TZ)"
 for file in docker-compose.yml scripts/load-runtime.sh scripts/test-compose-install.py scripts/e2e-demo.sh scripts/demo_receipts.py "$profile" \
+            scripts/demo_registry{,_checks,_seed}.py \
             "$archive" /var/tmp/verified/image.id; do
   [[ -f $file && ! -L $file && -s $file ]] || fail "missing or invalid input: $file"
 done
@@ -73,7 +74,7 @@ packages() {
 phase=dependencies
 echo 'Installing guest dependencies'
 packages update
-packages install ca-certificates curl gpg git python3 util-linux iproute2 kmod apparmor tar gzip
+packages install ca-certificates curl gpg git python3 util-linux iproute2 kmod apparmor tar gzip openssl
 if [[ -e .git ]]; then
   [[ $(git rev-parse HEAD) == "$sha" ]] || fail 'checkout commit mismatch'
 fi

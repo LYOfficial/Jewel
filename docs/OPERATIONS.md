@@ -155,7 +155,7 @@ back to the same digest on Docker Hub. For the five pinned Dockerfile bases
 on these runners only, the private builder uses Google's cache, ECR Public's
 `docker` namespace and Docker Hub in order. The lease holds temporary build
 definitions with the same image digests; host daemon settings are untouched.
-Pebble comes from GHCR. Helpers reuse
+Pebble comes from GHCR. Python helpers reuse
 the running model fixture's image ID; only the isolated nested Engine tags it
 as `python:3.11-slim`.
 Before building, it pulls missing external service images (including nginx only
@@ -166,7 +166,8 @@ It runs a privileged nested demo Engine and checks for fixture key leakage.
 On exit, including errors and HUP/INT/TERM, it takes down the entire project
 with the demo profile, removes its volumes and drops the temporary image tags.
 Cleanup errors fail the run. `KEEP_JEWEL_E2E=1` retains the project and tags
-for debugging. `JEWEL_E2E_IMAGE` requests an extra output tag only after
+for debugging except during an unfinished private registry check. Temporary
+helpers are always removed. `JEWEL_E2E_IMAGE` requests an extra output tag only after
 all 16 scenarios pass; use a new tag and remove it when finished. Shared base
 images are not pruned.
 
@@ -1030,6 +1031,19 @@ The E2E overlay uses a privileged, networkless, disposable Docker-in-Docker
 service. Its named socket volume is shared only with the simulated deployment
 node. Run the demo on a Linux Docker host supporting nested cgroups. Production
 Compose does not need this service.
+
+Step 14 requires OpenSSL and the pinned Registry 3 image from ECR Public.
+The Registry listens only on loopback inside that Engine's network namespace.
+The demo disables insecure loopback exceptions on the inner daemon, proves an
+unknown CA fails, then trusts a one-run CA for `registry.jewel.test` only.
+It uploads a random scratch image, checks anonymous and bad-password denial,
+temporarily authorizes the enrolled deployment host and pauses scheduled probes
+across a controller restart. The administrator rotates the credential and
+checks the manifest reference, local image ID, node receipts and audit events.
+The demo removes the test image by its sole digest reference, revokes the
+credential, restores the controller configuration and removes the CA and helpers.
+No Docker login or host daemon configuration is required. The guest receipt
+filter requires the private registry result before accepting step 16.
 
 ### Deployment deadline and health stability
 

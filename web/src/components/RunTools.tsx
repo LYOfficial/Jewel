@@ -7,6 +7,7 @@ import { bytes, verifyFile } from "./fileSnapshot";
 import { useResource } from "./useResource";
 import { Icon } from "./Icon";
 import { EditorTree } from "./EditorTree";
+import { RunHtmlPreview } from "./RunHtmlPreview";
 import type { Checkout, Tool } from "./toolHistory";
 import "./code-editor.css";
 
@@ -113,6 +114,7 @@ type Props = {
   checkout?: Checkout;
   base: string;
   browsing: string;
+  pauseFollow: () => void;
   browse: (path: string) => void;
   filter: string;
   tools: Tool[];
@@ -129,7 +131,8 @@ function FilePanel({
   role,
   tool,
   path,
-}: Pick<Props, "api" | "base" | "repo" | "checkout" | "tool"> & { role: string; path: string }) {
+  pauseFollow,
+}: Pick<Props, "api" | "base" | "repo" | "checkout" | "tool" | "pauseFollow"> & { role: string; path: string }) {
   const { tr } = useLanguage();
   const view = tool && snapshot(tool);
   const receipt =
@@ -174,10 +177,21 @@ function FilePanel({
       </p>
     );
   if (url && !missing && !file) return <p className="j-muted p-3 text-xs">{tr("loadingSnapshot")}</p>;
+  // Render only a complete response validated above. Tool arguments, read output
+  // and the fallback edit fragment are never a document, even on a .html path.
+  const code = file && <Preview view={file} />;
+  const documentView =
+    value && /\.html?$/i.test(path) && ("ref" in value || crypto.subtle) ? (
+      <RunHtmlPreview source={value.content} onOpen={pauseFollow}>
+        {code}
+      </RunHtmlPreview>
+    ) : (
+      code
+    );
   if (!tool)
     return file ? (
       <>
-        <Preview view={file} />
+        {documentView}
         <p className="j-muted px-3 py-2 text-xs">
           {tr("runBase")} · {oid?.slice(0, 8)}
         </p>
@@ -202,7 +216,7 @@ function FilePanel({
   if (!view) return details;
   return (
     <>
-      <Preview view={file ?? view} />
+      {documentView ?? <Preview view={view} />}
       <details>
         <summary className="cursor-pointer px-3 py-2 text-xs text-[var(--muted)]">
           {file ? tr("runVerifiedEdit") : view.mark === "edit" ? tr("editFragment") : tr("readOnly")} ·{" "}
@@ -214,7 +228,20 @@ function FilePanel({
   );
 }
 
-export function RunTools({ tools, tool, group, select, checkout, api, repo, base, filter, browsing, browse }: Props) {
+export function RunTools({
+  tools,
+  tool,
+  group,
+  select,
+  checkout,
+  api,
+  repo,
+  base,
+  filter,
+  browsing,
+  browse,
+  pauseFollow,
+}: Props) {
   const { tr, term } = useLanguage();
   const list = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState(false);
@@ -259,10 +286,19 @@ export function RunTools({ tools, tool, group, select, checkout, api, repo, base
   );
   const panel = (
     <div
-      key={JSON.stringify([checkout?.attempt, role, path, current?.sequence, current?.resultSequence])}
+      key={JSON.stringify([base, repo, checkout, role, path, current?.sequence, current?.resultSequence])}
       className="j-run-preview j-scrollbar"
     >
-      <FilePanel api={api} base={base} repo={repo} checkout={checkout} tool={current} role={role} path={path} />
+      <FilePanel
+        api={api}
+        base={base}
+        repo={repo}
+        checkout={checkout}
+        tool={current}
+        role={role}
+        path={path}
+        pauseFollow={pauseFollow}
+      />
     </div>
   );
   if (checkout && repo)
@@ -285,7 +321,7 @@ export function RunTools({ tools, tool, group, select, checkout, api, repo, base
           {picker}
         </div>
         <EditorTree
-          key={`${checkout.sequence}:${role}`}
+          key={JSON.stringify([base, repo, checkout, role])}
           api={api}
           url={repo}
           oid={checkout.base}

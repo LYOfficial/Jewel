@@ -218,6 +218,13 @@ packages in the runtime image; Rust and Web dependencies require separate checks
   and uses a read-only root filesystem.
 * API and Git requests can require a bearer token, request bodies are bounded,
   and responses receive baseline browser security headers.
+* Run HTML previews reuse the existing authorized blob or edit response.
+  The browser parses a bounded string with parse5, rebuilds selected HTML
+  elements from fixed names and escaped text, and discards all supplied
+  attributes. Only that result enters a sandboxed `srcdoc` frame with no
+  permissions, no referrer and a restrictive document policy. It does not
+  receive a session, a repository URL or a network endpoint. Treat its text
+  as untrusted repository content, including any instructions it displays.
 
 ## Threat model for a private installation
 

@@ -1800,6 +1800,26 @@ before increasing it (maximum 63,072,000 seconds). Before retiring HTTPS,
 set it to 0 and continue serving valid TLS so returning clients can clear
 their cached policy. Jewel never adds `includeSubDomains` or `preload`.
 
+## Preview an HTML file during a Run
+
+Open the Run's live view, choose a role if needed, then open an `.html` or
+`.htm` file in the file tree. On a phone, open the tree using **Files**.
+Select **HTML preview** to pause following the agent and read the document.
+Return to code to inspect the exact source. Resume following explicitly to
+jump to the latest tool. Refreshing the page returns to the code view.
+
+The file comes from the recorded checkout or a complete edit snapshot for
+the selected attempt, role and event. The browser needs Web Crypto to check
+the edit digest. Use HTTPS or localhost. Tool fragments and write arguments
+are code only. Check the source label before reviewing the content.
+
+Preview shows text and basic structure using Jewel's own styles. It omits
+repository styles, scripts, images, form controls and link destinations.
+There is no build, application server or public URL. Documents over 128 KiB,
+deeply nested input and pages without displayable text can still be reviewed
+as source within the usual file limits. If a request fails, retry the read;
+if the preview module is unavailable after an upgrade, reload the page.
+
 ## Interrupted Agent publications
 
 Before publishing a native Agent attempt, Jewel reserves its PR ID, base,

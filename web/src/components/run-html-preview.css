@@ -1,0 +1,40 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+.j-run-html {
+  display: flex;
+  flex-direction: column;
+  min-height: 262px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.j-run-html-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.j-run-html-bar span {
+  flex: 1 1 120px;
+}
+.j-run-html .j-btn {
+  min-height: 44px;
+  min-width: 44px;
+  height: auto;
+  white-space: normal;
+  color: var(--brand);
+}
+.j-run-html > .j-run-code,
+.j-run-html > iframe {
+  flex: 1 0 104px;
+  min-height: 0;
+  width: 100%;
+}
+.j-run-html > iframe {
+  border: 0;
+  color-scheme: light;
+  background: white;
+}
+[data-theme="dark"] .j-run-html > iframe {
+  filter: invert(0.92);
+}

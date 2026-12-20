@@ -331,6 +331,7 @@ export default function RunActivity({
             checkout={tree}
             filter={roleFilter}
             browsing={browsing}
+            pauseFollow={() => changeFollow(false)}
             browse={(path) => {
               changeFollow(false);
               setBrowsing(path);

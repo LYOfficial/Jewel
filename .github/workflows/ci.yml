@@ -73,6 +73,10 @@ jobs:
         timeout-minutes: 3
       - run: python scripts/test-web-network.py
       - run: python scripts/test-import.py
+      - run: python scripts/test-import-retry.py
+        timeout-minutes: 4
+      - run: python scripts/test-import-retry-web.py
+        timeout-minutes: 4
       - run: python scripts/test-backup.py
       - run: python scripts/test-git-ssh.py
       - run: cargo test --workspace --locked

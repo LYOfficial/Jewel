@@ -151,6 +151,20 @@ returned `confirmation`. Verify that the 202 receipt echoes this digest. On
 409, preview again. On an uncertain result, inspect the job list and reports
 before starting another import; the digest is not an idempotency key.
 
+For a failed item with `retry.job_id:null`, set `retry_item` to `item.id`
+on **both** preview and submission. Send one selection with the original
+`source_url` as `source`, `target_owner` as `owner`, `target_name` as `name`,
+`history` from `retry`, and `collision:"fail"`. Use fresh access for the
+same provider account. Review the new branch and size, and explicitly consent
+to copying a read-only source. The digest binds the failed item and new plan.
+Unknown or foreign items return 404; a changed identity, changed mapping or
+consumed item returns 409. An occupied destination or missing read-only
+consent returns 400. Loss of destination access returns 403. Only one new
+job can link to an item. Re-read the
+original report before acting on a 409 or interrupted response; follow the
+linked job for any subsequent attempts. Jobs missing a source account record
+have no retry option.
+
 The server rechecks the initiating session and destination permissions after
 provider access and inside the queue transaction. Accepted jobs run independently
 of the browser session. Only the submitting account can read or cancel them;
@@ -398,9 +412,9 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/api/v1/import-authorizations` | `{items}`: unclaimed, unexpired authorizations for this session, without provider tokens. |
 | POST | `/api/v1/import-authorizations/{id}/revoke` | No body. 204 discards an unused local authorization. Unknown, already claimed or another session: 404. |
 | POST | `/api/v1/import-jobs/discover` | Send `access` directly: `{provider,pat}` or `{provider,grant}` → accessible sources, destination owners and organization diagnostics |
-| POST | `/api/v1/import-jobs/preview` | `{access,repositories:[{source,owner,name,allow_readonly}],history,collision}` → private plan, estimated KiB and confirmation digest; `collision` is `skip`, `rename` or `fail`. The digest binds read-only consent only for sources actually reported as read-only. |
+| POST | `/api/v1/import-jobs/preview` | `{access,repositories:[{source,owner,name,allow_readonly}],history,collision,retry_item?}` → private plan, estimated KiB and confirmation digest; `collision` is `skip`, `rename` or `fail`. The digest binds read-only consent only for sources currently reported as read-only. For a retry, include the failed item's ID, exactly one repository and `collision:"fail"`. |
 | GET/POST | `/api/v1/import-jobs` | List own jobs or enqueue the preview request plus `confirmation`; 202 with `{id,confirmation}`, 409 for changed plans, 507 `import_storage_full` before enqueue if free space cannot cover the estimate and reserve. During execution the item can fail with `import_storage_full` or `import_size_limit` (per-repository or remaining batch limit). |
-| GET | `/api/v1/import-jobs/{id}` | Own job, items, contributor mappings and exclusions. A changed provider account, repository identity, default branch or unconfirmed read-only access blocks publication. `server_access_denied` on an item indicates loss of destination permission. |
+| GET | `/api/v1/import-jobs/{id}` | Own job, items, contributor mappings and exclusions. Eligible failed rows include `retry:{history,remote_id,job_id}` alongside `item` and `summary`. `job_id` is null until a retry is accepted; read it after a lost 202. A changed provider account, repository identity, default branch or unconfirmed read-only access blocks publication. `server_access_denied` indicates loss of destination permission. |
 | GET | `/api/v1/import-jobs/{id}/events` | Authenticated SSE snapshots until terminal state; reconnect reads the latest snapshot |
 | POST | `/api/v1/import-jobs/{id}/cancel` | No body. 204 stops unpublished work and discards the job credential; already published repositories remain. 409 if already finished. |
 | GET | `/api/v1/pull-requests/{id}/history` | `{pr_id,items}` in chronological order. Each archived comment, inline note or provider review includes its own `id` and `pull_request_id`. The same read transaction checks the original session and project access. Local requests return an empty array. Responses are `private, no-store`; these entries never count as Jewel approvals. |

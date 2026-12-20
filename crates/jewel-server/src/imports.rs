@@ -5,7 +5,9 @@ use super::*;
 use anyhow::{bail, ensure};
 use jewel_core::{validate_import_repository_name as valid_name, validate_import_source};
 use jewel_store::{
-    imports::{Credential, GrantOwner, ImportAuthorization, Job, Plan, Publication},
+    imports::{
+        Credential, GrantOwner, ImportAuthorization, Job, Plan, Publication, OCCUPIED_DESTINATION,
+    },
     ImportItemRecord, ImportJobRecord,
 };
 use serde_json::Value;
@@ -29,6 +31,7 @@ const STORAGE_ERROR: &str = "import_storage_full";
 const SIZE_ERROR: &str = "import_size_limit";
 const READ_ONLY: &str = "只读仓库需确认复制权限，且实例策略必须允许";
 const CHANGED: &str = "清单已变化，请重新预览并确认";
+const OCCUPIED: &str = "目标仓库重名，请调整名称或选择跳过";
 
 fn require_space(bytes: u64) -> Result<()> {
     ensure!(
@@ -241,7 +244,48 @@ pub(super) struct RequestPlan {
     repositories: Vec<Selection>,
     history: bool,
     collision: Collision,
+    /// Retry one failed item from the caller's completed report, keeping its destination.
+    retry_item: Option<String>,
     confirmation: Option<String>,
+}
+
+fn retry_failure(err: StoreError) -> Response {
+    match err {
+        StoreError::InvalidValue(reason) if reason == OCCUPIED_DESTINATION => error(OCCUPIED),
+        StoreError::Conflict => api_error::response(StatusCode::CONFLICT, CHANGED),
+        other => failure(other),
+    }
+}
+
+async fn retry_source(
+    store: &Store,
+    reader: &ReplayReader,
+    request: &RequestPlan,
+) -> Result<Option<(String, String)>, Response> {
+    let Some(item) = &request.retry_item else {
+        return Ok(None);
+    };
+    if request.repositories.len() != 1 || !matches!(request.collision, Collision::Fail) {
+        return Err(error(CHANGED));
+    }
+    let (provider, account, original) = store
+        .import_retry_source(reader, item)
+        .await
+        .map_err(retry_failure)?;
+    let selection = &request.repositories[0];
+    let requested_provider = match &request.access {
+        Access::Personal { provider, .. } | Access::Authorized { provider, .. } => *provider,
+    };
+    if provider != oauth::name(requested_provider)
+        || original.source != selection.source
+        || original.owner != selection.owner
+        || original.name != selection.name
+        || original.history != request.history
+        || original.skip
+    {
+        return Err(retry_failure(StoreError::Conflict));
+    }
+    Ok(Some((account, original.remote_id)))
 }
 
 async fn prepare(
@@ -252,6 +296,7 @@ async fn prepare(
     if !(1..=20).contains(&request.repositories.len()) {
         return Err(error("每次请选择 1–20 个仓库"));
     }
+    let retry = retry_source(store, reader, request).await?;
     let owners = store.import_destinations(reader).await.map_err(failure)?;
     let forge = request
         .access
@@ -269,6 +314,12 @@ async fn prepare(
         }
     }
     let account = forge.account().await.map_err(provider::failure)?;
+    if retry
+        .as_ref()
+        .is_some_and(|(expected, _)| *expected != account)
+    {
+        return Err(retry_failure(StoreError::Conflict));
+    }
     let mut plans = Vec::new();
     let mut taken: HashSet<_> = store
         .occupied_import_paths()
@@ -282,6 +333,9 @@ async fn prepare(
             .repository(&s.source, &account)
             .await
             .map_err(provider::failure)?;
+        if retry.as_ref().is_some_and(|(_, id)| *id != repo.id) {
+            return Err(retry_failure(StoreError::Conflict));
+        }
         if repo.permission == "read" && (!s.allow_readonly || !config::get().import.readonly) {
             return Err(error(READ_ONLY));
         }
@@ -290,9 +344,11 @@ async fn prepare(
         for n in 2..=1001 {
             let key = format!("{}/{name}", s.owner).to_ascii_lowercase();
             if taken.insert(key)
-                && !bare_repo_path(&directory(), &s.owner, &name)
-                    .map_err(|_| error("无效仓库名"))?
-                    .exists()
+                && !install::present(
+                    &bare_repo_path(&directory(), &s.owner, &name)
+                        .map_err(|_| error("无效仓库名"))?,
+                )
+                .map_err(|_| error(OCCUPIED))?
             {
                 break;
             }
@@ -301,7 +357,7 @@ async fn prepare(
                     skip = true;
                     break;
                 }
-                Collision::Fail => return Err(error("目标仓库重名，请调整名称或选择跳过")),
+                Collision::Fail => return Err(error(OCCUPIED)),
                 Collision::Rename => {
                     name = format!("{}-{n}", s.name);
                     if n == 1001 || valid_name(&name).is_err() {
@@ -332,6 +388,10 @@ async fn prepare(
     if let Access::Authorized { grant, .. } = &request.access {
         confirmation.as_array_mut().unwrap().push(json!(grant));
     }
+    // A normal import of the same repository cannot confirm a retry, or vice versa.
+    if let Some(item) = &request.retry_item {
+        confirmation = json!({"retry_item": item, "plan": confirmation});
+    }
     let digest = hex::encode(Sha256::digest(confirmation.to_string()));
     Ok((account, plans, digest))
 }
@@ -346,7 +406,7 @@ struct ImportPreview {
 
 /// Preview the exact sources, permissions and destination names. Does not reserve names.
 #[utoipa::path(post,path="/api/v1/import-jobs/preview",operation_id="preview_import",tag="Imports",request_body=RequestPlan,
-    responses((status=200,body=ImportPreview),(status=400),(status=409),(status=413),(status=422)))]
+    responses((status=200,body=ImportPreview),(status=400),(status=403),(status=404),(status=409),(status=413),(status=422)))]
 pub(super) async fn preview(
     State(store): State<Store>,
     auth: server_access::Session,
@@ -356,6 +416,8 @@ pub(super) async fn preview(
     let reader = reader(&auth, &headers)?;
     let _guard = input.access.acquire(&store, &reader).await?;
     let (_, plans, confirmation) = prepare(&store, &reader, &input).await?;
+    // Another tab can finish a retry while we are fetching provider metadata.
+    retry_source(&store, &reader, &input).await?;
     let allowed = store.import_destinations(&reader).await.map_err(failure)?;
     input.access.recheck(&store, &reader).await?;
     if plans.iter().any(|p| !allowed.contains(&p.owner)) {
@@ -378,7 +440,7 @@ struct ImportTicket {
 
 /// Submit the preview request with its confirmation. Only the owner may inspect or cancel it.
 #[utoipa::path(post,path="/api/v1/import-jobs",operation_id="submit_import",tag="Imports",request_body=RequestPlan,
-    responses((status=202,body=ImportTicket),(status=400),(status=409),(status=413),(status=422),(status=500),(status=507)))]
+    responses((status=202,body=ImportTicket),(status=400),(status=403),(status=404),(status=409),(status=413),(status=422),(status=500),(status=507)))]
 pub(super) async fn submit(
     State(store): State<Store>,
     auth: server_access::Session,
@@ -412,10 +474,18 @@ pub(super) async fn submit(
         secret,
         seconds: config::get().import.timeout as i64,
     };
-    store
-        .enqueue_import(&reader, job, &configured_master_key().map_err(store_error)?)
-        .await
-        .map_err(failure)?;
+    let key = configured_master_key().map_err(store_error)?;
+    if let Some(item) = input.retry_item {
+        store
+            .enqueue_import_retry(&reader, job, &key, &item)
+            .await
+            .map_err(retry_failure)?;
+    } else {
+        store
+            .enqueue_import(&reader, job, &key)
+            .await
+            .map_err(failure)?;
+    }
     Ok((
         StatusCode::ACCEPTED,
         private_json(ImportTicket {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { ApiError, asError, MessageError, useFeedback, useLanguage } from "../i18n";
 import { type Origin, attribution } from "./attribution";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { subscribe, type ReplayState } from "./replay";
 import type { Api, PullRequest } from "./JewelApp";
 import { useResource } from "./useResource";
@@ -166,6 +166,7 @@ type Summary = {
   unclaimed: string[];
   missing: string[];
 };
+type Retry = { history: boolean; remote_id: string; job_id: string | null };
 type Report = {
   job: Job;
   items: {
@@ -179,10 +180,14 @@ type Report = {
       source_url: string;
     };
     summary: Summary | null;
+    retry?: Retry;
   }[];
   excluded: string[];
 };
+type Item = Report["items"][number]["item"];
+type Recheck = { item: Item; retry: Retry; provider: string; conflict: boolean };
 const root = "/api/v1/import-jobs";
+const validPat = (pat: string) => /^[!-~]{8,4096}$/.test(pat);
 const size = (k: number) => (k >= 1024 ? `${(k / 1024).toFixed(1)} MiB` : `${k} KiB`);
 const active = (j: Job) => ["queued", "running"].includes(j.state);
 
@@ -217,7 +222,13 @@ function validCatalog(c: Catalog, provider: string) {
   );
 }
 
-function validPreview(p: Preview, catalog: Catalog, selected: Selection[], history: boolean, collision: string) {
+function validPreview(
+  p: Preview,
+  sources: { source: string; id: string; branch?: string }[],
+  selected: Selection[],
+  history: boolean,
+  collision: string,
+) {
   if (
     p?.visibility !== "private" ||
     !text(p.confirmation) ||
@@ -230,14 +241,16 @@ function validPreview(p: Preview, catalog: Catalog, selected: Selection[], histo
   let total = 0;
   for (const [i, row] of p.items.entries()) {
     const target = selected[i];
-    const source = catalog.items.find((repo) => repo.source === target.source);
+    const source = sources.find((repo) => repo.source === target.source);
     if (
       !source ||
       row?.source !== target.source ||
       row.remote_id !== source.id ||
       row.owner !== target.owner ||
       !namePart(row.name) ||
-      row.branch !== source.branch ||
+      !text(row.branch) ||
+      !row.branch.trim() ||
+      (source.branch !== undefined && row.branch !== source.branch) ||
       row.history !== history ||
       typeof row.skip !== "boolean" ||
       (row.skip && collision !== "skip") ||
@@ -307,6 +320,7 @@ function validReport(r: Report, id: string, user?: string) {
   )
     return false;
   const job = r.job;
+  const linked = new Set([id]);
   for (const row of r.items) {
     const item = row?.item;
     if (
@@ -323,8 +337,28 @@ function validReport(r: Report, id: string, user?: string) {
     const parts = item.source_url.slice(host(job.provider).length).split("/");
     if (parts.length !== 2 || !parts.every(namePart)) return false;
     if (item.state === "succeeded" ? !row.summary || !validSummary(row.summary) : row.summary !== null) return false;
+    const retry = row.retry;
+    if (retry !== undefined) {
+      if (
+        job.state !== "failed" ||
+        item.state !== "failed" ||
+        typeof retry?.history !== "boolean" ||
+        !text(retry.remote_id) ||
+        !retry.remote_id.trim()
+      )
+        return false;
+      if (retry.job_id !== null) {
+        if (!uuid(retry.job_id) || linked.has(retry.job_id)) return false;
+        linked.add(retry.job_id);
+      }
+    }
   }
-  if (!unique(r.items.map(({ item }) => item.id)) || !unique(r.items.map(({ item }) => item.source_url))) return false;
+  if (
+    r.items.some(({ item }) => linked.has(item.id)) ||
+    !unique(r.items.map(({ item }) => item.id)) ||
+    !unique(r.items.map(({ item }) => item.source_url))
+  )
+    return false;
   if (active(job)) return true;
   const inState = (state: string) => r.items.filter(({ item }) => item.state === state).length;
   return (
@@ -337,17 +371,194 @@ function validReport(r: Report, id: string, user?: string) {
   );
 }
 
-export function ImportPage({
+function sameFailure(report: Report, original: Recheck) {
+  const row = report.items.find(({ item }) => item.id === original.item.id);
+  return (
+    report.job.provider === original.provider &&
+    report.job.state === "failed" &&
+    row?.item.state === "failed" &&
+    row.item.source_url === original.item.source_url &&
+    row.item.target_owner === original.item.target_owner &&
+    row.item.target_name === original.item.target_name &&
+    (!row.retry || (row.retry.history === original.retry.history && row.retry.remote_id === original.retry.remote_id))
+  );
+}
+
+function ImportRetry({
   api,
-  id,
-  user,
-  refresh,
+  report,
+  item,
+  retry,
+  busy,
+  lock,
+  recheck,
 }: {
+  api: Api;
+  report: Report;
+  item: Item;
+  retry: Retry;
+  busy: boolean;
+  lock: (value: boolean) => void;
+  recheck: (check: Recheck) => void;
+}) {
+  const { tr, term } = useLanguage();
+  const [pat, setPat] = useState("");
+  const [consent, setConsent] = useState(false);
+  const [preview, setPreview] = useState<Preview>();
+  const [error, setError] = useFeedback();
+  const pending = useRef<AbortController | null>(null);
+  const review = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => () => pending.current?.abort(), []);
+  useEffect(() => {
+    if (preview) review.current?.focus();
+  }, [preview]);
+  const { provider } = report.job;
+  const { history, remote_id } = retry;
+  const disabled = busy || !validPat(pat);
+  function invalidate() {
+    setPreview(undefined);
+    setError("");
+  }
+  async function send(submit: boolean) {
+    if (disabled || pending.current || submit !== !!preview) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(75000)]);
+    lock(true);
+    setError("");
+    const repositories = [
+      { source: item.source_url, owner: item.target_owner, name: item.target_name, allow_readonly: consent },
+    ];
+    const body = JSON.stringify({
+      access: { provider, pat },
+      repositories,
+      history,
+      collision: "fail",
+      retry_item: item.id,
+      confirmation: preview?.confirmation,
+    });
+    const request: RequestInit = { method: "POST", body, signal, redirect: "error" };
+    try {
+      if (!preview) {
+        const result = await api<Preview>(`${root}/preview`, request, 200);
+        signal.throwIfAborted();
+        const sources = [{ source: item.source_url, id: remote_id }];
+        if (!validPreview(result, sources, repositories, history, "fail")) throw new MessageError("importPlanChanged");
+        setPreview(result);
+        return;
+      }
+      const ticket = await api<{ id: string; confirmation: string }>(root, request, 202);
+      signal.throwIfAborted();
+      if (
+        !uuid(ticket?.id) ||
+        ticket.confirmation !== preview.confirmation ||
+        ticket.id === report.job.id ||
+        report.items.some((row) => row.retry?.job_id === ticket.id || row.item.id === ticket.id)
+      )
+        throw new MessageError("importUnconfirmed");
+      setPat("");
+      setPreview(undefined);
+      location.hash = `/imports/${ticket.id}`;
+    } catch (e) {
+      if (controller.signal.aborted) return;
+      setPreview(undefined);
+      const conflict = e instanceof ApiError && e.status === 409;
+      if (conflict || (submit && !(e instanceof ApiError && [400, 413, 422, 507].includes(e.status)))) {
+        // The original report is the only safe way to recover a lost ticket.
+        setPat("");
+        recheck({ item, retry, provider, conflict });
+      } else setError(asError(e));
+    } finally {
+      pending.current = null;
+      if (!controller.signal.aborted) lock(false);
+    }
+  }
+  const planned = preview?.items[0];
+  return (
+    <div id={`retry-${item.id}`} data-import-retry={item.id} className="grid min-w-0 gap-3 [overflow-wrap:anywhere]">
+      <label className="grid min-w-0 max-w-xl gap-2">
+        {tr("retryImportPat", term(provider))}
+        <input
+          className="j-input min-h-11 min-w-0"
+          type="password"
+          autoComplete="off"
+          maxLength={4096}
+          disabled={busy}
+          value={pat}
+          onChange={(e) => {
+            setPat(e.target.value);
+            invalidate();
+          }}
+        />
+      </label>
+      <label className="flex min-h-11 items-center gap-3">
+        <input
+          type="checkbox"
+          checked={consent}
+          disabled={busy}
+          onChange={(e) => {
+            setConsent(e.target.checked);
+            invalidate();
+          }}
+        />
+        {tr("retryImportReadonly")}
+      </label>
+      {error && (
+        <p role="alert" className="text-[var(--bad)]">
+          {error}
+        </p>
+      )}
+      {planned ? (
+        <>
+          <div ref={review} tabIndex={-1} role="status" className="grid min-w-0 gap-1 rounded-lg bg-[var(--card)] p-3">
+            <b>{tr("confirmPreview")}</b>
+            <p>
+              {planned.source} → {planned.owner}/{planned.name}
+            </p>
+            <p>
+              {planned.branch} · {size(planned.size_kib)} {tr("privateLabel")}{" "}
+              {tr(history ? "discussionHistoryIncluded" : "gitOnly")}
+              {planned.allow_readonly && ` · ${tr("readOnly")}`}
+            </p>
+            <p className="text-[var(--muted)]">{tr("oneTimeImportWorkflowsReviewsAndDeployments")}</p>
+          </div>
+          <button
+            type="button"
+            data-retry-submit={item.id}
+            className="j-btn j-btn-primary w-fit"
+            disabled={disabled}
+            onClick={() => void send(true)}
+          >
+            {tr(busy ? "workingLabel" : "confirmImport")}
+          </button>
+        </>
+      ) : (
+        <button
+          type="button"
+          data-retry-preview={item.id}
+          className="j-btn j-btn-primary w-fit"
+          disabled={disabled}
+          onClick={() => void send(false)}
+        >
+          {tr(busy ? "workingLabel" : "generatePreview")}
+        </button>
+      )}
+    </div>
+  );
+}
+
+type ImportProps = {
   api: Api;
   id?: string;
   user?: string;
   refresh: () => Promise<void>;
-}) {
+};
+
+export function ImportPage(props: ImportProps) {
+  return <Imports key={`${props.user}:${props.id}`} {...props} />;
+}
+
+function Imports({ api, id, user, refresh }: ImportProps) {
   const { tr, term, time, diagnostic } = useLanguage();
   function progress(cursor: string) {
     const prefix = cursor.match(/^[^:]+: /)?.[0] ?? "";
@@ -390,6 +601,8 @@ export function ImportPage({
   const [live, setLive] = useState<Job>();
   const [attempt, retry] = useState(0);
   const [uncertain, setUncertain] = useState(false);
+  const [expanded, setExpanded] = useState<string>();
+  const [check, setCheck] = useState<Recheck>();
   const pending = useRef<AbortController | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useFeedback();
@@ -406,11 +619,15 @@ export function ImportPage({
       Array.isArray(v?.items) && v.items.every((j) => validJob(j, user)) && unique(v.items.map((j) => j.id)),
     [user],
   );
-  const validate = useCallback((v: Report) => !!id && validReport(v, id, user), [id, user]);
+  const validate = useCallback(
+    (v: Report) => !!id && validReport(v, id, user) && (!check || sameFailure(v, check)),
+    [id, user, check],
+  );
   const path = id && uuid(id) ? `${root}/${id}` : undefined;
   const list = useResource(api, id ? undefined : root, attempt, 15000, validJobs);
   const detail = useResource(api, path, attempt, 15000, validate);
   const report = detail.value;
+  const unresolved = check && !report?.items.find(({ item }) => item.id === check.item.id)?.retry?.job_id;
   const jobs = list.value?.items ?? [];
   const problem = id && !path ? tr("couldNotLoadDataTryAgain") : list.error || detail.error;
   const reread = useCallback(() => {
@@ -437,7 +654,7 @@ export function ImportPage({
     if (!report || !path) return;
     if (!active(report.job)) {
       setStep(5);
-      void refresh();
+      if (!check) void refresh();
       return;
     }
     // A terminal snapshot is a signal to fetch the committed item summaries.
@@ -461,7 +678,7 @@ export function ImportPage({
         j.created_at === report.job.created_at,
     );
     return stop;
-  }, [id, path, refresh, report, reread, user]);
+  }, [id, path, refresh, report, reread, user, check]);
   const job = live ?? report?.job;
   async function advance() {
     if (disabled || pending.current) return;
@@ -486,7 +703,7 @@ export function ImportPage({
       }
       if (step === 2) {
         const result = await post<Preview>("/preview", plan);
-        if (!catalog || !validPreview(result, catalog, selected, history, collision))
+        if (!catalog || !validPreview(result, catalog.items, selected, history, collision))
           throw new MessageError("importPlanChanged");
         setPreview(result);
       }
@@ -543,7 +760,7 @@ export function ImportPage({
     busy ||
     uncertain ||
     (!id && !list.value) ||
-    (!step && !grant && !/^[!-~]{8,4096}$/.test(pat)) ||
+    (!step && !grant && !validPat(pat)) ||
     (step === 1 && !selected.length) ||
     (step === 2 && selected.some((s) => !s.name.trim() || !namePart(s.owner))) ||
     (step === 3 && !preview) ||
@@ -579,12 +796,18 @@ export function ImportPage({
             {error}
           </p>
         )}
+        {check && unresolved && !expanded && (
+          <p role="alert" className="p-4 text-[var(--bad)]">
+            {check.item.target_owner}/{check.item.target_name} ·{" "}
+            {tr(check.conflict ? "importPlanChanged" : "importUnconfirmed")}
+          </p>
+        )}
         {problem && (
           <p role="alert" className="p-4 text-[var(--bad)]">
             {problem}
           </p>
         )}
-        {(problem || uncertain || stream === "stopped") && (
+        {(problem || uncertain || stream === "stopped" || (unresolved && report && !expanded)) && (
           <button
             className="j-btn m-4"
             disabled={busy}
@@ -802,13 +1025,51 @@ export function ImportPage({
                 {term(job.provider)} · {states[job.state]} ·{" "}
                 {job.cursor ? progress(job.cursor) : tr("importCounts", job.imported, job.skipped, job.failed)}
               </p>
-              {report.items.map(({ item, summary: s }) => (
-                <section key={item.id} className="grid min-w-0 gap-2 rounded-lg bg-[var(--bg2)] p-4">
+              {report.items.map(({ item, summary: s, retry }) => (
+                <section
+                  key={item.id}
+                  className="grid min-w-0 gap-2 rounded-lg bg-[var(--bg2)] p-4 [overflow-wrap:anywhere]"
+                >
                   <b>
                     {item.target_owner}/{item.target_name} · {states[item.state]}
                   </b>
                   <small>{item.source_url}</small>
                   {item.error && <p className="text-[var(--bad)]">{diagnostic(item.error)}</p>}
+                  {retry &&
+                    (retry.job_id ? (
+                      <a className="j-btn w-fit" data-retry-job={item.id} href={`#/imports/${retry.job_id}`}>
+                        {tr("viewRetryImport")} →
+                      </a>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          data-retry-item={item.id}
+                          aria-expanded={expanded === item.id}
+                          aria-controls={expanded === item.id ? `retry-${item.id}` : undefined}
+                          className="j-btn w-fit"
+                          disabled={busy}
+                          onClick={() => setExpanded(expanded === item.id ? undefined : item.id)}
+                        >
+                          {tr(expanded === item.id ? "close" : "retryImport")}
+                        </button>
+                        {expanded === item.id && (
+                          <ImportRetry
+                            api={api}
+                            report={report}
+                            item={item}
+                            retry={retry}
+                            busy={busy}
+                            lock={setBusy}
+                            recheck={(next) => {
+                              setExpanded(undefined);
+                              setCheck(next);
+                              reread();
+                            }}
+                          />
+                        )}
+                      </>
+                    ))}
                   {s && (
                     <>
                       <a className="text-[var(--brand)]" href={`#/r/${item.target_owner}~${item.target_name}`}>

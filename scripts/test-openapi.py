@@ -3462,6 +3462,31 @@ def exercise(spec, directory, admin, extra_secrets, password):
         imports['wait'](path, admin, lambda j: j['state'] not in ('queued', 'running'))
         report = call(path)
         assert report['job']['imported'] == 1 and len(report['items'][0]['summary']['contributors']) == 3
+        row, = report['items']
+        assert 'retry' not in row
+        retry = dict(plan, retry_item=row['item']['id'], collision='fail')
+        for endpoint in [preview, base]:
+            call(endpoint, dict(retry, collision='skip'), 400)
+            call(endpoint, retry, 404, token=member)
+            call(endpoint, retry, 409)
+        assert 'retry_item' in spec['components']['schemas']['ImportRequest']['properties']
+        assert 'retry' in spec['components']['schemas']['ImportResult']['properties']
+        assert set(spec['components']['schemas']['ImportRetry']['required']) == {'history', 'remote_id', 'job_id'}
+        failed = dict(plan, collision='fail', repositories=[dict(selection, name='retry-schema')])
+        confirmed = call(preview, failed)['confirmation']
+        Forge.on_fetch = lambda: setattr(Forge, 'account', imports['OTHER'])
+        parent = base + '/' + call(base, dict(failed, confirmation=confirmed), 202)['id']
+        imports['wait'](parent, admin, lambda j: j['state'] not in ('queued', 'running'))
+        Forge.account = imports['WRITER']
+        failed_row, = call(parent)['items']
+        assert failed_row['retry'] == dict(history=True, remote_id=snapshot['items'][0]['remote_id'], job_id=None)
+        retry = dict(failed, retry_item=failed_row['item']['id'])
+        ticket = call(base, dict(retry, confirmation=call(preview, retry)['confirmation']), 202)
+        assert call(parent)['items'][0]['retry']['job_id'] == ticket['id']
+        child = base + '/' + ticket['id']
+        imports['wait'](child, admin, lambda j: j['state'] not in ('queued', 'running'))
+        assert call(child)['job']['state'] == 'succeeded'
+        call(base, dict(retry, confirmation=ticket['confirmation']), 409)
         assert {'contributors', 'unclaimed'} <= set(spec['components']['schemas']['ImportSummary']['required'])
         print('Imports: TLS, Git publication, account logout during provider I/O, SSE, owner scope and audit rollback OK')
 

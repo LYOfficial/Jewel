@@ -988,8 +988,24 @@ filesystem quota: allow headroom for bursts, concurrent writes and SQLite
 growth. Monitor any separate mounts independently.
 
 On restart, completed repositories and cached pages are reused; an incomplete
-Git transfer restarts. Cancellation keeps published repositories. For a retry,
-submit a fresh preview with **跳过** to skip existing destinations.
+Git transfer restarts. Cancellation keeps published repositories.
+
+To retry one failure, open the failed batch under `#/imports`, select the
+failed repository, and supply a PAT for the same provider account. Check the
+current default branch, size, history choice and private destination. Confirm
+copy permission again for a read-only source. Preview and submit just this
+item. The API also accepts a fresh one-use authorization from the same account.
+The server retains the provider account ID for comparison after discarding
+the job credential. It checks the original repository ID, URL, owner, target
+name and history choice. Retry previews can reflect a new branch or size.
+
+If the reply is lost, reload the original report. The failed row links to
+the new job once accepted, even across a restart. Each failed item can start
+one job; if that job fails, retry from its own report. `import.retry` records
+the actor, original job and item, and new job. The earlier report keeps its
+original counts. Older jobs without an account record, cancelled batches and
+changed destinations require a new import. If publication recovery is pending,
+resolve it before retrying. Never delete an existing repository to make room.
 
 Keep `imports/` and `repos/` on the same filesystem with hard-link support.
 Before fetching, Jewel records the staging intent in `import_installs`.

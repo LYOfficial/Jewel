@@ -72,8 +72,13 @@ export default function ServersPage({
         title={tr("serverPool")}
         description={tr("connectOverSshToUseAServer")}
         action={
-          data.identity?.is_superadmin && (
+          data.identity?.is_superadmin === true && (
             <div className="flex flex-wrap gap-2">
+              {data.identity.user.kind === "human" && (
+                <a className="j-btn" href="#/servers/registries">
+                  {tr("registryCredentials")}
+                </a>
+              )}
               <a className="j-btn" href="#/servers/proxy">
                 {tr("domainsAndCertificates")}
               </a>

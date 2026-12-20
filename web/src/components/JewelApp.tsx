@@ -74,6 +74,7 @@ const teamApprovalRoute = /^\/team-approval\/[\w-]+$/;
 const ModelsPage = lazy(() => import("./HarnessPanel"));
 const EnginePanel = lazy(() => import("./EnginePanel").then((m) => ({ default: m.EnginePanel })));
 const ProxyPanel = lazy(() => import("./ProxyPanel").then((m) => ({ default: m.ProxyPanel })));
+const RegistriesPage = lazy(() => import("./RegistriesPage"));
 const ImportPage = lazy(() => import("./ImportPage").then((m) => ({ default: m.ImportPage })));
 const SearchResults = lazy(() => import("./SearchResults"));
 const UtilityPage = lazy(() => import("./UtilityPage"));
@@ -424,6 +425,7 @@ function pageLabel(path: string): Message {
   if (path === "/setup") return "initialSetup";
   if (path === "/states") return "statusComponents";
   if (path === "/servers/proxy") return "domainsAndCertificates";
+  if (path === "/servers/registries") return "registryCredentials";
   if (/^\/servers\/[^/]+\/engine$/.test(path)) return "containersAndImages";
   return navItems.find(([href]) => href === path || path.startsWith(`${href}/`))?.[2] ?? "pageNotFound";
 }
@@ -2885,6 +2887,12 @@ function Application() {
         servers={data.servers}
         refreshServers={refreshServers}
       />
+    );
+  else if (path === "/servers/registries")
+    content = data.identity?.is_superadmin === true && data.identity.user.kind === "human" ? (
+      <RegistriesPage key={data.identity.user.id} api={api} />
+    ) : (
+      <Empty title={tr("superAdministratorAccessRequired")} />
     );
   else if (path === "/servers/proxy")
     content = data.identity?.is_superadmin ? (

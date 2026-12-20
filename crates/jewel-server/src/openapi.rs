@@ -39,6 +39,15 @@ fn import_routes(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(imports::cancel))
 }
 
+fn registry_routes(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
+    router
+        .routes(
+            routes!(registry_pulls::list, registry_pulls::start).layer(DefaultBodyLimit::max(4096)),
+        )
+        .routes(routes!(registry_pulls::read))
+        .routes(routes!(registry_pulls::check).layer(DefaultBodyLimit::max(4096)))
+}
+
 fn accounts_and_servers(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
     router
         .routes(routes!(auth_status))
@@ -53,6 +62,9 @@ fn accounts_and_servers(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
                 .layer(DefaultBodyLimit::max(128 * 1024)),
         )
         .routes(routes!(enrollment::remove_key))
+        .routes(
+            routes!(registries::list, registries::change).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .routes(routes!(list_servers, create_server).layer(DefaultBodyLimit::max(128 * 1024)))
         .routes(routes!(enrollment::identity).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(probes::history))
@@ -294,6 +306,7 @@ fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
 pub(super) fn routes() -> (Router<Store>, OpenApi) {
     let router = accounts_and_servers(OpenApiRouter::default());
     let router = oauth_routes(router);
+    let router = registry_routes(router);
     let router = import_routes(router);
     let router = dashboard_routes(router);
     let router = deployment_routes(router);
@@ -322,6 +335,7 @@ pub(super) fn routes() -> (Router<Store>, OpenApi) {
         "EnrollmentLogin",
         "KeyRotationRequest",
         "ServerRevocationRequest",
+        "RegistryChange",
         "UpdateNode",
     ] {
         if let Some(RefOr::T(Schema::OneOf(variants))) = components.schemas.get_mut(name) {

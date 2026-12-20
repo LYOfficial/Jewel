@@ -121,7 +121,7 @@ impl Store {
                 CAST(e->>'$.actor' AS TEXT) AS actor,u.username,
                 CAST(coalesce(e->>'$.deployment_id',e->>'$.job_id',e->>'$.pull_request_id',e->>'$.pr_id',e->>'$.issue_id',
                          e->>'$.run_id',e->>'$.repository_id',e->>'$.server_id',e->>'$.organization_id',
-                         e->>'$.task_id',e->>'$.model_id',e->>'$.id') AS TEXT) AS resource_id
+                         e->>'$.task_id',e->>'$.model_id',e->>'$.registry_id',e->>'$.id') AS TEXT) AS resource_id
              FROM recent w LEFT JOIN users u ON u.id=(e->>'$.actor') ORDER BY w.id DESC",
         ).bind(last).fetch_all(&mut *tx).await?;
         tx.commit().await?;

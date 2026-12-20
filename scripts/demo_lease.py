@@ -156,6 +156,13 @@ def sweep(daemon):
             os.close(fd)
 
 
+def mark(path, daemon):
+    with (path / 'owner').open('x') as marker:
+        marker.write(record(path, daemon))
+        marker.flush()
+        os.fsync(marker.fileno())
+
+
 def begin(kind, keep=False):
     if kind not in ('install', 'e2e'):
         raise ValueError('Invalid acceptance type')
@@ -167,10 +174,7 @@ def begin(kind, keep=False):
     path = ROOT / name
     path.mkdir(mode=0o700)
     if not keep:
-        with (path / 'owner').open('x') as marker:
-            marker.write(record(path, daemon))
-            marker.flush()
-            os.fsync(marker.fileno())
+        mark(path, daemon)
     (path / 'work').mkdir(mode=0o700)
     return path
 

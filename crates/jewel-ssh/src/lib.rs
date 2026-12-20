@@ -178,6 +178,15 @@ impl SshConnectOptions {
         }
     }
 
+    /// The encrypted key envelope selected for this handshake. Callers can
+    /// compare it under a database write lock before disclosing a credential.
+    pub fn managed_revision(&self) -> Option<&[u8]> {
+        match &self.credential {
+            Credential::Managed(revision, _) => Some(revision),
+            _ => None,
+        }
+    }
+
     pub fn same_target(&self, other: &Self) -> bool {
         self.server == other.server
             && match (&self.credential, &other.credential) {
@@ -663,6 +672,29 @@ impl NodeSession {
         deadline: Duration,
         bytes_per_second: Option<std::num::NonZeroU32>,
     ) -> Result<RpcResponse<Value>, SshClientError> {
+        self.exchange(request, deadline, bytes_per_second, false)
+            .await
+    }
+
+    /// Require a single, unambiguous successful result object.
+    pub async fn request_object(
+        &mut self,
+        request: RpcRequest<Value>,
+        deadline: Duration,
+    ) -> Result<Value, SshClientError> {
+        self.exchange(request, deadline, None, true)
+            .await?
+            .result
+            .ok_or(SshClientError::ResponseMismatch)
+    }
+
+    async fn exchange(
+        &mut self,
+        request: RpcRequest<Value>,
+        deadline: Duration,
+        bytes_per_second: Option<std::num::NonZeroU32>,
+        strict: bool,
+    ) -> Result<RpcResponse<Value>, SshClientError> {
         let line = Bytes::from(encode_line(&request)?);
         let exchange = async {
             if let Some(rate) = bytes_per_second {
@@ -677,7 +709,7 @@ impl NodeSession {
             } else {
                 self.channel.data_bytes(line).await?;
             }
-            let reply = self.read_response().await?;
+            let reply = self.read_response(strict).await?;
             if reply.id != request.id {
                 return Err(SshClientError::ResponseMismatch);
             }
@@ -688,7 +720,7 @@ impl NodeSession {
             .map_err(|_| SshClientError::Timeout)?
     }
 
-    async fn read_response(&mut self) -> Result<RpcResponse<Value>, SshClientError> {
+    async fn read_response(&mut self, strict: bool) -> Result<RpcResponse<Value>, SshClientError> {
         let mut buffer = Vec::new();
         loop {
             let message = self
@@ -708,6 +740,12 @@ impl NodeSession {
                         .position(|byte| *byte == b'\n')
                         .map(|i| previous + i)
                     {
+                        if strict {
+                            if newline + 1 != buffer.len() {
+                                return Err(SshClientError::ResponseMismatch);
+                            }
+                            return object_reply(&buffer[..newline]);
+                        }
                         let line = String::from_utf8_lossy(&buffer[..newline]);
                         return decode_line(&line).map_err(SshClientError::Protocol);
                     }
@@ -742,6 +780,48 @@ impl NodeSession {
         self.stop_forwarding().await;
         self.channel.close().await.map_err(SshClientError::Ssh)
     }
+}
+
+// Capabilities and pull receipts are authorization or completion evidence.
+// Reject ambiguous fields before converting the object to serde_json::Value.
+fn object_reply(bytes: &[u8]) -> Result<RpcResponse<Value>, SshClientError> {
+    use serde::de::{MapAccess, Visitor};
+    struct Fields;
+    impl<'de> Visitor<'de> for Fields {
+        type Value = Value;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("node result object")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+            let mut fields = serde_json::Map::new();
+            while let Some((key, value)) = map.next_entry()? {
+                if fields.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate node result field"));
+                }
+            }
+            Ok(Value::Object(fields))
+        }
+    }
+    fn result<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+        d.deserialize_map(Fields)
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        id: u64,
+        #[serde(deserialize_with = "result")]
+        result: Value,
+    }
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(SshClientError::ResponseMismatch);
+    }
+    let reply: Reply =
+        serde_json::from_slice(bytes).map_err(|_| SshClientError::ResponseMismatch)?;
+    Ok(RpcResponse {
+        id: reply.id,
+        result: Some(reply.result),
+        error: None,
+    })
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

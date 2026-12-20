@@ -180,6 +180,33 @@ struct Source {
     plan: jewel_actions::GeneratedDeploymentPlan,
 }
 
+impl Source {
+    fn pin_images(
+        &self,
+        context: &mut jewel_store::ReleaseContext,
+    ) -> Result<Option<jewel_store::DigestImages>, Response> {
+        if self.plan.strategy != jewel_actions::DeployStrategy::ComposeDigest {
+            return Ok(None);
+        }
+        let invalid = || store_error(StoreError::InvalidValue("deployment config".into()));
+        let ([step], [rollback]) = (
+            self.plan.steps.as_slice(),
+            self.plan.rollback_steps.as_slice(),
+        ) else {
+            return Err(invalid());
+        };
+        let images = jewel_store::DigestImages {
+            service: step.command.get(9).ok_or_else(invalid)?.clone(),
+            image: step.command.get(10).ok_or_else(invalid)?.clone(),
+            rollback_image: rollback.command.get(10).ok_or_else(invalid)?.clone(),
+        };
+        context
+            .require_digest(images.clone())
+            .map_err(release_error)?;
+        Ok(Some(images))
+    }
+}
+
 async fn source(
     context: &jewel_store::ReleaseContext,
     server_id: String,
@@ -242,6 +269,8 @@ struct ReleaseEstimate {
 pub(super) struct ReleasePreview {
     expected: ReleasePin,
     strategy: jewel_actions::DeployStrategy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    digest_images: Option<jewel_store::DigestImages>,
     require_approval: bool,
     timeout_seconds: u64,
     steps: usize,
@@ -335,7 +364,7 @@ pub(super) async fn preview(
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let reader = ReplayReader::capture(Some(server_access::member_session(&auth, &headers)?))
         .map_err(store_error)?;
-    let (context, target) = store
+    let (mut context, target) = store
         .release_context(
             reader,
             &run,
@@ -367,6 +396,7 @@ pub(super) async fn preview(
         Transport::Relay
     };
     let source = source(&context, request.server_id, None, initial).await?;
+    let digest_images = source.pin_images(&mut context)?;
     let link = target
         .last_probe
         .as_ref()
@@ -404,6 +434,7 @@ pub(super) async fn preview(
     Ok(private_json(ReleasePreview {
         expected: pin,
         strategy: plan.strategy,
+        digest_images,
         require_approval: plan.require_approval,
         timeout_seconds: plan.timeout_seconds,
         steps: plan.steps.len(),
@@ -434,12 +465,16 @@ pub(super) async fn bind(
         .map(|p| p.transport)
         .unwrap_or_default();
     let git_build = transport == Transport::GitBuild;
-    let (context, _) = store
+    let (mut context, _) = store
         .release_context(reader, &run, &request.server_id, git_build)
         .await
         .map_err(release_error)?;
-    let Source { repo, pin, plan } =
-        source(&context, request.server_id, request.expected, transport).await?;
+    let pinned = request.expected.is_some();
+    let source = source(&context, request.server_id, request.expected, transport).await?;
+    if source.pin_images(&mut context)?.is_some() && !pinned {
+        return Err(changed());
+    }
+    let Source { repo, pin, plan } = source;
     let approval = request.require_approval || plan.require_approval;
     // Lock the branch before acquiring the SQLite writer. Git only verifies;
     // after SQLite commits its receipt is authoritative even if unlocking fails.

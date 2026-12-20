@@ -44,6 +44,42 @@ fn local() -> Result<Engine> {
     })
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(super) async fn cached_image(reference: &str) -> Result<String> {
+    if jewel_core::registry::digest_repository(reference).is_none() {
+        return Err(Error::Engine);
+    }
+    let bytes = local()?
+        .request(reqwest::Method::GET, &format!("/images/{reference}/json"))
+        .await?;
+    super::registry_pull::inspect(&bytes, reference).ok_or(Error::Engine)
+}
+
+#[cfg(not(any(target_os = "linux", test)))]
+pub(super) async fn cached_image(_: &str) -> Result<String> {
+    Err(Error::Disabled)
+}
+
+pub(super) async fn project_containers(project: &str) -> Result<Value> {
+    let filters = json!({"label":[format!("com.docker.compose.project={project}")]}).to_string();
+    let mut url =
+        reqwest::Url::parse("http://localhost/containers/json?all=1").map_err(|_| Error::Engine)?;
+    url.query_pairs_mut().append_pair("filters", &filters);
+    local()?
+        .get(&format!(
+            "/containers/json?{}",
+            url.query().ok_or(Error::Engine)?
+        ))
+        .await
+}
+
+pub(super) async fn inspect_container(id: &str) -> Result<Value> {
+    if !hex_id(id) {
+        return Err(Error::Engine);
+    }
+    local()?.get(&format!("/containers/{id}/json")).await
+}
+
 pub(super) async fn probe() -> Option<bool> {
     let info = tokio::time::timeout(Duration::from_secs(2), execute(Op::Info, Params::default()))
         .await

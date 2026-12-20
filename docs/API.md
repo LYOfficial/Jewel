@@ -73,7 +73,7 @@ inside an already opened SSE stream or the final inner receipt of an HTTP 202
 node transfer. HEAD responses have no body.
 
 After `cargo build --workspace --locked`, run `uv run --no-project --with
-openapi-spec-validator==0.8.5 python scripts/test-openapi.py` to validate the
+openapi-spec-validator==0.8.5 --with paramiko==5.1.0 python scripts/test-openapi.py` to validate the
 document, exercise the local operations and check denial paths for 21 remote
 operations. For the latter's successful requests and responses, install
 `jsonschema==4.26.0` for Python 3 and run `JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`
@@ -756,6 +756,66 @@ Server notifications use `title` for the server name, `context` for the role and
 
 Only a superadmin may appoint or edit managers. Managers cannot change their own rights. `manage` allows permissions and node installation, `operate` permits Docker operations, either allows probes. `can_use` selects workers; `deploy` permits managed release binding to a deployment host. No right implies another. Members cannot delegate execution for organization repositories. Enrollment and manual deployment plans require a superadmin session. Automation tokens cannot administer hosts or receive grants.
 
+### Registry pull credentials
+
+`GET /api/v1/admin/registries` requires a human superadmin session. The result is
+`{revision,last_operation,items:[{repository,updated_at,version}]}` in repository
+order. `updated_at` is UTC. `revision` is specific to that session. `last_operation`
+is the most recent committed operation ID or `null` before the first change.
+Neither username nor secret is returned.
+
+`POST` to the same path accepts a JSON object up to 16384 bytes. For `save` send
+`{action,repository,expected_revision,operation_id,username,secret}`. For `remove`
+omit both credential fields. Use the exact catalog revision and a fresh canonical
+lowercase UUIDv4 per operation. A save at an existing path replaces both values.
+The username (1–128 bytes, no colon) and secret (1–4096 bytes) must consist of
+visible ASCII characters without spaces. Up to 32 repositories may be configured.
+
+Use a lowercase DNS name with multiple labels and a path of at least two
+components, e.g. `ghcr.io/acme/site`. Separate runs of lowercase letters or digits
+inside components with a single `.`, `_` or `-`. The entire name is at most 255
+bytes. Do not supply a URL, IP address, port, tag or digest.
+
+Success returns the updated catalog (200, `private, no-store`). Invalid values
+return 400; unknown removal targets 404; stale revisions, duplicate operations or
+a full catalog 409 `registry_changed`; unexpected fields 422. After a missing or
+uncertain response, GET the catalog. Check the operation ID, revision and the
+exact entry's changed version or absence. A later operation can supersede that
+receipt. Do not replay a POST. See [operational guidance](OPERATIONS.md#registry-pull-credentials).
+
+### Registry pulls
+
+All four operations require a human superadmin session. Successful replies are
+200, `private, no-store`. Both POST bodies are JSON objects up to 4096 bytes.
+
+* `GET /api/v1/admin/registry-pulls` returns `{targets,items}`. Each target is
+  `{server_id,name,repository}`. Only currently configured, ready destinations
+  with a dedicated key and either a saved credential or a pending operation
+  appear. Only the latter's status can be checked after credential removal.
+  The list is advisory;
+  the server checks node capability over pinned SSH before admission. `items`
+  contains pending receipts and up to 20 recent completed operations.
+* `POST /api/v1/admin/registry-pulls` accepts
+  `{operation_id,server_id,repository,digest,version,revision,confirm:true}`.
+  Use a fresh canonical lowercase UUIDv4, an exact target pair, the credential
+  `version` and the same session's catalog `revision`. `digest` is a manifest
+  digest (`sha256:` and 64 lowercase hex characters), never a tag or image ID.
+  Missing local authorization returns 403. Changed pins, a busy target or
+  replay return 409. An unavailable or incompatible node can return 502.
+* `GET /api/v1/admin/registry-pulls/{operation_id}` reads the durable receipt
+  without contacting a node. If a reply is lost, read this first. A 404 does
+  not prove that an in-flight request cannot still be admitted. Do not resend.
+* `POST /api/v1/admin/registry-pulls/{operation_id}/check` accepts `{}`. For
+  pending work it requests the node journal with no registry credential. The
+  node can fence late delivery by sealing a missing operation as failed. A
+  terminal receipt is returned locally. This never initiates another pull.
+
+A receipt contains `{operation_id,server_id,repository,digest,version,state,
+created_at,image_id}`. Only `verified` includes a non-null `image_id` (the full
+image configuration digest). `failed` means the pull could not be verified;
+some data may remain cached. `pending` requires further reconciliation. See
+[target setup and recovery](OPERATIONS.md#pre-pull-an-image-by-digest).
+
 ### Container operations
 
 `POST /api/v1/servers/{id}/docker` accepts `{"method":"ps"}` on a ready, pinned `deploy` host. `info`, `df`, `ps`, `images.ls`, `volumes.ls` and `networks.ls` read the deployment Engine. Specifying a caller-controlled `managed` flag or `pins` is invalid.
@@ -1230,7 +1290,11 @@ Upgraded Linux nodes return RPC error `-32011` if Git staging would exceed 256 M
 
 `"transport":"auto"` is a human-superadmin preview option only. When both methods are available, `estimate.comparison` contains `relay` and `git-build`, each with `wire_bytes` and `estimate_ms`. The faster estimate wins. A tie, missing link sample, unsupported node or oversized Git snapshot selects relay. The response `transport` and `expected` describe only the selected method. Review the scope and send back that exact `expected`; `expected.transport:"auto"` is rejected (422). A future probe or merge cannot silently enable Git on a relay binding.
 
-Send the complete `expected` object back unchanged on bind. A different target, default branch, commit or config digest returns 409 `release_preview_changed`; refresh and review again. Legacy clients may omit `expected` to bind the current configuration directly; null or an incomplete object returns 422. Neither a preview nor an estimate reserves a target or grants permission.
+Send the complete `expected` object back unchanged on bind. A different target, default branch, commit or config digest returns 409 `release_preview_changed`; refresh and review again. Legacy clients may omit `expected` for `script`, `systemd` or `compose`; null or an incomplete object returns 422. Neither a preview nor an estimate reserves a target or grants permission.
+
+For `strategy:"compose_digest"`, only a signed-in human superadmin can preview or bind. The preview includes `digest_images:{service,image,rollback_image}` with both full manifest references, one forward step, one rollback step and `require_approval:true`. Check both references, then bind with the original `expected` (409 if omitted). Do not submit `digest_images` in the request (422). The binding transaction records the pair in `release.bound`. Approval after merge is mandatory even if the client requests `false`.
+
+Preview and binding require numeric `1` for `compose_digest`, `compose_preflight`, `deployment_policy` and `port_audit` on the target probe (409 with `compose_digest_unavailable` in the diagnostic). Execution checks the live SSH node before transfer. The [offline switch](OPERATIONS.md#switch-a-single-compose-service-by-digest) uses the existing archive or Git transport and never sends registry credentials. Preview does not inspect the target cache. Standalone `/deployments/{id}/plan` rejects this strategy and `/execute` rejects the internal switch operation (400).
 
 Preview accepts up to 4 KiB and binding up to 16 KiB. Both require the original human session. Preview rechecks the caller, repository and target after cost estimation. Binding holds the reviewed direct branch at its commit while the write transaction verifies the session, role, repository generation, target and applicable permissions, then stores the binding, optional Git grant and audit together. All three success responses use `private, no-store`. Automation may read the binding but cannot preview or bind. If a binding reply is lost or inconsistent, read `GET …/release` before deciding what to do; never replay the write automatically.
 

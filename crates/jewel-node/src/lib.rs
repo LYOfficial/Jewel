@@ -24,6 +24,8 @@ mod git_build;
 mod job_artifacts;
 mod listeners;
 pub use listeners::{Inventory as ListenerInventory, PortAudit, PortPolicy};
+#[cfg(any(target_os = "linux", test))]
+mod registry_pull;
 mod release_archives;
 mod runtime;
 mod sandbox;
@@ -456,6 +458,8 @@ pub struct NodeInfo {
     #[serde(default)]
     pub docker_rpc: u8,
     #[serde(default)]
+    pub registry_pull: u8,
+    #[serde(default)]
     pub image_retention: u8,
     #[serde(default)]
     pub docker_df: u8,
@@ -463,6 +467,8 @@ pub struct NodeInfo {
     pub cache_probe: u8,
     #[serde(default)]
     pub compose_preflight: u8,
+    #[serde(default)]
+    pub compose_digest: u8,
     #[serde(default)]
     pub deployment_policy: u8,
     #[serde(default)]
@@ -935,10 +941,12 @@ pub async fn node_info() -> NodeInfo {
         docker: docker_rootless.is_some(),
         docker_rootless,
         docker_rpc: 2,
+        registry_pull: u8::from(cfg!(target_os = "linux")),
         image_retention: 1,
         docker_df: 1,
         cache_probe: u8::from(cfg!(unix)),
         compose_preflight: 1,
+        compose_digest: u8::from(cfg!(target_os = "linux")),
         deployment_policy: 1,
         manual_fence: 1,
         proxy_verify: 1,
@@ -1396,6 +1404,10 @@ pub async fn dispatch_request(
         .map_err(|error| NodeRequestError::InvalidParams(error.to_string())),
         "node.info" => serde_json::to_value(node_info().await)
             .map_err(|error| NodeRequestError::InvalidParams(error.to_string())),
+        #[cfg(target_os = "linux")]
+        "registry.pull" | "registry.status" => {
+            registry_pull::dispatch(&request.method, request.params).await
+        }
         "node.build_cache" if cfg!(unix) && request.params == serde_json::json!({}) => {
             engine::cache_probe()
                 .await
@@ -1786,6 +1798,12 @@ impl DeploymentPlan {
             .iter()
             .chain(&self.rollback_steps)
             .any(compose::is_compose)
+    }
+
+    pub fn uses_digest(&self) -> bool {
+        self.steps.iter().chain(&self.rollback_steps).any(|step| {
+            compose::is_compose(step) && step.command.get(8).is_some_and(|s| s == "jewel-digest")
+        })
     }
 }
 
@@ -2266,6 +2284,12 @@ fn deployment_path(deployment_id: &str) -> Result<PathBuf, String> {
 
 pub fn validate_deployment_plan(request: &DeployPlanRequest) -> Result<(), String> {
     deployment_path(&request.deployment_id)?;
+    if request.plan.uses_digest() {
+        validate_digest_plan(&request.plan)?;
+        if request.port_policy.is_none() {
+            return Err("Compose digest requires port audit".into());
+        }
+    }
     if let Some(policy) = &request.port_policy {
         if policy.declared.len() > 32 || policy.declared.contains(&0) {
             return Err("invalid deployment port policy".into());
@@ -2305,6 +2329,65 @@ pub fn validate_deployment_plan(request: &DeployPlanRequest) -> Result<(), Strin
         .chain(&request.plan.rollback_health_check)
     {
         check.validate()?;
+    }
+    Ok(())
+}
+
+// The marker is internal to the node, never a Docker subcommand. Pin the
+// forward and rollback halves together before journaling any side effect.
+fn validate_digest_plan(plan: &DeploymentPlan) -> Result<(), String> {
+    use jewel_core::registry::digest_repository;
+    const INVALID: &str = "invalid Compose digest plan";
+    let ([forward], [rollback]) = (plan.steps.as_slice(), plan.rollback_steps.as_slice()) else {
+        return Err(INVALID.into());
+    };
+    let [docker, compose, directory, dir, project, name, file, path, marker, service, image] =
+        forward.command.as_slice()
+    else {
+        return Err(INVALID.into());
+    };
+    let identifier = |v: &str| {
+        (1..=63).contains(&v.len())
+            && v.bytes().enumerate().all(|(i, b)| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && matches!(b, b'_' | b'-'))
+            })
+    };
+    let Some(old) = rollback.command.get(10) else {
+        return Err(INVALID.into());
+    };
+    if forward.id != "switch"
+        || rollback.id != "rollback"
+        || docker != "docker"
+        || compose != "compose"
+        || directory != "--project-directory"
+        || project != "--project-name"
+        || file != "-f"
+        || marker != "jewel-digest"
+        || !identifier(name)
+        || !identifier(service)
+        || !dir.starts_with('/')
+        || dir == "/"
+        || !path.starts_with(&format!("{}/", dir.strip_suffix('/').unwrap_or(dir)))
+        || path[1..].split('/').any(|s| matches!(s, "" | "." | ".."))
+        || path
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\\' | ':'))
+        || rollback.command.len() != 11
+        || rollback.command[..10] != forward.command[..10]
+        || plan.health_check.is_none()
+        || plan.rollback_health_check.is_none()
+        || forward.environment != rollback.environment
+        || forward.environment.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "JEWEL_ARCHIVE_SHA256" | "JEWEL_REVISION" | "JEWEL_ROLLBACK_REVISION"
+            )
+        })
+        || image == old
+        || digest_repository(image).is_none()
+        || digest_repository(image) != digest_repository(old)
+    {
+        return Err(INVALID.into());
     }
     Ok(())
 }
@@ -2460,7 +2543,7 @@ async fn rollback(
     journal.last_error = Some(reason.clone());
     journal.failure_phase = Some(phase.into());
     journal.pending_action = None;
-    let has_rollback = !plan.rollback_steps.is_empty();
+    let has_rollback = !plan.rollback_steps.is_empty() && projects.rollback_needed();
     journal.state = if has_rollback {
         "rolling_back"
     } else {
@@ -2487,6 +2570,7 @@ async fn rollback(
                     .await
                     .map_err(|error| format!("health: {error}"))?;
             }
+            projects.verify(true).await?;
             Ok::<_, String>(())
         }
         .await;
@@ -2651,6 +2735,13 @@ async fn execute_plan(
         journal.begin_action(&path, PendingAction::VerifyProxy)?;
         if let Err(reason) =
             guarded_action(&request.deployment_id, deadline, gate.verify(&journal)).await
+        {
+            return rollback(&path, &request.plan, &projects, journal, "verify", reason).await;
+        }
+    }
+    if request.plan.uses_digest() {
+        if let Err(reason) =
+            guarded_action(&request.deployment_id, deadline, projects.verify(false)).await
         {
             return rollback(&path, &request.plan, &projects, journal, "verify", reason).await;
         }
@@ -3092,6 +3183,8 @@ mod tests {
         }))
         .unwrap();
         assert_eq!((node.docker_rpc, node.compose_preflight), (0, 0));
+        assert_eq!(node.registry_pull, 0);
+        assert_eq!(node.compose_digest, 0);
         assert_eq!(node.image_retention, 0);
         assert_eq!(node.docker_df, 0);
         assert_eq!(node.cache_probe, 0);

@@ -12,6 +12,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -1177,6 +1178,450 @@ def check_code_refs(bare, git, path, user, head):
     run('symbolic-ref', '--delete', 'refs/tags/alias')
     run('symbolic-ref', '--delete', 'refs/heads/alias')
     print('Code reads: direct refs, exact commits, hidden checkpoints, aliases and replace refs OK')
+
+
+def check_compose_digest(browser, directory, admin):
+    base = api.__globals__['base']
+    identity = api('auth/me', token=admin)['identity']
+    assert identity['is_superadmin'] and identity['user']['username'] == 'admin'
+    api('repositories', dict(owner='admin', name='digest'), admin, 201)
+    target = api('servers', dict(name='deploy', role='deploy', host='localhost', user='demo', region='east'), admin, 201)['id']
+    repository = 'registry.example.org/acme/' + 'service' * 32
+    prefix = repository + '@sha256:'
+    images = dict(service='frontend', image=prefix + 'a' * 64, rollback_image=prefix + 'b' * 64)
+    updated = dict(images, image=prefix + 'c' * 64)
+
+    def policy(refs, head=''):
+        health = dict(kind='http', host='127.0.0.1', port=8080, path='/healthz')
+        deploy = dict(refs, strategy='compose_digest', require_approval=True, timeout_seconds=60,
+                      project_dir='/srv/digest', project_name='digest', compose_file='compose.yml',
+                      health=health, rollback_health=health)
+        config = json.dumps(dict(deploy=deploy)) + '\n'
+        change = dict(path='.jewel/jewel.yml', content=config, create_only=not head)
+        branch = dict(branch='candidate', create_from='main') if head else dict(branch='main', initialize=True)
+        body = dict(branch, expected_head=head, message='Pin Compose images', changes=[change])
+        revision = api('repositories/admin/digest/commit', body, admin, 201)['commit_id']
+        return dict(branch='main', revision=revision, server_id=target, config_digest=hashlib.sha256(config.encode()).hexdigest())
+
+    pin = policy(images)
+    task = api('tasks', dict(owner='admin', repository='digest', title='Review Compose images'), admin, 201)['id']
+    run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    path = f'runs/{run}/release'
+    binding = base + '/api/v1/' + path
+    preview = binding + '/preview'
+    # Simulate readiness and capabilities locally. Nothing is dispatched to a node.
+    node = dict(os='linux', arch='x86_64', docker=True, compose_preflight=1, deployment_policy=1, port_audit=1)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("UPDATE servers SET host_key_confirmed=1,status='ready' WHERE id=?", (target,))
+        db.execute('INSERT INTO server_probes(server_id,last_probe) VALUES(?,?)', (target, json.dumps(dict(node=node))))
+
+    storage = dict(cookies=[], origins=[dict(origin=base, localStorage=[dict(name='jewel_token', value=admin)])])
+    context = browser.new_context(storage_state=storage, viewport=dict(width=360, height=844))
+    page = context.new_page()
+    errors, writes = [], []
+    page.on('pageerror', lambda e: errors.append(str(e)))
+    page.on('request', lambda r: writes.append(r.post_data_json) if r.url == binding and r.method == 'POST' else None)
+    page.goto(base + '/#/run/' + run)
+    language = page.locator('select:has(option[value="zh-TW"])').first
+    language.select_option('zh-CN')
+    choice = page.get_by_label(m['selectDeployTarget'], exact=True)
+    submit = page.get_by_role('button', name=m['bindDeployTarget'], exact=True)
+    refresh = page.get_by_role('button', name=m['refreshReleasePreview'], exact=True)
+    summary = page.get_by_role('region', name=m['releasePreview'], exact=True)
+    with page.expect_response(preview) as legacy:
+        choice.press('ArrowDown')
+    assert legacy.value.status == 409 and 'compose_digest_unavailable' in legacy.value.json()['error']
+    expect(choice).to_have_value(target)
+    expect(refresh).to_be_enabled()
+    expect(submit).to_be_disabled()
+    expect(summary).to_have_count(0)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute('UPDATE server_probes SET last_probe=? WHERE server_id=?',
+                   (json.dumps(dict(node=dict(node, compose_digest=1))), target))
+
+    def review(expected, refs):
+        with page.expect_response(preview) as result:
+            refresh.press('Enter')
+        assert result.value.status == 200 and 'no-store' in result.value.headers['cache-control']
+        plan = result.value.json()
+        assert plan['strategy'] == 'compose_digest' and plan['require_approval'] is True
+        assert plan['digest_images'] == refs and plan['expected'] == expected
+        expect(summary).to_contain_text(expected['revision'][:12])
+        expect(submit).to_be_enabled()
+        return plan
+
+    plan = review(pin, images)
+    assert api(path, dict(server_id=target, require_approval=True), admin, 409)['code'] == 'release_preview_changed'
+    fields = [('service', 'releaseService'), ('image', 'releaseNewImage'), ('rollback_image', 'releaseRollbackImage')]
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        words = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        language.select_option(locale)
+        panel = page.get_by_role('region', name=words['releasePreview'], exact=True)
+        approval = page.get_by_role('checkbox', name=words['requireDeploymentApproval'], exact=True)
+        for width in (360, 390, 1440):
+            page.set_viewport_size(dict(width=width, height=900 if width == 1440 else 844))
+            expect(panel.get_by_role('heading')).to_contain_text('Docker Compose')
+            expect(panel).to_contain_text(words['releaseCacheOnly'])
+            expect(panel).to_contain_text(words['releasePlanCounts'].format(1, 1, 60))
+            expect(panel).to_contain_text(words['releaseForcedApproval'])
+            for key, label in fields:
+                value = panel.locator('p').filter(has_text=words[label]).locator('code')
+                expect(value).to_have_text(images[key])
+                expect(value).to_be_visible()
+            expect(approval).to_be_checked()
+            expect(approval).to_be_disabled()
+            expect(page.get_by_label(words['selectDeployTarget'], exact=True)).to_have_value(target)
+            expect(page.get_by_label(words['releaseTransport'], exact=True)).to_have_value('relay')
+            assert panel.evaluate('''el => document.documentElement.scrollWidth <= innerWidth &&
+                [el, ...el.querySelectorAll('p')].every(p =>
+                    p.scrollWidth <= p.clientWidth && p.scrollHeight <= p.clientHeight)'''), (locale, width)
+
+    # A malformed refresh must also discard the last usable preview.
+    invalid = [dict(require_approval=False), dict(strategy='compose'), dict(steps=2), dict(rollback_steps=0),
+               dict(digest_images=None), dict(digest_images=dict(images, service='-invalid')),
+               dict(digest_images=dict(images, extra='unreviewed')),
+               dict(digest_images=dict(service=images['service'], image=images['image'])),
+               dict(digest_images=dict(images, image=repository + ':latest')),
+               dict(digest_images=dict(images, rollback_image=images['rollback_image'][:-1])),
+               dict(digest_images=dict(images, rollback_image=images['image'])),
+               dict(digest_images=dict(images, rollback_image=images['rollback_image'].replace('acme/', 'other/')))]
+    for change in invalid:
+        page.route(preview, lambda route, *, bad=dict(plan, **change): route.fulfill(json=bad), times=1)
+        with page.expect_response(preview) as response:
+            refresh.press('Enter')
+        assert response.value.json() == dict(plan, **change)
+        expect(page.get_by_role('alert').filter(has_text=m['releaseEstimateFailed'])).to_be_visible()
+        expect(summary).to_have_count(0)
+        expect(submit).to_be_disabled()
+    assert not writes
+    api(path, token=admin, status=404)
+    review(pin, images)
+    # Advance only the fixture's bare default branch after the administrator reviewed it.
+    current = policy(updated, pin['revision'])
+    subprocess.run(['git', 'update-ref', 'refs/heads/main', current['revision'], pin['revision']],
+                   cwd=directory / 'repos/admin/digest.git', check=True)
+    page.set_viewport_size(dict(width=390, height=844))
+    page.get_by_label(m['releaseTransport'], exact=True).press('Tab')
+    expect(submit).to_be_focused()
+    with page.expect_response(binding) as stale:
+        page.keyboard.press('Enter')
+    assert stale.value.status == 409 and stale.value.json()['code'] == 'release_preview_changed'
+    expect(page.get_by_role('alert').filter(has_text=m['releasePreviewChanged'])).to_be_visible()
+    expect(summary).to_have_count(0)
+    expect(submit).to_be_disabled()
+    api(path, token=admin, status=404)
+    review(current, updated)
+    expect(summary.get_by_text(updated['image'], exact=True)).to_be_visible()
+    expect(summary.get_by_text(updated['rollback_image'], exact=True)).to_be_visible()
+    expect(summary.get_by_text(images['image'], exact=True)).to_have_count(0)
+    with page.expect_response(binding) as bound:
+        submit.press('Enter')
+    assert bound.value.status == 200
+    receipt = bound.value.json()
+    assert receipt['run_id'] == run and receipt['server_id'] == target and receipt['phase'] == 'bound'
+    assert receipt['require_approval'] is True and receipt['config_digest'] == current['config_digest']
+    assert receipt['transport'] == 'relay' and receipt['deployment_id'] is None
+    notice = page.get_by_text(m['deployAfterApproval'].format('deploy · east'), exact=True)
+    expect(notice).to_be_visible()
+    with page.expect_response(binding) as reread:
+        page.reload()
+    assert reread.value.request.method == 'GET' and reread.value.json() == receipt == api(path, token=admin)
+    expect(notice).to_be_visible()
+    expect(submit).to_have_count(0)
+    assert writes == [dict(server_id=target, expected=p, require_approval=True) for p in (pin, current)]
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        (event,), = db.execute("""SELECT event FROM audit_log WHERE event->>'$.event'='release.bound'
+                                  AND event->>'$.run_id'=?""", (run,)).fetchall()
+    audit = json.loads(event)
+    assert audit['actor'] == identity['user']['id'] and audit['digest_images'] == updated
+    assert audit['require_approval'] is True and audit['config_digest'] == current['config_digest']
+    assert not errors, errors
+    context.close()
+    print('Compose digest: original admin, 3 locales x 360/390/1440, full refs, keyboard, forced approval, '
+          f'old node, {len(invalid)} invalid previews, missing/stale pin 409, binding, reload and audit OK')
+
+
+def check_registry_pulls(browser, directory, admin, extra_secrets):
+    from registry_fixture import registry_peer
+
+    base = api.__globals__['base']
+    endpoint = base + '/api/v1/admin/registry-pulls'
+    storage = dict(cookies=[], origins=[dict(origin=base, localStorage=[dict(name='jewel_token', value=admin)])])
+    errors, writes, reads = [], [], []
+    with registry_peer(directory, fixture['Provider'], extra_secrets) as peer:
+        peer.save(api, admin)
+        context = browser.new_context(storage_state=storage, viewport=dict(width=390, height=844))
+        page = context.new_page()
+        page.on('pageerror', lambda e: errors.append(type(e).__name__))
+        page.on('request', lambda r: (writes if r.method == 'POST' else reads).append(r.url)
+                if r.url.startswith(endpoint) else None)
+        page.goto(base + '/#/servers')
+        page.locator('a[href="#/servers/registries"]').press('Enter')
+        start = page.locator(f'[data-registry-pull="{peer.repository}"]')
+        dialog = page.locator('#registry-pull-dialog[open]')
+        field = dialog.locator('#registry-pull-digest')
+        confirm = dialog.locator('#registry-pull-confirm')
+        panel = page.locator('#registry-pulls')
+
+        def review(words=m):
+            start.press('Enter')
+            expect(field).to_be_focused()
+            expect(dialog.locator('select')).to_have_value(peer.server_id)
+            for invalid in ['latest', peer.digest.upper(), peer.digest[:-1]]:
+                field.fill(invalid)
+                expect(dialog.locator('#registry-pull-next')).to_be_disabled()
+            field.fill(peer.digest)
+            field.press('Enter')
+            expect(dialog.get_by_text(words['registryPullSend'], exact=True)).to_be_visible()
+            for value in (peer.server_id, peer.name, peer.repository, peer.digest):
+                expect(dialog.get_by_text(value, exact=True)).to_be_visible()
+            assert dialog.evaluate('el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= innerWidth')
+            return dialog.locator('code').last.inner_text()
+
+        for locale, width in [('en', 360), ('zh-TW', 1440), ('zh-CN', 390)]:
+            words = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+            page.set_viewport_size(dict(width=width, height=900 if width > 820 else 844))
+            page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+            expect(start).to_have_text(words['registryPull'])
+            review(words)
+            if width < 820:
+                assert min(start.bounding_box()['height'], confirm.bounding_box()['height']) >= 44
+            page.keyboard.press('Escape')
+            expect(dialog).to_have_count(0)
+        assert not writes
+        review()
+        peer.save(api, admin)
+        with page.expect_response(endpoint) as response:
+            confirm.click()
+        assert response.value.status == 409 and not peer.calls
+        expect(panel.get_by_role('alert')).to_have_text(m['registryChanged'])
+        page.locator('main').get_by_role('button', name=m['refresh'], exact=True).click()
+        expect(start).to_be_enabled()
+
+        def lose(route):
+            assert route.request.method == 'POST' and route.fetch().status == 200
+            route.abort()
+
+        operation = review()
+        detail = endpoint + '/' + operation
+        result = panel.locator(f'[data-operation-id="{operation}"]')
+        page.route(endpoint, lose, times=1)
+        page.route(detail, lambda route: route.abort(), times=1)
+        confirm.press('Enter')
+        expect(result).to_have_attribute('data-state', 'unknown')
+        expect(start).to_be_disabled()
+        result.locator('[data-pull-read]').press('Enter')
+        expect(result).to_have_attribute('data-state', 'verified')
+        expect(result.get_by_text(peer.image, exact=True)).to_be_visible()
+        assert reads.count(detail) == 2 and peer.calls == [('registry.pull', operation)]
+        peer.mode = 'disconnect'
+        second = review()
+        confirm.click()
+        pending = panel.locator(f'[data-operation-id="{second}"]')
+        expect(pending).to_have_attribute('data-state', 'pending')
+        page.reload()
+        expect(result).to_have_attribute('data-state', 'verified')
+        expect(pending).to_have_attribute('data-state', 'pending')
+        expect(start).to_be_disabled()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        catalog = api('admin/registries', token=admin)
+        api('admin/registries', dict(action='remove', repository=peer.repository, operation_id=str(uuid4()),
+                                     expected_revision=catalog['revision']), admin)
+        page.reload()
+        expect(pending.locator('[data-pull-check]')).to_be_enabled()
+        expect(start).to_have_count(0)
+        peer.mode = 'failed'
+        check = endpoint + '/' + second + '/check'
+        page.route(check, lose, times=1)
+        pending.locator('[data-pull-check]').press('Enter')
+        expect(pending).to_have_attribute('data-state', 'failed')
+        expect(pending.get_by_text(m['registryPullFailed'], exact=True)).to_be_visible()
+        assert peer.calls == [('registry.pull', operation), ('registry.pull', second), ('registry.status', second)]
+        peer.save(api, admin)
+        page.reload()
+        review()
+        other = context.new_page()
+        other.goto(base + '/readyz')
+        other.evaluate('token => localStorage.setItem("jewel_token", token)', fixture['STATIC'])
+        expect(page.get_by_text(m['superAdministratorAccessRequired'], exact=True)).to_be_visible()
+        expect(dialog).to_have_count(0)
+        expect(panel).to_have_count(0)
+        assert writes == [endpoint, endpoint, endpoint, check] and not errors
+        context.close()
+    print('Pre-pull: keyboard, locales, cancel, CAS, lost POST and GET, pending refresh, status only and session switch OK')
+
+
+def check_registries(browser, admin, extra_secrets):
+    base = api.__globals__['base']
+    path = 'admin/registries'
+    endpoint = base + '/api/v1/' + path
+    repository = 'ghcr.io/acme/' + 'site' * 32
+    link = 'a[href="#/servers/registries"]'
+    errors, writes, reads = [], [], []
+    markers = [secrets.token_hex(19) for _ in range(4)]
+    extra_secrets.extend(markers)
+    initial = api('admin/members', dict(username='registry-reader'), admin, 201)['initial_password']
+    reader = api('auth/login', dict(username='registry-reader', password=initial))['token']
+    api('auth/change-password', dict(username='registry-reader', password=secrets.token_hex(18)), reader)
+
+    def visit(token):
+        storage = dict(cookies=[], origins=[dict(origin=base, localStorage=[dict(name='jewel_token', value=token)])])
+        page = browser.new_context(storage_state=storage, viewport=dict(width=390, height=844)).new_page()
+        page.on('pageerror', lambda e: errors.append(type(e).__name__))
+        page.on('request', lambda req: (writes if req.method == 'POST' else reads).append(req.method)
+                if req.url == endpoint else None)
+        page.goto(base + '/#/servers')
+        expect(page.get_by_text(m['connectOverSshToUseAServer'], exact=True)).to_be_visible()
+        return page
+
+    for actor in (fixture['STATIC'], reader):
+        denied = visit(actor)
+        expect(denied.locator(link)).to_have_count(0)
+        denied.goto(base + '/#/servers/registries')
+        expect(denied.get_by_text(m['superAdministratorAccessRequired'], exact=True)).to_be_visible()
+        denied.context.close()
+    assert not reads and not writes
+    page = visit(admin)
+    page.locator(link).press('Enter')
+    dialog = page.locator('dialog[open]')
+    address = dialog.get_by_placeholder('ghcr.io/acme/site')
+    submit = dialog.locator('button[type=submit]')
+    fields = dialog.locator('input[type=password]')
+    card = page.locator(f'section[aria-label="{repository}"]')
+
+    def button(key, words=m):
+        return page.get_by_role('button', name=words[key], exact=True)
+
+    def fill(index):
+        expect(fields).to_have_count(2)
+        for i in range(2):
+            field = fields.nth(i)
+            assert field.input_value() == '' and field.get_attribute('autocomplete') == 'new-password'
+            field.fill(markers[index+i])
+
+    def clean():
+        expect(dialog).to_have_count(0)
+        snapshot = page.evaluate('JSON.stringify([localStorage,sessionStorage,location.href,document.body.innerHTML,'
+                                 'Array.from(document.querySelectorAll("input"), el => el.value)])')
+        assert not any(marker in snapshot for marker in markers)
+
+    for locale, width in [('en', 360), ('zh-TW', 1440), ('zh-CN', 390)]:
+        words = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        page.set_viewport_size(dict(width=width, height=900 if width > 820 else 844))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(locale)
+        expect(page.get_by_text(words['registryScope'], exact=True)).to_be_visible()
+        add = button('registryAdd', words)
+        add.press('Enter')
+        expect(address).to_be_focused()
+        address.fill(repository + ':latest')
+        expect(submit).to_be_disabled()
+        address.fill(repository)
+        address.press('Enter')
+        expect(dialog.locator('code')).to_have_text(repository)
+        expect(fields.first).to_be_focused()
+        fill(0)
+        assert dialog.evaluate('el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= innerWidth')
+        if width < 820:
+            assert min(fields.first.bounding_box()['height'], submit.bounding_box()['height']) >= 44
+        page.keyboard.press('Escape')
+        clean()
+    assert not writes
+    add.click()
+    address.fill(repository)
+    submit.click()
+    fill(0)
+    fields.first.fill('bad:user')
+    submit.click()
+    expect(dialog.get_by_role('alert')).to_have_text(m['registryRules'])
+    fill(0)
+    assert not writes
+
+    def lose(route):
+        assert route.request.method == 'POST'
+        reply = route.fetch()
+        assert reply.status == 200
+        route.abort()
+
+    page.route(endpoint, lose, times=1)
+    submit.click()
+    saved = page.get_by_text(m['registrySaved'].format(repository), exact=True)
+    expect(saved).to_be_visible()
+    clean()
+    page.reload()
+    expect(card).to_be_visible()
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    add.click()
+    address.fill(repository)
+    expect(dialog.get_by_text(m['registryDuplicate'])).to_be_visible()
+    expect(submit).to_be_disabled()
+    page.keyboard.press('Escape')
+    button('registryRotate').click()
+    fill(2)
+
+    def rotate():
+        return api(path, dict(action='save', repository=repository, username=markers[0], secret=markers[1],
+                              expected_revision=api(path, token=admin)['revision'], operation_id=str(uuid4())), admin)
+
+    rotate()
+    with page.expect_response(endpoint) as response:
+        submit.click()
+    assert response.value.status == 409
+    expect(page.get_by_text(m['registryChanged'], exact=True)).to_be_visible()
+    clean()
+    page.locator('main').get_by_role('button', name=m['refresh'], exact=True).click()
+    button('registryRotate').click()
+    fill(2)
+
+    def superseded(route):
+        # A second real write wins before GET. The path and version changed,
+        # but neither proves that the original request succeeded.
+        assert route.fetch().status == 200
+        rotate()
+        route.abort()
+
+    page.route(endpoint, superseded, times=1)
+    submit.click()
+    unknown = page.get_by_text(m['registryUnknown'].format(repository), exact=True)
+    expect(unknown).to_be_visible()
+    clean()
+    with page.expect_request(endpoint) as request:
+        button('registryCheck').press('Enter')
+    assert request.value.method == 'GET'
+    expect(button('registryCheck')).to_be_enabled()
+    expect(button('registryRotate')).to_be_disabled()
+    expect(unknown).to_be_visible()
+    expect(saved).to_have_count(0)
+    assert len(writes) == 3
+    page.reload()
+    before = api(path, token=admin)
+    button('registryRotate').click()
+    fill(2)
+    submit.click()
+    expect(saved).to_be_visible()
+    assert api(path, token=admin)['items'][0]['version'] != before['items'][0]['version']
+    clean()
+    button('registryRemove').click()
+    expect(dialog.get_by_text(m['registryRemoveHint'])).to_be_visible()
+    expect(fields).to_have_count(0)
+    dialog.get_by_role('button', name=m['cancel'], exact=True).click()
+    button('registryRemove').click()
+    page.route(endpoint, lose, times=1)
+    submit.press('Enter')
+    expect(page.get_by_text(m['registryRemoved'].format(repository), exact=True)).to_be_visible()
+    page.reload()
+    expect(page.get_by_text(m['registryEmpty'], exact=True)).to_be_visible()
+    add.click()
+    address.fill(repository)
+    submit.click()
+    fill(0)
+    other = page.context.new_page()
+    other.goto(base + '/readyz')
+    other.evaluate('token => localStorage.setItem("jewel_token", token)', reader)
+    expect(page.get_by_text(m['superAdministratorAccessRequired'], exact=True)).to_be_visible()
+    clean()
+    assert len(writes) == 5 and not errors and not api(path, token=admin)['items']
+    page.context.close()
+    print('Registry: permissions, keyboard, three locales, 409, rotation, lost/overwritten receipts, session and redaction OK')
 
 
 def check_repository_trash(browser, admin):
@@ -5675,9 +6120,11 @@ def exercise(directory, admin, password, browser, extra_secrets):
     check_default_branch(page, base, admin, directory)
     check_repository_rename(browser, admin)
     check_repository_trash(browser, admin)
+    check_registries(browser, admin, extra_secrets)
     check_model_revoke(page, member, base, admin, user, alice)
     check_account_change(member, base, password)
     assert not errors, errors
+    check_registry_pulls(browser, directory, admin, extra_secrets)
 
 
 if __name__ == '__main__':
@@ -5689,6 +6136,12 @@ if __name__ == '__main__':
                 check_repository_rename(chrome, instance[1])
             elif sys.argv[1:] == ['--repository-trash']:
                 check_repository_trash(chrome, instance[1])
+            elif sys.argv[1:] == ['--registries']:
+                check_registries(chrome, instance[1], extra_secrets)
+            elif sys.argv[1:] == ['--registry-pulls']:
+                check_registry_pulls(chrome, instance[0], instance[1], extra_secrets)
+            elif sys.argv[1:] == ['--compose-digest']:
+                check_compose_digest(chrome, instance[0], instance[1])
             else:
                 exercise(*instance, chrome, extra_secrets)
         finally:

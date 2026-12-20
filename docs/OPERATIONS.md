@@ -155,7 +155,7 @@ back to the same digest on Docker Hub. For the five pinned Dockerfile bases
 on these runners only, the private builder uses Google's cache, ECR Public's
 `docker` namespace and Docker Hub in order. The lease holds temporary build
 definitions with the same image digests; host daemon settings are untouched.
-Pebble comes from GHCR. Helpers reuse
+Pebble comes from GHCR. Python helpers reuse
 the running model fixture's image ID; only the isolated nested Engine tags it
 as `python:3.11-slim`.
 Before building, it pulls missing external service images (including nginx only
@@ -166,7 +166,8 @@ It runs a privileged nested demo Engine and checks for fixture key leakage.
 On exit, including errors and HUP/INT/TERM, it takes down the entire project
 with the demo profile, removes its volumes and drops the temporary image tags.
 Cleanup errors fail the run. `KEEP_JEWEL_E2E=1` retains the project and tags
-for debugging. `JEWEL_E2E_IMAGE` requests an extra output tag only after
+for debugging except during an unfinished private registry check. Temporary
+helpers are always removed. `JEWEL_E2E_IMAGE` requests an extra output tag only after
 all 16 scenarios pass; use a new tag and remove it when finished. Shared base
 images are not pruned.
 
@@ -1031,6 +1032,19 @@ service. Its named socket volume is shared only with the simulated deployment
 node. Run the demo on a Linux Docker host supporting nested cgroups. Production
 Compose does not need this service.
 
+Step 14 requires OpenSSL and the pinned Registry 3 image from ECR Public.
+The Registry listens only on loopback inside that Engine's network namespace.
+The demo disables insecure loopback exceptions on the inner daemon, proves an
+unknown CA fails, then trusts a one-run CA for `registry.jewel.test` only.
+It uploads a random scratch image, checks anonymous and bad-password denial,
+temporarily authorizes the enrolled deployment host and pauses scheduled probes
+across a controller restart. The administrator rotates the credential and
+checks the manifest reference, local image ID, node receipts and audit events.
+The demo removes the test image by its sole digest reference, revokes the
+credential, restores the controller configuration and removes the CA and helpers.
+No Docker login or host daemon configuration is required. The guest receipt
+filter requires the private registry result before accepting step 16.
+
 ### Deployment deadline and health stability
 
 Upgrade deployment nodes before sending generated plans. The controller requires `deployment_policy: 1` in `node.info`, even for the default 1800-second budget. Reconciliation of already dispatched plans does not require an upgrade.
@@ -1068,6 +1082,76 @@ scripts, host processes, or custom network drivers. Prefer Docker Engine 28+
 and restrict ingress at the network perimeter: older engines could expose
 loopback publications to adjacent hosts. See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/).
 
+### Switch a single Compose service by digest
+
+Use this for a **stateless** service that can tolerate a restart. Plan for a
+brief outage during recreation. Keep the project directory and its parents
+under administrator control, separate from checkouts and job workspaces.
+Do not run other Compose actions or image cleanup on that project during a
+release. The node lock serializes Jewel digest operations for the project.
+
+1. Upgrade and probe the Linux deployment node. It needs Docker Engine, the
+   Compose plugin and `compose_digest`, `compose_preflight`, `deployment_policy`
+   and `port_audit` at version 1. Pre-pull both versions on this target and
+   verify their full `RepoDigests` and **different** image configuration IDs.
+   Keep both cached throughout verification and rollback. Use two different
+   manifest digests of the same fully qualified repository. Replace the example
+   digests below everywhere, including the template.
+2. Install `/srv/site/compose.yaml` on the deployment host. Start the old
+   service under project `site` with exactly this working directory and file,
+   for example `docker compose --project-directory /srv/site --project-name site
+   -f /srv/site/compose.yaml up -d --no-build --pull never web`. The project
+   must contain just this one running container, including stopped containers
+   in the inventory check.
+
+```yaml
+services:
+  web:
+    image: registry.example.org/team/site@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    pull_policy: never
+    ports: ["127.0.0.1:8080:80"]
+```
+
+3. Review and merge this policy into `.jewel/jewel.yml` on the default branch
+   before binding a Run. Adapt the health endpoint to the actual application.
+
+```yaml
+deploy:
+  strategy: compose_digest
+  require_approval: true
+  project_dir: /srv/site
+  project_name: site
+  compose_file: compose.yaml
+  service: web
+  image: registry.example.org/team/site@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  rollback_image: registry.example.org/team/site@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  health: {kind: http, host: 127.0.0.1, port: 8080, path: /readyz, attempts: 10, interval_ms: 1000}
+  rollback_health: {kind: http, host: 127.0.0.1, port: 8080, path: /readyz, attempts: 10, interval_ms: 1000}
+```
+
+4. As a human superadmin, preview the target in the Run, compare the service
+   and both references with the cached versions, and bind. After merge, check
+   the target and exact merge revision before approving. Jewel still transfers
+   the revision. The switch uses local images only and leaves the template
+   unchanged. No credential or pull permission is needed for this step.
+
+The template is a regular file up to 128 KiB. Its only top-level key is
+`services`. Alongside the old `image`, the service may specify `pull_policy:
+never`, loopback `ports`, `network_mode` (`none` or `bridge`), `command` (string
+array), `environment` (string map), `read_only`, `user` and `restart`. Omit
+interpolation, includes, build inputs, mounts, profiles and external env files.
+Omit `unit`, `commands` and `rollback_commands` from the policy. Review command
+health probes as privileged host code; prefer HTTP or TCP.
+
+Missing images, different old identity or an invalid template fail preflight
+before recreation. A failed health check after switching triggers recreation
+with `rollback_image`, followed by rollback health and container identity checks.
+Read the deployment journal after a disconnect. For `rollback_failed` or an
+interrupted action, inspect the Engine and service health before intervening.
+After success, update the administrator template to the observed new reference
+before using Compose manually or preparing the next release. Otherwise a plain
+`compose up` could restore the previous version.
+
 ## Grant access to a server
 
 In **Admin → Users and organizations**, create a member and deliver the displayed initial password privately.
@@ -1085,6 +1169,76 @@ bindings, closes held and queued delegated releases, and fails transfers before
 plan execution. Restoring the grant does not revive those releases. An executing
 release continues through journal reconciliation. Revocation does not undo
 effects of already executed commands.
+
+## Registry pull credentials
+
+Open `#/servers/registries` from Servers over HTTPS as a human superadmin.
+Use a dedicated pull-only token for one fully qualified repository such as
+`ghcr.io/acme/site`. Check the exact path before confirming. Saving records a
+credential locally; it does not log in, test permissions, pull an image or
+change a deployment. Re-enter both username and token to rotate a credential.
+Removing it deletes the current local entry. Revoke the token separately at
+the registry, including after rotation or a suspected leak.
+
+Only the path, update time and version are shown for each entry. After a lost
+response, check the latest operation and the affected entry before making
+another change. If another change intervened, reconcile with the other admin
+and inspect `registry.created`, `registry.rotated` or `registry.removed` in the
+audit log. Avoid recording request bodies at the proxy.
+
+Back up `JEWEL_MASTER_KEY` separately. The encrypted credentials are included in
+offline snapshots. Run `doctor` with the matching key after recovery. Restoring
+an older snapshot can bring back a removed or superseded entry: reconcile the
+catalog with the provider before using it. For rollback use a pre-upgrade
+snapshot and review credentials again when re-enabling this feature.
+
+## Pre-pull an image by digest
+
+This optional operation sends a pull-only credential to one trusted Linux
+deployment host. It does not run the image or route traffic to it. Start with
+a dedicated account on a server with the `deploy` role, a managed SSH key,
+a confirmed host fingerprint, a current Jewel node and a local Docker Engine
+supporting API v1.44. Restrict the daemon's outbound
+DNS and HTTPS access, including token endpoints and blob storage. Check its CA
+trust, mirrors, proxies, logging and disk headroom before granting access. Do
+not enable insecure registries or share this host with untrusted jobs.
+
+In the controller's **local** `jewel.toml`, authorize the exact pair. Replace
+the example values with the enrolled server UUID, the console-verified OpenSSH
+SHA-256 fingerprint and the saved repository path. Restart the controller.
+
+```toml
+[[deploy.registry_targets]]
+server_id = "<server UUID>"
+fingerprint = "SHA256:<unpadded base64 host key fingerprint>"
+repository = "registry.example.org/team/site"
+```
+
+The list defaults to empty. Up to 32 distinct pairs are allowed. No wildcards,
+ports, Docker Hub aliases (`docker.io`, `index.docker.io`, `registry-1.docker.io`)
+or environment overrides. Authorization is omitted from generated configuration
+snapshots. When restoring on the same machine, also check the existing local
+configuration: it remains effective until edited and the controller restarted.
+
+At `#/servers/registries`, choose the target for the saved path. Supply the
+manifest digest from a trusted publication record and confirm the destination.
+Keep the operation ID. A verified result requires both a successful pull and
+an independent inspection of the requested repository digest. The reported
+image ID identifies the local configuration, not the manifest. The image can
+later be removed by normal retention or administrative actions. Pull and
+inspection together must finish within 110 seconds. The node stores receipts
+under `registry-pulls/` in its state directory (by default `~/.jewel`).
+
+If interrupted, read the operation again. `jewel_registry_pulls_pending` counts
+all unresolved operations. Search the audit log by operation ID for
+`registry.pull_admitted`, `registry.pull_verified` or `registry.pull_failed`.
+Checking a pending operation still works after credential removal. Use the
+explicit check after the host and its original journal are available. Do not
+delete node state to unblock it. Verification failure does not guarantee that
+the daemon stopped fetching or that its cache is empty. Reconcile pending work
+before removing the authorized pair, replacing the node or rolling back. Use a
+paired pre-upgrade snapshot and configuration for rollback. Neither controller
+restore nor credential removal undoes an issued request or clears the host cache.
 
 ## Enroll an SSH server
 

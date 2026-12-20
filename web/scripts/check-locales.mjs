@@ -38,7 +38,11 @@ function pack(values) {
   const zh = keys.flatMap((key) => [values[0][key], values[1][key]]);
   const en = keys.map((key) => values[2][key]);
   assert.ok([...zh, ...en].every((text) => typeof text === "string"));
-  return { keys, zh, en };
+  // Keep the catalog compact without restricting punctuation in translations.
+  const fields = [...keys, ...zh, ...en];
+  const separator = ["|", "~", "\x1f"].find((s) => fields.every((field) => !field.includes(s)));
+  assert.ok(separator, "No unambiguous locale separator");
+  return { separator, keys: keys.join(separator), zh: zh.join(separator), en: en.join(separator) };
 }
 if (process.argv.includes("--pack")) {
   const packed = {

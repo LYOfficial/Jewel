@@ -175,12 +175,20 @@ pub struct ManagedRelease {
     pub transport: String,
 }
 
+#[derive(Clone, Serialize, utoipa::ToSchema)]
+pub struct DigestImages {
+    pub service: String,
+    pub image: String,
+    pub rollback_image: String,
+}
+
 /// Pins the request identity and repository across external Git work. No bearer is retained.
 pub struct ReleaseContext {
     reader: ReplayReader,
     run: String,
     server: String,
     delegated: bool,
+    digest_images: Option<DigestImages>,
     pub repository: default_branch::Snapshot,
 }
 
@@ -211,6 +219,14 @@ async fn release_scope(
 }
 
 impl ReleaseContext {
+    pub fn require_digest(&mut self, images: DigestImages) -> Result<(), StoreError> {
+        if self.delegated {
+            return Err(StoreError::Forbidden);
+        }
+        self.digest_images = Some(images);
+        Ok(())
+    }
+
     async fn verify(&self, tx: &mut Transaction<'_, Sqlite>) -> Result<(), StoreError> {
         let (delegated, repo) =
             release_scope(tx, &self.reader, &self.run, &self.server, !self.delegated).await?;
@@ -222,6 +238,20 @@ impl ReleaseContext {
                 "release_preview_changed".into(),
             ));
         }
+        if self.digest_images.is_some() {
+            let target = Store::server_in(tx, &self.server).await?;
+            if !target.last_probe.as_ref().is_some_and(|probe| {
+                let node = &probe["node"];
+                node["compose_digest"] == 1
+                    && node["compose_preflight"] == 1
+                    && node["deployment_policy"] == 1
+                    && node["port_audit"] == 1
+            }) {
+                return Err(StoreError::InvalidTransition(
+                    "compose_digest_unavailable".into(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -231,6 +261,7 @@ struct ReleasePolicy {
     delegated: bool,
     require_approval: bool,
     git_build: bool,
+    digest_images: Option<DigestImages>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -483,6 +514,7 @@ impl Store {
                 run: run.into(),
                 server: server.into(),
                 delegated,
+                digest_images: None,
                 repository,
             },
             target,
@@ -525,8 +557,9 @@ impl Store {
         context.verify(&mut tx).await?;
         let policy = ReleasePolicy {
             delegated: context.delegated,
-            require_approval,
+            require_approval: require_approval || context.digest_images.is_some(),
             git_build,
+            digest_images: context.digest_images.clone(),
         };
         Self::insert_release(
             &mut tx,
@@ -588,6 +621,7 @@ impl Store {
                 delegated,
                 require_approval,
                 git_build: false,
+                digest_images: None,
             },
         )
         .await
@@ -620,6 +654,7 @@ impl Store {
             delegated,
             require_approval,
             git_build,
+            digest_images,
         } = policy;
         let transport = if git_build {
             if delegated || !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND kind='human' AND is_superadmin=1)")
@@ -652,9 +687,14 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
+        let mut event = serde_json::json!({"event":"release.bound","actor":actor,"run_id":run,"server_id":server,"config_digest":digest,"require_approval":require_approval,"transport":transport});
+        if let Some(images) = digest_images {
+            event["digest_images"] = serde_json::json!(images);
+        }
         sqlx::query("INSERT INTO audit_log(event) VALUES (?)")
-            .bind(serde_json::json!({"event":"release.bound","actor":actor,"run_id":run,"server_id":server,"config_digest":digest,"require_approval":require_approval,"transport":transport}).to_string())
-            .execute(&mut *tx).await?;
+            .bind(event.to_string())
+            .execute(&mut *tx)
+            .await?;
         Ok(())
     }
 
@@ -1168,6 +1208,76 @@ mod tests {
     async fn session_for(store: &Store, user: &str) -> Result<String, StoreError> {
         sqlx::query("INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES(?,'test',0)").bind(user).execute(store.pool()).await?;
         store.issue_password_session(user, "test").await
+    }
+
+    #[tokio::test]
+    async fn digest_binding_rechecks_capabilities_and_commits_the_pair_with_approval(
+    ) -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("jewel-digest-{}.db", uuid::Uuid::now_v7()));
+        let store = release_queue(&path).await?;
+        sqlx::raw_sql(
+            "UPDATE servers SET host_key_confirmed=1,status='ready';
+            INSERT INTO runs(id,task_id,state) VALUES('new','task','Created');
+            INSERT INTO server_probes(server_id,last_probe) VALUES('s','{}');",
+        )
+        .execute(store.pool())
+        .await?;
+        let session = session_for(&store, "admin").await?;
+        let reader = as_admin(async { ReplayReader::capture(Some(&session)) }).await?;
+        let (mut ctx, _) = store.release_context(reader, "new", "s", false).await?;
+        let images = DigestImages {
+            service: "web".into(),
+            image: format!("host.test/a/b@sha256:{}", "a".repeat(64)),
+            rollback_image: format!("host.test/a/b@sha256:{}", "b".repeat(64)),
+        };
+        ctx.require_digest(images.clone())?;
+        assert!(store.verify_release_preview(&ctx, false).await.is_err());
+        let capable = serde_json::json!({"node":{"compose_digest":1,"compose_preflight":1,"deployment_policy":1,"port_audit":1}});
+        let probe = async |value: &serde_json::Value| {
+            sqlx::query("UPDATE server_probes SET last_probe=? WHERE server_id='s'")
+                .bind(value.to_string())
+                .execute(store.pool())
+                .await
+        };
+        probe(&capable).await?;
+        store.verify_release_preview(&ctx, false).await?;
+        for key in capable["node"].as_object().unwrap().keys() {
+            let mut downgraded = capable.clone();
+            downgraded["node"][key] = serde_json::json!(true);
+            probe(&downgraded).await?;
+            assert!(
+                matches!(store.bind_release_policy(&ctx,"hash",false,false).await,
+                Err(StoreError::InvalidTransition(code)) if code=="compose_digest_unavailable")
+            );
+        }
+        probe(&capable).await?;
+        sqlx::query("CREATE TRIGGER fail_digest BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT,'test'); END")
+            .execute(store.pool()).await?;
+        assert!(store
+            .bind_release_policy(&ctx, "hash", false, false)
+            .await
+            .is_err());
+        assert!(matches!(
+            store.release("new").await,
+            Err(StoreError::NotFound)
+        ));
+        sqlx::query("DROP TRIGGER fail_digest")
+            .execute(store.pool())
+            .await?;
+        assert!(
+            store
+                .bind_release_policy(&ctx, "hash", false, false)
+                .await?
+                .require_approval
+        );
+        let row: String = sqlx::query_scalar("SELECT event FROM audit_log WHERE json_extract(event,'$.run_id')='new' AND json_extract(event,'$.event')='release.bound'")
+            .fetch_one(store.pool()).await?;
+        let event: serde_json::Value = serde_json::from_str(&row).unwrap();
+        assert_eq!(event["digest_images"], serde_json::json!(images));
+        assert_eq!(event["require_approval"], true);
+        store.pool.close().await;
+        crate::remove_fixture_files(path);
+        Ok(())
     }
 
     #[tokio::test]

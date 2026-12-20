@@ -3995,6 +3995,26 @@ async fn get_job(
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(job)))
 }
 
+/// Read untrusted HTML from the last successful attempt of a presubmit PR check.
+/// Requires a current human session with job log access. The HTML is JSON data;
+/// render only after filtering, in a sandbox without scripts or network access.
+#[utoipa::path(get, path = "/api/v1/jobs/{id}/check-preview", tag = "Jobs", responses(
+    (status = 200, body = jewel_store::CheckPreview), (status = 404)))]
+async fn get_check_preview(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let reader = ReplayReader::capture(Some(server_access::member_session(&auth, &headers)?))
+        .map_err(store_error)?;
+    store
+        .check_preview(&id, &reader)
+        .await
+        .map(private_json)
+        .map_err(store_error)
+}
+
 /// Read worker assignments at claim time as a human superadmin.
 /// Attempts predating recording are omitted. Assignment alone does not prove execution.
 #[utoipa::path(get, path = "/api/v1/jobs/{id}/attempts", tag = "Jobs", responses(

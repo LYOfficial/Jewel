@@ -11,7 +11,6 @@ import {
   ApiError,
   MessageError,
   type Message,
-  parseDate,
 } from "../i18n";
 import {
   FormEvent,
@@ -25,13 +24,13 @@ import {
   useRef,
   useState,
 } from "react";
-import { Icon, type IconName } from "./Icon";
+import { Icon } from "./Icon";
 import type { DiskSample } from "./NodeDisk";
 import { readServers, validProbe } from "./serverRead";
 import { phaseIndex, validDashboard } from "./dashboardRead";
 import type { ReplayState, RunEvent } from "./replay";
 import { finishOAuth, saveSession, sessionToken } from "./session";
-import { CardHead, Chip, Empty, Field, IconBox, PageHead, shortId, statusKind, StreamNotice } from "./RunShared";
+import { Chip, Empty, Field, PageHead, shortId, statusKind, StreamNotice } from "./RunShared";
 import { useResource } from "./useResource";
 import { useOffline } from "./useOffline";
 import type { RunModels } from "./modelBindings";
@@ -43,7 +42,7 @@ import { PageBoundary, PageSkeleton } from "./PageBoundary";
 import type { PrDetailState } from "./PullRequestPage";
 import type { AutoMergeReceipt } from "./AutoMergeSetup";
 import { useInstallApp } from "./InstallApp";
-import { InboxDialog, InboxLink, useInbox, type Inbox } from "./Inbox";
+import { InboxDialog, useInbox, type Inbox } from "./Inbox";
 import type { Grant } from "./ServerAccess";
 import type { Origin } from "./attribution";
 
@@ -63,6 +62,8 @@ const RepositoryPage = lazy(() => import("./RepositoryPage"));
 const OAuthButtons = lazy(() => import("./OAuthPanel").then((m) => ({ default: m.OAuthButtons })));
 
 const WorkflowJobs = lazy(() => import("./WorkflowJobs"));
+const Dashboard = lazy(() => import("./Dashboard"));
+export const RunsPage = lazy(() => import("./RunsPage"));
 const DeploymentDetail = lazy(() => import("./DeploymentDetail"));
 const DeploymentHistory = lazy(() => import("./DeploymentHistory"));
 const ServersPage = lazy(() => import("./ServersPage"));
@@ -824,145 +825,7 @@ function Layout({
   );
 }
 
-function Dashboard({
-  data,
-  onNewTask,
-  username,
-  notifications,
-  open,
-}: {
-  data: DataState;
-  onNewTask: () => void;
-  username: string;
-  notifications: ReturnType<typeof useInbox>;
-  open: () => void;
-}) {
-  const { tr } = useLanguage();
-  const needs = notifications.inbox?.items;
-  const today = new Date().toDateString();
-  const todayRuns = data.runs.filter((run) => parseDate(run.created_at).toDateString() === today).length;
-  const mergedPrs = data.pullRequests.filter((pullRequest) => ["merged", "Merged"].includes(pullRequest.state)).length;
-  const { finished, succeeded } = data.deploymentCounts;
-  const deploymentRate = finished ? `${Math.round((succeeded / finished) * 100)}%` : "—";
-  return (
-    <>
-      <PageHead title={tr("dashboard")} description={tr("greeting", username)} />
-      <div className="mb-4 grid grid-cols-4 gap-3.5 max-[820px]:grid-cols-2">
-        <Metric icon="play" value={String(todayRuns)} label={tr("runsToday")} delta="" />
-        <Metric icon="pr" value={String(mergedPrs)} label={tr("mergedPullRequests")} delta={tr("allTime")} kind="ok" />
-        <Metric
-          icon="cloud"
-          value={deploymentRate}
-          label={tr("deploymentSuccessRate")}
-          delta={finished ? tr("deploymentCount", finished) : tr("noData")}
-          kind="ok"
-        />
-        <Metric
-          icon="server"
-          value={String(data.servers.filter((s) => s.status === "ready").length)}
-          label={tr("readyServers")}
-          delta={tr("serverCount", data.servers.length)}
-        />
-      </div>
-      <div className="mb-4 grid grid-cols-[minmax(0,5fr)_minmax(0,6fr)] gap-4 max-[820px]:block">
-        <div className="j-card max-[820px]:mb-4">
-          <div className="j-card-head">
-            <h2 className="flex items-center gap-2 text-sm font-semibold">
-              <Icon name="alert" size={17} />
-              {tr("needsAttention")}
-            </h2>
-            <button className="-my-3 min-h-11 text-xs font-semibold text-[var(--brand)]" onClick={open}>
-              {tr("viewAll")}
-            </button>
-          </div>
-          {needs?.length ? (
-            <div className="divide-y divide-[var(--line2)]">
-              {needs.map((item) => (
-                <InboxLink
-                  key={item.id}
-                  item={item}
-                  onOpen={() => {
-                    if (item.unread) void notifications.read([item.id]);
-                  }}
-                />
-              ))}
-            </div>
-          ) : !data.identity ? (
-            <Empty title={tr("inboxUnavailable")} />
-          ) : !needs ? (
-            <Empty
-              title={tr("inboxRefreshFailed")}
-              action={
-                <button className="j-btn" onClick={notifications.refresh}>
-                  {tr("retry")}
-                </button>
-              }
-            />
-          ) : (
-            <Empty title={tr("noNotificationsNeedAttention")} detail={tr("tasksThatNeedReviewOrInterventionWill")} />
-          )}
-        </div>
-        <div className="j-card">
-          <CardHead icon="play" title={tr("recentRuns")} link={tr("allRuns")} href="#/runs" />
-          {data.runs.length ? (
-            data.runs.slice(0, 5).map((run) => <RunRow key={run.id} run={run} data={data} />)
-          ) : (
-            <Empty
-              title={tr("noRunsYet")}
-              detail={tr("createATaskToStartARun")}
-              action={
-                <button className="j-btn j-btn-primary j-btn-sm" onClick={onNewTask}>
-                  <Icon name="plus" size={15} />
-                  {tr("createTask")}
-                </button>
-              }
-            />
-          )}
-        </div>
-      </div>
-      <div className="j-card">
-        <CardHead icon="cloud" title={tr("recentDeployments")} link={tr("deploymentsLabel")} href="#/deploys" />
-        {data.deployments.length ? (
-          <DeploymentLine deployments={data.deployments.slice(0, 4)} servers={data.servers} />
-        ) : (
-          <Empty title={tr("noDeploymentsYet")} detail={tr("successfulDeploymentsWillShowTargetsHealthAnd")} />
-        )}
-      </div>
-    </>
-  );
-}
-
-function Metric({
-  icon,
-  value,
-  label,
-  delta,
-  kind = "run",
-}: {
-  icon: IconName;
-  value: string;
-  label: string;
-  delta: string;
-  kind?: string;
-}) {
-  return (
-    <div className="j-card flex flex-wrap items-center gap-x-3 gap-y-1 p-4 max-[620px]:gap-x-2 max-[620px]:p-3">
-      <IconBox kind={kind}>
-        <Icon name={icon} size={19} />
-      </IconBox>
-      <div>
-        <div className="text-2xl font-bold leading-none">{value}</div>
-        <div className="text-xs text-[var(--muted)]">{label}</div>
-      </div>
-      {delta && (
-        <span className="ml-auto self-start whitespace-nowrap text-[11px] text-[var(--muted)] max-[620px]:hidden">
-          {delta}
-        </span>
-      )}
-    </div>
-  );
-}
-function RunRow({ run, data }: { run: Run; data: DataState }) {
+export function RunRow({ run, data }: { run: Run; data: DataState }) {
   const { tr, time } = useLanguage();
   const task = data.tasks.find((item) => item.id === run.task_id);
   const progress = (phaseIndex(run.state) / 8) * 100;
@@ -989,111 +852,6 @@ function RunRow({ run, data }: { run: Run; data: DataState }) {
         />
       </div>
     </a>
-  );
-}
-function DeploymentLine({ deployments, servers }: { deployments: Deployment[]; servers: Server[] }) {
-  const { tr, term, time } = useLanguage();
-  return (
-    <div className="grid grid-cols-4 gap-2 px-[18px] py-5 max-[820px]:grid-cols-2">
-      {deployments.map((deployment) => {
-        const server = servers.find((item) => item.id === deployment.server_id);
-        const kind = statusKind(deployment.state);
-        const color = kind === "ok" ? "text-[var(--ok)]" : kind === "bad" ? "text-[var(--bad)]" : "text-[var(--brand)]";
-        return (
-          <a
-            href={`#/deploys/${encodeURIComponent(deployment.id)}`}
-            className="relative flex min-w-0 flex-col items-center gap-1.5 text-center"
-            key={deployment.id}
-          >
-            <span
-              className={`z-[1] grid h-11 w-11 place-items-center rounded-full border-2 border-current bg-[var(--card)] ${color}`}
-            >
-              <Icon
-                name={
-                  deployment.state === "rolled_back"
-                    ? "rotate"
-                    : kind === "bad"
-                      ? "alert"
-                      : kind === "ok"
-                        ? "check"
-                        : "clock"
-                }
-                size={19}
-              />
-            </span>
-            <b className="text-[13px]">{server?.name ?? tr("serverId", shortId(deployment.server_id))}</b>
-            <small className={color}>
-              {term(deployment.state)} · {time(deployment.updated_at)}
-            </small>
-          </a>
-        );
-      })}
-    </div>
-  );
-}
-
-export function RunsPage({
-  data,
-  onNewTask,
-  filter,
-  setFilter,
-}: {
-  data: DataState;
-  onNewTask: () => void;
-  filter: string;
-  setFilter: (value: string) => void;
-}) {
-  const { tr, term } = useLanguage();
-  const items = data.runs.filter((run) =>
-    `${run.id} ${run.state} ${term(run.state)} ${data.tasks.find((task) => task.id === run.task_id)?.title ?? ""}`
-      .toLowerCase()
-      .includes(filter.toLowerCase()),
-  );
-  return (
-    <>
-      <PageHead
-        title={tr("runsHeading")}
-        description={tr("trackEditsReviewsMergesAndDeploymentsBy")}
-        action={
-          <button className="j-btn j-btn-primary" onClick={onNewTask}>
-            <Icon name="plus" size={16} />
-            {tr("newTask")}
-          </button>
-        }
-      />
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        <button
-          className={`rounded-full border px-3.5 py-1.5 text-xs font-semibold max-[820px]:min-h-[44px] ${!filter ? "border-[var(--brand-fill)] bg-[var(--brand-fill)] text-white" : "bg-[var(--card)] text-[var(--muted)]"}`}
-          style={{ borderColor: filter ? "var(--line)" : undefined }}
-          onClick={() => setFilter("")}
-        >
-          {tr("all")} {data.runs.length}
-        </button>
-        <input
-          className="j-input max-w-[310px] flex-1 text-sm max-[820px]:min-h-[44px] max-[820px]:text-base"
-          aria-label={tr("filterRuns")}
-          placeholder={tr("taskStatusOrRunId")}
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-        />
-      </div>
-      <div className="j-card">
-        {items.length ? (
-          items.map((run) => <RunRow key={run.id} run={run} data={data} />)
-        ) : (
-          <Empty
-            title={tr("noMatchingRuns")}
-            detail={tr("createATaskOrClearTheFilter")}
-            action={
-              <button className="j-btn j-btn-primary j-btn-sm" onClick={onNewTask}>
-                <Icon name="plus" size={15} />
-                {tr("createTask")}
-              </button>
-            }
-          />
-        )}
-      </div>
-    </>
   );
 }
 
@@ -1791,6 +1549,7 @@ function RunDetailPage({
           refresh={refreshTakeover}
           run={run.id}
           admin={admin}
+          human={data.identity?.user.kind === "human"}
           trustedReady={trustedReady}
           canLaunch={admin || workers.length > 0}
         />
@@ -2677,7 +2436,7 @@ function Application() {
   );
   if (!token)
     return (
-      <main className="px-4">
+      <main className="j-sign-in px-4">
         <div className="flex justify-end pt-4">
           <LanguagePicker />
         </div>
@@ -2830,8 +2589,9 @@ function Application() {
         <PageSkeleton />
       ) : (
         <PullRequestPage
-          key={prDetail.pullRequest.id}
+          key={`${prDetail.pullRequest.id}:${data.identity?.user.id}`}
           admin={!!data.identity?.is_superadmin}
+          human={data.identity?.user.kind === "human"}
           username={data.identity?.user.username}
           reload={loadPr}
           detail={prDetail}

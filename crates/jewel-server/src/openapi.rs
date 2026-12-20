@@ -167,6 +167,7 @@ fn workflows(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(list_run_jobs, create_run_jobs))
         .routes(routes!(get_job))
         .routes(routes!(get_job_attempts))
+        .routes(routes!(get_check_preview))
         .routes(routes!(execute_job).layer(DefaultBodyLimit::max(32 * 1024)))
         .routes(routes!(get_job_logs))
         .routes(routes!(list_job_artifacts, upload_job_artifact))

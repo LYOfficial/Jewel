@@ -65,7 +65,8 @@ def check_guest():
     image = 'sha256:' + 'c' * 64
     sources = ['Fixture source: mock-llm public.ecr.aws', 'Fixture source: demo-engine mirror.gcr.io',
                'Fixture source: registry docker.io', 'Fixture source: pebble ghcr.io']
-    lines = [steps[0], *sources, *steps[1:7], receipts.ARTIFACT_QUOTA_OK, *steps[7:10], 'Verified controller image: ' + image,
+    lines = [steps[0], *sources, *steps[1:7], receipts.ARTIFACT_QUOTA_OK, receipts.CHECK_PREVIEW_OK,
+             *steps[7:10], 'Verified controller image: ' + image,
              *['Deployment target: SSH, Git build and link OK'] * 2,
              'Git bundle resumed at 524288; bytes, estimated ms, observed ms: 1 2 3',
              'HTTP 503 triggered rollback to ' + 'a' * 40 + '; follow-up task 00000000-0000-0000-0000-000000000000',
@@ -75,7 +76,8 @@ def check_guest():
     def check(visible, *, accepted=False):
         data = '\n'.join([*visible, MISSING + ' secret', MISSING.replace('config_missing', 'secret'),
                           MISSING.replace('exit=1', 'exit=42'), receipts.ARTIFACT_QUOTA_OK + ' secret',
-                          receipts.WORKERS_OK + ' secret', sources[0] + ' secret', 'Fixture source: pebble docker.io',
+                          receipts.CHECK_PREVIEW_OK + ' secret', receipts.WORKERS_OK + ' secret',
+                          sources[0] + ' secret', 'Fixture source: pebble docker.io',
                           'Fixture source: registry docker.io.invalid', 'Fixture source: private-name ghcr.io'])
         output = io.StringIO()
         with patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(data.encode()))), \
@@ -101,7 +103,7 @@ def check_guest():
     check([*lines[:-1], receipts.PROXY_OK, lines[-1]])
     check([*lines[:-2], receipts.PROXY_OK, *lines[-2:]])
     check([*lines, lines[-1]])
-    for marker in (receipts.ARTIFACT_QUOTA_OK, receipts.SITES_OK, receipts.WORKERS_OK):
+    for marker in (receipts.ARTIFACT_QUOTA_OK, receipts.CHECK_PREVIEW_OK, receipts.SITES_OK, receipts.WORKERS_OK):
         missing = lines.copy()
         position = missing.index(marker)
         missing.pop(position)

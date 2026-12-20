@@ -23,6 +23,7 @@ import JobLogView, { type JobLog } from "./JobLogView";
 
 const RetryGroup = lazy(() => import("./RetryGroup"));
 const JobAttempts = lazy(() => import("./JobAttempts"));
+const CheckPreview = lazy(() => import("./CheckPreview"));
 
 type WorkflowUsage = {
   running?: number;
@@ -810,7 +811,13 @@ function JobControls({ job, api, refresh }: { job: Job; api: Api; refresh: () =>
 
 // Mount one reader per expanded job. Closing or switching jobs discards both
 // the buffer and any pending updates from the previous subscription.
-function JobOutput({ api, job, admin, showHistory }: { api: Api; job: Job; admin: boolean; showHistory: boolean }) {
+function JobOutput({ api, job, admin, human, showHistory }: {
+  api: Api;
+  job: Job;
+  admin: boolean;
+  human: boolean;
+  showHistory: boolean;
+}) {
   const { tr } = useLanguage();
   const [logs, setLogs] = useState<JobLog[]>([]);
   const [stream, setStream] = useState<ReplayState>();
@@ -845,6 +852,18 @@ function JobOutput({ api, job, admin, showHistory }: { api: Api; job: Job; admin
           <JobAttempts key={`${job.run_id}:${job.state_version}:${job.attempts}`} api={api} job={job} />
         </PageBoundary>
       )}
+      {human && showHistory && stream !== "stopped" && !job.trusted && job.trust_level === "presubmit" &&
+        job.state === "succeeded" && job.attempts > 0 && job.runner_server_id && job.check_pr_id &&
+        job.check_source_oid && job.check_target_oid && (
+          <PageBoundary inline>
+            <CheckPreview
+              key={JSON.stringify([job.id, job.run_id, job.state_version, job.attempts, job.check_pr_id,
+                job.check_source_oid, job.check_target_oid, logs[0]?.stream === "expired" ? logs[0].sequence : null])}
+              api={api}
+              job={job}
+            />
+          </PageBoundary>
+        )}
       <StreamNotice state={stream} />
       {logs.length ? (
         // Only a retention boundary changes the first sequence within a job.
@@ -864,6 +883,7 @@ export default function WorkflowJobs({
   initial,
   run,
   admin,
+  human,
   trustedReady,
   canLaunch,
 }: {
@@ -873,6 +893,7 @@ export default function WorkflowJobs({
   initial: string;
   run: string;
   admin: boolean;
+  human: boolean;
   trustedReady: boolean;
   canLaunch: boolean;
 }) {
@@ -1075,7 +1096,7 @@ export default function WorkflowJobs({
                     {!(job.trusted && page?.workflow_grant?.revoked) && (
                       <JobControls job={job} api={api} refresh={refresh} />
                     )}
-                    <JobOutput api={api} job={job} admin={admin} showHistory={!failed && job.run_id === run} />
+                    <JobOutput api={api} job={job} admin={admin} human={human} showHistory={!failed && job.run_id === run} />
                   </>
                 )}
               </div>

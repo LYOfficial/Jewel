@@ -41,6 +41,7 @@ FIELDS = {
 }
 PREFIX = 'Release diagnostic: '
 ARTIFACT_QUOTA_OK = 'Workflow artifact quota: full size reserved, HTTP 507 and no worker files OK'
+CHECK_PREVIEW_OK = 'Check preview: successful sandbox page matched the pre-merge job, attempt and both Git revisions OK'
 REGISTRY_OK = ('Private registry: untrusted CA, anonymous and bad login rejected; '
                'SSH digest pull, Engine ID, audit, revocation, redaction and cleanup OK')
 DIGEST_OK = ('Offline Compose: missing cache and identity mismatch blocked; '
@@ -176,7 +177,7 @@ def guest(image):
     steps = re.findall(r'^echo "(\[[0-9]+/16\] [^"]+)"$', Path(__file__).with_name('e2e-demo.sh').read_text(), re.M)
     step = probes = 0
     sources = set()
-    artifact_quota = sites = workers = False
+    artifact_quota = preview = sites = workers = False
     verified = passed = resumed = recovered = replayed = pulled = switched = proxied = failed = False
     pattern = ' '.join(f'{k}=(?:{v}|unknown)' for k, v in FIELDS.items())
     for raw in sys.stdin.buffer:
@@ -194,6 +195,10 @@ def guest(image):
             if artifact_quota or step != 7:
                 failed = True
             artifact_quota = True
+        elif line == CHECK_PREVIEW_OK:
+            if preview or step != 7 or not artifact_quota:
+                failed = True
+            preview = True
         elif line == 'Deployment target: SSH, Git build and link OK' and step == 10:
             probes += 1
         elif re.fullmatch(r'Git bundle resumed at 524288; bytes, estimated ms, observed ms: [0-9]+ [0-9]+ [0-9]+', line):
@@ -234,7 +239,7 @@ def guest(image):
         else:
             continue
         print(line, flush=True)
-    if failed or len(sources) != 4 or not (step == len(steps) == 16 and verified and artifact_quota and recovered and passed):
+    if failed or len(sources) != 4 or not (step == len(steps) == 16 and verified and preview and recovered and passed):
         raise SystemExit('Incomplete guest demo receipts')
 
 

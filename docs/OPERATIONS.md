@@ -1817,6 +1817,47 @@ before increasing it (maximum 63,072,000 seconds). Before retiring HTTPS,
 set it to 0 and continue serving valid TLS so returning clients can clear
 their cached policy. Jewel never adds `includeSubDomains` or `preload`.
 
+### Restrict access to an application hostname
+
+Configure the direct TCP peers permitted to reach each application. Add one
+table per exact lowercase hostname in the local `JEWEL_CONFIG` file, after
+all `[proxy]` keys. Replace the example networks and restart Jewel:
+
+```toml
+[[proxy.access]]
+hostname = "api.apps.example.org"
+allow = ["127.0.0.1/32", "::1/128", "192.0.2.0/24"]
+deny = ["192.0.2.5/32"]
+```
+
+In this example the two loopback addresses and the IPv4 subnet can connect,
+except for `192.0.2.5`. Deny takes precedence. If `allow` is omitted or empty,
+all peers outside `deny` can connect. Hosts without an entry are unrestricted.
+The rules apply to every generation of the exact host, including after approval
+is deleted and recreated. Review aliases and any other paths to the same app.
+The forge and current HTTP-01 challenge responses are separate from these rules.
+
+Use up to 128 unique hostnames within `proxy.suffixes`. Wildcards, trailing dots,
+the forge hostname and empty policies are invalid. Each list accepts up to 64
+IPv4 or IPv6 networks. Specify the network address with a prefix length; use
+`/32` or `/128` for one peer. Duplicate networks, including a network repeated
+across both lists, fail validation. Use IPv4 notation for IPv4-mapped peers.
+
+Forwarded headers cannot change the decision. A front proxy or source NAT can
+make all its clients appear as one peer. Enforce client restrictions there if
+it hides the original address. Allowing a local front proxy through loopback
+can admit every external client. Check the actual source used by local release
+verification too: a 403 during that check triggers rollback. TLS negotiation
+precedes this HTTP policy. Denied requests get 403 before redirects, rate
+limiting, WebSocket upgrades or upstream connections.
+
+Run `jewel doctor` with the service configuration before restarting. Check rule
+counts under **服务器池 → 域名与证书**, then test an allowed and a denied source.
+Backup includes the networks in `jewel.restored.toml`; protect this file. Restore
+leaves it inactive. Review and explicitly apply its rules before reopening ingress.
+Older releases reject this configuration. Before downgrading, disable ingress or
+enforce equivalent rules externally.
+
 ## Preview an HTML file during a Run
 
 Open the Run's live view, choose a role if needed, then open an `.html` or

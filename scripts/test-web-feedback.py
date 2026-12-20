@@ -49,6 +49,7 @@ def exercise(page, base, password):
                   created_at='2026-12-15 11:10:00', updated_at='2026-12-15 11:12:00',
                   state='succeeded', health='healthy', rollback_revision=None)
     route = dict(hostname=host, enabled=True, current=True, active=True, source='none',
+                 access=dict(allow=0, deny=0),
                  traffic=dict(requests=317, errors_5xx=1, samples=256, p95_us=2450),
                  upstream_rtt_us=560, probed_at='2026-12-15 11:12:13',
                  deployment_id=target['id'], retry_at=0, expires=None, failures=0, last_error=None,

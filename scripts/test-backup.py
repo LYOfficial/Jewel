@@ -36,6 +36,8 @@ def exercise(root):
     config = root / 'instance.toml'
     config.write_text(f'[data]\ndir = {json.dumps(str(data))}\n[http]\nport = 1\n'
                       '[import]\nmax_mib = 32\n[bench]\nmax_cents = 7\n'
+                      '[proxy]\nsuffixes = "apps.example.org"\n[[proxy.access]]\nhostname = "a.apps.example.org"\n'
+                      'allow = ["192.0.2.0/24", "2001:db8::/32"]\ndeny = ["192.0.2.5/32"]\n'
                       '[[deploy.registry_targets]]\nserver_id = "0192fe06-3509-7746-81f1-f46da83ea2b2"\n'
                       'repository = "registry.example.org/acme/site"\nfingerprint = "SHA256:' + 'A'*43 + '"\n',
                       encoding='utf8')
@@ -333,6 +335,8 @@ def exercise(root):
     assert settings['data']['reserve_mib'] == 256
     assert settings['proxy']['global_rps'] == 300 and settings['proxy']['domain_rps'] == 40
     assert settings['proxy']['hsts_seconds'] == 0
+    assert settings['proxy']['access'] == [dict(hostname='a.apps.example.org',
+                                                 allow=['192.0.2.0/24', '2001:db8::/32'], deny=['192.0.2.5/32'])]
     assert not (backup / 'bootstrap-admin.txt').exists()
     for file in backup.rglob('*'):
         if file.is_file():

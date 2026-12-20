@@ -81,6 +81,47 @@ pub struct Proxy {
     pub domain_rps: u32,
     pub hsts_seconds: Option<u32>,
     pub health_root: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub access: Vec<ProxyAccess>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyAccess {
+    pub hostname: String,
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+impl Proxy {
+    pub fn access_lists(
+        &self,
+    ) -> Result<std::collections::HashMap<String, jewel_proxy::AccessList>> {
+        ensure!(self.access.len() <= 128, "too many proxy.access hosts");
+        let mut lists = std::collections::HashMap::new();
+        let suffixes = self
+            .suffixes
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .collect::<Vec<_>>();
+        for entry in &self.access {
+            let host = &entry.hostname;
+            ensure!(
+                jewel_proxy::validate_hostname(host).as_ref() == Ok(host)
+                    && jewel_proxy::is_allowed_suffix(host, &suffixes),
+                "proxy.access requires a canonical hostname under proxy.suffixes"
+            );
+            let list = jewel_proxy::AccessList::parse(&entry.allow, &entry.deny)?;
+            ensure!(
+                lists.insert(host.clone(), list).is_none(),
+                "duplicate proxy.access host"
+            );
+        }
+        Ok(lists)
+    }
 }
 
 impl Default for Proxy {
@@ -95,6 +136,7 @@ impl Default for Proxy {
             domain_rps: 0,
             hsts_seconds: None,
             health_root: None,
+            access: Vec::new(),
         }
     }
 }
@@ -225,8 +267,14 @@ impl Settings {
             !self.http.host.trim().is_empty() && self.http.port != 0,
             "invalid HTTP listener"
         );
+        let lists = self.proxy.access_lists()?;
         if let Some(base) = &self.http.public_base_url {
             let url = reqwest::Url::parse(base).context("invalid http.public_base_url")?;
+            ensure!(
+                !url.host_str()
+                    .is_some_and(|host| lists.contains_key(host.trim_end_matches('.'))),
+                "proxy.access cannot protect the forge hostname"
+            );
             ensure!(
                 matches!(url.scheme(), "http" | "https")
                     && url.host().is_some()
@@ -477,6 +525,43 @@ mod tests {
             restored.git_ssh.host_key,
             Some(r"C:\Jewel data\host".into())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_access_requires_exact_allowed_hosts_and_survives_restore() -> Result<()> {
+        let prefix = "[http]\npublic_base_url='https://forge.example.org'\n[proxy]\nsuffixes='*.example.org'\n";
+        let rule = "[[proxy.access]]\nhostname='a.example.org'\nallow=['192.0.2.0/24']\ndeny=['192.0.2.1/32']\n";
+        let input = format!("{prefix}{rule}");
+        let snapshot = toml::to_string(&parse(&input, &BTreeMap::new())?)?;
+        let restored = parse(&snapshot, &BTreeMap::new())?;
+        let lists = restored.proxy.access_lists()?;
+        assert!(!lists["a.example.org"].permits("192.0.2.1".parse()?));
+        assert!(lists["a.example.org"].permits("192.0.2.2".parse()?));
+        assert!(!lists.contains_key("b.example.org"));
+        for host in [
+            "A.example.org",
+            "a.example.org.",
+            "*.example.org",
+            "example.org",
+            "b.example.net",
+            "forge.example.org",
+        ] {
+            assert!(check_snapshot(&input.replace("a.example.org", host)).is_err());
+        }
+        for bad in [
+            rule.to_owned(),
+            format!("{input}{rule}"),
+            input.replace("192.0.2.0/24", "private-value"),
+            input.replace("allow=", "alloww="),
+        ] {
+            assert!(!format!("{:#}", check_snapshot(&bad).unwrap_err()).contains("private-value"));
+        }
+        let mut many = prefix.to_owned();
+        for i in 0..129 {
+            many.push_str(&rule.replace("a.example", &format!("a{i}.example")));
+        }
+        assert!(check_snapshot(&many).is_err());
         Ok(())
     }
 

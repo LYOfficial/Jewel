@@ -1880,6 +1880,7 @@ def check_server_permissions(call, directory, admin, alice, server):
     call(path, dict(change, grant=dict(use, deploy=True)), 400, method='PUT')
     assert call(path, read) == read
     assert call(history, token=alice)['items'] == samples
+    call('servers/worker-readiness', token=alice, status=403)
     # A fresh failure on a previously ready, pinned server enables one earlier
     # check. No SSH connection or decryption is needed to read this schedule.
     with closing(sqlite3.connect(directory / 'jewel.db')) as db:
@@ -1985,9 +1986,15 @@ def check_server_settings(call, directory, admin, alice, spec):
     assert delay.is_valid(30) and not any(delay.is_valid(v) for v in (None, 0, 29, 31, '30', True))
     original = dict(name='worker-a', region='west', labels=['linux'], capacity=3)
     draft = dict(original, host='localhost', user='demo')
+    readiness = 'servers/worker-readiness'
+    assert call(readiness) == dict(workers=0, trusted=0, items=[])
     row = call('servers', draft, 201)
     assert row['port'] == 22 and row['role'] == 'worker' and row['status'] == 'pending'
     assert call('servers')['items'] == [row] and 'permissions' not in row
+    for token, status in [(None, 401), (fixture['STATIC'], 403), (alice, 403)]:
+        call(readiness, token=token, status=status)
+    item = dict(id=row['id'], name='worker-a', role='worker', free_slots=0, reason='not_ready')
+    assert call(readiness) == dict(workers=0, trusted=0, items=[item])
     check_remote_actions(call, spec, row['id'], admin, alice)
     assert call('servers', draft, 409)['error'] == 'server_name_taken'
     assert call('servers/identity', dict(host='unused.invalid', name=row['name'], port=22), 409)['error'] == 'server_name_taken'
@@ -2013,6 +2020,7 @@ def check_server_settings(call, directory, admin, alice, spec):
         for status in ('revoking', 'revoked', 'pending'):
             db.execute('UPDATE servers SET status=? WHERE id=?', (status, row['id']))
             db.commit()
+            assert call(readiness)['items'] == ([] if status == 'revoked' else [item])
             if status != 'pending':
                 call(path, request, 409, method='PUT')
         db.execute("""INSERT INTO agent_dispatch(run_id,phase,worker)

@@ -49,6 +49,20 @@ while any(any((root / name).iterdir()) for name in ('jobs', 'job-leases')):
 ''')
 
 
+def check_capacity(api, servers):
+    # All demo jobs have finished. Cross-check the admin snapshot against
+    # the enrolled nodes whose pins and sandbox cleanup we just verified.
+    snapshot = api('servers/worker-readiness', None)
+    assert snapshot['workers'] == 2 and snapshot['trusted'] == 1
+    expected = {s['id']: s for s in servers if s['role'] != 'deploy'}
+    assert len(snapshot['items']) == len(expected) == 3
+    for row in snapshot['items']:
+        server = expected.pop(row['id'])
+        assert row == dict(id=server['id'], name=server['name'], role=server['role'],
+                           free_slots=server['capacity'], reason='ready')
+    assert not expected
+
+
 def check_trusted(api, run, report, revision, target, trusted):
     # Focus the exact step 9 receipt. Other postsubmit jobs on the Run, and
     # later advances of main, must not substitute for that grant and merge.
@@ -117,6 +131,7 @@ def main(base, run, report, revision, target, worker, secondary, trusted, deploy
     servers = api('bootstrap', 'servers')
     hosts = {'sshd-worker': worker, 'sshd-secondary': secondary, 'sshd-trusted': trusted, 'sshd-deploy': deploy}
     check_hosts(servers, hosts)
+    check_capacity(api, servers)
     check_trusted(api, run, report, revision, target, trusted)
     for server in servers:
         history = api('servers/' + server['id'] + '/probe-history')

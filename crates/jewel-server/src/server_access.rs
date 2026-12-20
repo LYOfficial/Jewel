@@ -14,6 +14,22 @@ pub(super) fn admin<'a>(auth: &Session, headers: &'a HeaderMap) -> Result<&'a st
         .ok_or_else(|| store_error(StoreError::Forbidden))
 }
 
+/// Count distinct workers with free slots from stored probes and current usage.
+/// Human superadmins only. This neither probes hosts nor reserves or authorizes a job.
+#[utoipa::path(get, path = "/api/v1/servers/worker-readiness", tag = "Servers",
+    responses((status = 200, body = jewel_store::WorkerReadiness)))]
+pub(super) async fn worker_readiness(
+    State(store): State<Store>,
+    auth: Session,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    store
+        .worker_readiness(admin(&auth, &headers)?)
+        .await
+        .map(private_json)
+        .map_err(store_error)
+}
+
 /// Edit display and scheduling settings as a human host manager or superadmin.
 #[utoipa::path(put, path = "/api/v1/servers/{id}/settings", tag = "Servers",
     request_body = jewel_store::ServerSettingsChange,

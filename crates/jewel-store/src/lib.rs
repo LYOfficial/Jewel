@@ -119,6 +119,7 @@ pub use teams::{TeamChange, TeamGrant, TeamRoster};
 mod usage;
 pub use usage::UsageReport;
 pub mod webhooks;
+mod worker_readiness;
 #[cfg(test)]
 mod workflow_artifact_tests;
 mod workflow_checks;
@@ -129,6 +130,7 @@ pub use reviewer::ReviewClaim;
 pub use schedules::{WorkflowPin, WorkflowSchedule};
 pub use ssh_keys::PersonalKey;
 pub use task_runs::{RoleHarnesses, RunOptions, TaskPreview};
+pub use worker_readiness::{WorkerReadiness, WorkerReadinessItem};
 pub use workflow_checks::{
     CheckSnapshot, CheckSource, ManualWorkflow, MergeCheck, PendingCheck, WorkflowCheck,
     WorkflowSource,

@@ -106,6 +106,26 @@ status and the proxy separately. The SSH recovery test cuts the client during
 verification, then checks expiry, cancellation and renewal through independent
 channels. A successful install or an earlier rollback alone is insufficient.
 
+### Check worker capacity before a workflow
+
+As a human superadmin, open the server pool (`#/servers`) and expand worker
+capacity. The panel counts ordinary workers and trusted workers with at least one
+free slot. For the multi-host exercise, aim for **two ordinary workers and one
+trusted worker**. Expand the affected server's diagnostics, resolve the reported
+issue, probe it again if its capabilities changed, then refresh the panel.
+
+`GET /api/v1/servers/worker-readiness` reads the last probes and current slot
+usage in one SQLite snapshot. It excludes revoked servers and flags all workers
+sharing a pinned fingerprint with another enrolled server, including a deployment
+target. A worker also needs a confirmed identity, a stored SSH key, job sandbox
+and deadline support. A trusted worker additionally needs the environment pipe
+and matching trusted enrollment. Running jobs, agents and active evaluation
+reservations consume slots. The check does not connect to SSH or reserve slots.
+
+Confirm physical separation and run real jobs before signing off. Freshness of
+the stored probe, key usability, labels, permissions, workflow quotas and the
+exact merge grant still matter at dispatch. The panel leaves scheduling unchanged.
+
 ### Workflow settings
 
 In **管理 → 工作流密钥与变量**, a signed-in human superadmin can select one repository, organization or the whole instance. Each save uses a fresh data key wrapped by `JEWEL_MASTER_KEY`. Both XChaCha20-Poly1305 envelopes authenticate the scope, type, name and revision. Names, timestamps and revision IDs are visible to administrators. Values cannot be displayed or exported. Keep originals in a separate password manager. If a save or deletion loses its response, refresh and check the revision before submitting again.

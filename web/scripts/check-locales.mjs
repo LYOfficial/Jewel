@@ -31,25 +31,23 @@ for (const locale of ["zh-TW", "en"]) {
 }
 console.log(`Verified ${Object.keys(reference.signature).length} messages and placeholders in all three languages`);
 
-// Keep each pair of Chinese translations inside gzip's sliding window,
-// with English in its own column. All positions follow the reference keys.
+// Give gzip separate columns for the base text and repeated-character masks.
+// All positions follow the reference keys, regardless of source file order.
 function pack(values) {
   const keys = Object.keys(values[0]);
-  const zh = keys.flatMap((key) => [values[0][key], values[1][key]]);
-  const en = keys.map((key) => values[2][key]);
-  assert.ok([...zh, ...en].every((text) => typeof text === "string"));
+  const [zh, tw, en] = values.map((column) => keys.map((key) => column[key]));
+  assert.ok([...zh, ...tw, ...en].every((text) => typeof text === "string"));
   // Keep the catalog compact without restricting punctuation in translations.
-  const fields = [...keys, ...zh, ...en];
+  const fields = [...keys, ...zh, ...tw, ...en];
   const [separator, repeat] = ["|", "^", "~", "\x1f", "\x1e"].filter((s) => fields.every((field) => !field.includes(s)));
   assert.ok(separator && repeat, "No unambiguous locale delimiters");
   // Mark characters shared by paired translations. Use code point indices on
   // both ends, including when strings contain emoji or supplementary Han.
-  const paired = zh.map((text, i) => {
-    if (!(i % 2)) return text;
-    const base = Array.from(zh[i - 1]);
+  const paired = tw.map((text, i) => {
+    const base = Array.from(zh[i]);
     return Array.from(text, (c, j) => (base[j] === c ? repeat : c)).join("");
   });
-  return { separator, repeat, keys: keys.join(separator), zh: paired.join(separator), en: en.join(separator) };
+  return { separator, repeat, keys: keys.join(separator), zh: zh.join(separator), tw: paired.join(separator), en: en.join(separator) };
 }
 if (process.argv.includes("--pack")) {
   const packed = {

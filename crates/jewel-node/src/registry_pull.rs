@@ -381,7 +381,7 @@ impl Progress {
     }
 }
 
-fn inspect(bytes: &[u8], reference: &str) -> Option<String> {
+pub(super) fn inspect(bytes: &[u8], reference: &str) -> Option<String> {
     #[derive(Deserialize)]
     struct Image {
         #[serde(rename = "Id")]

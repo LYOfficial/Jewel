@@ -1180,6 +1180,167 @@ def check_code_refs(bare, git, path, user, head):
     print('Code reads: direct refs, exact commits, hidden checkpoints, aliases and replace refs OK')
 
 
+def check_compose_digest(browser, directory, admin):
+    base = api.__globals__['base']
+    identity = api('auth/me', token=admin)['identity']
+    assert identity['is_superadmin'] and identity['user']['username'] == 'admin'
+    api('repositories', dict(owner='admin', name='digest'), admin, 201)
+    target = api('servers', dict(name='deploy', role='deploy', host='localhost', user='demo', region='east'), admin, 201)['id']
+    repository = 'registry.example.org/acme/' + 'service' * 32
+    prefix = repository + '@sha256:'
+    images = dict(service='frontend', image=prefix + 'a' * 64, rollback_image=prefix + 'b' * 64)
+    updated = dict(images, image=prefix + 'c' * 64)
+
+    def policy(refs, head=''):
+        health = dict(kind='http', host='127.0.0.1', port=8080, path='/healthz')
+        deploy = dict(refs, strategy='compose_digest', require_approval=True, timeout_seconds=60,
+                      project_dir='/srv/digest', project_name='digest', compose_file='compose.yml',
+                      health=health, rollback_health=health)
+        config = json.dumps(dict(deploy=deploy)) + '\n'
+        change = dict(path='.jewel/jewel.yml', content=config, create_only=not head)
+        branch = dict(branch='candidate', create_from='main') if head else dict(branch='main', initialize=True)
+        body = dict(branch, expected_head=head, message='Pin Compose images', changes=[change])
+        revision = api('repositories/admin/digest/commit', body, admin, 201)['commit_id']
+        return dict(branch='main', revision=revision, server_id=target, config_digest=hashlib.sha256(config.encode()).hexdigest())
+
+    pin = policy(images)
+    task = api('tasks', dict(owner='admin', repository='digest', title='Review Compose images'), admin, 201)['id']
+    run = api(f'tasks/{task}/runs', {}, admin, 201)['id']
+    path = f'runs/{run}/release'
+    binding = base + '/api/v1/' + path
+    preview = binding + '/preview'
+    # Simulate readiness and capabilities locally. Nothing is dispatched to a node.
+    node = dict(os='linux', arch='x86_64', docker=True, compose_preflight=1, deployment_policy=1, port_audit=1)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute("UPDATE servers SET host_key_confirmed=1,status='ready' WHERE id=?", (target,))
+        db.execute('INSERT INTO server_probes(server_id,last_probe) VALUES(?,?)', (target, json.dumps(dict(node=node))))
+
+    storage = dict(cookies=[], origins=[dict(origin=base, localStorage=[dict(name='jewel_token', value=admin)])])
+    context = browser.new_context(storage_state=storage, viewport=dict(width=360, height=844))
+    page = context.new_page()
+    errors, writes = [], []
+    page.on('pageerror', lambda e: errors.append(str(e)))
+    page.on('request', lambda r: writes.append(r.post_data_json) if r.url == binding and r.method == 'POST' else None)
+    page.goto(base + '/#/run/' + run)
+    language = page.locator('select:has(option[value="zh-TW"])').first
+    language.select_option('zh-CN')
+    choice = page.get_by_label(m['selectDeployTarget'], exact=True)
+    submit = page.get_by_role('button', name=m['bindDeployTarget'], exact=True)
+    refresh = page.get_by_role('button', name=m['refreshReleasePreview'], exact=True)
+    summary = page.get_by_role('region', name=m['releasePreview'], exact=True)
+    with page.expect_response(preview) as legacy:
+        choice.press('ArrowDown')
+    assert legacy.value.status == 409 and 'compose_digest_unavailable' in legacy.value.json()['error']
+    expect(choice).to_have_value(target)
+    expect(refresh).to_be_enabled()
+    expect(submit).to_be_disabled()
+    expect(summary).to_have_count(0)
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
+        db.execute('UPDATE server_probes SET last_probe=? WHERE server_id=?',
+                   (json.dumps(dict(node=dict(node, compose_digest=1))), target))
+
+    def review(expected, refs):
+        with page.expect_response(preview) as result:
+            refresh.press('Enter')
+        assert result.value.status == 200 and 'no-store' in result.value.headers['cache-control']
+        plan = result.value.json()
+        assert plan['strategy'] == 'compose_digest' and plan['require_approval'] is True
+        assert plan['digest_images'] == refs and plan['expected'] == expected
+        expect(summary).to_contain_text(expected['revision'][:12])
+        expect(submit).to_be_enabled()
+        return plan
+
+    plan = review(pin, images)
+    assert api(path, dict(server_id=target, require_approval=True), admin, 409)['code'] == 'release_preview_changed'
+    fields = [('service', 'releaseService'), ('image', 'releaseNewImage'), ('rollback_image', 'releaseRollbackImage')]
+    for locale in ('en', 'zh-TW', 'zh-CN'):
+        words = json.loads((ROOT / f'web/src/i18n/{locale}.json').read_text(encoding='utf8'))
+        language.select_option(locale)
+        panel = page.get_by_role('region', name=words['releasePreview'], exact=True)
+        approval = page.get_by_role('checkbox', name=words['requireDeploymentApproval'], exact=True)
+        for width in (360, 390, 1440):
+            page.set_viewport_size(dict(width=width, height=900 if width == 1440 else 844))
+            expect(panel.get_by_role('heading')).to_contain_text('Docker Compose')
+            expect(panel).to_contain_text(words['releaseCacheOnly'])
+            expect(panel).to_contain_text(words['releasePlanCounts'].format(1, 1, 60))
+            expect(panel).to_contain_text(words['releaseForcedApproval'])
+            for key, label in fields:
+                value = panel.locator('p').filter(has_text=words[label]).locator('code')
+                expect(value).to_have_text(images[key])
+                expect(value).to_be_visible()
+            expect(approval).to_be_checked()
+            expect(approval).to_be_disabled()
+            expect(page.get_by_label(words['selectDeployTarget'], exact=True)).to_have_value(target)
+            expect(page.get_by_label(words['releaseTransport'], exact=True)).to_have_value('relay')
+            assert panel.evaluate('''el => document.documentElement.scrollWidth <= innerWidth &&
+                [el, ...el.querySelectorAll('p')].every(p =>
+                    p.scrollWidth <= p.clientWidth && p.scrollHeight <= p.clientHeight)'''), (locale, width)
+
+    # A malformed refresh must also discard the last usable preview.
+    invalid = [dict(require_approval=False), dict(strategy='compose'), dict(steps=2), dict(rollback_steps=0),
+               dict(digest_images=None), dict(digest_images=dict(images, service='-invalid')),
+               dict(digest_images=dict(images, extra='unreviewed')),
+               dict(digest_images=dict(service=images['service'], image=images['image'])),
+               dict(digest_images=dict(images, image=repository + ':latest')),
+               dict(digest_images=dict(images, rollback_image=images['rollback_image'][:-1])),
+               dict(digest_images=dict(images, rollback_image=images['image'])),
+               dict(digest_images=dict(images, rollback_image=images['rollback_image'].replace('acme/', 'other/')))]
+    for change in invalid:
+        page.route(preview, lambda route, *, bad=dict(plan, **change): route.fulfill(json=bad), times=1)
+        with page.expect_response(preview) as response:
+            refresh.press('Enter')
+        assert response.value.json() == dict(plan, **change)
+        expect(page.get_by_role('alert').filter(has_text=m['releaseEstimateFailed'])).to_be_visible()
+        expect(summary).to_have_count(0)
+        expect(submit).to_be_disabled()
+    assert not writes
+    api(path, token=admin, status=404)
+    review(pin, images)
+    # Advance only the fixture's bare default branch after the administrator reviewed it.
+    current = policy(updated, pin['revision'])
+    subprocess.run(['git', 'update-ref', 'refs/heads/main', current['revision'], pin['revision']],
+                   cwd=directory / 'repos/admin/digest.git', check=True)
+    page.set_viewport_size(dict(width=390, height=844))
+    page.get_by_label(m['releaseTransport'], exact=True).press('Tab')
+    expect(submit).to_be_focused()
+    with page.expect_response(binding) as stale:
+        page.keyboard.press('Enter')
+    assert stale.value.status == 409 and stale.value.json()['code'] == 'release_preview_changed'
+    expect(page.get_by_role('alert').filter(has_text=m['releasePreviewChanged'])).to_be_visible()
+    expect(summary).to_have_count(0)
+    expect(submit).to_be_disabled()
+    api(path, token=admin, status=404)
+    review(current, updated)
+    expect(summary.get_by_text(updated['image'], exact=True)).to_be_visible()
+    expect(summary.get_by_text(updated['rollback_image'], exact=True)).to_be_visible()
+    expect(summary.get_by_text(images['image'], exact=True)).to_have_count(0)
+    with page.expect_response(binding) as bound:
+        submit.press('Enter')
+    assert bound.value.status == 200
+    receipt = bound.value.json()
+    assert receipt['run_id'] == run and receipt['server_id'] == target and receipt['phase'] == 'bound'
+    assert receipt['require_approval'] is True and receipt['config_digest'] == current['config_digest']
+    assert receipt['transport'] == 'relay' and receipt['deployment_id'] is None
+    notice = page.get_by_text(m['deployAfterApproval'].format('deploy · east'), exact=True)
+    expect(notice).to_be_visible()
+    with page.expect_response(binding) as reread:
+        page.reload()
+    assert reread.value.request.method == 'GET' and reread.value.json() == receipt == api(path, token=admin)
+    expect(notice).to_be_visible()
+    expect(submit).to_have_count(0)
+    assert writes == [dict(server_id=target, expected=p, require_approval=True) for p in (pin, current)]
+    with closing(sqlite3.connect(directory / 'jewel.db')) as db:
+        (event,), = db.execute("""SELECT event FROM audit_log WHERE event->>'$.event'='release.bound'
+                                  AND event->>'$.run_id'=?""", (run,)).fetchall()
+    audit = json.loads(event)
+    assert audit['actor'] == identity['user']['id'] and audit['digest_images'] == updated
+    assert audit['require_approval'] is True and audit['config_digest'] == current['config_digest']
+    assert not errors, errors
+    context.close()
+    print('Compose digest: original admin, 3 locales x 360/390/1440, full refs, keyboard, forced approval, '
+          f'old node, {len(invalid)} invalid previews, missing/stale pin 409, binding, reload and audit OK')
+
+
 def check_registry_pulls(browser, directory, admin, extra_secrets):
     from registry_fixture import registry_peer
 
@@ -5979,6 +6140,8 @@ if __name__ == '__main__':
                 check_registries(chrome, instance[1], extra_secrets)
             elif sys.argv[1:] == ['--registry-pulls']:
                 check_registry_pulls(chrome, instance[0], instance[1], extra_secrets)
+            elif sys.argv[1:] == ['--compose-digest']:
+                check_compose_digest(chrome, instance[0], instance[1])
             else:
                 exercise(*instance, chrome, extra_secrets)
         finally:

@@ -16,8 +16,8 @@ from uuid import UUID
 
 import demo_endpoint
 import demo_lease
-from demo_receipts import REGISTRY_OK
-from demo_registry_checks import exercise
+from demo_receipts import DIGEST_OK, REGISTRY_OK
+from demo_registry_checks import _inventory, _remove, exercise
 import demo_registry_seed as seed
 
 
@@ -169,7 +169,7 @@ def verify_records(ident, receipts, username, secret):
                      'cd /home/jewel/.jewel/registry-pulls; for f in *.json; do cat "$f"; echo; done')
     rows = [json.loads(line) for line in records.splitlines()]
     expected = {r['operation_id']: r for r in receipts}
-    assert len(rows) == len(expected) == 2
+    assert len(rows) == len(expected) == len(receipts) and len(rows) in (2, 4)
     for row in rows:
         target = row['target']
         receipt = expected.pop(target['operation_id'])
@@ -180,7 +180,17 @@ def verify_records(ident, receipts, username, secret):
         assert row['checksum'] == hashlib.sha256(encoded).hexdigest()
 
 
-def main(base, server_id):
+def offline_runtime():
+    arch = inside('demo-engine', 'uname', '-m').decode().strip()
+    assert arch in ('x86_64', 'aarch64')
+    return {name: base64.b64encode(inside('demo-engine', 'cat', '/' + name)).decode()
+            for name in ('bin/busybox', f'lib/ld-musl-{arch}.so.1')}
+
+
+def main(base, server_id, revision):
+    import demo_digest
+
+    assert re.fullmatch('[a-f0-9]{40}', revision)
     project = os.environ['COMPOSE_PROJECT_NAME']
     assert demo_lease.PROJECT.fullmatch(project) and project.startswith('jewel-e2e-')
     assert base == 'http://' + os.environ['JEWEL_HTTP_BIND']
@@ -205,15 +215,33 @@ print(user + ':' + crypt.crypt(password, crypt.mksalt(crypt.METHOD_BLOWFISH)))''
         with registry(project, network, root) as ident:
             code = Path(seed.__file__).read_text() + '''\nimport sys
 print(json.dumps(seed(Path('/'), *json.load(sys.stdin))))'''
-            digest, image_id = json.loads(python(project, network, code, [username, secret],
-                                                 '--user', f'{os.getuid()}:{os.getgid()}',
-                                                 '--mount', f'type=bind,src={root}/ca.crt,dst=/ca.crt,readonly'))
+            def publish(runtime=None):
+                return json.loads(python(project, network, code, [username, secret, runtime],
+                                         '--user', f'{os.getuid()}:{os.getgid()}',
+                                         '--mount', f'type=bind,src={root}/ca.crt,dst=/ca.crt,readonly'))
+
+            digest, image_id = publish()
+            runtime = offline_runtime()
+            pair = [publish(runtime), publish(runtime)]
+            assert len({digest, image_id, *pair[0], *pair[1]}) == 6
+            before = _inventory()
             with trusted(digest, root), authorized(project, server_id):
-                receipts = exercise(base, session, server_id, seed.REPOSITORY, digest, image_id, username, secret)
+                receipts = exercise(base, session, server_id, seed.REPOSITORY, digest, image_id, username, secret,
+                                    offline=pair)
+                assert len(receipts) == 4
                 verify_records(ident, receipts, username, secret)
+    # Registry, CA, credentials and target authorization are gone before switch.
+    old, new = [(seed.REPOSITORY + '@' + manifest, config) for manifest, config in pair]
+    observed = _inventory()
+    with_old = [row for row in observed if row[0] != new[1]]
+    assert [row for row in with_old if row[0] != old[1]] == before
+    demo_digest.exercise(revision, *old, *new)
+    _remove(*new, with_old)
+    _remove(*old, before)
     if keep:
         (work.parent / 'owner').unlink()
     print(REGISTRY_OK)
+    print(DIGEST_OK)
 
 
 if __name__ == '__main__':
@@ -225,7 +253,8 @@ if __name__ == '__main__':
         try:
             main(*sys.argv[1:])
         except Exception as exc:
-            modules = {'demo_registry.py': 'main', 'demo_registry_checks.py': 'checks', 'demo_registry_seed.py': 'seed'}
+            modules = {'demo_registry.py': 'main', 'demo_registry_checks.py': 'checks',
+                       'demo_registry_seed.py': 'seed', 'demo_digest.py': 'digest'}
             frame = next(f for f in reversed(traceback.extract_tb(exc.__traceback__)) if Path(f.filename).name in modules)
             print(f'Registry diagnostic: module={modules[Path(frame.filename).name]} line={frame.lineno}', file=sys.stderr)
             raise SystemExit(1) from None

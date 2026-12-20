@@ -60,7 +60,7 @@ def _remove(reference, image_id, before):
 
 
 def exercise(base: str, session: str, server_id: str, repository: str, digest: str,
-             image_id: str, username: str, secret: str) -> tuple[dict, dict]:
+             image_id: str, username: str, secret: str, *, offline=()) -> tuple[dict, ...]:
     project = os.environ.get('COMPOSE_PROJECT_NAME', '')
     _require(re.fullmatch('jewel-e2e-[0-9a-f]{20}', project), 'invalid disposable project')
     match = re.fullmatch(r'http://127\.0\.0\.1:([1-9][0-9]{0,4})', base)
@@ -153,7 +153,7 @@ def exercise(base: str, session: str, server_id: str, repository: str, digest: s
 
     cleanup_started = False
 
-    def pull(catalog, state):
+    def pull(catalog, state, manifest=digest, config=image_id, *, retain=False):
         nonlocal cleanup_started
         targets = api(PULLS)['targets']
         _require(len(targets) == 1 and targets[0]['server_id'] == server_id
@@ -161,7 +161,7 @@ def exercise(base: str, session: str, server_id: str, repository: str, digest: s
         operation = str(uuid4())
         detail = PULLS + '/' + operation
         pin = dict(operation_id=operation, server_id=server_id, repository=repository,
-                   digest=digest, version=catalog['items'][0]['version'])
+                   digest=manifest, version=catalog['items'][0]['version'])
         body = dict(pin, revision=catalog['revision'], confirm=True)
         receipt = write(PULLS, body, detail)
         created = receipt['created_at']
@@ -169,8 +169,14 @@ def exercise(base: str, session: str, server_id: str, repository: str, digest: s
             _require(receipt == dict(pin, state='pending', image_id=None, created_at=created),
                      'pending pull identity mismatch')
             receipt = write(detail + '/check', {}, detail)
-        expected = dict(pin, state=state, image_id=image_id if state == 'verified' else None, created_at=created)
+        expected = dict(pin, state=state, image_id=config if state == 'verified' else None, created_at=created)
         _require(created and receipt == expected, 'expected a ' + state + ' pull with exact evidence')
+        if retain:
+            _require(state == 'verified', 'unverified offline image')
+            item, = json.loads(_image('inspect', repository + '@' + manifest))
+            _require(item['Id'] == config and item['RepoDigests'] == [repository + '@' + manifest],
+                     'offline cache identity mismatch')
+            return receipt
         if state == 'verified':
             # Evict before replay: an unintended second pull cannot hide behind a cache hit.
             cleanup_started = True
@@ -191,26 +197,37 @@ def exercise(base: str, session: str, server_id: str, repository: str, digest: s
         reject(correct, failed['version'])
         _require(_inventory() == before, 'old version populated the cache')
         verified = pull(correct, 'verified')
+        retained = []
+        snapshots = [before]
+        for manifest, config in offline:
+            _require(all(row[0] != config for row in snapshots[-1]), 'offline image already present')
+            retained.append(pull(correct, 'verified', manifest, config, retain=True))
+            snapshots.append(_inventory())
+            _require([row for row in snapshots[-1] if row[0] != config] == snapshots[-2]
+                     and len(snapshots[-1]) == len(snapshots[-2]) + 1, 'unexpected offline inventory')
         removed = change(correct)
         reject(removed, version)
-        _require(api(CATALOG) == removed and api(PULLS) == dict(targets=[], items=[verified, failed]),
+        history = [*reversed(retained), verified, failed]
+        _require(api(CATALOG) == removed and api(PULLS) == dict(targets=[], items=history),
                  'revocation changed history or left a target')
-        for receipt in (failed, verified):
+        for receipt in history:
             detail = PULLS + '/' + receipt['operation_id']
             _require(api(detail) == receipt and write(detail + '/check', {}, detail) == receipt,
                      'historical receipt changed after revocation')
 
         events = api('admin/audit/search', dict(q='registry.'))['items']
-        _require(len(events) == 7, 'missing or duplicate registry audit events')
+        _require(len(events) == 7 + 2 * len(retained), 'missing or duplicate registry audit events')
         key = events[0]['resource_id']
         good, bad = verified['operation_id'], failed['operation_id']
         expected = [('removed', key), ('pull_verified', good), ('pull_admitted', good), ('rotated', key),
                     ('pull_failed', bad), ('pull_admitted', bad), ('created', key)]
+        for receipt in retained:
+            expected[1:1] = [(event, receipt['operation_id']) for event in ('pull_verified', 'pull_admitted')]
         _require(key and len({key, good, bad}) == 3 and
                  [(e['event'], e['resource_id'], e['actor']) for e in events] ==
                  [('registry.' + name, ident, actor) for name, ident in expected], 'audit trail mismatch')
-        _require(_inventory() == before, 'unexpected cache change after revocation')
-        return failed, verified
+        _require(_inventory() == snapshots[-1], 'unexpected cache change after revocation')
+        return failed, verified, *retained
     finally:
         # The enclosing lease owns recovery after an uncertain removal. Never
         # repeat a destructive command, even if the first invocation timed out.

@@ -1082,6 +1082,76 @@ scripts, host processes, or custom network drivers. Prefer Docker Engine 28+
 and restrict ingress at the network perimeter: older engines could expose
 loopback publications to adjacent hosts. See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/).
 
+### Switch a single Compose service by digest
+
+Use this for a **stateless** service that can tolerate a restart. Plan for a
+brief outage during recreation. Keep the project directory and its parents
+under administrator control, separate from checkouts and job workspaces.
+Do not run other Compose actions or image cleanup on that project during a
+release. The node lock serializes Jewel digest operations for the project.
+
+1. Upgrade and probe the Linux deployment node. It needs Docker Engine, the
+   Compose plugin and `compose_digest`, `compose_preflight`, `deployment_policy`
+   and `port_audit` at version 1. Pre-pull both versions on this target and
+   verify their full `RepoDigests` and **different** image configuration IDs.
+   Keep both cached throughout verification and rollback. Use two different
+   manifest digests of the same fully qualified repository. Replace the example
+   digests below everywhere, including the template.
+2. Install `/srv/site/compose.yaml` on the deployment host. Start the old
+   service under project `site` with exactly this working directory and file,
+   for example `docker compose --project-directory /srv/site --project-name site
+   -f /srv/site/compose.yaml up -d --no-build --pull never web`. The project
+   must contain just this one running container, including stopped containers
+   in the inventory check.
+
+```yaml
+services:
+  web:
+    image: registry.example.org/team/site@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    pull_policy: never
+    ports: ["127.0.0.1:8080:80"]
+```
+
+3. Review and merge this policy into `.jewel/jewel.yml` on the default branch
+   before binding a Run. Adapt the health endpoint to the actual application.
+
+```yaml
+deploy:
+  strategy: compose_digest
+  require_approval: true
+  project_dir: /srv/site
+  project_name: site
+  compose_file: compose.yaml
+  service: web
+  image: registry.example.org/team/site@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  rollback_image: registry.example.org/team/site@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  health: {kind: http, host: 127.0.0.1, port: 8080, path: /readyz, attempts: 10, interval_ms: 1000}
+  rollback_health: {kind: http, host: 127.0.0.1, port: 8080, path: /readyz, attempts: 10, interval_ms: 1000}
+```
+
+4. As a human superadmin, preview the target in the Run, compare the service
+   and both references with the cached versions, and bind. After merge, check
+   the target and exact merge revision before approving. Jewel still transfers
+   the revision. The switch uses local images only and leaves the template
+   unchanged. No credential or pull permission is needed for this step.
+
+The template is a regular file up to 128 KiB. Its only top-level key is
+`services`. Alongside the old `image`, the service may specify `pull_policy:
+never`, loopback `ports`, `network_mode` (`none` or `bridge`), `command` (string
+array), `environment` (string map), `read_only`, `user` and `restart`. Omit
+interpolation, includes, build inputs, mounts, profiles and external env files.
+Omit `unit`, `commands` and `rollback_commands` from the policy. Review command
+health probes as privileged host code; prefer HTTP or TCP.
+
+Missing images, different old identity or an invalid template fail preflight
+before recreation. A failed health check after switching triggers recreation
+with `rollback_image`, followed by rollback health and container identity checks.
+Read the deployment journal after a disconnect. For `rollback_failed` or an
+interrupted action, inspect the Engine and service health before intervening.
+After success, update the administrator template to the observed new reference
+before using Compose manually or preparing the next release. Otherwise a plain
+`compose up` could restore the previous version.
+
 ## Grant access to a server
 
 In **Admin → Users and organizations**, create a member and deliver the displayed initial password privately.

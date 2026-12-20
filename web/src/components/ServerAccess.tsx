@@ -6,6 +6,8 @@ import { ApiError, asError, MessageError, parseDate, useFeedback, useLanguage } 
 import type { Api } from "./JewelApp";
 import { useRefresh } from "./Inbox";
 import { NodeDisk, type DiskSample } from "./NodeDisk";
+import { validRepository } from "./registryCatalog";
+import { validDigest } from "./registryPulls";
 import { count, validDisk } from "./serverRead";
 
 type User = { id: string; username: string };
@@ -354,7 +356,6 @@ type Binding = {
 type ReleasePreview = {
   expected: { server_id: string; branch: string; revision: string; config_digest: string; transport?: Transport };
   transport: Transport;
-  strategy: "script" | "compose" | "systemd";
   steps: number;
   rollback_steps: number;
   timeout_seconds: number;
@@ -367,7 +368,10 @@ type ReleasePreview = {
     estimate_ms: number;
     comparison?: Record<Transport, { wire_bytes: number; estimate_ms: number }>;
   };
-};
+} & (
+  | { strategy: "script" | "compose" | "systemd"; digest_images?: never }
+  | { strategy: "compose_digest"; digest_images: { service: string; image: string; rollback_image: string } }
+);
 
 const positive = (value: unknown) => count(value) && value > 0;
 const text = (value: unknown): value is string => typeof value === "string" && !!value.trim();
@@ -387,6 +391,38 @@ function validBinding(row: Binding, run: string) {
   );
 }
 
+function validStrategy(plan: ReleasePreview) {
+  if (plan.strategy !== "compose_digest")
+    return (
+      ["script", "systemd", "compose"].includes(plan.strategy) &&
+      !("digest_images" in plan) &&
+      positive(plan.steps) &&
+      positive(plan.rollback_steps)
+    );
+  const images = plan.digest_images;
+  if (
+    plan.require_approval !== true ||
+    plan.steps !== 1 ||
+    plan.rollback_steps !== 1 ||
+    !text(images?.service) ||
+    !/^[a-z0-9][a-z0-9_-]{0,62}$/.test(images.service) ||
+    !text(images.image) ||
+    !text(images.rollback_image) ||
+    images.image === images.rollback_image ||
+    Object.keys(images).length !== 3
+  )
+    return false;
+  const repository = images.image.split("@", 1)[0];
+  const prefix = `${repository}@`;
+  return (
+    validRepository(repository) &&
+    !/^(?:index\.|registry-1\.)?docker\.io\//.test(repository) &&
+    [images.image, images.rollback_image].every(
+      (ref) => ref.startsWith(prefix) && validDigest(ref.slice(prefix.length)),
+    )
+  );
+}
+
 function validPreview(plan: ReleasePreview, target: string, preference: Preference) {
   const pin = plan?.expected;
   if (
@@ -400,9 +436,7 @@ function validPreview(plan: ReleasePreview, target: string, preference: Preferen
     (pin.transport === undefined ? "relay" : pin.transport) !== plan.transport ||
     (preference !== "auto" && preference !== plan.transport) ||
     typeof plan.require_approval !== "boolean" ||
-    !["script", "systemd", "compose"].includes(plan.strategy) ||
-    !positive(plan.steps) ||
-    !positive(plan.rollback_steps) ||
+    !validStrategy(plan) ||
     !positive(plan.timeout_seconds) ||
     plan.timeout_seconds > 86400 ||
     !positive(plan.archive_bytes) ||
@@ -435,14 +469,14 @@ function validPreview(plan: ReleasePreview, target: string, preference: Preferen
 
 function ReleaseSummary({ plan, auto }: { plan: ReleasePreview; auto: boolean }) {
   const { tr, time, locale } = useLanguage();
-  const { expected, estimate } = plan;
+  const { expected, estimate, digest_images: images } = plan;
   const format = (n: number) => n.toLocaleString(locale, { maximumFractionDigits: 2 });
   const strategy =
-    plan.strategy === "script" ? tr("releaseScript") : plan.strategy === "compose" ? "Docker Compose" : "systemd";
+    plan.strategy === "script" ? tr("releaseScript") : plan.strategy === "systemd" ? "systemd" : "Docker Compose";
   return (
     <section
       aria-label={tr("releasePreview")}
-      className="w-full space-y-1 rounded-lg bg-[var(--bg2)] px-3 py-2 text-xs text-[var(--muted)] tabular-nums"
+      className="w-full min-w-0 space-y-1 rounded-lg bg-[var(--bg2)] px-3 py-2 text-xs text-[var(--muted)] tabular-nums"
     >
       <div className="flex flex-wrap items-center justify-between gap-x-3 font-semibold text-[var(--text)]">
         <h4>
@@ -452,6 +486,19 @@ function ReleaseSummary({ plan, auto }: { plan: ReleasePreview; auto: boolean })
           {expected.branch} · {expected.revision.slice(0, 12)}
         </code>
       </div>
+      {images && (
+        <>
+          <p className="font-semibold text-[var(--text)]">
+            {tr("releaseService")} <code>{images.service}</code> · {tr("releaseCacheOnly")}
+          </p>
+          <p>
+            {tr("releaseNewImage")} <code className="select-all break-all">{images.image}</code>
+          </p>
+          <p>
+            {tr("releaseRollbackImage")} <code className="select-all break-all">{images.rollback_image}</code>
+          </p>
+        </>
+      )}
       <p>{tr("releasePlanCounts", plan.steps, plan.rollback_steps, format(plan.timeout_seconds))}</p>
       {auto && (
         <p role="status" className="font-semibold text-[var(--text)]">
@@ -540,6 +587,7 @@ export function ReleaseTarget({
   }, [api, url, run, setError, bindable, readVersion]);
   const ready = bindable && bound === null && selected?.status === "ready";
   useEffect(() => {
+    setPreview(undefined);
     if (!ready) return;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(35000)]);

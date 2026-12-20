@@ -2779,6 +2779,7 @@ def check_release(call, directory, spec, admin, member, model):
         plan = call(preview, target)
         pin = dict(target, revision=oid, branch='main', config_digest=hashlib.sha256(config.encode()).hexdigest())
         assert plan['expected'] == pin and plan['estimate'] is None and plan['transport'] == 'relay'
+        assert plan['strategy'] == 'script' and 'digest_images' not in plan
         assert 'demo-release' not in json.dumps(plan)
         assert call(path, dict(target, expected=dict(pin, revision='a'*40)), 409)['error'] == 'release_preview_changed'
         with db:
@@ -2802,9 +2803,143 @@ def check_release(call, directory, spec, admin, member, model):
         assert bound['config_digest'] == pin['config_digest'] and bound['run_id'] == run
         call(path, body, 409)
         call(path, token=member, status=403)
-        assert db.execute("SELECT count(*) FROM audit_log WHERE event->>'$.event'='release.bound' AND event->>'$.run_id'=?", (run,)).fetchone() == (1,)
+        event, = db.execute("SELECT event FROM audit_log WHERE event->>'$.event'='release.bound' AND event->>'$.run_id'=?", (run,))
+        assert 'digest_images' not in json.loads(event[0])
     print('Managed release: pinned Git, relay and automatic costs, atomic audit, bounds and automation read OK')
     check_manual_deployment(call, directory, admin, member, run, oid)
+    check_digest_release(call, directory, spec, admin, member, config)
+
+
+def check_digest_release(call, directory, spec, admin, member, legacy):
+    owner = call('auth/me', token=member)['identity']['user']
+    project = dict(owner=owner['username'], repository='digest-delivery', title='Review digest switch')
+    call('repositories', dict(owner=project['owner'], name=project['repository']), 201, token=member)
+    code = f"repositories/{project['owner']}/{project['repository']}/"
+    file = '.jewel/jewel.yml'
+    seed = dict(branch='main', expected_head='', initialize=True, message='Initial policy',
+                changes=[dict(path=file, content=legacy, create_only=True)])
+    base = call(code+'commit', seed, 201, token=member)['commit_id']
+    task = call('tasks', project, 201, token=member)['id']
+    run = call('tasks/'+task+'/runs', {}, 201, token=member)['id']
+    path = 'runs/'+run+'/release'
+    preview = path+'/preview'
+    target = dict(server_id='target')
+    ref = 'registry.example.org/team/site@sha256:'
+    images = dict(service='web', image=ref+'a'*64, rollback_image=ref+'b'*64)
+    health = dict(kind='tcp', host='127.0.0.1', port=8080)
+    policy = dict(strategy='compose_digest', project_dir='/srv/site', project_name='site', compose_file='compose.yml',
+                  require_approval=True, health=health, rollback_health=health)
+
+    def publish(branch, previous, config):
+        # Advance the protected default branch through a reviewed PR independent of the Run.
+        edit = dict(branch=branch, create_from='main', expected_head=previous, message=branch,
+                    changes=[dict(path=file, content=config)])
+        source = call(code+'commit', edit, 201, token=member)['commit_id']
+        pull = call('pull-requests', dict(project, source_branch=branch), 201, token=member)
+        pr = 'pull-requests/'+pull['id']
+        pins = dict(source_oid=source, target_oid=previous, expected_revision=pull['edit_revision'])
+        call(pr+'/reviews', dict(pins, decision='approve'), 201)
+        assert call(pr+'/merge', pins)['state'] == 'merged'
+        return call(code+'commits')['head']
+
+    def reviewed(oid, config, refs):
+        plan = call(preview, target)
+        assert plan['strategy'] == 'compose_digest' and plan['digest_images'] == refs
+        assert plan['require_approval'] is True and plan['steps'] == plan['rollback_steps'] == 1
+        assert plan['transport'] == 'relay'
+        assert plan['expected'] == dict(target, branch='main', revision=oid, config_digest=hashlib.sha256(config.encode()).hexdigest())
+        schema = Draft202012Validator(spec).evolve(schema=spec['components']['schemas']['ReleasePreview'])
+        for field in refs:
+            incomplete = {k: v for k, v in refs.items() if k != field}
+            assert not schema.is_valid(dict(plan, digest_images=incomplete)), field
+        return dict(target, expected=plan['expected'], require_approval=False)
+
+    permissions = 'servers/target/permissions'
+    empty = dict(user_id=owner['id'], manage=False, operate=False, can_use=False, deploy=False)
+    grant = dict(empty, deploy=True)
+    capabilities = dict(compose_digest=1, compose_preflight=1, deployment_policy=1, port_audit=1)
+    with closing(sqlite3.connect(directory/'jewel.db')) as db:
+        original, = db.execute("SELECT last_probe FROM server_probes WHERE server_id='target'").fetchone()
+
+        def probe(value):
+            with db:
+                assert db.execute("UPDATE server_probes SET last_probe=? WHERE server_id='target'", (value,)).rowcount == 1
+
+        call(permissions, dict(expected=empty, grant=grant), method='PUT')
+        try:
+            # The owner can preview ordinary relay releases with this exact deployment grant.
+            assert call(preview, target, token=member)['expected']['revision'] == base
+            config = json.dumps(dict(deploy=dict(policy, **images)))
+            oid = publish('switch', base, config)
+            probe(json.dumps(dict(node=capabilities)))
+            body = reviewed(oid, config, images)
+            for token in (member, fixture['STATIC']):
+                call(preview, target, 403, token=token)
+                call(path, body, 403, token=token)
+            assert call(path, target, 409)['code'] == 'release_preview_changed'
+            forged = dict(body, digest_images=images)
+            assert not Draft202012Validator(spec).evolve(schema=spec['components']['schemas']['BindRelease']).is_valid(forged)
+            api(path, forged, admin, 422)
+            # Losing any one capability after preview must also invalidate the bind.
+            for missing in capabilities:
+                probe(json.dumps(dict(node={k: v for k, v in capabilities.items() if k != missing})))
+                for endpoint, request in ((preview, target), (path, body)):
+                    assert 'compose_digest_unavailable' in call(endpoint, request, 409)['error'], missing
+            probe(json.dumps(dict(node=capabilities)))
+            updated = dict(images, rollback_image=ref+'c'*64)
+            config = json.dumps(dict(deploy=dict(policy, **updated)))
+            oid = publish('change-rollback', oid, config)
+            assert call(path, body, 409)['code'] == 'release_preview_changed'
+            stale = dict(body['expected'], revision=oid)
+            assert call(path, dict(body, expected=stale), 409)['code'] == 'release_preview_changed'
+            body = reviewed(oid, config, updated)
+            db.execute("""CREATE TRIGGER fail_digest_binding BEFORE INSERT ON audit_log
+                WHEN NEW.event->>'$.event'='release.bound' AND NEW.event->>'$.digest_images.service'='web'
+                BEGIN SELECT RAISE(ABORT,'fixture'); END""")
+            try:
+                call(path, body, 500)
+            finally:
+                db.execute('DROP TRIGGER fail_digest_binding')
+            call(path, status=404)
+            audit = "SELECT event FROM audit_log WHERE event->>'$.event'='release.bound' AND event->>'$.run_id'=?"
+            assert not db.execute(audit, (run,)).fetchall()
+            bound = call(path, body)
+            assert call(path) == bound and bound['phase'] == 'bound' and bound['deployment_id'] is None
+            assert bound['require_approval'] is True and bound['config_digest'] == body['expected']['config_digest']
+            assert bound['run_id'] == run and bound['server_id'] == 'target' and bound['transport'] == 'relay'
+            call(path, body, 409)
+            actor = call('auth/me')['identity']['user']['id']
+            event, = db.execute(audit, (run,))
+            assert json.loads(event[0]) == dict(target, event='release.bound', actor=actor, run_id=run, transport='relay',
+                                                require_approval=True, config_digest=bound['config_digest'], digest_images=updated)
+            rows = call('admin/audit/search', dict(q=run))['items']
+            entry, = [row for row in rows if row['event'] == 'release.bound']
+            assert entry['actor'] == actor and entry['resource_id'] == run and ref not in json.dumps(rows)
+        finally:
+            probe(original)
+            call(permissions, dict(expected=grant, grant=empty), method='PUT')
+
+    # A manual deployment must reject both sources of a valid policy and its raw node plan before SSH.
+    item = call('deployments', dict(target, run_id=run, revision=oid), 201)
+    manual = 'deployments/'+item['id']
+    for request in ({}, dict(config=config)):
+        assert 'managed release required' in call(manual+'/plan', request, 400)['error']
+    deploy = dict(policy, **updated)
+    for invalid in (dict(deploy, require_approval=False), dict(deploy, rollback_image=updated['image']),
+                    dict(deploy, rollback_image=updated['rollback_image'].replace('/site@', '/other@')),
+                    dict(deploy, image='registry.example.org/team/site:latest'),
+                    *({k: v for k, v in deploy.items() if k != field} for field in ('health', 'rollback_health', 'service'))):
+        bad = json.dumps(dict(deploy=invalid))
+        assert 'deployment configuration' in call(manual+'/plan', dict(config=bad), 400)['error']
+    prefix = ['docker', 'compose', '--project-directory', '/srv/site', '--project-name', 'site',
+              '-f', '/srv/site/compose.yml', 'jewel-digest', updated['service']]
+    plan = dict(plan_id='manual', revision=oid, timeout_seconds=1800, health_check=health, rollback_health_check=health,
+                steps=[dict(id='switch', command=prefix+[updated['image']])],
+                rollback_steps=[dict(id='rollback', command=prefix+[updated['rollback_image']])])
+    assert call(manual+'/execute', dict(plan=plan), 400)['error'] == 'invalid value: deployment plan'
+    assert call(manual)['state'] == 'queued'
+    assert call(manual+'/state', dict(state='failed'))['state'] == 'failed'
+    print('Compose digest: delegated owner denied, capability recheck, exact image pair, stale policy, approval, audit and manual fences OK')
 
 
 def check_manual_deployment(call, directory, admin, member, run, oid):

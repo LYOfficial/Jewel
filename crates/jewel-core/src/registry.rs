@@ -17,6 +17,12 @@ pub fn valid_digest(value: &str) -> bool {
     })
 }
 
+/// Extract the repository only from a canonical, tag-free manifest reference.
+pub fn digest_repository(reference: &str) -> Option<&str> {
+    let (repository, digest) = reference.split_once('@')?;
+    (pull_repository(repository) && valid_digest(digest)).then_some(repository)
+}
+
 fn alnum(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit()
 }

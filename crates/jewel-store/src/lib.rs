@@ -90,7 +90,8 @@ mod release_archives;
 pub use release_archives::ReleaseArchive;
 mod releases;
 pub use releases::{
-    DeploymentDetail, ManagedRelease, PortReport, RelayUpdate, ReleaseContext, ReleaseOutcome,
+    DeploymentDetail, DigestImages, ManagedRelease, PortReport, RelayUpdate, ReleaseContext,
+    ReleaseOutcome,
 };
 mod repository_creation;
 pub use repository_creation::RepositoryCreation;

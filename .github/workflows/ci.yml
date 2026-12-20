@@ -47,6 +47,8 @@ jobs:
       - run: python scripts/test-openapi.py
       - run: python scripts/test-web-feedback.py
       - run: python scripts/test-server-access.py
+      - run: python scripts/test-server-access.py --compose-digest
+        timeout-minutes: 3
       - run: python scripts/test-web-network.py
       - run: python scripts/test-import.py
       - run: python scripts/test-backup.py

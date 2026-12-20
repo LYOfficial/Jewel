@@ -1419,7 +1419,7 @@ docker save "$JEWEL_DEMO_PYTHON" | docker compose exec -T demo-engine docker loa
 docker compose exec -T demo-engine docker tag "$JEWEL_DEMO_PYTHON" python:3.11-slim
 printf '%s\n' "$session" | python3 scripts/test-containers.py "$BASE_URL" "$deploy_id" "$worker_id" "$revision"
 python3 scripts/test-deploy-recovery.py compose "$revision"
-printf '%s\n' "$session" | timeout -k 10s 4m python3 scripts/demo_registry.py "$BASE_URL" "$deploy_id"
+printf '%s\n' "$session" | timeout -k 10s 5m python3 scripts/demo_registry.py "$BASE_URL" "$deploy_id" "$revision"
 verify_runtime
 python3 scripts/demo_endpoint.py verify
 check_metric 'jewel_registry_pulls_pending 0'

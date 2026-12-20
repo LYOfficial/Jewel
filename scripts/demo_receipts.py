@@ -41,6 +41,8 @@ FIELDS = {
 PREFIX = 'Release diagnostic: '
 REGISTRY_OK = ('Private registry: untrusted CA, anonymous and bad login rejected; '
                'SSH digest pull, Engine ID, audit, revocation, redaction and cleanup OK')
+DIGEST_OK = ('Offline Compose: missing cache and identity mismatch blocked; '
+             'switch, health rollback, replay, image IDs and cleanup OK')
 RECOVERY_OK = ('Recovery OK: SSH dropped during verification, expiry, cancellation, renewal past original lease, '
                'replay and no late actions')
 PROXY_OK = 'Proxy verification: forwarded-only 503 rolled back; HTTPS passed and lost verdict reconciled without a second switch OK'
@@ -103,7 +105,7 @@ print(json.dumps(dict(journal=j.get('state'), failure=j.get('failure_phase'),
 def guest(image):
     steps = re.findall(r'^echo "(\[[0-9]+/16\] [^"]+)"$', Path(__file__).with_name('e2e-demo.sh').read_text(), re.M)
     step = probes = 0
-    verified = passed = resumed = recovered = replayed = pulled = proxied = failed = False
+    verified = passed = resumed = recovered = replayed = pulled = switched = proxied = failed = False
     pattern = ' '.join(f'{k}=(?:{v}|unknown)' for k, v in FIELDS.items())
     for raw in sys.stdin.buffer:
         line = raw.rstrip(b'\r\n').decode(errors='replace')
@@ -121,8 +123,10 @@ def guest(image):
             replayed = step == 13 and recovered
         elif line == REGISTRY_OK:
             pulled = step == 14 and replayed
+        elif line == DIGEST_OK:
+            switched = step == 14 and pulled
         elif line == PROXY_OK:
-            proxied = step == 16 and pulled
+            proxied = step == 16 and switched
         elif line == 'E2E demo passed (16/16)':
             passed = step == 16 and proxied
         elif re.fullmatch(r'::error file=scripts/e2e-demo\.sh,line=[0-9]+::Compose acceptance (assertion failed|exited with status [0-9]+)', line):
@@ -131,7 +135,7 @@ def guest(image):
             pass
         elif line.startswith('qdisc netem ') and 'delay 200ms loss 2% rate 2Mbit' in line:
             line = 'qdisc netem delay 200ms loss 2% rate 2Mbit'
-        elif (re.fullmatch(r'Registry diagnostic: module=(?:main|checks|seed) line=[0-9]{1,5}', line)
+        elif (re.fullmatch(r'Registry diagnostic: module=(?:main|checks|seed|digest) line=[0-9]{1,5}', line)
               or RECOVERY_ERROR.fullmatch(line) or re.fullmatch(PREFIX + pattern, line)):
             failed = True
         else:

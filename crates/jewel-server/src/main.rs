@@ -5500,6 +5500,11 @@ async fn generate_deployment_plan(
         health_check: generated.health,
         rollback_health_check: generated.rollback_health,
     };
+    if plan.uses_digest() {
+        return Err(deployment_error(StoreError::InvalidValue(
+            "managed release required".into(),
+        )));
+    }
     Ok(private_json(DeploymentPreview {
         deployment,
         plan,
@@ -5517,16 +5522,16 @@ async fn require_deployment_capabilities(
     git_build: bool,
     proxy_verify: bool,
 ) -> Result<serde_json::Value> {
-    let info = session
-        .request(RpcRequest {
-            id: 999,
-            method: "node.info".into(),
-            params: json!({}),
-        })
-        .await?;
-    let capabilities = info
-        .result
-        .filter(|_| info.error.is_none())
+    let capabilities = session
+        .request_object(
+            RpcRequest {
+                id: 999,
+                method: "node.info".into(),
+                params: json!({}),
+            },
+            Duration::from_secs(30),
+        )
+        .await
         .context("node.info failed")?;
     check_deployment_capabilities(plan, &capabilities)?;
     anyhow::ensure!(
@@ -5548,6 +5553,13 @@ fn check_deployment_capabilities(
     plan: &DeploymentPlan,
     capabilities: &serde_json::Value,
 ) -> Result<()> {
+    anyhow::ensure!(
+        !plan.uses_digest()
+            || (capabilities["compose_digest"] == 1
+                && capabilities["deployment_policy"] == 1
+                && capabilities["port_audit"] == 1),
+        "upgrade jewel-node: Compose digest switching is required"
+    );
     anyhow::ensure!(
         !plan.uses_compose() || capabilities["compose_preflight"] == 1,
         "upgrade jewel-node: Compose loopback preflight is required"
@@ -5586,6 +5598,18 @@ fn legacy_target_cannot_silently_skip_rollback_stability_or_deadlines() {
     assert!(check_deployment_capabilities(&plan, &current).is_err());
     check_deployment_capabilities(&plan, &json!({"deployment_policy":1,"compose_preflight":1}))
         .unwrap();
+    plan.steps[0].command.resize(9, String::new());
+    plan.steps[0].command[8] = "jewel-digest".into();
+    let full =
+        json!({"compose_digest":1,"compose_preflight":1,"deployment_policy":1,"port_audit":1});
+    check_deployment_capabilities(&plan, &full).unwrap();
+    for key in full.as_object().unwrap().keys() {
+        let mut old = full.clone();
+        old.as_object_mut().unwrap().remove(key);
+        assert!(check_deployment_capabilities(&plan, &old).is_err());
+        old[key] = json!(true);
+        assert!(check_deployment_capabilities(&plan, &old).is_err());
+    }
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -5810,6 +5834,7 @@ async fn execute_deployment(
         lease_seconds: request.lease_seconds,
     };
     if request.plan.revision != pin.deployment.revision
+        || request.plan.uses_digest()
         || !valid_manual_plan_id(&request.plan.plan_id, &id)
         || jewel_node::validate_deployment_plan(&request).is_err()
     {

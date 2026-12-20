@@ -514,8 +514,21 @@ pub struct JewelConfig {
 #[serde(rename_all = "snake_case")]
 pub enum DeployStrategy {
     Compose,
+    ComposeDigest,
     Systemd,
     Script,
+}
+
+const COMPOSE_DIGEST_ACTION: &str = "jewel-digest";
+
+// Track presence separately from the value: a forbidden field must not
+// become indistinguishable from an omitted one via YAML null or an empty list.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -534,12 +547,16 @@ pub struct DeployConfig {
     pub compose_file: Option<String>,
     #[serde(default)]
     pub service: Option<String>,
-    #[serde(default)]
-    pub unit: Option<String>,
-    #[serde(default)]
-    pub commands: Vec<DeployCommandConfig>,
-    #[serde(default)]
-    pub rollback_commands: Vec<DeployCommandConfig>,
+    #[serde(default, deserialize_with = "present")]
+    pub image: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub rollback_image: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub unit: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    pub commands: Option<Vec<DeployCommandConfig>>,
+    #[serde(default, deserialize_with = "present")]
+    pub rollback_commands: Option<Vec<DeployCommandConfig>>,
     #[serde(default)]
     pub health: Option<HealthCheckConfig>,
     #[serde(default)]
@@ -609,8 +626,19 @@ pub fn generate_deployment_plan(
             "timeout_seconds must be between 1 and 86400".into(),
         ));
     }
-    validate_commands(&config.commands, "commands")?;
-    validate_commands(&config.rollback_commands, "rollback_commands")?;
+    if config.strategy != DeployStrategy::ComposeDigest
+        && (config.image.is_some() || config.rollback_image.is_some())
+    {
+        return Err(DeploymentConfigError::InvalidField(
+            "image and rollback_image require compose_digest".into(),
+        ));
+    }
+    let commands = config.commands.as_deref().unwrap_or_default();
+    validate_commands(commands, "commands")?;
+    validate_commands(
+        config.rollback_commands.as_deref().unwrap_or_default(),
+        "rollback_commands",
+    )?;
     for check in config.health.iter().chain(&config.rollback_health) {
         check
             .validate()
@@ -628,7 +656,13 @@ pub fn generate_deployment_plan(
         }
     }
     let mut steps = Vec::new();
+    let mut rollback_steps = Vec::new();
     match config.strategy {
+        DeployStrategy::ComposeDigest => {
+            let [switch, rollback] = compose_digest_steps(&config)?;
+            steps.push(switch);
+            rollback_steps.push(rollback);
+        }
         DeployStrategy::Compose => {
             let project_dir = config
                 .project_dir
@@ -688,7 +722,8 @@ pub fn generate_deployment_plan(
         DeployStrategy::Systemd => {
             let unit = config
                 .unit
-                .as_deref()
+                .as_ref()
+                .and_then(Option::as_deref)
                 .ok_or_else(|| missing_field("unit"))?;
             validate_identifier(unit, "unit")?;
             steps.push(DeployCommandConfig {
@@ -698,20 +733,33 @@ pub fn generate_deployment_plan(
             });
         }
         DeployStrategy::Script => {
-            if config.commands.is_empty() {
+            if commands.is_empty() {
                 return Err(DeploymentConfigError::InvalidField(
                     "script strategy requires commands".into(),
                 ));
             }
         }
     }
-    steps.extend(config.commands);
+    steps.extend(config.commands.unwrap_or_default());
+    rollback_steps.extend(config.rollback_commands.unwrap_or_default());
+    // Match DeploymentPlan::uses_digest on the final argv. Without -f even a
+    // generated legacy `up -d <service>` puts the service in the marker slot.
+    if config.strategy != DeployStrategy::ComposeDigest
+        && steps.iter().chain(&rollback_steps).any(|step| {
+            matches!(step.command.as_slice(), [docker, compose, ..] if docker == "docker" && compose == "compose")
+                && step.command.get(8).is_some_and(|arg| arg == COMPOSE_DIGEST_ACTION)
+        })
+    {
+        return Err(DeploymentConfigError::InvalidField(
+            "jewel-digest is reserved for compose_digest".into(),
+        ));
+    }
     Ok(GeneratedDeploymentPlan {
         strategy: config.strategy,
         require_approval: config.require_approval,
         expose: config.expose,
         steps,
-        rollback_steps: config.rollback_commands,
+        rollback_steps,
         health: config.health,
         rollback_health: config.rollback_health,
         timeout_seconds: config.timeout_seconds,
@@ -720,6 +768,101 @@ pub fn generate_deployment_plan(
 
 fn missing_field(field: &str) -> DeploymentConfigError {
     DeploymentConfigError::InvalidField(format!("{field} is required"))
+}
+
+fn compose_digest_steps(
+    config: &DeployConfig,
+) -> Result<[DeployCommandConfig; 2], DeploymentConfigError> {
+    use jewel_core::registry::digest_repository;
+
+    if !config.require_approval {
+        return Err(DeploymentConfigError::InvalidField(
+            "compose_digest requires require_approval: true".into(),
+        ));
+    }
+    if config.unit.is_some() || config.commands.is_some() || config.rollback_commands.is_some() {
+        return Err(DeploymentConfigError::InvalidField(
+            "compose_digest forbids unit, commands and rollback_commands".into(),
+        ));
+    }
+    if config.health.is_none() || config.rollback_health.is_none() {
+        return Err(DeploymentConfigError::InvalidField(
+            "compose_digest requires health and rollback_health".into(),
+        ));
+    }
+
+    let DeployConfig {
+        project_dir: Some(dir),
+        project_name: Some(name),
+        compose_file: Some(file),
+        service: Some(service),
+        image: Some(image),
+        rollback_image: Some(rollback_image),
+        ..
+    } = config
+    else {
+        return Err(DeploymentConfigError::InvalidField(
+            "compose_digest requires project_dir, project_name, compose_file, service, image and rollback_image".into(),
+        ));
+    };
+    for (field, value) in [("project_name", name), ("service", service)] {
+        if !(1..=63).contains(&value.len())
+            || !value.bytes().enumerate().all(|(i, b)| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && matches!(b, b'-' | b'_'))
+            })
+        {
+            return Err(DeploymentConfigError::InvalidField(format!(
+                "invalid {field}"
+            )));
+        }
+    }
+    let base = dir.strip_suffix('/').unwrap_or(dir);
+    let relative_dir = base.strip_prefix('/').ok_or_else(|| {
+        DeploymentConfigError::InvalidField("project_dir must be an absolute POSIX path".into())
+    })?;
+    for (field, path) in [
+        ("project_dir", relative_dir),
+        ("compose_file", file.as_str()),
+    ] {
+        validate_relative_path(path, field)?;
+        if path
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\\' | ':'))
+        {
+            return Err(DeploymentConfigError::InvalidField(format!(
+                "unsafe {field}"
+            )));
+        }
+    }
+
+    if image == rollback_image
+        || !matches!((digest_repository(image), digest_repository(rollback_image)),
+            (Some(new), Some(old)) if new == old)
+    {
+        return Err(DeploymentConfigError::InvalidField(
+            "image and rollback_image must pin different sha256 digests of the same repository"
+                .into(),
+        ));
+    }
+    // This is a node operation. Legacy Compose preflight rejects this action.
+    let step = |id: &str, reference: &str| DeployCommandConfig {
+        id: id.into(),
+        command: vec![
+            "docker".into(),
+            "compose".into(),
+            "--project-directory".into(),
+            dir.clone(),
+            "--project-name".into(),
+            name.clone(),
+            "-f".into(),
+            format!("{base}/{file}"),
+            COMPOSE_DIGEST_ACTION.into(),
+            service.clone(),
+            reference.into(),
+        ],
+        environment: BTreeMap::new(),
+    };
+    Ok([step("switch", image), step("rollback", rollback_image)])
 }
 
 fn validate_identifier(value: &str, field: &str) -> Result<(), DeploymentConfigError> {
@@ -1016,5 +1159,181 @@ mod tests {
         assert!(
             parse_deployment_config(&source.replace("service: api", "service: --build")).is_err()
         );
+    }
+
+    fn digest_config() -> String {
+        format!(
+            "deploy:
+  strategy: compose_digest
+  require_approval: true
+  project_dir: /srv/acme/
+  project_name: app_1
+  compose_file: infra/app.yml
+  service: api-2
+  image: ghcr.io/acme/app@sha256:{}
+  rollback_image: ghcr.io/acme/app@sha256:{}
+  health: {{kind: tcp, host: 127.0.0.1, port: 8080}}
+  rollback_health: {{kind: tcp, host: 127.0.0.1, port: 8081}}
+",
+            "a".repeat(64),
+            "b".repeat(64)
+        )
+    }
+
+    #[test]
+    fn compose_digest_pins_one_switch_and_one_matching_rollback() {
+        let plan = parse_deployment_config(&digest_config()).unwrap();
+        assert_eq!(plan.strategy, DeployStrategy::ComposeDigest);
+        assert!(plan.require_approval);
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.rollback_steps.len(), 1);
+        for (step, id, hex, check, port) in [
+            (&plan.steps[0], "switch", "a", plan.health.as_ref(), 8080),
+            (
+                &plan.rollback_steps[0],
+                "rollback",
+                "b",
+                plan.rollback_health.as_ref(),
+                8081,
+            ),
+        ] {
+            assert_eq!(step.id, id);
+            assert!(step.environment.is_empty());
+            let reference = format!("ghcr.io/acme/app@sha256:{}", hex.repeat(64));
+            assert_eq!(
+                step.command,
+                [
+                    "docker",
+                    "compose",
+                    "--project-directory",
+                    "/srv/acme/",
+                    "--project-name",
+                    "app_1",
+                    "-f",
+                    "/srv/acme/infra/app.yml",
+                    "jewel-digest",
+                    "api-2",
+                    reference.as_str(),
+                ]
+            );
+            assert!(
+                matches!(&check.unwrap().probe, jewel_core::HealthProbe::Tcp { port: p, .. } if *p == port)
+            );
+        }
+    }
+
+    #[test]
+    fn compose_digest_requires_every_pin_approval_and_both_checks() {
+        let source = digest_config();
+        for line in source.lines().skip(2) {
+            let without = source.replace(&format!("{line}\n"), "");
+            assert!(parse_deployment_config(&without).is_err(), "missing {line}");
+        }
+        for (from, to) in [
+            ("require_approval: true", "require_approval: false"),
+            ("port: 8080", "port: 0"),
+            ("port: 8081", "port: 0"),
+            ("app_1", "App"),
+            ("api-2", "--build"),
+            ("api-2", "api.2"),
+            ("/srv/acme/", "srv/acme"),
+            ("/srv/acme/", "/srv/../acme"),
+            ("infra/app.yml", "/tmp/app.yml"),
+            ("infra/app.yml", "infra//app.yml"),
+            ("infra/app.yml", "../app.yml"),
+            ("infra/app.yml", "infra\\app.yml"),
+            (
+                "rollback_image: ghcr.io/acme/app",
+                "rollback_image: ghcr.io/acme/other",
+            ),
+            ("ghcr.io", "docker.io"),
+            ("app@", "app:latest@"),
+            ("sha256:a", "sha256:A"),
+            ("sha256:b", "sha256:"),
+        ] {
+            assert!(
+                parse_deployment_config(&source.replace(from, to)).is_err(),
+                "{from} -> {to}"
+            );
+        }
+        let same = source.replace(&"b".repeat(64), &"a".repeat(64));
+        assert!(parse_deployment_config(&same).is_err());
+        for length in [63, 64] {
+            let named = source.replace("api-2", &"s".repeat(length));
+            assert_eq!(parse_deployment_config(&named).is_ok(), length == 63);
+        }
+    }
+
+    #[test]
+    fn compose_digest_rejects_even_null_or_empty_extra_fields() {
+        let source = digest_config();
+        for field in [
+            "unit: app.service",
+            "unit: null",
+            "commands: []",
+            "commands: null",
+            "commands: [{id: extra, command: [echo, ok]}]",
+            "rollback_commands: []",
+            "rollback_commands: ~",
+            "rollback_commands: [{id: extra, command: [echo, ok]}]",
+            "environment: null",
+        ] {
+            assert!(
+                parse_deployment_config(&format!("{source}  {field}\n")).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_strategies_cannot_emit_internal_digest_actions() {
+        let forged = format!(
+            "[docker, compose, --project-directory, /srv/acme, --project-name, acme, \
+             -f, /srv/acme/app.yml, jewel-digest, api, 'ghcr.io/acme/app@sha256:{}']",
+            "a".repeat(64)
+        );
+        let compose =
+            "deploy:\n  strategy: compose\n  project_dir: /srv/acme\n  project_name: acme\n";
+        for source in [
+            format!("deploy:\n  strategy: script\n  commands: [{{id: switch, command: {forged}}}]"),
+            format!("deploy:\n  strategy: systemd\n  unit: app\n  rollback_commands: [{{id: rollback, command: {forged}}}]"),
+            format!("{compose}  commands: [{{id: extra, command: {forged}}}]"),
+            format!("{compose}  service: jewel-digest"),
+        ] {
+            let error = parse_deployment_config(&source).unwrap_err();
+            assert!(
+                matches!(error, DeploymentConfigError::InvalidField(reason) if reason.contains("jewel-digest")),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_strategies_keep_custom_commands_and_reject_digest_fields() {
+        for (strategy, settings, built_in) in [
+            ("script", "  unit: null\n", 0),
+            ("systemd", "  unit: app.service\n", 1),
+            (
+                "compose",
+                "  project_dir: /srv/app\n  project_name: app\n  compose_file: app.yml\n  service: jewel-digest\n",
+                2,
+            ),
+        ] {
+            let source = format!(
+                "deploy:\n  strategy: {strategy}\n{settings}  commands: [{{id: post, command: [echo, jewel-digest]}}]\n  rollback_commands: [{{id: undo, command: [restore]}}]\n"
+            );
+            let plan = parse_deployment_config(&source).unwrap();
+            assert!(!plan.require_approval);
+            assert_eq!(plan.steps.len(), built_in + 1);
+            assert_eq!(plan.steps[built_in].command, ["echo", "jewel-digest"]);
+            assert_eq!(plan.rollback_steps.len(), 1);
+            assert_eq!(plan.rollback_steps[0].command, ["restore"]);
+            for key in ["image", "rollback_image"] {
+                for value in ["null", "ghcr.io/acme/app:latest"] {
+                    let extra = format!("{source}  {key}: {value}\n");
+                    assert!(parse_deployment_config(&extra).is_err(), "{extra}");
+                }
+            }
+        }
     }
 }

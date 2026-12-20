@@ -46,7 +46,7 @@ esac
 printf 'Guest: %s %s (%s) amd64 kernel=%s virt=%s commit=%s UTC=%s\n' \
   "$ID" "$VERSION_ID" "$suite" "$(uname -r)" "$virt" "$sha" "$(date -u +%FT%TZ)"
 for file in docker-compose.yml scripts/load-runtime.sh scripts/test-compose-install.py scripts/e2e-demo.sh scripts/demo_receipts.py "$profile" \
-            scripts/demo_registry{,_checks,_seed}.py \
+            scripts/demo_registry{,_checks,_seed}.py scripts/demo_digest.py \
             "$archive" /var/tmp/verified/image.id; do
   [[ -f $file && ! -L $file && -s $file ]] || fail "missing or invalid input: $file"
 done

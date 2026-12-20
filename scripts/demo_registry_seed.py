@@ -69,7 +69,7 @@ def _digest(data):
     return 'sha256:' + hashlib.sha256(data).hexdigest()
 
 
-def _image():
+def _image(runtime=None):
     arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}[platform.machine()]
     marker = secrets.token_hex(32).encode() + b'\n'
     buf = io.BytesIO()
@@ -77,6 +77,17 @@ def _image():
         entry = tarfile.TarInfo('jewel-demo.txt')
         entry.size = len(marker)
         archive.addfile(entry, io.BytesIO(marker))
+        if runtime:
+            # A one-run layer with executable tools from the pinned inner daemon.
+            for name, encoded in runtime.items():
+                if not re.fullmatch(r'bin/busybox|lib/ld-musl-(?:x86_64|aarch64)\.so\.1', name):
+                    raise ValueError('Unexpected fixture file')
+                data = base64.b64decode(encoded, validate=True)
+                if not data.startswith(b'\x7fELF') or len(data) > 4 * 1024 * 1024:
+                    raise ValueError('Invalid fixture executable')
+                entry = tarfile.TarInfo(name)
+                entry.size, entry.mode = len(data), 0o755
+                archive.addfile(entry, io.BytesIO(data))
     raw = buf.getvalue()
     layer = gzip.compress(raw, mtime=0)
     config = json.dumps({
@@ -113,7 +124,7 @@ def _upload_path(location, digest):
     return path + ('&' if '?' in path else '?') + 'digest=' + digest
 
 
-def seed(root: Path, username: str, secret: str) -> tuple[str, str]:
+def seed(root: Path, username: str, secret: str, runtime=None) -> tuple[str, str]:
     """Run in the Engine network namespace, with only ca.crt mounted read-only."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.load_verify_locations(cafile=str(root / 'ca.crt'))
@@ -148,7 +159,7 @@ def seed(root: Path, username: str, secret: str) -> tuple[str, str]:
     else:
         raise TimeoutError('Demo registry not ready within 15 seconds')
 
-    layer, config, manifest = _image()
+    layer, config, manifest = _image(runtime)
     for blob in (layer, config):
         location = request('POST', _UPLOADS, 202, body=b'')
         request('PUT', _upload_path(location, _digest(blob)), 201, body=blob)

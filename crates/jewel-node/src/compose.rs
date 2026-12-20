@@ -9,6 +9,8 @@ use tokio::{
     process::Command,
 };
 
+mod digest;
+
 const INVALID: &str = "Compose preflight requires a valid docker compose config --format json";
 const UNSUPPORTED: &str =
     "unsupported Compose arguments; use the generated Compose deployment plan";
@@ -102,10 +104,15 @@ type ProjectKey<'a> = (&'a [String], &'a BTreeMap<String, String>);
 #[derive(Default)]
 pub(super) struct Projects<'a> {
     models: BTreeMap<ProjectKey<'a>, Vec<u8>>,
+    digest: Option<digest::Switch<'a>>,
 }
 
 impl<'a> Projects<'a> {
     pub(super) async fn prepare(&mut self, plan: &'a DeploymentPlan) -> Result<(), String> {
+        if plan.uses_digest() {
+            self.digest = Some(digest::Switch::prepare(plan).await?);
+            return Ok(());
+        }
         let mut remaining = LIMIT;
         for step in plan
             .steps
@@ -141,7 +148,23 @@ impl<'a> Projects<'a> {
         Ok(())
     }
 
+    pub(super) fn rollback_needed(&self) -> bool {
+        self.digest.as_ref().is_none_or(digest::Switch::started)
+    }
+
+    pub(super) async fn verify(&self, rollback: bool) -> Result<(), String> {
+        if let Some(switch) = &self.digest {
+            switch.verify(rollback).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(&self, step: &DeployStep, timeout: Duration) -> Result<(), String> {
+        if let Some(switch) = &self.digest {
+            return tokio::time::timeout(timeout, switch.run(step))
+                .await
+                .map_err(|_| "Compose digest step timed out")?;
+        }
         let status = if is_compose(step) {
             let (prefix, action) = split(step)?;
             let model = self

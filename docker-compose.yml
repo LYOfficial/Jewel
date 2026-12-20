@@ -17,6 +17,8 @@ services:
       JEWEL_MASTER_KEY: ${JEWEL_MASTER_KEY:-}
       JEWEL_BENCH_MAX_CENTS: ${JEWEL_BENCH_MAX_CENTS:-100}
       JEWEL_JOBS_LOG_RETENTION_DAYS: ${JEWEL_JOBS_LOG_RETENTION_DAYS:-0}
+      # Leave unset so a mounted [jobs] policy remains effective.
+      JEWEL_JOBS_MAX_PARALLEL_PER_WORKFLOW:
       JEWEL_RELAY_BYTES_PER_SECOND: ${JEWEL_RELAY_BYTES_PER_SECOND:-0}
     volumes:
       - jewel-data:/data

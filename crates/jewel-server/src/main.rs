@@ -178,7 +178,8 @@ async fn serve() -> Result<()> {
     let _lock = backup::lock_data()?;
     let store = Store::connect(data_path())
         .await
-        .context("connect database")?;
+        .context("connect database")?
+        .with_workflow_parallelism(config::get().jobs.max_parallel_per_workflow);
     repository_trash::recover(&store)
         .await
         .context("secure recycled repositories")?;

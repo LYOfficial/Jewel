@@ -282,6 +282,29 @@ Keep `JEWEL_MASTER_KEY`, `JEWEL_API_TOKEN` and the legacy `JEWEL_SSH_PRIVATE_KEY
 path in the service environment. Do not put secrets in ordinary settings, URLs
 or paths. The Git SSH host key setting is a file path, not the key itself.
 
+### Parallel jobs per workflow
+
+To keep a large matrix from occupying all available workers, set
+`max_parallel_per_workflow = 2` under `[jobs]` or set
+`JEWEL_JOBS_MAX_PARALLEL_PER_WORKFLOW=2` in the Compose environment.
+Restart Jewel with the updated settings. The range is 1–256. Omit the key
+or use 0 to disable this limit. A nonzero setting is included in backups;
+before downgrading, remove the key from the active configuration and unset
+the environment override. Older servers cannot read snapshots with this key.
+
+With a limit of two, the first two eligible jobs of one workflow batch can
+run on separate workers. A third waits for a slot in that batch. Another
+invocation of the same workflow has its own allowance. Worker capacity,
+trust, permissions and dependencies still apply. Queue time counts toward
+the workflow deadline. Check running and queued jobs in the run's job list
+before reducing the limit. Already running jobs keep their slots until
+they leave the running state. Legacy jobs without a batch ID remain independent.
+
+Manual execution also checks the limit. On HTTP 409 `job_not_claimable`,
+refresh the job and check its batch and worker availability. A rejected
+claim consumes no attempt. This setting limits concurrent jobs; disk space,
+CPU time and total jobs across batches need separate controls.
+
 ### Job log retention
 
 By default Jewel keeps job logs indefinitely (`jobs.log_retention_days = 0`).

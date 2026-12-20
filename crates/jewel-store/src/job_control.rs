@@ -324,13 +324,27 @@ impl Store {
                 "job dependencies have not succeeded".into(),
             ));
         }
+        let worker = worker.ok_or(StoreError::Conflict)?;
+        if self.max_parallel_per_workflow != 0 {
+            // Queue selection is a snapshot. Recheck under BEGIN IMMEDIATE for both claim paths.
+            let running: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM jobs WHERE state='running'
+                 AND graph_id=(SELECT nullif(graph_id,'') FROM jobs WHERE id=?)",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if running >= i64::from(self.max_parallel_per_workflow) {
+                return Err(StoreError::Conflict);
+            }
+        }
         let job: JobRecord = sqlx::query_as(
             "UPDATE jobs SET runner_server_id=?, state = 'running', attempts = attempts + 1, state_version=state_version+1, error = NULL,
                 started_at = COALESCE(started_at, CURRENT_TIMESTAMP), heartbeat_at = CURRENT_TIMESTAMP,
                 attempt_deadline=min(workflow_deadline,unixepoch()+timeout_minutes*60)
              WHERE id = ? AND state = 'queued' AND workflow_deadline>unixepoch() RETURNING *",
         )
-        .bind(worker.ok_or(StoreError::Conflict)?)
+        .bind(worker)
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?.ok_or(StoreError::Conflict)?;

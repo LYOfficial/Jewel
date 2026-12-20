@@ -244,6 +244,15 @@ impl Acme {
 #[serde(default, deny_unknown_fields)]
 pub struct Jobs {
     pub log_retention_days: u32,
+    #[serde(skip_serializing_if = "Jobs::uncapped")]
+    pub max_parallel_per_workflow: u16,
+}
+
+impl Jobs {
+    // Keep snapshots with the default policy readable by older servers.
+    fn uncapped(limit: &u16) -> bool {
+        *limit == 0
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -476,6 +485,10 @@ impl Settings {
             "invalid jobs.log_retention_days"
         );
         ensure!(
+            self.jobs.max_parallel_per_workflow <= 256,
+            "invalid jobs.max_parallel_per_workflow"
+        );
+        ensure!(
             matches!(self.probes.interval_seconds, 0 | 30..=86400),
             "invalid probes.interval_seconds"
         );
@@ -521,6 +534,7 @@ const KEYS: &[&str] = &[
     "deploy.block_exposed_ports",
     "probes.interval_seconds",
     "jobs.log_retention_days",
+    "jobs.max_parallel_per_workflow",
     "bench.max_cents",
     "import.total_mib",
     "import.max_mib",
@@ -612,6 +626,34 @@ pub fn init() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workflow_parallelism_is_optional_and_survives_snapshot() -> Result<()> {
+        let plain = BTreeMap::new();
+        let key = "max_parallel_per_workflow";
+        for input in [
+            "",
+            "[jobs]\nlog_retention_days=1",
+            "[jobs]\nmax_parallel_per_workflow=0",
+        ] {
+            let settings = parse(input, &plain)?;
+            assert_eq!(settings.jobs.max_parallel_per_workflow, 0);
+            assert!(!toml::to_string(&settings)?.contains(key));
+        }
+        let input = "[jobs]\nmax_parallel_per_workflow=1";
+        assert_eq!(parse(input, &plain)?.jobs.max_parallel_per_workflow, 1);
+        let vars = BTreeMap::from([(format!("jobs.{key}"), "256".into())]);
+        let snapshot = toml::to_string(&parse(input, &vars)?)?;
+        assert_eq!(
+            parse(&snapshot, &plain)?.jobs.max_parallel_per_workflow,
+            256
+        );
+        for bad in ["-1", "257", "65536", "1.5", "'private-value'"] {
+            let error = check_snapshot(&format!("[jobs]\n{key}={bad}")).unwrap_err();
+            assert!(!format!("{error:#}").contains("private-value"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn import_concurrency_is_bounded_and_opt_in() -> Result<()> {

@@ -1140,6 +1140,11 @@ Compose does not need this service.
 
 Step 14 requires OpenSSL and the pinned Registry 3 image from ECR Public.
 The Registry listens only on loopback inside that Engine's network namespace.
+The inner daemon reads `/etc/docker/daemon.json` inside the disposable
+container. Its `dind` launcher mounts a fresh `/tmp` before starting Docker.
+If startup fails, the demo reports only a categorized exit code and reason
+from the matching project container. `config_missing` indicates that the
+daemon could not find its config file. Leave the host daemon unchanged.
 The demo disables insecure loopback exceptions on the inner daemon, proves an
 unknown CA fails, then trusts a one-run CA for `registry.jewel.test` only.
 It uploads a random scratch image, checks anonymous and bad-password denial,

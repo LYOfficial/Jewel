@@ -6,6 +6,7 @@
 
 - **负责人和依赖**：主交付集成与验收；独立诊断者分别核对固定版本的 Moby 配置、Registry 客户端与离线切换、可脱敏复现的启动诊断。依赖临时 Linux runner、固定 DinD 和 Registry 镜像，不使用生产主机或凭据。
 - **通过条件**：① 仅 Unix socket、无外网的 vfs 引擎成功启动并拒绝未知 CA、匿名和错误凭据；② 固定摘要经 SSH 拉取，审计与镜像 ID 一致，凭据不落盘；③ 无镜像源时按双摘要切换，健康失败能回滚，无重复切换；④ 诊断不泄密，所有临时资源可回收，四套 16 步完整通过。
+- **诊断与修复**：固定 `docker:29.10.2-dind` 的 [dind 脚本](https://github.com/moby/moby/blob/8d9e3502aba39127e4d12196dae16d306f76993d/hack/dind#L57-L59) 会在启动前给 `/tmp` 挂载 tmpfs，遮住原配置；旧作业未保存守护进程日志，故为源码推断。改用临时容器内 `/etc/docker/daemon.json`，保留显式空 `insecure-registries`、vfs、无网络、Unix socket 和未知 CA 拒绝。Compose 展开检查、POSIX shell 语法、离线模拟失败码、项目归属、日志长度、脱敏及客机失败过滤通过。本机没有运行中的 Linux Engine；实际启动及后续步骤待新候选。
 
 ## 2026-12-20 D2R · 键盘返回编辑器时验证实际插入点
 

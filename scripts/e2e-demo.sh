@@ -13,7 +13,7 @@ fail() {
   if [ "${GITHUB_ACTIONS:-}" = true ]; then
     printf '::error file=scripts/e2e-demo.sh,line=%s::Compose acceptance assertion failed\n' "$1" >&2
   fi
-  exit 1
+  exit "${2:-1}"
 }
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -1414,7 +1414,11 @@ echo 'Managed executor interruption, restart, notification, inspection and stale
 printf '%s\n' "$session" | python3 scripts/test-deploy-recovery.py manual "$BASE_URL" "$deploy_id" "$docs_run" "$revision"
 check_service
 echo "[14/16] inspect and restart a managed container; preview and reclaim only old images"
-docker compose up -d --pull never --wait demo-engine >/dev/null
+docker compose up -d --pull never --wait demo-engine >/dev/null 2>&1 || {
+  engine_status=$?
+  python3 scripts/demo_receipts.py engine >&2 2>/dev/null || true
+  fail "${LINENO:-1}" "$engine_status"
+}
 docker save "$JEWEL_DEMO_PYTHON" | docker compose exec -T demo-engine docker load >/dev/null
 docker compose exec -T demo-engine docker tag "$JEWEL_DEMO_PYTHON" python:3.11-slim
 printf '%s\n' "$session" | python3 scripts/test-containers.py "$BASE_URL" "$deploy_id" "$worker_id" "$revision"

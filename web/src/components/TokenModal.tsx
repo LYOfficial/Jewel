@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useLayoutEffect, useRef, useState } from "react";
 import { useLanguage } from "../i18n";
+import { useOffline } from "./useOffline";
 
 type Props = { onClose: () => void; onSave: (token: string) => void };
 
 export default function TokenModal({ onClose, onSave }: Props) {
   const { tr } = useLanguage();
+  const offline = useOffline();
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const [value, setValue] = useState("");
@@ -23,9 +25,19 @@ export default function TokenModal({ onClose, onSave }: Props) {
       field.value = "";
       el.close();
       document.body.style.overflow = overflow;
-      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
+      if (opener instanceof HTMLElement && opener.isConnected) {
+        const target = opener.matches(":disabled")
+          ? document.querySelector<HTMLInputElement>("[autocomplete=current-password]")
+          : opener;
+        target?.focus({ preventScroll: true });
+      }
     };
   }, []);
+
+  useLayoutEffect(() => {
+    // Disabling the focused submit button can move focus to the document body.
+    if (offline && !dialog.current?.querySelector(":enabled:focus")) input.current?.focus();
+  }, [offline]);
 
   function cancel() {
     setValue("");
@@ -66,6 +78,7 @@ export default function TokenModal({ onClose, onSave }: Props) {
       <form
         onSubmit={(event) => {
           event.preventDefault();
+          if (offline || navigator.onLine === false) return;
           if (token) onSave(token);
         }}
       >
@@ -81,12 +94,17 @@ export default function TokenModal({ onClose, onSave }: Props) {
             value={value}
             onChange={(event) => setValue(event.target.value)}
           />
+          {offline && (
+            <p role="status" data-login-offline className="text-sm text-[var(--warn)]">
+              {tr("loginOffline")}
+            </p>
+          )}
         </div>
         <footer className="j-divider flex flex-wrap justify-end gap-2 border-t px-6 py-3.5">
           <button type="button" className="j-btn min-h-11 min-w-11" onClick={cancel}>
             {tr("cancel")}
           </button>
-          <button type="submit" className="j-btn j-btn-primary min-h-11 min-w-11" disabled={!token}>
+          <button type="submit" className="j-btn j-btn-primary min-h-11 min-w-11" disabled={offline || !token}>
             {tr("saveAndConnect")}
           </button>
         </footer>

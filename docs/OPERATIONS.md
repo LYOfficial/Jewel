@@ -573,6 +573,13 @@ comes online. The worker stores no repository data, API responses or
 application bundles in Cache Storage. It does not queue edits or handle
 OAuth callbacks, query URLs, or server-generated error responses.
 
+If the sign-in page is already open when the browser reports going offline,
+keep it open to retain your input. Password sign-in, connecting with a deployment
+token, and third-party sign-in and registration are disabled until the browser
+reports a connection. You can still cancel an open token dialog to clear its
+input. Continue manually once the notice disappears. Reconnecting does not
+submit credentials or establish that the server is reachable.
+
 ## Administration reports
 
 Sign in as a human superadmin and open **Admin → Audit log** (`/#/admin`).

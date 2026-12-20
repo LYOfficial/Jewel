@@ -304,7 +304,7 @@ export function ImportAccess({
   );
 }
 
-export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }) {
+export function OAuthButtons({ api, link = false, offline = false }: { api: Api; link?: boolean; offline?: boolean }) {
   const { tr } = useLanguage();
   const { attempt, uncertain, error, setError, refresh, failed } = useOAuthChange();
   const enabled = useResource<Providers>(api, `${path}/providers`, attempt, 12000, validProviders);
@@ -324,7 +324,7 @@ export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }
   const pending = useRef<AbortController | null>(null);
   useEffect(() => () => pending.current?.abort(), []);
   async function act(provider: Provider, action: Intent | Link) {
-    if (!ready || uncertain || pending.current) return;
+    if (!ready || uncertain || pending.current || offline || (!link && navigator.onLine === false)) return;
     if (typeof action === "object" && !confirm(tr("unlinkPrompt", labels[provider]))) return;
     const controller = new AbortController();
     pending.current = controller;
@@ -371,7 +371,7 @@ export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }
         </p>
       )}
       {(problem || uncertain) && (
-        <button type="button" className="j-btn j-btn-sm justify-self-start" onClick={refresh}>
+        <button type="button" className="j-btn j-btn-sm justify-self-start" disabled={offline} onClick={refresh}>
           {tr("refresh")}
         </button>
       )}
@@ -388,7 +388,7 @@ export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }
             <button
               className={link ? "j-btn j-btn-sm" : "j-btn w-full"}
               type="button"
-              disabled={busy || uncertain}
+              disabled={busy || uncertain || offline}
               onClick={() => void act(provider, existing ?? (link ? "link" : "login"))}
             >
               {link
@@ -410,7 +410,7 @@ export function OAuthButtons({ api, link = false }: { api: Api; link?: boolean }
               data-register={provider}
               aria-describedby="registration-help"
               className="j-btn w-full min-w-0 whitespace-normal"
-              disabled={busy || uncertain}
+              disabled={busy || uncertain || offline}
               onClick={() => void act(provider, "register")}
             >
               {tr("providerRegister", labels[provider])}

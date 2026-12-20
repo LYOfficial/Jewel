@@ -1892,6 +1892,27 @@ Open **Issues** as the personal repository owner or a superadmin. Search by titl
 
 An edit, close, reopen or link change invalidates older previews. Compare the latest version and copy any draft text you need before cancelling an edit. Drafts do not survive reload. Comments do not invalidate edits. The audit events `issue.created`, `issue.updated`, `issue.commented`, `issue.linked` and `issue.unlinked` record the actor and revision without copying discussion text.
 
+## Resume an inline review
+
+On an open pull request, use the plus button on an added or removed line.
+Type a comment, optionally select a severity and enter a suggestion, then
+choose **Save draft**. This closes the editor without posting a review.
+Each pull request has one slot in the current tab. **Replace draft** overwrites
+that slot. The overall review, approval and merge controls are separate.
+
+Return in the same tab and login within 24 hours of saving. **Resume** above
+the changed files checks the request and both commits again, then opens the
+original line, including on later pages of a large diff. **Cancel** leaves the
+last saved copy intact. Choose **Discard draft** to remove it. A changed
+revision, a missing line or an unreadable draft prevents resuming. A network
+error during verification leaves the draft available for another check.
+
+Use **Send** to publish. If a resumed draft has an uncertain outcome, check
+the review history for your comment on the correct version and line before
+discarding the local record. Jewel cannot resend a pending draft. Storage
+requires HTTPS or localhost and browser session storage. Closing the tab,
+changing login or clearing site data can make drafts unavailable.
+
 ## Ordinary pull request changes
 
 Open an ordinary local pull request as the personal repository owner or a

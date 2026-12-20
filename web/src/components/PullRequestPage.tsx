@@ -10,7 +10,7 @@ import { PageBoundary } from "./PageBoundary";
 import { teamName, type PathApproval } from "./pathApprovals";
 import { ReviewBody, ReviewDiff, type DiffFile, type DiffJump, type Review } from "./ReviewDiff";
 import { CardHead, Chip, Empty, shortId } from "./RunShared";
-import { mergePull, sendReview, validPullDiff, type ReloadPull } from "./pullRequests";
+import { mergePull, samePull, sendReview, validPullDiff, type ReloadPull } from "./pullRequests";
 import { useResource } from "./useResource";
 
 const PullRequestActions = lazy(() => import("./PullRequestActions"));
@@ -313,8 +313,30 @@ export default function PullRequestPage({
           )}
           {diff ? (
             <ReviewDiff
-              key={`${diff.source_oid}:${diff.target_oid}`}
+              key={`${pr.id}:${pr.edit_revision}:${diff.source_oid}:${diff.target_oid}:${pr.state}:${username}`}
               diff={diff}
+              draftScope={
+                open && username
+                  ? { id: pr.id, revision: pr.edit_revision, source: diff.source_oid, target: diff.target_oid }
+                  : undefined
+              }
+              verifyDraft={async () => {
+                const path = `/api/v1/pull-requests/${encodeURIComponent(pr.id)}`;
+                const options = { cache: "no-store", signal: AbortSignal.timeout(15000) } as const;
+                const [current, fresh] = await Promise.all([
+                  api<PullRequest>(path, options, 200),
+                  api<DiffSummary>(path + "/diff", options, 200),
+                ]);
+                return (
+                  samePull(current, pr) &&
+                  current.state === "open" &&
+                  current.edit_revision === pr.edit_revision &&
+                  validate(fresh) &&
+                  fresh.source_oid === diff.source_oid &&
+                  fresh.target_oid === diff.target_oid &&
+                  fresh.patch === diff.patch
+                );
+              }}
               reviews={reviews.filter(current)}
               jump={jump}
               busy={locked || changing}

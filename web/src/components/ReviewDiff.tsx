@@ -2,6 +2,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { asError, useFeedback, useLanguage, type Translator } from "../i18n";
 import { Icon } from "./Icon";
+import { ReviewDraftControls, SaveReviewDraft } from "./ReviewDraftControls";
+import { useReviewDraft, type DraftScope } from "./useReviewDraft";
 import "./review-diff.css";
 
 export type Anchor = { path: string; side: "source" | "target"; line: number };
@@ -149,6 +151,8 @@ export function ReviewDiff({
   send,
   busy,
   onEditing,
+  draftScope,
+  verifyDraft,
 }: {
   diff: { files: DiffFile[]; patch: string };
   reviews?: Review[];
@@ -156,6 +160,8 @@ export function ReviewDiff({
   send?: (inline: InlineReview, body: string) => Promise<void>;
   busy?: boolean;
   onEditing?: (editing: boolean) => void;
+  draftScope?: DraftScope;
+  verifyDraft?: () => Promise<boolean>;
 }) {
   const { tr } = useLanguage();
   const { files, patch } = diff;
@@ -164,14 +170,28 @@ export function ReviewDiff({
   const [focus, setFocus] = useState<DiffJump>();
   const [pages, setPages] = useState<Record<number, number>>({});
   const [draft, setDraft] = useState<Anchor>();
-  useEffect(() => onEditing?.(!!draft), [draft, onEditing]);
+  const local = useReviewDraft(draftScope);
+  const [resumed, setResumed] = useState(false);
+  const locked = busy || local.working;
+  const uncertain = resumed && local.status === "uncertain";
+  useEffect(() => onEditing?.(!!draft || local.working), [draft, local.working, onEditing]);
   const [body, setBody] = useState("");
   const [severity, setSeverity] = useState<Annotation["severity"] | "">("");
   const [suggestion, setSuggestion] = useState("");
   const size = new TextEncoder().encode(suggestion).length;
-  const invalid = !body.trim() || (!!severity && (size > 2000 || suggestion.includes("\0")));
+  const oversized = size > 2000 || suggestion.includes("\0") || new TextEncoder().encode(body).length > 100_000;
+  const invalid = !body.trim() || oversized;
   const [failure, setFailure] = useFeedback();
   const root = useRef<HTMLDivElement>(null);
+  const resumeAt = useMemo(() => {
+    const anchor = local.saved?.anchor;
+    if (!anchor) return;
+    const index = files.findIndex((f) => f.path === anchor.path && !f.binary);
+    if (index < 0) return;
+    const rows = rowsFor(lines, files[index], files[index + 1]?.start ?? lines.length);
+    const row = rows.findIndex((r) => r.side === anchor.side && (r.next ?? r.old) === anchor.line);
+    if (row >= 0) return { index, page: Math.floor(row / chunk) };
+  }, [local.saved, files, lines]);
   const notes = useMemo(() => {
     const grouped = new Map<string, { id: string; author: string; body?: string; finding?: Finding }[]>();
     for (const r of reviews ?? []) {
@@ -209,7 +229,7 @@ export function ReviewDiff({
   useEffect(() => {
     if (!focus) return;
     if ("line" in focus) {
-      (root.current?.querySelector<HTMLElement>("[data-focus=true], [role=status]") ?? root.current)?.scrollIntoView({
+      (root.current?.querySelector<HTMLElement>("[data-focus=true], [data-missing-line]") ?? root.current)?.scrollIntoView({
         block: "center",
       });
     } else {
@@ -226,21 +246,52 @@ export function ReviewDiff({
   }
   function clearDraft() {
     setDraft(undefined);
+    setResumed(false);
     setBody("");
     setSeverity("");
     setSuggestion("");
   }
-  async function post() {
-    if (!draft || !send || busy || invalid) return;
+  function restore() {
+    if (!resumeAt || !verifyDraft || draft || locked || !send) return;
+    void local.restore(verifyDraft, (saved) => {
+      setStart(files.length <= pageSize ? 0 : resumeAt.index);
+      setPages({ [resumeAt.index]: resumeAt.page });
+      setFocus(saved.anchor);
+      setFailure(null);
+      setResumed(true);
+      setDraft(saved.anchor);
+      setBody(saved.body);
+      setSeverity(saved.severity);
+      setSuggestion(saved.suggestion);
+    });
+  }
+  function snapshot(anchor: Anchor, { source, target, revision }: DraftScope) {
+    return { source, target, revision, anchor, body, severity, suggestion };
+  }
+  async function save() {
+    if (!draftScope || !draft || locked || uncertain) return;
     setFailure(null);
+    if (await local.save(snapshot(draft, draftScope))) {
+      clearDraft();
+      requestAnimationFrame(() =>
+        root.current?.querySelector<HTMLButtonElement>('[data-testid="review-draft-restore"]')?.focus(),
+      );
+    }
+  }
+  async function post() {
+    if (!draft || !send || locked || uncertain || invalid) return;
+    setFailure(null);
+    local.resetFeedback();
     try {
-      await send({ anchor: draft, annotation: severity ? { severity, suggestion } : undefined }, body);
+      const publish = () => send({ anchor: draft, annotation: severity ? { severity, suggestion } : undefined }, body);
+      if (resumed && draftScope) {
+        if (!(await local.publish(snapshot(draft, draftScope), publish))) return;
+      } else await publish();
       clearDraft();
     } catch (err) {
       setFailure(asError(err));
     }
   }
-  if (!files.length) return <p className="j-muted p-4 text-sm">{tr("noFileDifferencesBetweenTheseBranches")}</p>;
   const lineFocus = focus && "line" in focus ? focus : undefined;
   const missing =
     lineFocus &&
@@ -251,6 +302,23 @@ export function ReviewDiff({
     );
   return (
     <div ref={root} className="j-diff">
+      {!draft && draftScope && (
+        <>
+          <ReviewDraftControls
+            status={local.saved && !resumeAt ? "stale" : local.status}
+            busy={!!locked}
+            location={
+              local.saved && resumeAt
+                ? `${local.saved.anchor.path}:${local.saved.anchor.side === "target" ? "−" : "+"}${local.saved.anchor.line}`
+                : undefined
+            }
+            restore={restore}
+            discard={local.discard}
+          />
+          {local.failure && <p className="p-3 text-[var(--bad)]" role="alert">{local.failure}</p>}
+        </>
+      )}
+      {!files.length && <p className="j-muted p-4 text-sm">{tr("noFileDifferencesBetweenTheseBranches")}</p>}
       {files.length > pageSize && (
         <div className="j-diff-nav">
           <select
@@ -285,7 +353,7 @@ export function ReviewDiff({
         </div>
       )}
       {missing && (
-        <p role="status" className="p-3 text-[var(--warn)]">
+        <p role="status" data-missing-line className="p-3 text-[var(--warn)]">
           {tr("outsideDiff")}
         </p>
       )}
@@ -345,10 +413,11 @@ export function ReviewDiff({
                             <button
                               aria-label={label}
                               title={label}
-                              disabled={busy || !!draft}
+                              disabled={locked || !!draft}
                               onClick={() => {
                                 setDraft(a);
                                 setFailure(null);
+                                local.resetFeedback();
                               }}
                             >
                               <Icon name="plus" size={14} />
@@ -372,7 +441,7 @@ export function ReviewDiff({
                           <select
                             className="j-input"
                             value={severity}
-                            disabled={busy}
+                            disabled={locked || uncertain}
                             onChange={(e) => setSeverity(e.target.value as typeof severity)}
                           >
                             <option value="" disabled={!!suggestion}>
@@ -391,7 +460,8 @@ export function ReviewDiff({
                           value={body}
                           aria-label={label}
                           placeholder={tr("writeAReview")}
-                          disabled={busy}
+                          disabled={locked}
+                          readOnly={uncertain}
                           onChange={(e) => setBody(e.target.value)}
                         />
                         {severity && (
@@ -405,7 +475,8 @@ export function ReviewDiff({
                             <textarea
                               className="j-input"
                               aria-label={tr("reviewSuggestion")}
-                              disabled={busy}
+                              disabled={locked}
+                              readOnly={uncertain}
                               value={suggestion}
                               onChange={(e) => setSuggestion(e.target.value)}
                             />
@@ -417,13 +488,22 @@ export function ReviewDiff({
                             {failure}
                           </p>
                         )}
-                        <div className="flex justify-end gap-2">
-                          <button className="j-btn" disabled={busy} onClick={clearDraft}>
+                        {local.failure && <p role="alert" className="text-[var(--bad)]">{local.failure}</p>}
+                        {draftScope && local.enabled && (
+                          <SaveReviewDraft
+                            busy={!!locked}
+                            disabled={oversized || (!body.trim() && !suggestion.trim())}
+                            replace={local.status !== "none" && !resumed}
+                            save={() => void save()}
+                          />
+                        )}
+                        <div className="flex flex-wrap justify-end gap-2">
+                          <button className="j-btn" disabled={locked} onClick={clearDraft}>
                             {tr("cancel")}
                           </button>
                           <button
                             className="j-btn j-btn-primary"
-                            disabled={invalid || busy}
+                            disabled={invalid || locked || uncertain}
                             onClick={() => void post()}
                           >
                             {tr("send")}

@@ -40,9 +40,16 @@ function pack(values) {
   assert.ok([...zh, ...en].every((text) => typeof text === "string"));
   // Keep the catalog compact without restricting punctuation in translations.
   const fields = [...keys, ...zh, ...en];
-  const separator = ["|", "~", "\x1f"].find((s) => fields.every((field) => !field.includes(s)));
-  assert.ok(separator, "No unambiguous locale separator");
-  return { separator, keys: keys.join(separator), zh: zh.join(separator), en: en.join(separator) };
+  const [separator, repeat] = ["|", "^", "~", "\x1f", "\x1e"].filter((s) => fields.every((field) => !field.includes(s)));
+  assert.ok(separator && repeat, "No unambiguous locale delimiters");
+  // Mark characters shared by paired translations. Use code point indices on
+  // both ends, including when strings contain emoji or supplementary Han.
+  const paired = zh.map((text, i) => {
+    if (!(i % 2)) return text;
+    const base = Array.from(zh[i - 1]);
+    return Array.from(text, (c, j) => (base[j] === c ? repeat : c)).join("");
+  });
+  return { separator, repeat, keys: keys.join(separator), zh: paired.join(separator), en: en.join(separator) };
 }
 if (process.argv.includes("--pack")) {
   const packed = {

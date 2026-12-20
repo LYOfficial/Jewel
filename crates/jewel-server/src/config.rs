@@ -25,6 +25,53 @@ pub struct Settings {
     pub jobs: Jobs,
     pub bench: Bench,
     pub import: Import,
+    // Invitations grant admission on this instance only. Never export them.
+    #[serde(skip_serializing)]
+    pub oauth: OAuth,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OAuth {
+    pub invitations: Vec<Invitation>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Invitation {
+    pub provider: String,
+    pub external_id: String,
+    pub username: String,
+    pub expires_at: i64,
+}
+
+impl OAuth {
+    fn validate(&self) -> Result<()> {
+        ensure!(self.invitations.len() <= 128, "too many OAuth invitations");
+        let mut accounts = std::collections::BTreeSet::new();
+        let mut names = std::collections::BTreeSet::new();
+        for invite in &self.invitations {
+            let name = invite.username.as_str();
+            ensure!(
+                matches!(invite.provider.as_str(), "github" | "gitee")
+                    && invite
+                        .external_id
+                        .parse::<u64>()
+                        .is_ok_and(|id| id > 0 && id.to_string() == invite.external_id)
+                    && (3..=39).contains(&name.len())
+                    && name.as_bytes()[0].is_ascii_lowercase()
+                    && name.bytes().all(|c| c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || matches!(c, b'_' | b'-'))
+                    && !matches!(name, "admin" | "root")
+                    && (1..=253_402_300_799).contains(&invite.expires_at)
+                    && accounts.insert((&invite.provider, &invite.external_id))
+                    && names.insert(name),
+                "invalid or duplicate OAuth invitation"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -238,6 +285,7 @@ impl Default for Import {
 impl Settings {
     fn validate(&self) -> Result<()> {
         use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+        self.oauth.validate()?;
         let mut pairs = std::collections::BTreeSet::new();
         ensure!(
             self.deploy.registry_targets.len() <= 32,
@@ -483,6 +531,69 @@ pub fn init() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oauth_invitations_are_local_explicit_and_unique() -> Result<()> {
+        let entry = "[[oauth.invitations]]\nprovider='github'\nexternal_id='123'\nusername='reader-1'\nexpires_at=1900000000\n";
+        let empty = toml::to_string(&Settings::default())?;
+        assert!(!empty.contains("oauth"));
+        let pair = format!(
+            "{entry}{}",
+            entry
+                .replace("github", "gitee")
+                .replace("reader-1", "reader-2")
+        );
+        let settings = parse(&pair, &BTreeMap::new())?;
+        assert_eq!(settings.oauth.invitations.len(), 2);
+        assert_eq!(settings.oauth.invitations[1].provider, "gitee");
+        let snapshot = toml::to_string(&settings)?;
+        assert!(!snapshot.contains("oauth"));
+        assert!(parse(&snapshot, &BTreeMap::new())?
+            .oauth
+            .invitations
+            .is_empty());
+        for invalid in [
+            "admin",
+            "root",
+            "UPPER",
+            "01user",
+            "ab",
+            "me.you",
+            "user@private.example",
+            &"a".repeat(40),
+        ] {
+            let err = check_snapshot(&entry.replace("reader-1", invalid)).unwrap_err();
+            assert!(!format!("{err:#}").contains(invalid));
+        }
+        for bad in [
+            pair.replace("gitee", "github"),
+            pair.replace("reader-2", "reader-1"),
+            entry.replace("github", "gitlab"),
+            entry.replace("123", "0123"),
+            entry.replace("123", "0"),
+            entry.replace("123", "18446744073709551616"),
+            entry.replace("1900000000", "0"),
+            entry.replace("1900000000", "1900000000000"),
+            entry.replace("expires_at", "expires"),
+            format!("{entry}admin=true"),
+        ] {
+            assert!(check_snapshot(&bad).is_err());
+        }
+        let entries = (1..=129)
+            .map(|i| {
+                entry
+                    .replace("123", &i.to_string())
+                    .replace("reader-1", &format!("r-{i}"))
+            })
+            .collect::<String>();
+        assert!(check_snapshot(&entries).is_err());
+        assert!(parse(
+            "",
+            &BTreeMap::from([("oauth.invitations".into(), entry.into())])
+        )
+        .is_err());
+        Ok(())
+    }
 
     #[test]
     fn settings_round_trip_with_optional_listeners_and_paths() -> Result<()> {

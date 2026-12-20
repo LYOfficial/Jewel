@@ -95,7 +95,11 @@ def check_oauth(call, directory, admin, member, extra_secrets):
         receipt = call(configure, body)
         assert receipt == dict(ok=True, enabled=True, provider='github', revision=current()['revision'])
         call(configure, body, 409)
-        assert call('oauth/providers', token=None)['items'] == ['github']
+        assert call('oauth/providers', token=None) == {'items': ['github']}
+        register = dict(provider='github', intent='register')
+        call(start, register, 404, token=None)
+        call(start, register, 409)
+        call(start, dict(register, history=False), 400, token=None)
         call(start, dict(provider='github', intent='login'), 409)
         call(start, dict(provider='github', intent='link'), 403, token=None)
         deny()

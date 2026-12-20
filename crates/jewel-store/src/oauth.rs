@@ -3,6 +3,8 @@
 use super::{admin_session, hash_token, human_session, random_token, MasterKey, Store, StoreError};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
+mod registration;
+
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     // Do not promote legacy, caller-supplied external_identities to login methods.
     sqlx::query(
@@ -53,7 +55,7 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
             FROM (SELECT 'github' AS provider UNION ALL SELECT 'gitee') p
             LEFT JOIN oauth_clients c USING(provider) LEFT JOIN oauth_disabled_versions v USING(provider);")
         .execute(pool).await?;
-    Ok(())
+    registration::migrate(pool).await
 }
 
 #[derive(sqlx::FromRow)]
@@ -126,6 +128,82 @@ pub(super) async fn link_pin(
         revision: revision(&user, provider, &generation),
         user,
     })
+}
+
+async fn check_client(
+    tx: &mut Transaction<'_, Sqlite>,
+    provider: &str,
+    generation: &str,
+) -> Result<(), StoreError> {
+    sqlx::query("SELECT 1 FROM oauth_clients WHERE provider=? AND generation=?")
+        .bind(provider)
+        .bind(generation)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(StoreError::Conflict)?;
+    Ok(())
+}
+
+async fn add_link(
+    tx: &mut Transaction<'_, Sqlite>,
+    provider: &str,
+    profile: &ProviderProfile,
+    user: &str,
+) -> Result<(), StoreError> {
+    let result = sqlx::query(
+        "INSERT OR IGNORE INTO oauth_links(provider,external_id,user_id,login) VALUES(?,?,?,?)",
+    )
+    .bind(provider)
+    .bind(&profile.external_id)
+    .bind(user)
+    .bind(&profile.login)
+    .execute(&mut **tx)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(StoreError::Conflict);
+    }
+    Ok(())
+}
+
+// Only called after the stable link and the account state have been checked
+// under the write lock. Provider login and email are mutable metadata.
+async fn record_oauth(
+    tx: &mut Transaction<'_, Sqlite>,
+    provider: &str,
+    profile: ProviderProfile,
+    user: &str,
+    kind: &str,
+    token: Option<&str>,
+) -> Result<(), StoreError> {
+    let id = &profile.external_id;
+    sqlx::query("UPDATE oauth_links SET login=? WHERE provider=? AND external_id=?")
+        .bind(&profile.login)
+        .bind(provider)
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM contributor_aliases WHERE provider=? AND external_id=?")
+        .bind(provider)
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    for address in profile.verified_emails {
+        sqlx::query(
+            "INSERT OR IGNORE INTO contributor_aliases(provider,external_id,email) VALUES(?,?,?)",
+        )
+        .bind(provider)
+        .bind(id)
+        .bind(address.to_ascii_lowercase())
+        .execute(&mut **tx)
+        .await?;
+    }
+    if let Some(token) = token {
+        sqlx::query("INSERT INTO auth_sessions(token_hash,user_id,expires_at) VALUES(?,?,datetime('now','+30 days')) RETURNING 1")
+            .bind(hash_token(token)).bind(user).fetch_one(&mut **tx).await?;
+    }
+    sqlx::query("INSERT INTO audit_log(event) VALUES(json_object('kind',?,'actor',?,'provider',?,'external_id',?)) RETURNING id")
+        .bind(kind).bind(user).bind(provider).bind(id).fetch_one(&mut **tx).await?;
+    Ok(())
 }
 
 impl Store {
@@ -266,16 +344,7 @@ impl Store {
         session: Option<(&str, &OAuthLinkPin)>,
     ) -> Result<Option<String>, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let current: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM oauth_clients WHERE provider=? AND generation=?)",
-        )
-        .bind(provider)
-        .bind(generation)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !current {
-            return Err(StoreError::Conflict);
-        }
+        check_client(&mut tx, provider, generation).await?;
         let id = &profile.external_id;
         let linked: Option<String> = sqlx::query_scalar(
             "SELECT user_id FROM oauth_links WHERE provider=? AND external_id=?",
@@ -294,11 +363,7 @@ impl Store {
                 return Err(StoreError::Conflict);
             }
             if linked.is_none() {
-                let result = sqlx::query("INSERT OR IGNORE INTO oauth_links(provider,external_id,user_id,login) VALUES(?,?,?,?)")
-                    .bind(provider).bind(id).bind(&user).bind(&profile.login).execute(&mut *tx).await?;
-                if result.rows_affected() != 1 {
-                    return Err(StoreError::Conflict);
-                }
+                add_link(&mut tx, provider, &profile, &user).await?;
             }
             user
         } else {
@@ -307,31 +372,13 @@ impl Store {
                 .bind(&user).fetch_optional(&mut *tx).await?.ok_or(StoreError::Forbidden)?;
             user
         };
-        sqlx::query("UPDATE oauth_links SET login=? WHERE provider=? AND external_id=?")
-            .bind(&profile.login)
-            .bind(provider)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM contributor_aliases WHERE provider=? AND external_id=?")
-            .bind(provider)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        for address in profile.verified_emails {
-            sqlx::query("INSERT OR IGNORE INTO contributor_aliases(provider,external_id,email) VALUES(?,?,?)")
-                .bind(provider).bind(id).bind(address.to_ascii_lowercase()).execute(&mut *tx).await?;
-        }
-        let token = if session.is_none() {
-            let token = random_token(32);
-            sqlx::query("INSERT INTO auth_sessions(token_hash,user_id,expires_at) VALUES(?,?,datetime('now','+30 days'))")
-                .bind(hash_token(&token)).bind(&user).execute(&mut *tx).await?;
-            Some(token)
+        let token = session.is_none().then(|| random_token(32));
+        let kind = if session.is_none() {
+            "oauth.login"
         } else {
-            None
+            "oauth.link"
         };
-        sqlx::query("INSERT INTO audit_log(event) VALUES(json_object('kind',?,'actor',?,'provider',?,'external_id',?))")
-            .bind(if session.is_none() {"oauth.login"} else {"oauth.link"}).bind(user).bind(provider).bind(id).execute(&mut *tx).await?;
+        record_oauth(&mut tx, provider, profile, &user, kind, token.as_deref()).await?;
         tx.commit().await?;
         Ok(token)
     }

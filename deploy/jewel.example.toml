@@ -74,3 +74,12 @@ max_mib = 1024
 batch_mib = 4096
 timeout = 3600
 readonly = true
+
+# Optional: verify the provider's numeric account ID before enabling a single
+# invitation. Replace all sample values. Expires at a Unix timestamp in seconds.
+# Restart after edits. Invitations are excluded from portable configuration.
+# [[oauth.invitations]]
+# provider = "github"
+# external_id = "12345678"
+# username = "new-reader"
+# expires_at = 1700000000

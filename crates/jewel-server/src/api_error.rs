@@ -63,6 +63,8 @@ fn identifier(status: StatusCode, diagnostic: &str) -> &str {
         "authentication required" => "authentication_required",
         "invalid credentials" => "invalid_credentials",
         "password change required" => "password_change_required",
+        "此账号没有有效的注册邀请" => "oauth_invitation_required",
+        "注册邀请已使用或本地名称不可用" => "oauth_registration_conflict",
         "session expired" => "session_expired",
         "session token required" => "session_token_required",
         "record already exists" => "record_exists",

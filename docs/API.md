@@ -90,13 +90,27 @@ with a probe receipt indicates success. Check the installed digest if disconnect
 ### OAuth sessions and revisions
 
 For GitHub and Gitee, start (4 KiB) and finish (16 KiB) use the same intent:
-omit Authorization throughout login, or use the same human session throughout
+omit Authorization throughout login or registration, or use the same human session throughout
 linking or import authorization. Store `browser` only in the initiating tab. A flow expires after ten
 minutes; the matching callback consumes it before the code exchange. Changing
 application credentials invalidates pending flows. Unlinking or replacing a link
 also invalidates its pending link flows. Login uses the stable provider ID and
 requires an existing linked human account with the initial password changed.
-Login and linking request no repository scope. Successful OAuth responses are `private, no-store`.
+Login, invited registration and linking request no repository scope. Successful OAuth responses are `private, no-store`.
+
+`register` is a separate anonymous intent. The optional `registration` list names
+enabled providers with unexpired local invitation settings. A provider may still
+appear after a user has completed registration. No names, IDs or invitation counts
+are returned. Start returns 404 without a configured, unexpired invitation for the
+provider. Finish checks the provider's authenticated numeric ID and the expiry
+again. An absent or expired match returns 403 (`oauth_invitation_required`);
+an unavailable local name, existing binding or completed invitation returns 409
+(`oauth_registration_conflict`). Only the server selects the local username.
+Use the returned token for `auth/me`, `auth/change-password` or `auth/logout`.
+Keep the assigned username when setting the password. On interruption, check
+the current session first. An unfinished registration can resume through a fresh
+authorization for the same invited identity while the invitation remains valid.
+After setting the password, use `login`. Unlinking never resets consumption.
 
 Read the provider's `revision` from the appropriate settings or identity list
 and send it as `expected_revision` for configuration or unlinking. This is
@@ -371,11 +385,11 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/admin/audit/search` | Human superadmin session: `{q?,before?}` → `{items,next}`. Metadata only, newest first, at most 25 records. |
 | GET | `/api/v1/admin/usage` | Human superadmin session: `{days,repositories,models}`. Current UTC day and 29 previous days of model gateway usage. |
 | GET/POST | `/api/v1/users` | List or create local user records |
-| GET | `/api/v1/oauth/providers` | Enabled login providers, `items` of `github` or `gitee` |
+| GET | `/api/v1/oauth/providers` | Enabled login providers, `items` of `github` or `gitee`; optional `registration` subset for invited registration |
 | GET | `/api/v1/admin/oauth` | Human superadmin: `{items:[{provider,callback,client_id,revision}]}`. Disabled providers have `client_id:null`. |
 | POST | `/api/v1/admin/oauth/{provider}` | Human superadmin: `{expected_revision,enabled:true,client_id,client_secret}` or `{expected_revision,enabled:false}` to discard credentials. Returns `{ok:true,provider,enabled,revision}` with a new revision. 32 KiB limit. |
-| POST | `/api/v1/oauth/start` | `{provider,intent}` with `login` (no Authorization), `link` (local session) or `import` (linked session, add required `history` boolean). Navigate to `url`, keep `browser` in the initiating tab only. |
-| POST | `/api/v1/oauth/finish` | `{provider,state,code,browser}` with original session for links and imports. Returns a Jewel session token only for login; imports return authorization metadata. |
+| POST | `/api/v1/oauth/start` | `{provider,intent}` with `login` or `register` (no Authorization), `link` (local session) or `import` (linked session, add required `history` boolean). Navigate to `url`, keep `browser` in the initiating tab only. |
+| POST | `/api/v1/oauth/finish` | `{provider,state,code,browser}` with original session for links and imports. Returns a Jewel session token for login or registration; imports return authorization metadata. |
 | GET | `/api/v1/external-identities` | Human session: verified links, including disabled providers. `{items:[{provider,external_id,login,linked_at,aliases,revision}]}`. |
 | POST | `/api/v1/external-identities/{provider}/unlink` | `{expected_revision}` removes the caller's exact link and aliases while preserving a login method. Returns `{ok:true,provider,removed_revision}`. 4 KiB limit. |
 | GET/POST | `/api/v1/organizations` | List or create organization records |

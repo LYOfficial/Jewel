@@ -911,6 +911,44 @@ The offline test uses a temporary local CONNECT fixture and private CA scoped
 to forge requests (`JEWEL_FORGE_PROXY` and `JEWEL_FORGE_CA`); leave both unset
 in production.
 
+### Invite a new user through GitHub or Gitee
+
+Registration is closed by default. Verify the intended person's stable numeric
+account ID directly with the provider. A matching handle or email is insufficient.
+Choose a new local username and a short expiry. Add an entry to `jewel.toml` and
+restart Jewel. Replace every sample value below; the example has expired.
+
+```toml
+[[oauth.invitations]]
+provider = "github"
+external_id = "12345678"
+username = "new-reader"
+expires_at = 1700000000
+```
+
+At most 128 entries are accepted. Use `github` or `gitee`, a canonical positive
+decimal ID string and an expiry in UTC Unix seconds. Names are 3–39 ASCII
+characters, start with a lowercase letter and contain only lowercase letters,
+digits, `_` or `-`. `admin` and `root` are reserved. Each name and each
+provider/ID pair must be unique. Entries do not reserve names in advance.
+
+Enable the matching OAuth application. The invitee chooses the separate
+registration button on the login page, authorizes access, then sets a local
+password (at least 12 characters). A successful registration creates an ordinary
+human account with no administrator role. Check `oauth.register` in the audit log.
+If interrupted before setting the password, use a fresh registration flow with
+the same identity and invitation (`oauth.resume`). Keep the original expiry
+until it lapses. After expiry, verify the identity again, set a new expiry for
+that exact identity and local name, and restart. Once complete, use
+ordinary login. Unlinking does not make the invitation reusable.
+
+Remove completed or withdrawn entries and restart. The button follows unexpired
+configuration, including already used entries. Removing an invitation does not
+revoke an issued session, delete an account or undo a binding. The database
+backup retains accounts and consumption records. Invitations are omitted from
+`jewel.restored.toml`; review active local configuration before restoring or
+starting a copy, especially when the backup predates a registration.
+
 ## One-time repository imports
 
 Set `JEWEL_MASTER_KEY`, install Git and use HTTPS. In **仓库 → 迁入仓库**

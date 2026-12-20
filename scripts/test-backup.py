@@ -35,6 +35,8 @@ def exercise(root):
     api.__globals__['base'] = base
     config = root / 'instance.toml'
     config.write_text(f'[data]\ndir = {json.dumps(str(data))}\n[http]\nport = 1\n'
+                      '[[oauth.invitations]]\nprovider = "github"\nexternal_id = "850123456"\n'
+                      'username = "local-only-invite"\nexpires_at = 1900000000\n'
                       '[import]\nmax_mib = 32\n[bench]\nmax_cents = 7\n'
                       '[proxy]\nsuffixes = "apps.example.org"\n[[proxy.access]]\nhostname = "a.apps.example.org"\n'
                       'allow = ["192.0.2.0/24", "2001:db8::/32"]\ndeny = ["192.0.2.5/32"]\n'
@@ -330,6 +332,7 @@ def exercise(root):
     assert settings['http']['port'] == port and settings['bench']['max_cents'] == 7
     assert settings['import']['max_mib'] == 64 and not settings['import']['readonly']
     assert settings['jobs']['log_retention_days'] == 3650
+    assert 'oauth' not in settings
     assert 'registry_targets' not in settings['deploy']
     assert not settings['proxy']['enabled'] and Path(settings['data']['dir']) == data
     assert settings['data']['reserve_mib'] == 256

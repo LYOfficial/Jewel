@@ -33,6 +33,7 @@ struct Pending {
     browser: [u8; 32],
     session: Option<([u8; 32], jewel_store::OAuthLinkPin)>,
     import_history: Option<bool>,
+    register: bool,
 }
 
 fn random() -> String {
@@ -85,13 +86,45 @@ fn failure(e: StoreError) -> Response {
     }
 }
 
-/// Enabled providers with a usable callback. Does not expose the application IDs.
+#[derive(Serialize, utoipa::ToSchema)]
+struct OAuthProviders {
+    #[schema(value_type = Vec<ExternalProvider>)]
+    items: Vec<String>,
+    /// Enabled providers configured for invitation-only registration, when present.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<ExternalProvider>, required = false)]
+    registration: Vec<String>,
+}
+
+fn invitations(provider: &str) -> impl Iterator<Item = &'static config::Invitation> + '_ {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok();
+    config::get()
+        .oauth
+        .invitations
+        .iter()
+        .filter(move |invite| {
+            invite.provider == provider
+                && now.is_some_and(|time| time.as_secs() < invite.expires_at as u64)
+        })
+}
+
+/// Enabled providers with a usable callback. The invitation list stays private.
 #[utoipa::path(get, path="/api/v1/oauth/providers", operation_id="oauth_providers", tag="OAuth",
-    responses((status=200, body=openapi::Items<ExternalProvider>)))]
+    responses((status=200, body=OAuthProviders)))]
 pub(super) async fn providers(State(store): State<Store>) -> Result<Response, Response> {
     let mut items = store.enabled_oauth().await.map_err(failure)?;
     items.retain(|provider| callback(provider).is_ok());
-    Ok(private_json(openapi::Items { items }))
+    let registration = items
+        .iter()
+        .filter(|p| invitations(p).next().is_some())
+        .cloned()
+        .collect();
+    Ok(private_json(OAuthProviders {
+        items,
+        registration,
+    }))
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -263,6 +296,7 @@ pub(super) async fn unlink(
 #[serde(rename_all = "lowercase")]
 enum Intent {
     Login,
+    Register,
     Link,
     Import,
 }
@@ -282,7 +316,7 @@ struct OAuthRedirect {
     browser: String,
 }
 
-/// Login omits Authorization. Link and import require the original session; import requires an existing link.
+/// Login and invited registration omit Authorization. Link and import require the original session; import requires an existing link.
 #[utoipa::path(post, path="/api/v1/oauth/start", operation_id="start_oauth", tag="OAuth", request_body=Start,
     responses((status=200,body=OAuthRedirect),(status=400),(status=403),(status=404),(status=409),(status=413),(status=422),(status=429),(status=503)))]
 pub(super) async fn start(
@@ -292,6 +326,7 @@ pub(super) async fn start(
     Json(input): Json<Start>,
 ) -> Response {
     let provider = input.provider;
+    let register = matches!(input.intent, Intent::Register);
     if matches!(input.intent, Intent::Import) != input.history.is_some() {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -308,10 +343,13 @@ pub(super) async fn start(
                 Err(e) => return failure(e),
             }
         }
-        Intent::Login if headers.contains_key(header::AUTHORIZATION) => {
+        Intent::Login | Intent::Register if headers.contains_key(header::AUTHORIZATION) => {
             return StatusCode::CONFLICT.into_response()
         }
-        Intent::Login => None,
+        Intent::Register if invitations(name(provider)).next().is_none() => {
+            return StatusCode::NOT_FOUND.into_response()
+        }
+        Intent::Login | Intent::Register => None,
     };
     let Ok(Some(client)) = store.oauth_client(name(provider)).await else {
         return StatusCode::NOT_FOUND.into_response();
@@ -348,6 +386,7 @@ pub(super) async fn start(
             browser: digest(&browser),
             session,
             import_history: input.history,
+            register,
         },
     );
     private_json(OAuthRedirect { url, browser })
@@ -389,9 +428,9 @@ struct OAuthSession {
     authorization: Option<ImportAuthorization>,
 }
 
-/// Only login returns a session token. Import returns session-bound metadata, never provider credentials.
+/// Login and invited registration return sessions. New accounts must first set a password. Import returns session-bound metadata, never provider credentials.
 #[utoipa::path(post, path="/api/v1/oauth/finish", operation_id="finish_oauth", tag="OAuth", request_body=Finish,
-    responses((status=200,body=OAuthSession),(status=400),(status=403),(status=404),(status=409),(status=413),(status=422),(status=500),(status=502)))]
+    responses((status=200,body=OAuthSession),(status=400),(status=403),(status=404),(status=409),(status=413),(status=422),(status=429),(status=500),(status=502)))]
 pub(super) async fn finish(
     State(store): State<Store>,
     Extension(flows): Extension<Flows>,
@@ -457,6 +496,33 @@ pub(super) async fn finish(
                 token: None,
                 authorization: Some(authorization),
             }),
+            Err(e) => failure(e),
+        };
+    }
+    if flow.register {
+        let denied = || error(StatusCode::FORBIDDEN, "此账号没有有效的注册邀请");
+        let Some(invite) = invitations(provider).find(|i| i.external_id == profile.external_id)
+        else {
+            return denied();
+        };
+        return match store
+            .register_oauth(
+                provider,
+                &flow.generation,
+                profile,
+                &invite.username,
+                invite.expires_at,
+            )
+            .await
+        {
+            Ok(token) => private_json(OAuthSession {
+                token: Some(token),
+                authorization: None,
+            }),
+            Err(StoreError::Forbidden) => denied(),
+            Err(StoreError::Conflict) => {
+                error(StatusCode::CONFLICT, "注册邀请已使用或本地名称不可用")
+            }
             Err(e) => failure(e),
         };
     }

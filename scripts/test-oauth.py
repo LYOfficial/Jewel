@@ -245,7 +245,7 @@ def exercise(directory, admin):
 
 
 @contextmanager
-def instance(handler=Provider, *, git_host_key=None, extra_secrets=()):
+def instance(handler=Provider, *, git_host_key=None, extra_secrets=(), config_text=''):
     global base
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0), handler) as provider:
         directory = Path(temp)
@@ -267,7 +267,7 @@ def instance(handler=Provider, *, git_host_key=None, extra_secrets=()):
             port = sock.getsockname()[1]
         base = f'http://127.0.0.1:{port}'
         config = directory / 'fixture.toml'
-        config.write_text('')
+        config.write_text(config_text, encoding='utf8')
         env = {k: v for k, v in os.environ.items() if not k.startswith('JEWEL_')}
         env.update(JEWEL_CONFIG=str(config), JEWEL_MASTER_KEY=base64.b64encode(secrets.token_bytes(32)).decode(),
                    JEWEL_PUBLIC_BASE_URL=base, JEWEL_HTTP_HOST='127.0.0.1', JEWEL_HTTP_PORT=str(port),

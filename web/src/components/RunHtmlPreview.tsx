@@ -1,41 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useLayoutEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { useLanguage } from "../i18n";
+import { StaticPreview } from "./StaticPreview";
 import "./run-html-preview.css";
 
 type Props = { source: string; children: React.ReactNode; onOpen: () => void };
-type Preview = { source: string; doc?: string | null };
 
 export function RunHtmlPreview({ source, children, onOpen }: Props) {
   const { tr } = useLanguage();
-  const [preview, setPreview] = useState<Preview>();
-  const request = useRef(0);
-  useLayoutEffect(() => {
-    return () => {
-      request.current++;
-    };
-  }, [source]);
+  const [preview, setPreview] = useState<string>();
 
-  if (preview && preview.source !== source) {
+  if (preview !== undefined && preview !== source) {
     setPreview(undefined);
     return null;
   }
 
-  function close() {
-    request.current++;
-    setPreview(undefined);
-  }
-
-  async function load() {
-    if (!preview) onOpen();
-    const id = ++request.current;
-    setPreview({ source });
-    try {
-      const { staticDocument } = await import("./staticDocument");
-      if (id === request.current) setPreview({ source, doc: staticDocument(source) });
-    } catch {
-      if (id === request.current) setPreview({ source, doc: null });
-    }
+  function toggle() {
+    if (preview === undefined) onOpen();
+    setPreview(preview === undefined ? source : undefined);
   }
 
   return (
@@ -45,35 +27,14 @@ export function RunHtmlPreview({ source, children, onOpen }: Props) {
           type="button"
           className="j-btn j-btn-sm"
           data-testid="run-html-toggle"
-          aria-pressed={!!preview}
-          onClick={preview ? close : load}
+          aria-pressed={preview !== undefined}
+          onClick={toggle}
         >
-          {tr(preview ? "backToCode" : "htmlPreview")}
+          {tr(preview === undefined ? "htmlPreview" : "backToCode")}
         </button>
         <span className="j-muted">{tr("htmlPreviewHint")}</span>
       </div>
-      {!preview ? (
-        children
-      ) : preview.doc === undefined ? (
-        <p role="status" className="j-muted p-3">
-          {tr("loadingPreview")}
-        </p>
-      ) : !preview.doc ? (
-        <div role="alert" className="p-3">
-          {tr("htmlPreviewFailed")}{" "}
-          <button type="button" className="j-btn j-btn-sm" onClick={load}>
-            {tr("retry")}
-          </button>
-        </div>
-      ) : (
-        <iframe
-          sandbox=""
-          referrerPolicy="no-referrer"
-          title={tr("htmlPreview")}
-          srcDoc={preview.doc}
-          onErrorCapture={() => setPreview((current) => (current === preview ? { source, doc: null } : current))}
-        />
-      )}
+      {preview === undefined ? children : <StaticPreview source={preview} />}
     </div>
   );
 }

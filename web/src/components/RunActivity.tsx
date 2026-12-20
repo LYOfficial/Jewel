@@ -17,6 +17,7 @@ const RunGuidance = lazy(() => import("./RunGuidance"));
 const Checkpoints = lazy(() => import("./Checkpoints"));
 const GroupHistory = lazy(() => import("./GroupHistory").then((m) => ({ default: m.GroupHistory })));
 const ReviewDiff = lazy(() => import("./ReviewDiff").then((m) => ({ default: m.ReviewDiff })));
+const ChangePreview = lazy(() => import("./ChangePreview"));
 
 function activityLabel(kind: string, state: string, { tr, term }: Translator) {
   if (kind === "ui.transition") return tr("uiAction", term(state));
@@ -103,6 +104,8 @@ export default function RunActivity({
       )
     : [];
   const published = activity.findLast((e) => e.info.kind === "agent.published")?.info;
+  const repo =
+    task && `/api/v1/repositories/${encodeURIComponent(task.repository_owner)}/${encodeURIComponent(task.repository_name)}`;
   const pr =
     published?.pull_request_id ??
     data.pullRequests.find((p) => p.repository_id === task?.repository_id && p.source_branch === `agent/${run.id}`)?.id;
@@ -123,7 +126,11 @@ export default function RunActivity({
     )?.info.data?.base;
   const validateDiff = useCallback(
     async (
-      value: Pick<DiffSummary, "files" | "patch" | "source_oid" | "target_oid"> & { pr_id?: string; role?: string },
+      value: Pick<DiffSummary, "files" | "patch" | "source_oid" | "target_oid"> & {
+        pr_id?: string;
+        role?: string;
+        source_branch?: string;
+      },
     ) => {
       const { validChildPatch, validDiffFiles } = await import("./pullRequests");
       return (
@@ -139,6 +146,18 @@ export default function RunActivity({
     15000,
     validateDiff,
   );
+  // A child patch or a newer push on the agent branch cannot stand in for
+  // the commit recorded by this run's latest publication event.
+  const previewable =
+    !contribution &&
+    task?.id === run.task_id &&
+    !!published?.pull_request_id &&
+    !!diff.value &&
+    published.pull_request_id === diff.value.pr_id &&
+    published.source_oid === diff.value.source_oid &&
+    diff.value.source_branch === `agent/${run.id}` &&
+    diff.value.source_oid !== diff.value.target_oid &&
+    diff.value.files.some((file) => !file.binary && /\.html?$/i.test(file.path));
   const { tools: allTools, checkout } = useMemo(() => collectTools(activity), [activity]);
   const first = attempt[0]?.sequence ?? 0;
   const tools = roleFilter
@@ -324,10 +343,7 @@ export default function RunActivity({
           <RunTools
             api={api}
             base={base}
-            repo={
-              task &&
-              `/api/v1/repositories/${encodeURIComponent(task.repository_owner)}/${encodeURIComponent(task.repository_name)}`
-            }
+            repo={repo}
             checkout={tree}
             filter={roleFilter}
             browsing={browsing}
@@ -410,6 +426,11 @@ export default function RunActivity({
           <Empty title={tr("noLinkedPullRequest")} />
         ) : diff.value ? (
           <Suspense fallback={<p className="j-muted p-4 text-sm">{tr("loadingDiff")}</p>}>
+            {previewable && repo && (
+              <PageBoundary inline key={JSON.stringify([repo, run.id, pr, diff.value.source_oid, diff.value.target_oid])}>
+                <ChangePreview api={api} repo={repo} diff={diff.value} />
+              </PageBoundary>
+            )}
             <ReviewDiff diff={diff.value} key={`${diff.value.source_oid}:${diff.value.target_oid}`} />
           </Suspense>
         ) : (
@@ -496,7 +517,12 @@ export default function RunActivity({
       timeline={timelinePanel}
       info={infoPanel}
       tab={tab}
-      onTab={setTab}
+      onTab={(next) => {
+        // Re-entering Changes must not briefly offer a previously cached PR
+        // while the new diff (possibly for a moved branch) is still loading.
+        if (next === "changes" && tab !== next) setDiffRetry((n) => n + 1);
+        setTab(next);
+      }}
     >
       {activityPanel}
     </RunPanels>

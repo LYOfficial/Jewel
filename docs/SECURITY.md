@@ -219,6 +219,11 @@ packages in the runtime image; Rust and Web dependencies require separate checks
 * API and Git requests can require a bearer token, request bodies are bounded,
   and responses receive baseline browser security headers.
 * Run HTML previews reuse the existing authorized blob or edit response.
+  For published changes, the Run event, PR ID, agent branch and source
+  commit must agree. The diff supplies file choices only. Each selection
+  requests a complete blob by commit ID and checks the returned path and
+  revision. An inaccessible commit cannot fall back to a moving branch,
+  a partial patch or a role's tool arguments.
   The browser parses a bounded string with parse5, rebuilds selected HTML
   elements from fixed names and escaped text, and discards all supplied
   attributes. Only that result enters a sandboxed `srcdoc` frame with no

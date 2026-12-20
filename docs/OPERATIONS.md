@@ -2157,6 +2157,22 @@ deeply nested input and pages without displayable text can still be reviewed
 as source within the usual file limits. If a request fails, retry the read;
 if the preview module is unavailable after an upgrade, reload the page.
 
+### Compare published HTML in a Run
+
+Open **Changes** and choose **Combined** if there are separate role patches.
+Select **HTML preview**, then choose a changed file. Use **Target** and
+**Published by agent** to compare the two commits shown on the buttons.
+Added files have only the published version; deleted files have only the
+target version. The target is the one in the displayed diff. It may differ
+from the original checkout. The code diff stays below the preview.
+
+Jewel offers this control when the PR and source commit match the Run's
+latest publication and the diff identifies an eligible regular HTML file.
+Opening a file reads its complete contents at that commit. If access changes
+or a commit is no longer reachable from a branch or tag, check the PR and
+your repository access. Retrying reads the same commit. Reload the page to
+obtain a fresh diff. The same static preview limits apply as in the live view.
+
 ## Interrupted Agent publications
 
 Before publishing a native Agent attempt, Jewel reserves its PR ID, base,

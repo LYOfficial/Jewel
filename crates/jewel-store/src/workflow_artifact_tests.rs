@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{remove_fixture_files, ArtifactUpload, CreateArtifactInput, Store, StoreError};
+use super::{
+    remove_fixture_files, with_request_actor, ArtifactUpload, CreateArtifactInput, ReplayReader,
+    Store, StoreError,
+};
+use serde_json::json;
 use std::path::PathBuf;
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -38,6 +42,14 @@ async fn cleanup(store: Store, path: PathBuf) {
     remove_fixture_files(path);
 }
 
+async fn admin_reader(store: &Store) -> Result<ReplayReader, StoreError> {
+    let session = crate::tests::trigger_admin(store).await?;
+    with_request_actor("admin".into(), async {
+        ReplayReader::capture(Some(&session))
+    })
+    .await
+}
+
 fn artifact(digest: &str, size: i64) -> CreateArtifactInput<'_> {
     CreateArtifactInput {
         digest,
@@ -67,6 +79,126 @@ async fn over_quota(
         Err(error) => Err(error),
         Ok(_) => panic!("unexpected reservation for {job}: {input:?}"),
     }
+}
+
+#[tokio::test]
+async fn page_lists_job_items_and_counts_graph_reservations() -> Result<(), StoreError> {
+    let (store, path) = fixture().await?;
+    let store = store
+        .with_workflow_parallelism(3)
+        .with_workflow_artifact_bytes(20);
+    let admin = admin_reader(&store).await?;
+    sqlx::query("UPDATE jobs SET state='running' WHERE id IN ('test','remote','other')")
+        .execute(store.pool())
+        .await?;
+    let input = artifact(A, 6);
+    let upload = reserve(&store, "build", &input).await?;
+    let saved = store
+        .record_artifact_copy(&input, "build", "a", &upload, Some("bundle"))
+        .await?;
+    reserve(&store, "test", &input).await?;
+    reserve(&store, "remote", &input).await?;
+    reserve(&store, "test", &artifact(B, 4)).await?;
+    reserve(&store, "other", &artifact(C, 10)).await?;
+    sqlx::query("UPDATE artifact_uploads SET due=0")
+        .execute(store.pool())
+        .await?;
+
+    // The same digest on worker a counts once, on b once more. Overdue reservations still count.
+    let usage = json!({
+        "running": 2, "parallel_limit": 3,
+        "artifact_bytes": 16, "artifact_limit_bytes": 20,
+    });
+    let build = store.job_artifact_page("build", &admin).await?;
+    assert_eq!(
+        json!(build),
+        json!({"items": [saved], "workflow_usage": usage})
+    );
+    let sibling = store.job_artifact_page("test", &admin).await?;
+    assert_eq!(
+        json!(sibling),
+        json!({"items": [], "workflow_usage": usage})
+    );
+    cleanup(store, path).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn page_omits_disabled_limits_and_keeps_zero_usage() -> Result<(), StoreError> {
+    let (store, path) = fixture().await?;
+    let admin = admin_reader(&store).await?;
+    let page = store.job_artifact_page("build", &admin).await?;
+    assert_eq!(json!(page), json!({"items": []}));
+    let store = store.with_workflow_parallelism(2);
+    let page = store.job_artifact_page("build", &admin).await?;
+    assert_eq!(
+        json!(page),
+        json!({"items": [], "workflow_usage": {"running": 0, "parallel_limit": 2}})
+    );
+    sqlx::query("UPDATE jobs SET graph_id=NULL WHERE id='build'")
+        .execute(store.pool())
+        .await?;
+    let page = store.job_artifact_page("build", &admin).await?;
+    assert_eq!(json!(page), json!({"items": []}));
+    let store = store
+        .with_workflow_parallelism(0)
+        .with_workflow_artifact_bytes(7);
+    let page = store.job_artifact_page("test", &admin).await?;
+    assert_eq!(
+        json!(page),
+        json!({"items": [], "workflow_usage": {"artifact_bytes": 0, "artifact_limit_bytes": 7}})
+    );
+    cleanup(store, path).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn page_rechecks_admin_and_job_access_for_each_read() -> Result<(), StoreError> {
+    let (store, path) = fixture().await?;
+    let store = store
+        .with_workflow_parallelism(2)
+        .with_workflow_artifact_bytes(10);
+    let reader = admin_reader(&store).await?;
+    let automation =
+        with_request_actor("api-token".into(), async { ReplayReader::capture(None) }).await?;
+    let input = artifact(A, 6);
+    let upload = reserve(&store, "build", &input).await?;
+    let saved = store
+        .record_artifact_copy(&input, "build", "a", &upload, Some("bundle"))
+        .await?;
+    let items_only = json!({"items": [saved]});
+    let page = store.job_artifact_page("build", &automation).await?;
+    assert_eq!(json!(page), items_only);
+    assert!(store
+        .job_artifact_page("build", &reader)
+        .await?
+        .workflow_usage
+        .is_some());
+    assert!(matches!(
+        store.job_artifact_page("absent", &reader).await,
+        Err(StoreError::NotFound)
+    ));
+
+    sqlx::raw_sql(
+        "UPDATE users SET is_superadmin=0,username='acme' WHERE id='admin';
+         INSERT INTO server_grants(server_id,user_id,manage,operate,can_use,deploy) VALUES('a','admin',0,0,1,0);
+         UPDATE jobs SET delegated_by='admin' WHERE id='build';",
+    ).execute(store.pool()).await?;
+    let page = store.job_artifact_page("build", &reader).await?;
+    assert_eq!(json!(page), items_only);
+    assert!(matches!(
+        store.job_artifact_page("remote", &reader).await,
+        Err(StoreError::Forbidden)
+    ));
+    sqlx::query("DELETE FROM auth_sessions WHERE user_id='admin'")
+        .execute(store.pool())
+        .await?;
+    assert!(matches!(
+        store.job_artifact_page("build", &reader).await,
+        Err(StoreError::Forbidden)
+    ));
+    cleanup(store, path).await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -288,7 +420,10 @@ async fn legacy_bindings_use_runner_and_count_aliases_once() -> Result<(), Store
 #[tokio::test]
 async fn missing_and_empty_graph_ids_each_get_a_per_job_budget() -> Result<(), StoreError> {
     let (store, path) = fixture().await?;
-    let store = store.with_workflow_artifact_bytes(6);
+    let store = store
+        .with_workflow_parallelism(2)
+        .with_workflow_artifact_bytes(6);
+    let admin = admin_reader(&store).await?;
     sqlx::query(
         "UPDATE jobs SET runner_server_id='a',
          graph_id=CASE WHEN id IN ('remote','other') THEN '' END",
@@ -298,6 +433,11 @@ async fn missing_and_empty_graph_ids_each_get_a_per_job_budget() -> Result<(), S
     for (job, digest) in [("build", A), ("test", B), ("remote", A), ("other", B)] {
         reserve(&store, job, &artifact(digest, 6)).await?;
         over_quota(&store, job, &artifact(C, 1)).await?;
+        let page = store.job_artifact_page(job, &admin).await?;
+        assert_eq!(
+            json!(page),
+            json!({"items": [], "workflow_usage": {"artifact_bytes": 6, "artifact_limit_bytes": 6}})
+        );
     }
     cleanup(store, path).await;
     Ok(())

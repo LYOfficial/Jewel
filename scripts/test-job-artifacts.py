@@ -126,8 +126,10 @@ while not (p.parent.parent / 'artifact-ready').exists():
     assert rejected['code'] == 'workflow_artifact_quota_exceeded' and not api()['items']
     worker(f'assert not any(p.parent.glob("job-{denied}*"))')
     metrics(1, 0)
-    print(ARTIFACT_QUOTA_OK)
     active = login()
+    assert api() == dict(items=[])
+    assert api(token=active) == dict(items=[], workflow_usage=dict(artifact_bytes=len(data), artifact_limit_bytes=1 << 20))
+    print(ARTIFACT_QUOTA_OK)
     result = api(dict(upload, offset=4, data=base64.b64encode(data[4:]).decode()), token=active)
     assert result['transfer']['complete']
     saved, = api()['items']

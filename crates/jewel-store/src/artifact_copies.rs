@@ -3,7 +3,7 @@
 //! receipt identifies a copy; neither the current runner nor the pool does.
 use super::{
     audit_actor, job_control::Operator, ArtifactRecord, CreateArtifactInput, JobRecord,
-    ReplayReader, Store, StoreError,
+    ReplayReader, Store, StoreError, WorkflowUsage,
 };
 use sqlx::SqlitePool;
 
@@ -51,14 +51,15 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
 
 /// Account for each physical copy once per graph, including overdue receipts
 /// until cleanup confirms deletion. Pre-upgrade intents reserve the 4 GiB maximum.
-async fn check_workflow_quota(
+/// Return usage before and including the new receipt, or current usage for both
+/// totals when reading without a new receipt.
+async fn workflow_artifact_totals(
     db: &mut sqlx::SqliteConnection,
     job: &str,
-    receipt: &str,
-    limit: i64,
-) -> Result<(), StoreError> {
+    receipt: Option<&str>,
+) -> Result<(i64, i64), StoreError> {
     // Drive each lookup from the indexed graph members, even on a large history.
-    let (before, after): (i64, i64) = sqlx::query_as(
+    Ok(sqlx::query_as(
         "WITH members AS MATERIALIZED (
             SELECT id,runner_server_id FROM jobs WHERE graph_id=(SELECT nullif(graph_id,'') FROM jobs WHERE id=?1)
             UNION ALL
@@ -79,17 +80,12 @@ async fn check_workflow_quota(
             SELECT max(CASE WHEN is_new THEN 0 ELSE bytes END) AS prior_bytes,max(bytes) AS reserved_bytes
             FROM claims GROUP BY digest,server_id
         )
-        SELECT sum(prior_bytes),sum(reserved_bytes) FROM copies",
+        SELECT coalesce(sum(prior_bytes),0),coalesce(sum(reserved_bytes),0) FROM copies",
     )
     .bind(job)
     .bind(receipt)
     .fetch_one(db)
-    .await?;
-    // A lowered limit must still allow another chunk of a reserved copy.
-    if after > limit && after > before {
-        return Err(StoreError::WorkflowArtifactQuotaExceeded);
-    }
-    Ok(())
+    .await?)
 }
 
 #[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -122,6 +118,40 @@ pub struct ArtifactSource {
 }
 
 impl Store {
+    pub(super) async fn workflow_usage(
+        &self,
+        db: &mut sqlx::SqliteConnection,
+        job: &str,
+    ) -> Result<Option<WorkflowUsage>, StoreError> {
+        // A legacy job without a graph has a per-job byte budget but no parallel limit.
+        let running = if self.max_parallel_per_workflow > 0 {
+            sqlx::query_scalar(
+                "SELECT (SELECT count(*) FROM jobs j WHERE j.graph_id=target.graph_id AND j.state='running')
+                 FROM jobs target WHERE target.id=? AND target.graph_id<>''",
+            )
+            .bind(job)
+            .fetch_optional(&mut *db)
+            .await?
+        } else {
+            None
+        };
+        let artifact_bytes = if self.workflow_artifact_bytes > 0 {
+            let (_, reserved) = workflow_artifact_totals(db, job, None).await?;
+            Some(reserved)
+        } else {
+            None
+        };
+        if running.is_none() && artifact_bytes.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(WorkflowUsage {
+            running,
+            parallel_limit: running.map(|_| i64::from(self.max_parallel_per_workflow)),
+            artifact_bytes,
+            artifact_limit_bytes: artifact_bytes.map(|_| self.workflow_artifact_bytes),
+        }))
+    }
+
     /// Commit before sending any bytes. A lost response conveys no download
     /// rights, no metadata and no extension of another job's retention.
     pub async fn begin_artifact_upload(
@@ -159,7 +189,12 @@ impl Store {
             return Err(StoreError::Conflict);
         }
         if self.workflow_artifact_bytes > 0 {
-            check_workflow_quota(&mut tx, &job.id, &receipt, self.workflow_artifact_bytes).await?;
+            let (before, after) =
+                workflow_artifact_totals(&mut tx, &job.id, Some(&receipt)).await?;
+            // A lowered limit must still allow another chunk of a reserved copy.
+            if after > self.workflow_artifact_bytes && after > before {
+                return Err(StoreError::WorkflowArtifactQuotaExceeded);
+            }
         }
         tx.commit().await?;
         Ok(ArtifactUpload { receipt, reader })

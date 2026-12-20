@@ -4,6 +4,7 @@ import { ApiError, type Message, type Translator, useFeedback, useLanguage } fro
 import { Icon } from "./Icon";
 import type { Api, Job, JobHistory, JobList, JobPage, WorkflowPreview } from "./JewelApp";
 import {
+  count,
   matchesManual,
   matchesTrigger,
   validManual,
@@ -23,10 +24,34 @@ const RetryGroup = lazy(() => import("./RetryGroup"));
 
 type JobLog = { job_id: string; sequence: number; stream: string; content: string; created_at: string };
 
-function validArtifacts(list: { items: JobArtifact[] }) {
+type WorkflowUsage = {
+  running?: number;
+  parallel_limit?: number;
+  artifact_bytes?: number;
+  artifact_limit_bytes?: number;
+};
+type ArtifactPage = { items: JobArtifact[]; workflow_usage?: WorkflowUsage };
+
+function validWorkflowUsage(usage: WorkflowUsage) {
+  if (!usage || typeof usage !== "object" || Array.isArray(usage)) return false;
+  const { running, parallel_limit: parallel, artifact_bytes: bytes, artifact_limit_bytes: limit } = usage;
+  const mib = 2 ** 20;
+  return (
+    (parallel !== undefined || limit !== undefined) &&
+    (parallel === undefined
+      ? running === undefined
+      : running !== undefined && count(running) && count(parallel) && parallel >= 1 && parallel <= 256) &&
+    (limit === undefined
+      ? bytes === undefined
+      : bytes !== undefined && count(bytes) && count(limit) && limit >= mib && limit <= 2 ** 40 && limit % mib === 0)
+  );
+}
+
+function validArtifacts(list: ArtifactPage) {
   const seen = new Set<string>();
   return (
     Array.isArray(list?.items) &&
+    (list.workflow_usage === undefined || validWorkflowUsage(list.workflow_usage)) &&
     list.items.every((item) => {
       if (typeof item?.digest !== "string" || !/^[a-f0-9]{64}$/.test(item.digest) || seen.has(item.digest))
         return false;
@@ -46,16 +71,26 @@ function validArtifacts(list: { items: JobArtifact[] }) {
   );
 }
 
-function JobArtifacts({ api, job }: { api: Api; job: Job }) {
+function JobArtifacts({ api, job, admin }: { api: Api; job: Job; admin: boolean }) {
   const { tr } = useLanguage();
   const [revision, reload] = useState(0);
-  const { value, error } = useResource<{ items: JobArtifact[] }>(
+  const { value, error } = useResource<ArtifactPage>(
     api,
     `/api/v1/jobs/${encodeURIComponent(job.id)}/artifacts`,
     `${job.state_version}:${revision}`,
     15000,
     validArtifacts,
   );
+  const usage = admin ? value?.workflow_usage : undefined;
+  function usageRow(kind: "parallel" | "artifacts", used?: number, limit?: number) {
+    if (used === undefined || limit === undefined) return null;
+    return (
+      <p data-usage={kind}>
+        {tr(kind === "parallel" ? "workflowConcurrency" : "workflowArtifactUsage", used, limit)}
+        {used >= limit && <strong className="ml-2 text-[var(--warn)]">{tr("workflowLimitReached")}</strong>}
+      </p>
+    );
+  }
   return (
     <section
       aria-label={tr("artifacts")}
@@ -72,6 +107,12 @@ function JobArtifacts({ api, job }: { api: Api; job: Job }) {
           {tr(error ? "retry" : "refresh")}
         </button>
       </div>
+      {usage && (
+        <div data-workflow-usage role="status" className="mt-1 leading-5 tabular-nums [overflow-wrap:anywhere]">
+          {usageRow("parallel", usage.running, usage.parallel_limit)}
+          {usageRow("artifacts", usage.artifact_bytes, usage.artifact_limit_bytes)}
+        </div>
+      )}
       {error ? (
         <p role="alert" className="mt-1 break-words text-[var(--warn)]">
           {error}
@@ -1036,7 +1077,7 @@ export default function WorkflowJobs({
                     ) : stream === "live" ? (
                       <p className="j-muted py-3 text-xs">{tr("noLogSegmentsYet")}</p>
                     ) : null}
-                    {stream !== "stopped" && <JobArtifacts api={api} job={job} />}
+                    {stream !== "stopped" && <JobArtifacts key={String(admin)} api={api} job={job} admin={admin} />}
                   </>
                 )}
               </div>

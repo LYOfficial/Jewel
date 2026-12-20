@@ -625,6 +625,26 @@ pub struct ArtifactRecord {
     pub created_at: String,
 }
 
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct JobArtifactPage {
+    pub items: Vec<ArtifactRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_usage: Option<WorkflowUsage>,
+}
+
+/// Each enabled limit is reported with its current usage to human administrators.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct WorkflowUsage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallel_limit: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_bytes: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_limit_bytes: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
 pub struct ExternalIdentityRecord {
     pub id: String,
@@ -4207,15 +4227,32 @@ impl Store {
         job_id: &str,
         reader: &ReplayReader,
     ) -> Result<Vec<ArtifactRecord>, StoreError> {
+        Ok(self.job_artifact_page(job_id, reader).await?.items)
+    }
+
+    pub async fn job_artifact_page(
+        &self,
+        job_id: &str,
+        reader: &ReplayReader,
+    ) -> Result<JobArtifactPage, StoreError> {
         let mut tx = self.pool.begin().await?;
-        reader.check_job(&mut tx, job_id).await?;
+        let operator = reader.check_job(&mut tx, job_id).await?;
         // Multiple names may refer to the same content. This view exposes only digests.
         let items = sqlx::query_as("SELECT a.digest, a.size, a.media_type, a.retention_until, a.created_at FROM artifacts a JOIN job_artifacts ja ON ja.digest = a.digest WHERE ja.job_id = ? GROUP BY a.digest ORDER BY MIN(ja.created_at), a.digest")
             .bind(job_id)
             .fetch_all(&mut *tx)
             .await?;
+        // Graph totals may include jobs the reader cannot see individually.
+        let workflow_usage = if matches!(operator, job_control::Operator::Admin) {
+            self.workflow_usage(&mut tx, job_id).await?
+        } else {
+            None
+        };
         tx.commit().await?;
-        Ok(items)
+        Ok(JobArtifactPage {
+            items,
+            workflow_usage,
+        })
     }
 
     pub async fn acquire_scheduler_lease(

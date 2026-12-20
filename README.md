@@ -50,6 +50,7 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 - **SSH 纳管服务器**:分别注册工作机与部署目标，核验主机指纹后再执行任务
 - **工作流并发**：管理员可[限制每批工作流同时运行的作业数](docs/OPERATIONS.md#parallel-jobs-per-workflow)，为其他批次留出工作机容量。默认关闭
 - **产物容量**：管理员可[限制每批工作流上传的产物总量](docs/OPERATIONS.md#artifact-quota-per-workflow)。首个分块按文件总长度预留，同批同机的相同内容只计一次。默认关闭
+- **查看用量**：启用任一限制后，超级管理员登录运行详情，展开作业并刷新“产物”，即可核对本批的并发数、含预留的产物字节数和相应上限
 - **模型密钥只留在平台端**:工作机上的 Agent 通过短期令牌访问,密钥不落盘
 - **默认要人批准合并**:自动合并需管理员主动开启
 - **运行现场**:查看 Agent 的工具调用、日志、差异和检查点，支持暂停与恢复；同一工作区接管编辑仍在开发
@@ -59,7 +60,7 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 
 在已安装 Docker 与 Compose 插件的 Linux 上，从仓库根目录运行。新安装可以从源码构建；Linux amd64 也可[导入同一版本通过验收的镜像](docs/OPERATIONS.md#install-from-a-verified-archive)，跳过本机编译。
 
-Ubuntu 22.04、24.04 和 Debian 12 的[独立虚拟机验收](https://github.com/LYOfficial/Jewel/actions/runs/50265348533)中，`2ce17e1` 从加载本地归档到首次就绪耗时 8.16–9.69 秒。计时包含生成主密钥和启动，虚拟机准备、下载和 Docker 安装另计。三套系统均通过私有推送、跨卷恢复和 16 步演示。
+Ubuntu 22.04、24.04 和 Debian 12 的[独立虚拟机验收](https://github.com/LYOfficial/Jewel/actions/runs/50643210313)中，`fe395e1` 从加载本地归档到首次就绪耗时 8.08–9.54 秒。计时包含生成主密钥和启动，虚拟机准备、下载和 Docker 安装另计。三套系统均通过私有推送、跨卷恢复和 16 步演示。
 
 ```sh
 docker compose build jewel

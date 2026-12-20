@@ -333,6 +333,14 @@ the setting or using 0 disables the limit. Jobs without a batch ID have
 individual allowances. The [parallel job limit](#parallel-jobs-per-workflow)
 can be enabled independently.
 
+As a human superadmin, open the run, select a job and choose **Refresh**
+in **Artifacts**. The panel shows current usage and the configured limit
+for each enabled policy. Counts cover the whole workflow invocation, even
+when the selected job has no downloadable files. A full parallel limit
+keeps queued jobs waiting. A full artifact limit blocks additional bytes;
+an already reserved transfer can still finish. Refresh again after cancelling
+a job or collecting a copy to check the new totals.
+
 Jewel reserves the declared `total_size` before sending the first chunk.
 Within one batch a digest counts once per worker, including pending uploads
 and partial copies. For example, two jobs using the same 300 MiB artifact on

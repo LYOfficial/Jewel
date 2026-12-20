@@ -99,6 +99,14 @@ def exercise(directory, admin, db):
 
     initial = jobs()
     holder = initial['holder']
+
+    def artifacts(key):
+        return api(f"jobs/{initial[key]['id']}/artifacts", token=admin)
+
+    full = dict(items=[], workflow_usage=dict(running=1, parallel_limit=1))
+    assert artifacts('manual') == full
+    assert artifacts('other') == dict(items=[], workflow_usage=dict(running=0, parallel_limit=1))
+    assert artifacts('legacyholder') == dict(items=[])
     assert holder['state'] == initial['legacyholder']['state'] == 'running'
     assert all(initial[k]['state'] == 'queued' and initial[k]['attempts'] == 0 for k in siblings)
 
@@ -161,12 +169,15 @@ def exercise(directory, admin, db):
         config.write_text(text, encoding='utf8')
         fixture['Provider'].restart()
         assert jobs()['holder'] == holder
+        assert artifacts('manual') == dict(items=[])
         execute(key)
     restart_with_env_limit()  # overrides zero in TOML
     assert jobs()['holder'] == holder
     execute('manual', blocked=True)
+    assert artifacts('manual') == full
     stopped = api('jobs/' + holder['id'] + '/cancel', dict(expected_version=holder['state_version']), admin)
     assert stopped['state'] == 'cancelled' and stopped['state_version'] == holder['state_version'] + 1
+    assert artifacts('manual') == dict(items=[], workflow_usage=dict(running=0, parallel_limit=1))
     execute('manual')  # exact same request and version as the rejected claims
     release(db)
     observed = wait_for_scheduler([k for k in siblings if k.startswith('wait')])

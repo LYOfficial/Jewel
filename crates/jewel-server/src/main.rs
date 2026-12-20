@@ -4090,8 +4090,9 @@ async fn get_job_logs(
 }
 
 /// List verified artifacts by digest, in first binding order.
+/// Human superadmins also see usage for enabled workflow limits.
 #[utoipa::path(get, path = "/api/v1/jobs/{id}/artifacts", tag = "Jobs",
-    responses((status = 200, body = openapi::Items<jewel_store::ArtifactRecord>), (status = 404)))]
+    responses((status = 200, body = jewel_store::JobArtifactPage), (status = 404)))]
 async fn list_job_artifacts(
     State(store): State<Store>,
     Path(id): Path<String>,
@@ -4100,14 +4101,11 @@ async fn list_job_artifacts(
 ) -> Result<impl IntoResponse, Response> {
     let reader = ReplayReader::capture(server_access::optional_session(&auth, &headers)?)
         .map_err(store_error)?;
-    let items = store
-        .job_artifacts(&id, &reader)
+    let page = store
+        .job_artifact_page(&id, &reader)
         .await
         .map_err(store_error)?;
-    Ok((
-        [(header::CACHE_CONTROL, "private, no-store")],
-        Json(openapi::Items { items }),
-    ))
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)))
 }
 
 // serve() owns the data directory exclusively. Fence collection against an

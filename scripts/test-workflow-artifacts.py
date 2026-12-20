@@ -120,6 +120,11 @@ def exercise(db, admin, peer, jobs, extra):
     def items(key):
         return api(paths[key], token=admin)['items']
 
+    def usage(key, size):
+        page = api(paths[key], token=admin)
+        assert page['workflow_usage'] == dict(artifact_bytes=size, artifact_limit_bytes=MIB)
+        assert api(paths[key], token=fixture['STATIC']) == dict(items=page['items'])
+
     def published():
         return [db.execute(f'SELECT * FROM {table} ORDER BY rowid').fetchall() for table in
                 ('artifacts', 'artifact_copies', 'artifact_sources', 'job_artifacts')]
@@ -163,6 +168,7 @@ def exercise(db, admin, peer, jobs, extra):
     # would cross the limit by exactly one byte before the copy is downloadable.
     blob = b'a' * (MIB // 2 + 1)
     upload('first', blob, end=1)
+    usage('sibling', len(blob))
     assert not items('first')
     api(paths['first'] + '/' + digest(blob), token=admin, status=404)
     upload('sibling', b'b' * (MIB // 2), mode='quota')
@@ -170,12 +176,15 @@ def exercise(db, admin, peer, jobs, extra):
     upload('first', blob)  # same name and digest
     upload('first', blob, name='alias')
     upload('sibling', blob, upper=True)
+    usage('first', len(blob))
     assert len(items('first')) == 1 and items('first') == items('sibling')
     assert set(db.execute('SELECT job_id,name FROM job_artifacts')) == {
         (jobs['first'], 'report'), (jobs['first'], 'alias'), (jobs['sibling'], 'report')}
     upload('first', b'c' * (MIB - len(blob)), name='balance')  # exactly 1 MiB
     upload('sibling', b'!', mode='quota')
     upload('other', b'!')  # same run, same workflow name, different graph
+    usage('sibling', MIB)
+    usage('last', 1)
     saved, = items('other')
     upload('sibling', b'!', mode='quota')  # existing copy: no binding or retention extension
     assert items('other') == [saved] and [a['digest'] for a in items('sibling')] == [digest(blob)]
@@ -189,16 +198,37 @@ def exercise(db, admin, peer, jobs, extra):
     api(paths['first'], dict(digest=digest(b'!'), name='denied', total_size=1, data='IQ==', complete=True),
         outsider, 403)
     api(paths['first'] + '/' + digest(blob), token=outsider, status=403)
+    api(paths['first'], token=outsider, status=403)
+    # A member with valid job access may read the list, but must not learn
+    # about other jobs in the batch or the configured limits.
+    user = api('auth/me', token=outsider)['identity']['user']['id']
+    project = dict(owner='outsider', name='own')
+    api('repositories', project, outsider, 201)
+    task = api('tasks', dict(owner='outsider', repository='own', title='Own'), outsider, 201)['id']
+    run = api(f'tasks/{task}/runs', {}, outsider, 201)['id']
+    with db:
+        db.execute('INSERT INTO server_grants VALUES(?,?,0,0,1,0)', (peer.server_id, user))
+        db.execute("""INSERT INTO jobs(id,run_id,workflow_name,graph_id,job_key,trust_level,state,
+                      runner_server_id,delegated_by) VALUES('own',?,'Build','member-batch','check',
+                      'presubmit','succeeded',?,?)""", (run, peer.server_id, user))
+    own = 'jobs/own/artifacts'
+    assert api(own, token=admin)['workflow_usage'] == dict(artifact_bytes=0, artifact_limit_bytes=MIB)
+    assert api(own, token=outsider) == dict(items=[])
+    with db:
+        db.execute('DELETE FROM server_grants WHERE server_id=? AND user_id=?', (peer.server_id, user))
+    api(own, token=outsider, status=403)
     assert len(peer.calls) == before
     print('Workflow quota: total size, chunk/name/job deduplication, exact limit, permissions and graph isolation OK')
 
     # Use distinct digests so a leaked reservation cannot pass as a retry.
     upload('other', b'd' * (MIB - 1), mode='full')
+    usage('last', 1)
     lost = b'e' * (MIB - 1)
     upload('other', lost, mode='disconnect')
     intent = pending()
     provider.restart()
     assert pending() == intent and items('other') == [saved]
+    usage('last', MIB)
     api(paths['other'] + '/' + digest(lost), token=admin, status=404)
     upload('last', b'?', mode='quota')
     assert not items('last') and not peer.parts and not db.execute('PRAGMA foreign_key_check').fetchall()

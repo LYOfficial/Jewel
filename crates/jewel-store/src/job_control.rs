@@ -106,17 +106,18 @@ impl ReplayReader {
         &self,
         tx: &mut Transaction<'_, Sqlite>,
         id: &str,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Operator, StoreError> {
         let operator = self.operator(tx).await?;
         if operator.member().is_some() {
-            return operator.check(tx, id).await;
+            operator.check(tx, id).await?;
+        } else {
+            sqlx::query("SELECT 1 FROM jobs WHERE id=?")
+                .bind(id)
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or(StoreError::NotFound)?;
         }
-        sqlx::query("SELECT 1 FROM jobs WHERE id=?")
-            .bind(id)
-            .fetch_optional(&mut **tx)
-            .await?
-            .ok_or(StoreError::NotFound)?;
-        Ok(())
+        Ok(operator)
     }
 
     pub(super) async fn check_run(

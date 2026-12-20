@@ -1296,6 +1296,12 @@ For a PR from `agent/<run_id>` into the same repository's default branch, a `req
 
 ### Job artifact transfers
 
+GET `/api/v1/jobs/{id}/artifacts` returns `items` for this job. A signed-in human superadmin also receives `workflow_usage` when at least one limit applies. Each enabled limit adds a pair of integers to the same SQLite snapshot. `running` and `parallel_limit` count concurrent jobs across the batch; `artifact_bytes` and `artifact_limit_bytes` include pending reservations in batch usage. Jobs without a batch ID have only individual artifact accounting. Usage can exceed a reduced limit. Members and API tokens receive only `items`, subject to their existing job access. Responses are `private, no-store`.
+
+```json
+{"items":[],"workflow_usage":{"running":2,"parallel_limit":2,"artifact_bytes":524289,"artifact_limit_bytes":1048576}}
+```
+
 POST one JSON chunk at a time to `/api/v1/jobs/{id}/artifacts`. The outer request limit is 2 MiB **including** Base64 and JSON. `encoding` is `identity` (default) or `zstd` before Base64. Each decoded chunk must contain 1–4194304 bytes within `total_size` (1–4294967296 bytes). `offset` starts at zero. `name` is a nonblank basename of at most 255 UTF-8 bytes. `media_type` defaults to `application/octet-stream` and `retention_days` to 30 (1–3650). Send `complete:true` to request verification and publication; the default is false. A 200 returns `{artifact,transfer:{digest,received,complete}}`. `received` is the staged file length, not proof that all earlier ranges were received. Only final verification publishes a binding.
 
 The server rechecks the original session, delegation, runner and Job version when recording the upload intent and when accepting the reply. A rejected or missing receipt cannot grant download access. On `409 artifact_job_changed`, reread the Job and its artifact list before deciding whether to upload again. A lost reply may leave a file on the worker until cleanup.

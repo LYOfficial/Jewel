@@ -8,6 +8,18 @@ use thiserror::Error;
 pub enum ModelProtocol {
     OpenAiCompatible,
     AnthropicCompatible,
+    OpenAiResponses,
+}
+
+impl ModelProtocol {
+    pub fn from_profile(value: &str) -> Option<Self> {
+        match value {
+            "openai_compatible" => Some(Self::OpenAiCompatible),
+            "anthropic" => Some(Self::AnthropicCompatible),
+            "openai_responses" => Some(Self::OpenAiResponses),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -192,6 +204,12 @@ mod tests {
     use super::*;
     #[test]
     fn protocols_are_distinct() {
+        assert_eq!(
+            ModelProtocol::from_profile("openai_responses"),
+            Some(ModelProtocol::OpenAiResponses)
+        );
+        assert_eq!(ModelProtocol::from_profile("unknown"), None);
+        assert_eq!(ModelProtocol::from_profile("revoked"), None);
         assert_ne!(
             ModelProtocol::OpenAiCompatible,
             ModelProtocol::AnthropicCompatible

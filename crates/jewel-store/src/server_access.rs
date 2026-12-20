@@ -350,11 +350,12 @@ impl DashboardRead {
                 FROM model_profiles WHERE scope NOT GLOB 'personal:*' ORDER BY name"),
             Operator::Admin => sqlx::query_as("SELECT * FROM model_profile_details ORDER BY name"),
             Operator::Member(user) => sqlx::query_as("SELECT m.id,m.name,'' AS base_url,m.model,m.protocol,m.scope,m.harness,m.adaptation_status,'' AS api_key_last4
-            FROM model_profile_details m WHERE (m.scope='personal:'||?1 AND m.revoked_at IS NULL AND EXISTS (
+            FROM model_profile_details m WHERE (m.scope='personal:'||?1 AND EXISTS (
+                SELECT 1 FROM supported_model_profiles_v2 p WHERE p.id=m.id) AND EXISTS (
                 SELECT 1 FROM users u JOIN auth_accounts a ON a.user_id=u.id WHERE u.id=?1 AND u.kind='human'
                 AND NOT a.must_change_password AND NOT EXISTS (SELECT 1 FROM organizations o WHERE o.slug=u.username)))
             OR EXISTS (SELECT 1 FROM repository_models b JOIN repository_git_access r ON r.id=b.repository_id
-            JOIN eligible_models e USING(repository_id,model_id) WHERE b.model_id=m.id AND r.user_id=?1 AND r.project_access) ORDER BY m.name")
+            JOIN eligible_models_v2 e USING(repository_id,model_id) WHERE b.model_id=m.id AND r.user_id=?1 AND r.project_access) ORDER BY m.name")
             .bind(user),
         };
         Ok(query.fetch_all(&mut *self.tx).await?)

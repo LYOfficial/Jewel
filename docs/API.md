@@ -851,7 +851,7 @@ Each test uses the configured provider format and credentials, sends no reposito
 
 For example, POST `{"confirm":true,"profiles":["jewel-native@1","minimal@1"],"repeats":3,"cents_per_million":50,"max_cents":48}` to `adapt`. Use 1–4 distinct available versions, 1–3 repeats, and the higher input/output price in whole US cents per million tokens. Use zero only for a free endpoint. The server checks the full estimate against the requested budget and `JEWEL_BENCH_MAX_CENTS` before starting. A busy profile or no ready capacity returns 409. Poll reports until `status` leaves `running`/`cancelling`. Only `adapted` applies a winner. See [ADR 0007](adr/0007-harness-adaptation.md) for scoring and limits.
 
-Use `instance`, `organization:acme` (registered organization slug) or `repository:acme/api` as a profile's `scope`. Both profiles must match the repository and use `openai_compatible` or `anthropic`.
+Use `instance`, `organization:acme` (registered organization slug) or `repository:acme/api` as a profile's `scope`. Both profiles must match the repository and use `openai_compatible`, `anthropic` or a newly registered `openai_responses` profile. Pre-upgrade records with that label remain ineligible. For `openai_responses`, only `tools` and `context` probes are supported. The other four return 400 before admission or provider contact.
 
 GET the repository's `/models` to obtain `{repository_id,revision,items}`. An unbound repository has an empty array. To replace the bindings, PUT `{expected_revision,items}` (32 KiB maximum) using the exact revision from GET and one coder followed by an optional reviewer. Each item is `{role,model_id,model,protocol,harness}` from the displayed profile, with `model_id` taken from its `id`. The original human administrator session, revision and selected profile fields are checked in the write transaction. A concurrent replacement (even if later reverted) or a changed Harness returns 409 `model_bindings_changed`; an unavailable model or invalid role order returns 400. The binding, revision and audit event commit together. Success returns 200 with the same shape as GET and a fresh revision. After a conflict or lost response, read the bindings and profiles again before resubmitting. Legacy `{"coder":"<profile-id>","reviewer":"<other-profile-id>"}` writes still replace both roles **without a revision check**; omit `reviewer` for a coder-only binding. Do not mix the two formats.
 
@@ -896,6 +896,14 @@ frames with buffering and transformation disabled for `stream: true`. The
 gateway returns 502 for a non-object or oversized buffered reply (over 4 MiB),
 or a stream without exactly one SSE content type. Invalid replies without
 trustworthy usage retain the reservation; do not automatically replay them.
+
+#### OpenAI Responses
+
+Register `protocol: "openai_responses"` using an HTTPS base URL with an optional path prefix and optional trailing `/v1`. Loopback testing also permits HTTP on `localhost`, `127.0.0.1` and `[::1]`. Omit user information, query strings, fragments and the `/responses` endpoint suffix. Generation uses Bearer authentication and POST to the configured prefix plus `/v1/responses`. The `context` probe uses the metadata GET described above.
+
+Call Jewel's existing `/chat` operation with string messages and optional Chat Completions function tools. The gateway sends the supplied history on each turn, sets `store: false`, `stream: false`, `parallel_tool_calls: false` and maps `max_tokens` to `max_output_tokens`. Supply each assistant function call with a unique ID followed by its matching `tool` result. Streaming and unsupported message shapes return 400 before the provider request. Remote conversation state, media inputs, parallel calls and provider-hosted tools are unavailable.
+
+The reply uses Chat Completions `choices`, with a single text answer or one declared function call. The tool ID comes from `call_id`. Truncated or filtered output yields `length` or `content_filter` without executable content. Invalid responses return 502. Valid `input_tokens` and `output_tokens` become `prompt_tokens` and `completion_tokens`. The usual reservation and retry rules apply.
 
 ### Gateway spending limits
 

@@ -4,6 +4,7 @@
 import { type FormEvent, lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, asError, MessageError, useErrorText, useLanguage } from "../i18n";
 import type { Api, DataState, FormModalName, FormPayload } from "./JewelApp";
+import { modelProtocols } from "./modelBindings";
 import { PageBoundary } from "./PageBoundary";
 import { Field } from "./RunShared";
 import { sshFingerprint } from "./sshFingerprint";
@@ -82,6 +83,7 @@ export default function FormModal({
   }, [type]);
   const set = (key: string, value: string | number | boolean) => {
     const reset = type === "server" && ["name", "host", "port", "user", "role"].includes(key);
+    if (type === "model" && ["protocol", "model", "base_url"].includes(key) && error) clearError();
     if (reset) {
       setIdentityError(null);
       clearError();
@@ -425,12 +427,17 @@ export default function FormModal({
             </Field>
             <Field label={tr("protocol")}>
               <select
+                name="protocol"
                 className="j-input"
+                aria-describedby={values.protocol === "openai_responses" ? "responses-hint" : undefined}
                 value={String(values.protocol)}
                 onChange={(event) => set("protocol", event.target.value)}
               >
-                <option value="openai_compatible">{tr("openaiCompatible")}</option>
-                <option value="anthropic">Anthropic</option>
+                {modelProtocols.map((protocol) => (
+                  <option key={protocol} value={protocol}>
+                    {term(protocol)}
+                  </option>
+                ))}
               </select>
             </Field>
             <Field label={tr("apiKey")}>
@@ -442,6 +449,11 @@ export default function FormModal({
                 placeholder={tr("encryptedOnTheServer")}
               />
             </Field>
+            {values.protocol === "openai_responses" && (
+              <p id="responses-hint" className="col-span-full text-xs text-[var(--muted)]" role="status">
+                {tr("responsesHint")}
+              </p>
+            )}
             <Field label={tr("scope")} full>
               <select
                 name="scope"

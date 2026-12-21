@@ -26,7 +26,7 @@ import {
 } from "react";
 import { Icon } from "./Icon";
 import type { DiskSample } from "./NodeDisk";
-import { readServers, validProbe } from "./serverRead";
+import { readServers, validProbe, type WorkerRelease } from "./serverRead";
 import { phaseIndex, validDashboard } from "./dashboardRead";
 import type { ReplayState, RunEvent } from "./replay";
 import { finishOAuth, saveSession, sessionToken } from "./session";
@@ -101,7 +101,12 @@ declare global {
   }
 }
 export type ModelSelection = { role: string; model_id: string; model: string; protocol: string; harness: string };
-export type NodeUpdate = { arch: "x86_64" | "aarch64"; installed_sha256: string; bundled_sha256: string };
+export type NodeUpdate = {
+  arch: "x86_64" | "aarch64";
+  installed_sha256: string;
+  bundled_sha256: string;
+  resume?: { verified_bytes: number; total_bytes: number };
+};
 export type ProbeAction = "probe" | "install" | "prepare" | NodeUpdate;
 export type Probe = {
   node: DiskSample & {
@@ -114,6 +119,7 @@ export type Probe = {
     systemd_user?: boolean | null;
     agent_runtime?: boolean | null;
     worker_checks?: {
+      release?: WorkerRelease;
       root: boolean;
       bwrap: boolean;
       bwrap_size?: boolean;

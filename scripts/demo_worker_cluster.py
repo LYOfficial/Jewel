@@ -245,6 +245,7 @@ def enroll(api, guests, node_digest):
             assert receipt['server']['user'] == 'root' and receipt['server']['status'] == 'ready'
             assert node['job_sandbox'] == node['job_env_pipe'] == node['agent_sandbox'] == 0
             assert node['worker_checks']['root'] is True and node['worker_checks']['bwrap'] is False
+            assert node['worker_checks']['release'] == 'debian_12' and receipt['server']['last_probe']['node'] == node
             final = api(prefix + '/prepare-worker', dict(confirm=True), 202)
             assert set(final) == {'status', 'body'} and type(final['status']) is int
             if final['status'] != 200:

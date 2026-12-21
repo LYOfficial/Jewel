@@ -10,6 +10,7 @@ import type { Api, DataState, NodeUpdate, Probe, ProbeAction, Server } from "./J
 import { NodeDisk } from "./NodeDisk";
 import { PageBoundary } from "./PageBoundary";
 import { Chip, Empty, Field, PageHead, statusKind } from "./RunShared";
+import { count, workerReleaseName } from "./serverRead";
 
 const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ProbeHistory })));
 const KeyRotation = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.KeyRotation })));
@@ -190,7 +191,9 @@ function WorkerChecks({ server, expanded }: { server: Server; expanded: boolean 
   const sandbox = (agent && node.agent_sandbox === 0) || (jobs && node.job_sandbox === 0);
   const refresh = (agent && node.agent_sandbox !== 0) || (jobs && node.job_sandbox !== 0 && node.job_sandbox !== 1);
   const checks = node.worker_checks;
+  const release = workerReleaseName(checks?.release);
   const missingSize = sandbox && checks?.bwrap === true && checks.bwrap_size === false;
+  const jammyPackage = sandbox && checks?.release === "ubuntu_22_04" && (checks.bwrap === false || missingSize);
   const python = agent && checks?.python;
   return (
     <div className="space-y-1 rounded-lg bg-[var(--warn-soft)] px-3 py-2 text-xs leading-relaxed">
@@ -200,6 +203,7 @@ function WorkerChecks({ server, expanded }: { server: Server; expanded: boolean 
       </p>
       {expanded && (
         <ul className="list-disc space-y-1 pl-4">
+          {release && <li>{tr("nodeWorkerRelease", release)}</li>}
           {refresh && <li>{tr("nodeRefreshHint")}</li>}
           {node.job_deadline !== 1 && <li>{tr("nodeFeatureHint", tr("nodeDeadline"))}</li>}
           {server.role === "trusted" && node.job_env_pipe !== 1 && (
@@ -220,6 +224,8 @@ function WorkerChecks({ server, expanded }: { server: Server; expanded: boolean 
           ) : null}
           {sandbox && !checks && <li>{tr("nodeIsolationHint")}</li>}
           {missingSize && <li>{tr("nodeBwrapSizeHint")}</li>}
+          {jammyPackage && <li>{tr("nodeJammyPackageHint")}</li>}
+          {missingSize && !jammyPackage && <li>{tr("nodeBwrapPackageHint")}</li>}
           {sandbox && !missingSize && checks?.bwrap && checks.prlimit && <li>{tr("nodePolicyHint")}</li>}
         </ul>
       )}
@@ -247,6 +253,28 @@ function UploadProgress({ upload }: { upload: NonNullable<Server["node_upload"]>
         {tr("nodeReceived", tr("handoffBytes", received.toLocaleString(locale), total.toLocaleString(locale)), elapsed)}
       </p>
     </div>
+  );
+}
+
+function validNodeUpdate(next: NodeUpdate) {
+  if (
+    !next || typeof next !== "object" || Array.isArray(next) ||
+    (next.arch !== "x86_64" && next.arch !== "aarch64") ||
+    ![next.installed_sha256, next.bundled_sha256].every(
+      (hash) => typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash),
+    )
+  )
+    return false;
+  if (!("resume" in next)) return Object.keys(next).length === 3;
+  const { resume } = next;
+  if (!resume || typeof resume !== "object" || Array.isArray(resume)) return false;
+  const { verified_bytes: verified, total_bytes: total } = resume;
+  return (
+    Object.keys(next).length === 4 &&
+    next.installed_sha256 !== next.bundled_sha256 &&
+    Object.keys(resume).length === 2 &&
+    count(verified) && verified > 0 && verified % 262144 === 0 &&
+    count(total) && verified < total && total <= 67108864
   );
 }
 
@@ -310,8 +338,7 @@ function ServerCard({
   const busy = localBusy ?? (preparing ? "prepare" : upload && (upload.updating ? "apply" : "install"));
   const [update, setUpdate] = useState<NodeUpdate>();
   const [error, setError] = useFeedback();
-  const needsUpdate = prepareBlocked === "update" || (update && update.installed_sha256 !== update.bundled_sha256);
-  const canPrepare = eligible && !jobsReady && !needsUpdate && prepareBlocked !== "probe";
+  const canPrepare = eligible && !jobsReady && !prepareBlocked;
   async function probe(action: ProbeAction | "check" = "probe") {
     if (busy) return;
     const host = `${server.user}@${server.host}:${server.port}`;
@@ -332,22 +359,23 @@ function ServerCard({
           body: JSON.stringify({ action: "check" }),
           signal: AbortSignal.timeout(45000),
         });
-        if (
-          (next?.arch !== "x86_64" && next?.arch !== "aarch64") ||
-          ![next.installed_sha256, next.bundled_sha256].every(
-            (hash) => typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash),
-          )
-        )
-          throw new ApiError("node_check_invalid", 502);
+        if (!validNodeUpdate(next)) throw new ApiError("node_check_invalid", 502);
         setUpdate(next);
-        if (prepareBlocked === "update" && next.installed_sha256 === next.bundled_sha256) setPrepareBlocked("probe");
+        // Discarding the displayed hashes must not clear a known mismatch.
+        // A successful probe alone can be from the old, still-running node.
+        if (next.installed_sha256 !== next.bundled_sha256) setPrepareBlocked("update");
+        else if (prepareBlocked === "update") setPrepareBlocked("probe");
       } else {
         const probe = await onProbe(action);
         setLatest({ probe, previousAt: server.probed_at, prepared: action === "prepare" });
-        setPrepareBlocked(undefined);
-        if (typeof action === "object") setUpdate({ ...action, installed_sha256: action.bundled_sha256 });
+        if (typeof action === "object" || (action === "probe" && prepareBlocked === "probe")) setPrepareBlocked(undefined);
+        if (typeof action === "object") {
+          const { arch, bundled_sha256 } = action;
+          setUpdate({ arch, installed_sha256: bundled_sha256, bundled_sha256 });
+        }
       }
     } catch (e) {
+      if (typeof action === "object") setPrepareBlocked("update");
       if (action === "prepare") {
         setLatest(undefined);
         if (e instanceof ApiError && e.code === "worker_prepare_update") setPrepareBlocked("update");
@@ -512,7 +540,9 @@ function ServerCard({
               {(!jobsReady || busy === "prepare") && (
                 <>
                   <p>
-                    {tr(needsUpdate ? "prepareWorkerUpdate" : prepareBlocked ? "prepareWorkerProbe" : "prepareWorkerHint")}
+                    {tr(
+                      prepareBlocked === "update" ? "prepareWorkerUpdate" : prepareBlocked ? "prepareWorkerProbe" : "prepareWorkerHint",
+                    )}
                   </p>
                   <button
                     type="button"
@@ -544,6 +574,11 @@ function ServerCard({
                       <p>
                         {tr("bundledNodeHash")} <code>{update.bundled_sha256}</code>
                       </p>
+                      {update.resume && (
+                        <p data-node-resume={server.id}>
+                          {tr("nodeResumeVerified", update.resume.verified_bytes, update.resume.total_bytes)}
+                        </p>
+                      )}
                       <button className="j-btn j-btn-sm j-btn-primary" disabled={!!busy} onClick={() => probe(update)}>
                         {tr("applyNodeUpdate")}
                       </button>

@@ -31,6 +31,9 @@ COMMAND = (ROOT / 'crates/jewel-ssh/src/prepare-worker.sh').read_bytes()
 CHECKS = (ROOT / 'crates/jewel-ssh/src/worker-checks.sh').read_bytes()
 # An inert architecture header in a private directory next to a controller copy.
 ELF = b'\x7fELF\x02\x01\x01' + bytes(11) + b'\x3e\x00' + bytes(44)
+BLOCK = 256 * 1024
+INSTALL = (ROOT / 'crates/jewel-ssh/src/install-node.sh').read_bytes()
+PREFIX = (ROOT / 'crates/jewel-ssh/src/check-node-prefix.sh').read_bytes()
 
 
 def inspect(stack, conn, command, output, status=0):
@@ -71,8 +74,180 @@ def probe(stack, conn, mode):
         channel.sendall(json.dumps(dict(id=request['id'], result=result)).encode() + b'\n')
     assert not stream.readline(4096)
     if mode != 'ready':
-        inspect(stack, conn, CHECKS, b'12113\n' if mode == 'blocked' else b'10113\n')
+        reply = {'blocked': b'121111\n', 'apt': b'101132\n', 'legacy': b'10113\n'}
+        inspect(stack, conn, CHECKS, reply[mode])
         assert len(conn.commands) == 2 and conn.commands[-1] == CHECKS
+
+
+def check_prefix(admin, password, extra, listener, pool, db, host, key, path):
+    data = ELF.ljust(BLOCK, b'A') + b'B' * BLOCK + b'C'
+    (Path(api.__globals__['JEWEL']).parent / 'jewel-node-x86_64').write_bytes(data)
+    digest = sha256(data).hexdigest()
+    old = '1' * 64
+    prefix = sha256(data[:BLOCK]).hexdigest()
+    extra.append(prefix)
+    line = f'resume {BLOCK} {prefix} {BLOCK + 17}\n'
+    route = path + '/node-update'
+    outcomes = []
+    for case, installed, detail, status, verified in [
+            ('absent', old, '', 200, None), ('tail', old, line, 200, BLOCK),
+            ('aligned', old, f'resume {2*BLOCK} {sha256(data[:-1]).hexdigest()} {2*BLOCK}\n', 200, 2*BLOCK),
+            ('changed', old, line.replace(prefix, '0' * 64), 200, None), ('same', digest, line, 200, None),
+            ('duplicate', old, line * 2, 502, None), ('invalid', old, 'resume x\n', 502, None),
+            ('logout', old, line, 403, None)]:
+        with ExitStack() as stack:
+            token = admin
+            if case == 'logout':
+                token = api('auth/login', dict(username='admin', password=password))['token']
+                extra.append(token)
+            future = pool.submit(api, route, dict(action='check'), token, status)
+            conn = Connection(stack, listener, host, key=key)
+            inspect(stack, conn, b'uname -s && uname -m', b'Linux\nx86_64\n')
+            if case == 'logout':
+                api('auth/logout', {}, token, 204)
+            inspect(stack, conn, PREFIX, f'{installed}  jewel-node\n{detail}'.encode())
+            result = future.result()
+            assert conn.commands == [b'uname -s && uname -m', PREFIX]
+            if status == 200:
+                expected = dict(arch='x86_64', installed_sha256=installed, bundled_sha256=digest)
+                if verified:
+                    expected['resume'] = dict(verified_bytes=verified, total_bytes=len(data))
+                    assert all(type(n) is int for n in result['resume'].values())
+                assert result == expected, case
+                outcomes.append('checked')
+            else:
+                assert 'error' in result and 'resume' not in result and digest not in json.dumps(result)
+                outcomes.append('forbidden' if status == 403 else 'node_install_failed')
+    peer['quiet'](listener)
+    events = [json.loads(row[0]) for row in db.execute(
+        "SELECT event FROM audit_log WHERE json_extract(event,'$.event')='server.check_node_update' ORDER BY id")]
+    assert [e['outcome'] for e in events] == [stage for end in outcomes for stage in ('checking_platform', end)]
+    for event in events:
+        assert event.keys() == {'event', 'server_id', 'actor', 'outcome', 'arch', 'sha256', 'previous_sha256'}
+    assert 'node_upload' not in api('servers', token=admin)['items'][0]
+    print('Controller prefix check: matching blocks, omitted hints, invalid replies, logout and audit OK')
+
+
+def updates(admin, listener, pool, db, host, key, path):
+    # The peer never executes INSTALL. Check the exact SSH payload, progress
+    # and audit independently of the Linux receiver tests.
+    old = '1' * 64
+    expected = []
+    last_data = None
+    route = path + '/node-update'
+    for mode, tail, status, outcome in [
+            ('refuse', 1, 507, 'node_storage_full'), ('oversize', 1, 502, 'node_install_failed'),
+            ('repeat', 1, 502, 'node_install_failed'), ('extra', 1, 502, 'node_install_failed'),
+            ('cut', 2*BLOCK+1, 502, 'node_upload_incomplete'),
+            ('resume_cut', 2*BLOCK+1, 502, 'node_upload_incomplete'),
+            ('mismatch', 1, 200, 'updated'), ('new', BLOCK, 200, 'updated'),
+            *(('resume', n, 200, 'updated') for n in (1, BLOCK, BLOCK+1, 2*BLOCK, 2*BLOCK+1))]:
+        data = ELF.ljust(BLOCK, b'A') + (b'B' * BLOCK + b'C' * BLOCK + b'D')[:tail]
+        if data != last_data:
+            (Path(api.__globals__['JEWEL']).parent / 'jewel-node-x86_64').write_bytes(data)
+            last_data = data
+        digest = sha256(data).hexdigest()
+        request = dict(action='apply', confirm=True, installed_sha256=old, bundled_sha256=digest)
+        with ExitStack() as stack:
+            future = pool.submit(api, route, request, admin, status)
+            conn = Connection(stack, listener, host, key=key)
+            inspect(stack, conn, b'uname -s && uname -m', b'Linux\nx86_64\n')
+            inspect(stack, conn, b'sha256sum jewel-node', old.encode() + b'  jewel-node\n')
+            channel, stream = conn.channel(stack)
+            header = f'{digest}\nresume-v1:{old}\n{len(data)}\n'.encode()
+            assert stream.read(len(header)) == header and conn.commands[-1] == INSTALL
+            prefix = '0' * 64 if mode == 'mismatch' else sha256(data[:BLOCK]).hexdigest()
+            offer = f'resume {BLOCK} {prefix}\n'.encode()
+            offset = 0 if mode in ('mismatch', 'new') else BLOCK
+            if mode == 'refuse':
+                channel.shutdown_write()
+                channel.send_exit_status(76)
+            elif mode == 'oversize':
+                channel.sendall(b'x' * 97)
+            elif mode == 'extra':
+                channel.sendall(b'ready\n.')
+            elif mode not in ('new', 'cut'):
+                channel.sendall(offer[:11])
+                channel.sendall(offer[11:])
+                assert stream.readline(32) == f'{offset}\n'.encode()
+                if mode == 'repeat':
+                    channel.sendall(offer)
+            if mode in ('cut', 'resume_cut'):
+                channel.sendall(b'ready\n')
+                if mode == 'cut':
+                    assert stream.read(BLOCK) == data[:BLOCK]
+                    channel.sendall(b'.')
+                # One block confirmed by ACK or reuse. Drain the two-block
+                # window without another ACK; the last byte must stay unsent.
+                assert stream.read(2 * BLOCK) == data[BLOCK:3 * BLOCK]
+                channel.shutdown_write()
+                channel.send_exit_status(80)
+            if status == 200:
+                channel.sendall(b'rea')
+                channel.sendall(b'dy\n')
+                for at in range(offset, len(data), BLOCK):
+                    chunk = data[at:at+BLOCK]
+                    assert stream.read(len(chunk)) == chunk
+                    if at == offset:
+                        row, = api('servers', token=admin)['items']
+                        progress = row['node_upload']
+                        assert progress['updating'] and progress['received'] == offset and progress['total'] == len(data)
+                    if at + BLOCK < len(data):
+                        channel.sendall(b'.')
+                assert not stream.read(1)
+                channel.send_exit_status(0)
+                channel.shutdown_write()
+                probe(stack, Connection(stack, listener, host, key=key), 'ready')
+                assert future.result()['node']['job_sandbox'] == 1
+            else:
+                assert future.result()['error'] == outcome
+                assert not stream.read(1)
+            assert len(conn.commands) == 3
+            expected.append((mode, outcome, digest, len(data)))
+    peer['quiet'](listener)
+    rows = db.execute("SELECT event FROM audit_log WHERE json_extract(event,'$.event')='server.update_node' ORDER BY id")
+    events = [json.loads(event) for event, in rows]
+    assert len(events) == 3 * len(expected)
+    common = dict(event='server.update_node', server_id=path.split('/')[-1], actor=events[0]['actor'])
+    for i, (mode, outcome, digest, total) in enumerate(expected):
+        checking, started, terminal = events[3*i:3*i + 3]
+        assert checking == dict(common, outcome='checking_platform', arch=None, sha256=None, previous_sha256=None), mode
+        bundled = dict(common, arch='x86_64', sha256=digest, previous_sha256=old)
+        assert started == dict(bundled, outcome='started'), mode
+        reused = BLOCK if mode in ('resume', 'resume_cut') else 0
+        confirmed = total if outcome == 'updated' else 0
+        if mode in ('cut', 'resume_cut'):
+            confirmed = BLOCK
+        counts = dict(reused_bytes=reused, confirmed_bytes=confirmed, total_bytes=total)
+        assert terminal == dict(bundled, outcome=outcome, **counts), (mode, total)
+        assert all(type(terminal[key]) is int for key in counts), (mode, total)
+    assert 'node_upload' not in api('servers', token=admin)['items'][0]
+    print('Controller resume: interrupted window, SSH suffix, five boundaries, reset, progress, refusal, invalid replies and byte audit OK')
+
+
+def check_release_access(admin, extra, path, checks):
+    data = api('admin/members', dict(username='observer'), admin, 201)
+    password = data['initial_password']
+    token = api('auth/login', dict(username='observer', password=password))['token']
+    replacement = secrets.token_hex(24)
+    extra.extend([password, token, replacement])
+    api('auth/change-password', dict(username='observer', password=replacement), token)
+    grant = dict(user_id=data['user']['id'], manage=False, operate=False, can_use=False, deploy=False)
+    for right in ('can_use', 'operate', 'manage', 'can_use', None):
+        api(path + '/permissions', grant | ({right: True} if right else {}), admin)
+        for endpoint, field in [('bootstrap', 'servers'), ('servers', 'items')]:
+            rows = api(endpoint, token=token)[field]
+            if right is None:
+                assert rows == []
+                continue
+            row, = rows
+            assert 'servers/' + row['id'] == path
+            node = row['last_probe']['node']
+            if right == 'can_use':
+                assert 'worker_checks' not in node and 'ubuntu_22_04' not in json.dumps(row)
+            else:
+                assert node['worker_checks'] == checks
+    api('auth/logout', {}, token, 204)
 
 
 def exercise(admin, password, extra, listener, pool, db):
@@ -100,7 +275,7 @@ def exercise(admin, password, extra, listener, pool, db):
     node = result['node']
     assert node['job_sandbox'] == node['job_env_pipe'] == node['agent_sandbox'] == 0
     assert node['worker_checks']['root'] is True and node['worker_checks']['bwrap'] is False
-    assert 'bwrap_size' not in node['worker_checks']
+    assert 'bwrap_size' not in node['worker_checks'] and 'release' not in node['worker_checks']
     route = path + '/prepare-worker'
 
     def prepare(token):
@@ -132,19 +307,33 @@ def exercise(admin, password, extra, listener, pool, db):
                 assert result['body']['error'] == error
             if status == 200:
                 assert result['body']['node']['job_sandbox'] == int(mode == 'ready')
+            if mode in ('apt', 'blocked', 'ready'):
+                saved, = api('servers', token=admin)['items']
+                assert saved['id'] == sid
+                last = saved['last_probe']['node']
+                if mode == 'ready':
+                    assert 'worker_checks' not in last
+                else:
+                    expected = 'ubuntu_24_04' if mode == 'apt' else 'ubuntu_22_04'
+                    assert last['worker_checks']['release'] == expected and last['job_sandbox'] == 0
             if mode == 'blocked':
                 node = result['body']['node']
+                assert node == last
                 assert node['worker_checks']['bwrap'] is True and node['worker_checks']['bwrap_size'] is False
                 assert node['job_env_pipe'] == node['agent_sandbox'] == 0
                 assert result['body']['server']['last_probe']['node'] == node
+                check_release_access(admin, extra, path, node['worker_checks'])
                 print('Worker SSH: installed Bubblewrap without --size, blocked receipt and stored probe OK')
     assert api(route, dict(confirm=True), admin, 409)['error'] == 'worker_prepare_unavailable'
+    print('Worker release: legacy omitted, Noble and Jammy persisted, permission changes and ready cleared OK')
     peer['quiet'](listener)
     rows = db.execute("SELECT event FROM audit_log WHERE json_extract(event,'$.event')='server.prepare_worker' ORDER BY id")
     assert [json.loads(event)['outcome'] for event, in rows] == ['checking_platform', 'check_failed'] * 2 + [
         item for outcome in ('worker_prepare_packages', 'sandbox_unavailable', 'prepared')
         for item in ('checking_platform', 'started', outcome)]
     print('Worker SSH: root, strict identity, legacy, digest, concurrent denial, logout, failure reprobe and audit OK')
+    check_prefix(admin, password, extra, listener, pool, db, host, key, path)
+    updates(admin, listener, pool, db, host, key, path)
 
 
 def remove_binary(path):

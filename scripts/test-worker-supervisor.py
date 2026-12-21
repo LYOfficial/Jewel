@@ -14,6 +14,9 @@ import unittest
 SUPERVISOR = Path(__file__).with_name("demo_worker_supervisor.py")
 ARG_MARKER = "private-worker-argument"
 ENV_MARKER = "private-worker-environment"
+SUCCESS = b"Worker supervision: all descendants exited without forced cleanup\n"
+FAILED = b"Worker supervision failed: "
+COMMAND_FAILED = FAILED + b"command failed; all descendants exited\n"
 
 
 def fixture(mode, record):
@@ -50,7 +53,7 @@ def fixture(mode, record):
 
 @unittest.skipUnless(sys.platform == "linux", "requires Linux process supervision")
 class WorkerSupervisor(unittest.TestCase):
-    def check_command(self, mode, success):
+    def check_command(self, mode, expected):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as log:
             record = Path(tmp) / "pids"
             command = [sys.executable, "-IB", __file__, "--fixture", mode, record]
@@ -70,18 +73,29 @@ class WorkerSupervisor(unittest.TestCase):
             self.assertTrue(record.exists(), "fixture did not reach its intended exit")
             for pid in record.read_text().split():
                 self.assertFalse(Path(f"/proc/{pid}").exists(), f"unreaped PID {pid}")
-            if success:
-                self.assertEqual(result.returncode, 0)
-            else:
-                self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.returncode, 0 if expected == SUCCESS else 10)
+            self.assertEqual(output, expected)
 
     def test_exit_status(self):
-        for mode in ("success", "failure", "killed", "interrupted"):
+        for mode, expected in (
+            ("success", SUCCESS),
+            ("failure", COMMAND_FAILED),
+            ("killed", COMMAND_FAILED),
+            ("interrupted", FAILED + b"interrupted; all descendants exited\n"),
+        ):
             with self.subTest(mode=mode):
-                self.check_command(mode, mode == "success")
+                self.check_command(mode, expected)
+
+    def test_unconfirmed_shutdown(self):
+        result = subprocess.run(
+            [sys.executable, "-IB", SUPERVISOR, "/dev/null/" + ARG_MARKER],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=5,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertTrue(result.stdout == FAILED + b"supervisor error; descendant shutdown unconfirmed\n")
 
     def test_already_exited_grandchild(self):
-        self.check_command("zombie", True)
+        self.check_command("zombie", SUCCESS)
 
     def test_detached_leaks_and_unrelated_process(self):
         outsider = subprocess.Popen(
@@ -89,9 +103,9 @@ class WorkerSupervisor(unittest.TestCase):
             start_new_session=True,
         )
         try:
-            for mode in ("leak", "killed-leak"):
+            for mode, outcome in (("leak", b"command succeeded"), ("killed-leak", b"command failed")):
                 with self.subTest(mode=mode):
-                    self.check_command(mode, False)
+                    self.check_command(mode, FAILED + outcome + b"; all descendants exited after forced cleanup\n")
                     self.assertIsNone(outsider.poll(), "unrelated process terminated")
         finally:
             outsider.kill()

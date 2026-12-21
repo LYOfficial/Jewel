@@ -25,11 +25,31 @@ for file in /usr/bin/prlimit /usr/bin/git; do
     if test -f "$file" && test -x "$file"; then printf 1; else printf 0; fi
 done
 if ! test -f /usr/bin/python3 || ! test -x /usr/bin/python3; then
-    echo 0
+    printf 0
 elif timeout -k 1 2 /usr/bin/python3 -I -S -B -c 'import sys; sys.exit(0 if sys.version_info >= (3,11) else 42)' >/dev/null 2>&1; then
-    echo 3
+    printf 3
 elif test "$?" = 42; then
-    echo 1
+    printf 1
 else
-    echo 2
+    printf 2
 fi
+
+# Read only the two release keys as data. Match pairs as strings so numeric
+# conversions cannot turn e.g. 12.0 into a supported version.
+release=0
+if test -f /etc/os-release; then
+    release=$(timeout -k 1 1 awk -F= '
+        /^[[:space:]]*(ID|VERSION_ID)([^[:alnum:]_]|$)/ {
+            if ($0 !~ /^(ID|VERSION_ID)=([a-z0-9.]+|"[a-z0-9.]+")$/ || ++seen[$1] != 1) exit 1
+            gsub(/"/, "", $2)
+            value[$1] = $2
+        }
+        END {
+            pair = value["ID"] ":" value["VERSION_ID"]
+            if (pair == "ubuntu:22.04") print 1
+            else if (pair == "ubuntu:24.04") print 2
+            else if (pair == "debian:12") print 3
+        }
+    ' /etc/os-release) || release=0
+fi
+case "$release" in 1|2|3) printf '%s\n' "$release" ;; *) printf '0\n' ;; esac

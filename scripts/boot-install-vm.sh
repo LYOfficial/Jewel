@@ -7,8 +7,8 @@ umask 077
 ulimit -c 0
 
 if [[ ${2:-} != /* ]] || ! { [[ $# == 2 && $1 == workers ]] ||
-    [[ $# == 3 && $1 =~ ^(jammy|noble|bookworm)$ && $3 =~ ^[0-9a-f]{64}$ ]]; }; then
-  echo 'usage: bash scripts/boot-install-vm.sh jammy|noble|bookworm|workers /absolute/path/to/verified [archive-sha256 except workers]' >&2
+    [[ $# == 3 && $1 =~ ^(jammy|noble|bookworm|native-jammy|native-noble)$ && $3 =~ ^[0-9a-f]{64}$ ]]; }; then
+  echo 'usage: bash scripts/boot-install-vm.sh jammy|noble|bookworm|workers|native-jammy|native-noble /absolute/path/to/verified [archive-sha256 except workers]' >&2
   exit 2
 fi
 
@@ -45,11 +45,11 @@ sha=$(git rev-parse --verify HEAD)
 [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail 'expected a full Git commit ID'
 
 case $suite in
-  jammy)
+  jammy|native-jammy)
     base=https://cloud-images.ubuntu.com/releases/jammy/release-20261213
     image=ubuntu-22.04-server-cloudimg-amd64.img
     digest=3b788f8261b332ecda073aae2d3eed458b54a824479c045a4902bc4861932143 ;;
-  noble)
+  noble|native-noble)
     base=https://cloud-images.ubuntu.com/releases/noble/release-20261213
     image=ubuntu-24.04-server-cloudimg-amd64.img
     digest=ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2 ;;
@@ -60,13 +60,26 @@ case $suite in
 esac
 
 vm=
+worker_shutdown=
 phase=archive
+supervise_workers() {
+  local status
+  worker_shutdown='worker shutdown unconfirmed'
+  if "$@"; then
+    worker_shutdown='all worker descendants exited'
+  else
+    status=$?
+    # Only the supervisor's FAILED_DRAINED code proves exit on failure.
+    if (( status == 10 )); then worker_shutdown='all worker descendants exited'; fi
+    return "$status"
+  fi
+}
 vm_is_child() {
   # A failed QEMU may already have been reaped. Avoid signalling a reused PID.
   grep -qx "PPid:[[:space:]]*$$" "/proc/$vm/status" 2>/dev/null
 }
 cleanup() {
-  local status=$?
+  local status=$? reaped qemu_shutdown= directory_cleanup
   trap - EXIT
   trap '' HUP INT TERM
   set +e
@@ -78,18 +91,28 @@ cleanup() {
       done
       if vm_is_child; then kill -KILL "$vm" 2>/dev/null; fi
     fi
-    wait "$vm" 2>/dev/null
+    # A signal exit can be expected here. Check which process wait collected.
+    wait -f -p reaped "$vm" 2>/dev/null
+    if [[ ${reaped:-} == "$vm" ]]; then
+      qemu_shutdown='QEMU exited'
+    else
+      qemu_shutdown='QEMU exit unconfirmed'
+      if (( status == 0 )); then status=1; fi
+    fi
   fi
   cd /
-  if rm -rf -- "$work"; then
-    if [[ $suite == workers && $phase != complete ]]; then
-      echo 'VM cleanup: temporary directory removed; worker shutdown unconfirmed' >&2
-    else
-      echo 'VM cleanup: no guest process or temporary directory remains'
-    fi
+  if rm -rf -- "$work" 2>/dev/null && [[ ! -e $work && ! -L $work ]]; then
+    directory_cleanup='temporary directory removed'
   else
-    echo 'VM temporary directory cleanup failed' >&2
+    directory_cleanup='temporary directory cleanup failed'
     if (( status == 0 )); then status=1; fi
+  fi
+  if (( status == 0 )) && [[ $phase == complete ]]; then
+    echo 'VM cleanup: no guest process or temporary directory remains'
+  else
+    if [[ -n $worker_shutdown ]]; then echo "VM cleanup: $worker_shutdown" >&2; fi
+    if [[ -n $qemu_shutdown ]]; then echo "VM cleanup: $qemu_shutdown" >&2; fi
+    echo "VM cleanup: $directory_cleanup" >&2
   fi
   printf 'VM result: suite=%s commit=%s phase=%s status=%d total=%ds\n' "$suite" "$sha" "$phase" "$status" "$SECONDS"
   exit "$status"
@@ -138,7 +161,7 @@ if [[ $suite == workers ]]; then
   cd source
   phase=workers
   # Keep the subreaper outside timeout's process group so it survives escalation.
-  "$python" -I -B scripts/demo_worker_supervisor.py timeout -k 20s 15m "$python" -B -u \
+  supervise_workers "$python" -I -B scripts/demo_worker_supervisor.py timeout -k 20s 15m "$python" -B -u \
     scripts/demo_worker_cluster.py "$sha" "$verified" "$work/guest.qcow2"
   phase=complete
   exit 0
@@ -146,8 +169,8 @@ fi
 qemu-img resize -q -f qcow2 guest.qcow2 36G
 
 phase=seed
-# Pin the guest host key before first contact. Only the client PUBLIC key goes
-# into NoCloud; neither the seed nor the guest console is printed on failure.
+# Pin the guest host key before first contact. Only PUBLIC login keys go into
+# NoCloud; neither the seed nor the guest console is printed on failure.
 ssh-keygen -q -t ed25519 -N '' -C client -f client
 ssh-keygen -q -t ed25519 -N '' -C guest -f host
 printf 'jewel-guest %s\n' "$(<host.pub)" > known_hosts
@@ -161,6 +184,13 @@ ssh_pwauth: false
 allow_public_ssh_keys: false
 ssh_authorized_keys:
   - $(<client.pub)
+EOF
+if [[ $suite == native-* ]]; then
+  # Keep management access independent of the disposable root bootstrap key.
+  ssh-keygen -q -t ed25519 -N '' -C bootstrap -f bootstrap
+  printf '  - restrict %s\n' "$(<bootstrap.pub)" >> user-data
+fi
+cat >> user-data <<EOF
 ssh_keys:
   ed25519_public: $(<host.pub)
   ed25519_private: |
@@ -174,7 +204,9 @@ cloud-localds seed.img user-data meta-data
 
 phase=boot
 boot=$SECONDS
-qemu-system-x86_64 -accel kvm -cpu host -smp 2 -m 5G -no-reboot -nodefaults -no-user-config \
+cpus=2
+if [[ $suite == native-noble ]]; then cpus=3; fi
+qemu-system-x86_64 -accel kvm -cpu host -smp "$cpus" -m 5G -no-reboot -nodefaults -no-user-config \
   -display none -serial null -monitor none -device virtio-rng-pci \
   -drive file=guest.qcow2,if=virtio,format=qcow2,discard=unmap \
   -drive file=seed.img,if=virtio,format=raw,readonly=on \
@@ -206,7 +238,17 @@ timeout --foreground -k 5s 2m "${guest[@]}" 'cloud-init status --wait >/dev/null
   test "$(id -u)" = 0 && test "$(blockdev --getsize64 /dev/vda)" = 38654705664 &&
   test "$(df -B1 --output=size / | tail -1)" -ge 32212254720 &&
   mkdir -m 700 /var/tmp/jewel /var/tmp/verified' </dev/null >/dev/null 2>&1 || fail 'cloud-init or disk growth failed'
-printf 'VM ready: KVM 2 CPUs 5 GiB RAM 36 GiB disk, cloud-init complete in %ds\n' "$((SECONDS - boot))"
+printf 'VM ready: KVM %d CPUs 5 GiB RAM 36 GiB disk, cloud-init complete in %ds\n' "$cpus" "$((SECONDS - boot))"
+
+if [[ $suite == native-* ]]; then
+  # Test the stock Ubuntu guest before any install or guest-side staging.
+  phase=native-prepare
+  tar -xf source.tar scripts
+  supervise_workers /usr/bin/python3 -I -B scripts/demo_worker_supervisor.py timeout -k 20s 10m \
+    /usr/bin/python3 -B -u scripts/demo_worker_prepare.py "$suite" "$sha" "$verified" "$3" "$port"
+  phase=complete
+  exit 0
+fi
 
 phase=transfer
 timeout --foreground -k 5s 2m "${guest[@]}" 'tar -xf - -C /var/tmp/jewel' < source.tar

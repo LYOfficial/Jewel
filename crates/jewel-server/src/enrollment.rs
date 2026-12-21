@@ -289,6 +289,17 @@ fn install_error(error: SshClientError) -> (StatusCode, &'static str) {
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+struct NodeResume {
+    /// Complete matching blocks at check time. Apply negotiates again under lock.
+    #[schema(minimum = 262144, maximum = 66846720, multiple_of = 262144)]
+    verified_bytes: usize,
+    /// Size of the bundled executable, strictly larger than verified_bytes.
+    #[schema(minimum = 262145, maximum = 67108864)]
+    total_bytes: usize,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
 struct NodeComparison {
     #[schema(pattern = "^(x86_64|aarch64)$")]
     arch: &'static str,
@@ -296,6 +307,10 @@ struct NodeComparison {
     installed_sha256: String,
     #[schema(pattern = "^[0-9a-f]{64}$")]
     bundled_sha256: String,
+    /// Omitted for equal digests or when no matching prefix could be verified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    resume: Option<NodeResume>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -614,11 +629,14 @@ async fn publish_node(
     };
     let server_id = id.clone();
     let operator = actor.clone();
-    let audit =
+    let audit_event =
         move |outcome: &str, arch: Option<&str>, digest: Option<&str>, previous: Option<&str>| {
             json!({"event":event, "server_id":server_id, "previous_sha256":previous,
-        "actor":actor,"arch":arch,"sha256":digest,"outcome":outcome})
-            .to_string()
+                "actor":actor,"arch":arch,"sha256":digest,"outcome":outcome})
+        };
+    let audit =
+        |outcome: &str, arch: Option<&str>, digest: Option<&str>, previous: Option<&str>| {
+            audit_event(outcome, arch, digest, previous).to_string()
         };
     if let Err(e) = store
         .admit_server_action(
@@ -660,7 +678,11 @@ async fn publish_node(
     };
     let digest = hex::encode(Sha256::digest(&binary));
     let previous = if let Some(request) = update {
-        let installed = match installer.installed_digest().await {
+        let comparison = match request {
+            UpdateNode::Check {} => installer.checked_digest(&binary).await,
+            UpdateNode::Apply { .. } => installer.installed_digest().await.map(|hash| (hash, None)),
+        };
+        let (installed, prefix) = match comparison {
             Ok(value) => value,
             Err(e) => {
                 let (status, code) = install_error(e);
@@ -688,6 +710,12 @@ async fn publish_node(
                 }
                 return Json(NodeUpdateResult::Checked(NodeComparison {
                     arch: arch.name(),
+                    resume: prefix
+                        .filter(|_| installed != digest)
+                        .map(|verified_bytes| NodeResume {
+                            verified_bytes,
+                            total_bytes: binary.len(),
+                        }),
                     installed_sha256: installed,
                     bundled_sha256: digest,
                 }))
@@ -738,9 +766,12 @@ async fn publish_node(
             let _slot = slot;
             let total = binary.len();
             guard.uploading(previous.is_some(), total);
+            let (mut reused, mut confirmed) = (0, 0);
             let (status, code) = match installer
-                .install_with_progress(&digest, binary, previous.as_deref(), |received| {
-                    guard.received(received)
+                .install_with_receipts(&digest, binary, previous.as_deref(), |prefix, received| {
+                    reused = prefix;
+                    confirmed = received;
+                    guard.received(received);
                 })
                 .await
             {
@@ -752,15 +783,19 @@ async fn publish_node(
                 }
                 Err(e) => install_error(e),
             };
-            if let Err(e) = store
-                .append_audit(&audit(
-                    code,
-                    Some(arch.name()),
-                    Some(&digest),
-                    previous.as_deref(),
-                ))
-                .await
-            {
+            let mut result =
+                audit_event(code, Some(arch.name()), Some(&digest), previous.as_deref());
+            if previous.is_some() {
+                // The last block has no separate acknowledgement. Only successful
+                // publication confirms it; the capability probe comes afterwards.
+                if status == StatusCode::OK {
+                    confirmed = total;
+                }
+                result["reused_bytes"] = reused.into();
+                result["confirmed_bytes"] = confirmed.into();
+                result["total_bytes"] = total.into();
+            }
+            if let Err(e) = store.append_audit(&result.to_string()).await {
                 return Err(store_error(e));
             }
             if status != StatusCode::OK {

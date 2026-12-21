@@ -5,6 +5,9 @@ use serde_json::json;
 use sqlx::{Connection, SqliteConnection};
 use utoipa::ToSchema;
 
+#[cfg(test)]
+mod history_tests;
+
 #[derive(Serialize, Deserialize, ToSchema, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Event {
@@ -31,13 +34,32 @@ pub struct Webhook {
 
 #[derive(Serialize, ToSchema, sqlx::FromRow)]
 pub struct Delivery {
+    #[schema(pattern = "^[0-9a-f]{32}$")]
     pub id: String,
+    #[schema(pattern = "^(ping|push|pr|review|run|deploy)$")]
     pub event: String,
     pub created_at: String,
+    #[schema(pattern = "^(pending|delivered|failed)$")]
     pub state: String,
+    #[schema(minimum = 0, maximum = 5)]
     pub attempts: i64,
+    #[schema(required = true)]
     pub status: Option<i64>,
+    #[schema(required = true)]
     pub error: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct DeliveryPage {
+    pub hook_id: String,
+    pub failed: bool,
+    /// Newest first, in enqueue order.
+    #[schema(max_items = 20)]
+    pub items: Vec<Delivery>,
+    /// Last returned delivery ID, present only when older matches exist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = String, required = false, pattern = "^[0-9a-f]{32}$")]
+    pub next_before: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -93,6 +115,66 @@ impl Store {
                 .bind(&item.id).fetch_all(&mut *tx).await?;
         }
         Ok(items)
+    }
+
+    pub async fn webhook_history(
+        &self,
+        session: &str,
+        repo: &str,
+        hook: &str,
+        failed: bool,
+        before: Option<&str>,
+    ) -> Result<DeliveryPage, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        authorize(&mut tx, session, repo).await?;
+        sqlx::query("SELECT 1 FROM webhooks WHERE repository_id=? AND id=?")
+            .bind(repo)
+            .bind(hook)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+
+        let mut query = sqlx::QueryBuilder::new(
+            "SELECT id,event,created_at,state,attempts,status,error FROM webhook_deliveries WHERE hook=",
+        );
+        query.push_bind(hook);
+        if failed {
+            query.push(" AND state='failed'");
+        }
+        if let Some(id) = before {
+            if id.len() != 32 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(StoreError::NotFound);
+            }
+            // Resolve in the same snapshot as the page: retention may remove a cursor.
+            let seq: i64 = sqlx::query_scalar(
+                "SELECT seq FROM webhook_deliveries WHERE id=? AND hook=? AND (NOT ? OR state='failed')",
+            )
+            .bind(id)
+            .bind(hook)
+            .bind(failed)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+            query.push(" AND seq<").push_bind(seq);
+        }
+        let mut items: Vec<Delivery> = query
+            .push(" ORDER BY seq DESC LIMIT 21")
+            .build_query_as()
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        let next_before = if items.len() > 20 {
+            items.truncate(20);
+            items.last().map(|item| item.id.clone())
+        } else {
+            None
+        };
+        Ok(DeliveryPage {
+            hook_id: hook.into(),
+            failed,
+            items,
+            next_before,
+        })
     }
 
     pub async fn add_webhook(

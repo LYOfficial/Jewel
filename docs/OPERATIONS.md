@@ -1022,6 +1022,15 @@ recall a request already sent. Ordinary restarts retain the queue. Offline
 `restore` pauses all hooks and clears pending sends and push reservations;
 review the destination before resuming on the intended host only.
 
+To investigate a missed callback, open the subscription in **Repository
+settings → Webhooks** and expand its recent deliveries. Open history and
+filter for failures to find older terminal errors. Compare the full delivery
+ID with `X-Jewel-Delivery` in the receiver's logs. A timeout can occur after
+the receiver has processed a request. Check the receiver before taking any
+corrective action. Switch to all states to see requests still being retried.
+If an older page expires during cleanup, return to the newest results.
+Opening or refreshing history does not queue a test or retry a delivery.
+
 Monitor `jewel_webhook_pending`, `jewel_webhook_failed` and `jewel_webhook_dropped`.
 These gauges cover existing hooks only. Each retains 100 terminal rows and at
 most 1024 pending rows. A full queue counts excess events as dropped without

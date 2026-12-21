@@ -270,6 +270,7 @@ fn repositories(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
                 .layer(DefaultBodyLimit::max(4096)),
         )
         .routes(routes!(webhooks::webhook_action).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(webhooks::webhook_history))
         .routes(
             routes!(server_access::set_repository_visibility).layer(DefaultBodyLimit::max(4096)),
         )

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 "use client";
 
-import { useEffect, useState, type FormEvent } from "react";
-import { ApiError, useFeedback, useLanguage } from "../i18n";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { ApiError, MessageError, parseDate, useFeedback, useLanguage } from "../i18n";
 import type { Api } from "./JewelApp";
 import { Field } from "./RunShared";
 
+const HookHistory = lazy(() => import("./HookHistory"));
 const events = ["push", "pr", "review", "run", "deploy"] as const;
 type Event = (typeof events)[number];
-type Delivery = {
+export type Delivery = {
   id: string;
   event: Event | "ping";
   created_at: string;
@@ -27,8 +28,49 @@ type Hook = {
   recent: Delivery[];
 };
 
+export type HistoryProps = {
+  api: Api;
+  endpoint: string;
+  hookId: string;
+  denied: (error: unknown) => boolean;
+  renderRow: (row: Delivery, history: boolean) => ReactNode;
+};
+
+function Recent({ rows, ...props }: HistoryProps & { rows: Delivery[] }) {
+  const { tr } = useLanguage();
+  const [history, showHistory] = useState(false);
+  return (
+    <details
+      className="text-xs"
+      onToggle={(e) => {
+        if (!e.currentTarget.open) showHistory(false);
+      }}
+    >
+      <summary className="min-h-11 cursor-pointer py-3.5 focus-visible:outline-2 focus-visible:outline-[var(--brand)]">
+        {tr("hooksHistory")}
+      </summary>
+      <button
+        type="button"
+        className="j-btn j-btn-sm mb-2 min-h-11 min-w-11"
+        data-hook-history={history ? "close" : "open"}
+        aria-expanded={history}
+        onClick={() => showHistory(!history)}
+      >
+        {tr(history ? "close" : "viewAll")}
+      </button>
+      {history ? (
+        <Suspense fallback={<p role="status">{tr("loadingHistory")}</p>}>
+          <HookHistory {...props} />
+        </Suspense>
+      ) : (
+        rows.map((row) => props.renderRow(row, false))
+      )}
+    </details>
+  );
+}
+
 export default function Webhooks({ api, repository }: { api: Api; repository: string }) {
-  const { tr, term, time } = useLanguage();
+  const { tr, term, time, locale } = useLanguage();
   const labels = {
     push: tr("hooksPush"),
     pr: tr("pullRequests"),
@@ -45,17 +87,39 @@ export default function Webhooks({ api, repository }: { api: Api; repository: st
   const [selected, select] = useState<Event[]>(["push"]);
   const [issued, setIssued] = useState<{ id: string; secret: string }>();
   const [error, setError] = useFeedback();
+  const refreshButton = useRef<HTMLButtonElement>(null);
+  // A history read can revoke access while a create or test request is still pending.
+  const revoked = useRef(false);
+  const denied = useCallback(
+    (reason: unknown) => {
+      const changed = reason instanceof MessageError && reason.key === "sessionChanged";
+      if (!changed && !(reason instanceof ApiError && [401, 403].includes(reason.status))) return false;
+      revoked.current = true;
+      setItems(undefined);
+      setIssued(undefined);
+      setUrl("");
+      setError(changed ? "sessionChanged" : "accessDenied");
+      return true;
+    },
+    [setError],
+  );
+  useEffect(() => {
+    if (revoked.current && !busy && error) refreshButton.current?.focus();
+  }, [busy, error]);
   useEffect(() => {
     const controller = new AbortController();
-    api<{ items: Hook[] }>(endpoint, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) })
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+    api<{ items: Hook[] }>(endpoint, { signal, cache: "no-store", redirect: "error" }, 200)
       .then((value) => {
-        if (!controller.signal.aborted) setItems(value.items);
+        signal.throwIfAborted();
+        revoked.current = false;
+        setItems(value.items);
       })
-      .catch(() => {
-        if (!controller.signal.aborted) setError("operationFailed");
+      .catch((reason) => {
+        if (!controller.signal.aborted && !denied(reason)) setError("operationFailed");
       });
     return () => controller.abort();
-  }, [api, endpoint, version, setError]);
+  }, [api, endpoint, version, setError, denied]);
   function refresh() {
     setError("");
     setItems(undefined);
@@ -72,10 +136,12 @@ export default function Webhooks({ api, repository }: { api: Api; repository: st
         body: JSON.stringify({ url: url.trim(), events: selected }),
         signal: AbortSignal.timeout(15000),
       });
+      if (revoked.current) return;
       setIssued(receipt);
       setUrl("");
       refresh();
     } catch (e) {
+      if (revoked.current || denied(e)) return;
       if (e instanceof ApiError && e.status === 400) setError("hooksHelp");
       else if (e instanceof ApiError && e.status === 503) setError("hooksKey");
       else {
@@ -97,28 +163,52 @@ export default function Webhooks({ api, repository }: { api: Api; repository: st
         body: JSON.stringify({ action }),
         signal: AbortSignal.timeout(15000),
       });
+      if (revoked.current) return;
       if (action === "remove" && issued?.id === hook.id) setIssued(undefined);
       refresh();
-    } catch {
+    } catch (e) {
+      if (revoked.current || denied(e)) return;
       setItems(undefined);
       setError("hooksConflict");
     } finally {
       setBusy(false);
     }
   }
-  function state(row: Delivery) {
+  function state(row: Delivery, history = false) {
     const success = row.state === "delivered";
+    let detail = "";
+    if (row.status) detail = `HTTP ${row.status}`;
+    else if (row.error) {
+      // Only validated history pages may display an error code from the wire.
+      if (history) detail = `${tr("findingError")}: ${row.error}`;
+      else detail = tr(row.error === "destination" ? "hooksHelp" : row.error === "key" ? "hooksKey" : "operationFailed");
+    }
     return (
       <span
         className={success ? "text-[var(--ok)]" : row.state === "failed" ? "text-[var(--bad)]" : "text-[var(--muted)]"}
       >
         {term(success ? "success" : row.state)}
-        {row.status
-          ? ` · HTTP ${row.status}`
-          : row.error
-            ? ` · ${row.error === "destination" ? tr("hooksHelp") : row.error === "key" ? tr("hooksKey") : tr("operationFailed")}`
-            : ""}
+        {detail && ` · ${detail}`}
       </span>
+    );
+  }
+  function renderRow(row: Delivery, history: boolean) {
+    const date = history ? parseDate(row.created_at) : undefined;
+    const stamp = date?.toISOString();
+    return (
+      <div
+        key={row.id}
+        data-delivery-id={history ? row.id : undefined}
+        className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-[var(--line)] py-2"
+      >
+        <time dateTime={stamp} title={stamp}>
+          {date ? date.toLocaleString(locale, { hour12: false }) : time(row.created_at)}
+        </time>
+        <b>{labels[row.event]}</b>
+        {state(row, history)}
+        <span>{tr("hooksAttempt", row.attempts)}</span>
+        <code className="min-w-0 select-all break-all">{row.id}</code>
+      </div>
     );
   }
   return (
@@ -130,7 +220,12 @@ export default function Webhooks({ api, repository }: { api: Api; repository: st
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <b>{tr("hooksTitle")}</b>
-        <button className="j-btn j-btn-sm" disabled={busy || (!items && !error)} onClick={refresh}>
+        <button
+          ref={refreshButton}
+          className="j-btn j-btn-sm min-h-11 min-w-11"
+          disabled={busy || (!items && !error)}
+          onClick={refresh}
+        >
           {tr("refresh")}
         </button>
       </div>
@@ -216,21 +311,14 @@ export default function Webhooks({ api, repository }: { api: Api; repository: st
             </button>
           </div>
           {!!hook.recent.length && (
-            <details className="text-xs">
-              <summary className="cursor-pointer py-2">{tr("hooksHistory")}</summary>
-              {hook.recent.map((row) => (
-                <div
-                  key={row.id}
-                  className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-[var(--line)] py-2"
-                >
-                  <time>{time(row.created_at)}</time>
-                  <b>{labels[row.event]}</b>
-                  {state(row)}
-                  <span>{tr("hooksAttempt", row.attempts)}</span>
-                  <code className="select-all">{row.id}</code>
-                </div>
-              ))}
-            </details>
+            <Recent
+              api={api}
+              endpoint={endpoint}
+              hookId={hook.id}
+              rows={hook.recent}
+              denied={denied}
+              renderRow={renderRow}
+            />
           )}
         </article>
       ))}

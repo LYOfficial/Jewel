@@ -3,34 +3,84 @@
 //! caller may select a subdirectory, never a different host directory.
 use super::{
     dispatch_request, invalid_params_response, spawn_session, validate_exec_request,
-    ExecSpawnRequest, NodeRequestError, RpcRequest, RpcResponse,
+    workspace_budget, ExecSpawnRequest, NodeRequestError, RpcRequest, RpcResponse,
 };
 use serde::Deserialize;
+use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use tokio::process::Command;
 
+pub(super) struct Limits {
+    deadline: Instant,
+    workspace_limit_bytes: Option<u64>,
+}
+
+impl Limits {
+    pub(super) fn parse(params: &Value) -> Result<Self, &'static str> {
+        let limit = jewel_core::MAX_WORKFLOW_MINUTES as u64 * 60_000;
+        let budget = match params.get("budget_ms") {
+            None => jewel_core::DEFAULT_JOB_MINUTES as u64 * 60_000,
+            Some(value) => value.as_u64().unwrap_or_default(),
+        };
+        if !(1..=limit).contains(&budget) {
+            return Err("invalid sandbox budget");
+        }
+        let workspace_limit_bytes = params
+            .get("workspace_limit_bytes")
+            .map(|value| {
+                value
+                    .as_u64()
+                    .filter(|bytes| {
+                        (workspace_budget::MIN_BYTES..=workspace_budget::MAX_BYTES).contains(bytes)
+                    })
+                    .ok_or("invalid workspace_limit_bytes")
+            })
+            .transpose()?;
+        Ok(Self {
+            deadline: Instant::now() + Duration::from_millis(budget),
+            workspace_limit_bytes,
+        })
+    }
+}
+
 pub(super) struct Attempt {
     root: PathBuf,
     number: u64,
-    deadline: Instant,
+    limits: Limits,
     fresh: bool,
     session: Option<String>,
     exhausted: bool,
 }
 
 impl Attempt {
-    pub(super) fn new(root: PathBuf, number: u64, deadline: Instant) -> Self {
+    pub(super) fn new(root: PathBuf, number: u64, limits: Limits) -> Self {
         Self {
             root,
             number,
-            deadline,
+            limits,
             fresh: true,
             session: None,
             exhausted: false,
         }
+    }
+
+    pub(super) fn open_result(&self) -> Value {
+        let mut result = json!({"path":self.root,"job_deadline":1,"job_env_pipe":1});
+        if let Some(bytes) = self.limits.workspace_limit_bytes {
+            result["workspace_limit_bytes"] = json!(bytes);
+        }
+        result
+    }
+
+    fn workspace(&self) -> (PathBuf, u64) {
+        let bytes = self
+            .limits
+            .workspace_limit_bytes
+            .unwrap_or(workspace_budget::MAX_BYTES);
+        (self.root.clone(), bytes)
     }
 
     pub(super) async fn dispatch(&mut self, request: RpcRequest) -> RpcResponse {
@@ -90,9 +140,20 @@ impl Attempt {
             }
             _ => return invalid(),
         };
+        self.launch(id, command, stdin, timeout).await
+    }
+
+    async fn launch(
+        &mut self,
+        id: u64,
+        command: Command,
+        stdin: Option<Vec<u8>>,
+        timeout: u64,
+    ) -> RpcResponse {
         // A lost SSH channel must not let the active process outlive the
-        // remaining budget. Checkout and every step share this monotonic end.
+        // remaining budget. Checkout and every step share both limits.
         let remaining = self
+            .limits
             .deadline
             .saturating_duration_since(Instant::now())
             .as_millis() as u64;
@@ -103,7 +164,7 @@ impl Attempt {
             command,
             stdin,
             timeout.min(remaining),
-            Some(self.root.clone()),
+            Some(self.workspace()),
         )
         .await
         {
@@ -404,12 +465,118 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn invalid_workspace_limits_are_rejected_before_opening_the_sandbox() {
+        let mut node = crate::NodeConnection::default();
+        for value in [
+            json!(null),
+            json!(false),
+            json!(""),
+            json!("1048576"),
+            json!([]),
+            json!({}),
+            json!(-1),
+            json!(0),
+            json!(1_048_575),
+            json!(2_147_483_649_u64),
+            json!(u64::MAX),
+            json!(1_048_576.0),
+            json!(1_048_576.5),
+        ] {
+            let response = node
+                .dispatch(RpcRequest {
+                    id: 1,
+                    method: "sandbox.open".into(),
+                    params: json!({"job_id":"job", "attempt":1, "workspace_limit_bytes":value}),
+                })
+                .await;
+            assert_eq!(
+                response,
+                invalid_params_response(1, "invalid workspace_limit_bytes".into()),
+                "{value}"
+            );
+            assert!(
+                node.workspace.is_none()
+                    && node.workspace_lease.is_none()
+                    && node.sandbox.is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_limit_is_bound_to_the_attempt_and_only_echoed_when_requested() {
+        let root = PathBuf::from("attempt");
+        let legacy = Attempt::new(root.clone(), 1, Limits::parse(&json!({})).unwrap());
+        let original = json!({"path":root,"job_deadline":1,"job_env_pipe":1});
+        assert_eq!(legacy.open_result(), original);
+        for bytes in [1_048_576, 1_048_577, 2_147_483_648_u64] {
+            let params = json!({"budget_ms":60_000, "workspace_limit_bytes":bytes});
+            let attempt = Attempt::new(root.clone(), 2, Limits::parse(&params).unwrap());
+            let mut expected = original.clone();
+            expected["workspace_limit_bytes"] = json!(bytes);
+            assert_eq!(attempt.open_result(), expected);
+            assert_eq!(attempt.workspace(), (root.clone(), bytes));
+        }
+        assert_eq!(legacy.workspace(), (root, 2_147_483_648_u64));
+        assert!(Limits::parse(&json!({"budget_ms":0,"workspace_limit_bytes":1_048_576})).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn workspace_limit_stops_running_and_fast_steps_and_blocks_reuse() {
+        for running in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let limits = Limits::parse(&json!({"workspace_limit_bytes":1_048_577})).unwrap();
+            let mut attempt = Attempt::new(tmp.path().to_owned(), 1, limits);
+            // Keep the checkout just below the limit. The next step adds two bytes.
+            std::fs::File::create(tmp.path().join("checkout"))
+                .unwrap()
+                .set_len(1_048_576)
+                .unwrap();
+            let mut cmd = Command::new("sh");
+            cmd.current_dir(tmp.path()).args([
+                "-c",
+                if running {
+                    "printf ok; printf xx > step; exec sleep 20"
+                } else {
+                    "printf ok; printf xx > step"
+                },
+            ]);
+            let started = attempt.launch(1, cmd, None, 30_000).await.result.unwrap();
+            let id = started["session_id"].as_str().unwrap();
+            let mut status = crate::exec_sessions().lock().await[id].status.clone();
+            tokio::time::timeout(Duration::from_secs(5), status.wait_for(Option::is_some))
+                .await
+                .unwrap()
+                .unwrap();
+            let result = attempt
+                .dispatch(RpcRequest {
+                    id: 2,
+                    method: "exec.poll".into(),
+                    params: started,
+                })
+                .await
+                .result
+                .unwrap();
+            assert_eq!(result["status"], crate::WORKSPACE_LIMIT);
+            assert_eq!(result["stdout"], "ok");
+            let next = attempt
+                .dispatch(RpcRequest {
+                    id: 3,
+                    method: "sandbox.start".into(),
+                    params: json!({}),
+                })
+                .await;
+            assert_eq!(next, crate::storage_full_response(3));
+        }
+    }
+
+    #[tokio::test]
     async fn sandbox_channel_refuses_host_commands_and_late_checkout() {
         let root = tempfile::tempdir().unwrap();
         let mut attempt = Attempt::new(
             root.path().to_owned(),
             1,
-            Instant::now() + Duration::from_secs(60),
+            Limits::parse(&json!({"budget_ms":60_000})).unwrap(),
         );
         for method in [
             "exec.start",

@@ -26,6 +26,11 @@ pub struct JobAttempt {
     pub name: String,
     #[schema(pattern = "^(worker|trusted)$")]
     pub role: String,
+    /// Whether the worker and bound deployment target had different configured
+    /// regions at claim time. Omitted when that comparison was unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = bool, required = false)]
+    pub cross_region: Option<bool>,
     /// Unix seconds at claim time.
     pub claimed_at: i64,
     /// Unix seconds when the job left running; null while the attempt is active.
@@ -63,7 +68,21 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
          BEGIN SELECT RAISE(ABORT,'immutable job attempt'); END;
          CREATE TRIGGER IF NOT EXISTS job_attempts_no_replace BEFORE INSERT ON job_attempts
          WHEN EXISTS(SELECT 1 FROM job_attempts WHERE job_id=NEW.job_id AND attempt=NEW.attempt)
-         BEGIN SELECT RAISE(ABORT,'immutable job attempt'); END;",
+         BEGIN SELECT RAISE(ABORT,'immutable job attempt'); END;
+         CREATE TABLE IF NOT EXISTS job_attempt_regions (
+            job_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+            cross_region INTEGER NOT NULL CHECK(cross_region IN (0,1)),
+            PRIMARY KEY(job_id,attempt),
+            FOREIGN KEY(job_id,attempt) REFERENCES job_attempts(job_id,attempt) DEFERRABLE INITIALLY DEFERRED
+         ) WITHOUT ROWID;
+         CREATE TRIGGER IF NOT EXISTS job_attempt_regions_guard BEFORE INSERT ON job_attempt_regions
+         WHEN EXISTS(SELECT 1 FROM job_attempts WHERE job_id=NEW.job_id AND attempt=NEW.attempt)
+           OR EXISTS(SELECT 1 FROM job_attempt_regions WHERE job_id=NEW.job_id AND attempt=NEW.attempt)
+         BEGIN SELECT RAISE(ABORT,'immutable job attempt region'); END;
+         CREATE TRIGGER IF NOT EXISTS job_attempt_regions_no_update BEFORE UPDATE ON job_attempt_regions
+         BEGIN SELECT RAISE(ABORT,'immutable job attempt region'); END;
+         CREATE TRIGGER IF NOT EXISTS job_attempt_regions_no_delete BEFORE DELETE ON job_attempt_regions
+         BEGIN SELECT RAISE(ABORT,'immutable job attempt region'); END;",
     )
     .execute(&mut *tx)
     .await?;
@@ -75,6 +94,32 @@ pub(super) async fn record(
     tx: &mut Transaction<'_, Sqlite>,
     job: &JobRecord,
 ) -> Result<(), StoreError> {
+    // Match job_dispatch_v10's SQLite comparison, but leave either blank region unknown.
+    let cross_region: Option<bool> = sqlx::query_scalar(
+        "SELECT trim(target.region)<>trim(s.region) COLLATE NOCASE
+         FROM run_releases b JOIN servers target ON target.id=b.server_id
+         JOIN servers s ON s.id=?
+         WHERE b.run_id=? AND trim(target.region)<>'' AND trim(s.region)<>''",
+    )
+    .bind(job.runner_server_id.as_deref())
+    .bind(&job.run_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    // The deferred FK requires the assignment by commit. Inserting it last seals
+    // even an absent comparison against later backfills, including legacy claims.
+    if let Some(cross_region) = cross_region {
+        let inserted = sqlx::query(
+            "INSERT INTO job_attempt_regions(job_id,attempt,cross_region) VALUES(?,?,?)",
+        )
+        .bind(&job.id)
+        .bind(job.attempts)
+        .bind(cross_region)
+        .execute(&mut **tx)
+        .await?;
+        if inserted.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
+    }
     // The claim UPDATE refreshes heartbeat_at on every attempt. started_at is the
     // first start of the whole job and survives retries.
     let inserted = sqlx::query(
@@ -105,8 +150,9 @@ impl Store {
                 .await?
                 .ok_or(StoreError::NotFound)?;
         let items = sqlx::query_as(
-            "SELECT attempt,server_id,name,role,claimed_at,ended_at,state
-             FROM job_attempts WHERE job_id=? ORDER BY attempt",
+            "SELECT a.attempt,a.server_id,a.name,a.role,r.cross_region,a.claimed_at,a.ended_at,a.state
+             FROM job_attempts a LEFT JOIN job_attempt_regions r USING(job_id,attempt)
+             WHERE a.job_id=? ORDER BY a.attempt",
         )
         .bind(id)
         .fetch_all(&mut *tx)

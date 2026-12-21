@@ -117,10 +117,12 @@ def attempt(number, server, name, state):
                 claimed_at=start, ended_at=None if state == 'running' else start + 121, state=state)
 
 
+# Each comparison is with the target bound at claim time. Even on the same
+# worker, a later claim says nothing about an older row without the field.
 FIRST = attempt(1, EAST, 'old-east-' + 'x' * 52, 'failed')
-SECOND = attempt(2, EAST, 'renamed-east', 'requeued')
-LAST = attempt(3, WEST, 'replacement-west', 'succeeded')
-ACTIVE = attempt(1, TRUSTED, 'trusted-report', 'running')
+SECOND = dict(attempt(2, EAST, 'renamed-east', 'requeued'), cross_region=True)
+LAST = dict(attempt(3, WEST, 'replacement-west', 'succeeded'), cross_region=False)
+ACTIVE = dict(attempt(1, TRUSTED, 'trusted-report', 'running'), cross_region=True)
 STOPPED = attempt(1, EAST, 'interrupted-east', 'cancelled')
 
 
@@ -134,8 +136,11 @@ def malformed(good):
         yield field, {**good, field: value}
     for field in good:
         yield 'missing ' + field, {k: v for k, v in good.items() if k != field}
-    for field in middle:
+    for field in first:  # The legacy row has only the required fields.
         yield 'missing row ' + field, dict(good, items=[first, {k: v for k, v in middle.items() if k != field}, last])
+    for value in (None, 0, 1, 'false'):
+        yield f'cross_region={json.dumps(value)}', dict(good, items=[first, dict(middle, cross_region=value), last])
+    yield 'raw target region', dict(good, items=[dict(first, target_region=MARKER), middle, last])
     for field, value in [('attempt', 0), ('attempt', 2.5), ('attempt', '2'), ('role', 'deploy'),
                          ('name', '  '), ('name', 42), ('server_id', ''), ('server_id', None), ('env', MARKER),
                          ('claimed_at', None), ('claimed_at', -1), ('claimed_at', 1.5), ('claimed_at', '1'),
@@ -204,6 +209,10 @@ def exercise(context, base, run, jobs, lang, width, user, password, credentials)
     toggle, refresh, error, partial, empty = [page.locator(f'[data-job-attempts-{name}]')
                                               for name in ('toggle', 'refresh', 'error', 'partial', 'empty')]
     rows = page.locator('[data-job-attempt]')
+    regions = page.locator('[data-attempt-region]')
+    region_labels = {'cross': m['attemptRegionCross'], 'same': m['attemptRegionSame'],
+                     'unknown': m['attemptRegionUnknown']}
+    assert len(set(region_labels.values())) == 3
 
     def control(node):
         expect(node).to_be_visible()
@@ -227,7 +236,7 @@ def exercise(context, base, run, jobs, lang, width, user, password, credentials)
         return page.locator('button[aria-expanded]').filter(has=page.locator(f'b[title="{key}"]'))
 
     def cleared():
-        for node in (rows, error, partial, empty):
+        for node in (rows, regions, error, partial, empty):
             expect(node).to_have_count(0)
         offline.clean()
 
@@ -267,7 +276,8 @@ def exercise(context, base, run, jobs, lang, width, user, password, credentials)
                 return [top + 4, bottom - 4].every(y => el.contains(document.elementFromPoint(left + width / 2, y)));
             }''')
         assert panel.evaluate('''(el, width) => innerWidth === width && document.documentElement.scrollWidth <= width &&
-            [el.parentElement, ...el.parentElement.querySelectorAll('button, div, p, li, strong, code, time')].every(n => {
+            [el.parentElement, ...el.parentElement.querySelectorAll(
+                'button, div, p, li, strong, code, time, [data-attempt-region]')].every(n => {
                 const r = n.getBoundingClientRect();
                 return r.left >= -1 && r.right <= width + 1 && (!n.clientWidth || n.scrollWidth <= n.clientWidth + 1);
             })''', width)
@@ -323,8 +333,10 @@ def exercise(context, base, run, jobs, lang, width, user, password, credentials)
         expect(error).to_have_attribute('role', 'alert')
         expect(error).to_have_text(m['inboxExpired' if denied else 'couldNotLoadDataTryAgain'])
         expect(refresh).to_have_accessible_name(m['retry'])
-        for node in (rows, empty, partial):
+        for node in (rows, regions, empty, partial):
             expect(node).to_have_count(0)
+        for label in region_labels.values():
+            expect(panel.get_by_text(label, exact=True)).to_have_count(0)
         text = panel.text_content()
         assert all(item[k] not in text for item in (FIRST, SECOND, LAST, ACTIVE, STOPPED) for k in ('name', 'server_id'))
         offline.clean()
@@ -345,10 +357,16 @@ def exercise(context, base, run, jobs, lang, width, user, password, credentials)
             expect(empty).to_be_visible()
             expect(empty).to_have_text(m['notClaimed'])
         expect(rows).to_have_count(len(body['items']))
+        expect(regions).to_have_count(len(body['items']))
         for i, item in enumerate(body['items']):
             row = rows.nth(i)
             expect(row).to_be_visible()
+            expect(row).to_have_js_property('tagName', 'LI')
             expect(row).to_have_attribute('data-job-attempt', str(item['attempt']))
+            kind = {True: 'cross', False: 'same', None: 'unknown'}[item.get('cross_region')]
+            region = row.locator(f'[data-attempt-region="{kind}"]')
+            expect(region).to_be_visible()
+            expect(region).to_have_text(region_labels[kind])
             for value in (f"#{item['attempt']}", item['name'], item['server_id'],
                           m['terms'][item['role']], m['terms'][item['state']]):
                 expect(row).to_contain_text(value)
@@ -503,7 +521,8 @@ def main():
                         context.close()
         finally:
             browser.close()
-    print('Worker assignments: roles, on-demand reads, retries, gaps, stale and invalid replies, reload and layout OK')
+    print('Worker assignments: roles, on-demand reads, claim-time regions, retries, gaps, '
+          'stale and invalid replies, reload and layout OK')
 
 
 if __name__ == '__main__':

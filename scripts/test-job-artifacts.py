@@ -128,7 +128,9 @@ while not (p.parent.parent / 'artifact-ready').exists():
     metrics(1, 0)
     active = login()
     assert api() == dict(items=[])
-    assert api(token=active) == dict(items=[], workflow_usage=dict(artifact_bytes=len(data), artifact_limit_bytes=1 << 20))
+    assert api(token=active) == dict(items=[], workflow_usage=dict(
+        running=0, parallel_limit=3, workspace_limit_bytes=193 << 20, workspace_per_slot_bytes=(193 << 20) // 3,
+        artifact_bytes=len(data), artifact_limit_bytes=1 << 20))
     print(ARTIFACT_QUOTA_OK)
     result = api(dict(upload, offset=4, data=base64.b64encode(data[4:]).decode()), token=active)
     assert result['transfer']['complete']

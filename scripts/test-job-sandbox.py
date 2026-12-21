@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run inside the disposable worker as its unprivileged SSH user."""
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -10,12 +11,13 @@ import tempfile
 import time
 
 
-def exercise(shared_budget=False, quota=None):
+@contextmanager
+def sandbox_node(**env):
     home = Path.home()
     assert os.getuid() != 0 and home == Path('/home/jewel')
     node = home / '.jewel/bin/jewel-node'
     with subprocess.Popen([node], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          env=dict(os.environ, JEWEL_FIXTURE_MARKER='host-only')) as process:
+                          env=dict(os.environ, JEWEL_FIXTURE_MARKER='host-only', **env)) as process:
         def call(method, reject=False, **params):
             process.stdin.write(json.dumps(dict(id=1, method=method, params=params)) + '\n')
             process.stdin.flush()
@@ -32,12 +34,19 @@ def exercise(shared_budget=False, quota=None):
                 time.sleep(.02)
             raise TimeoutError('sandbox command did not respond')
 
+        yield process, call, poll
+
+
+def exercise(shared_budget=False, quota=None):
+    home = Path.home()
+    with sandbox_node() as (process, call, poll):
         if shared_budget:
             for invalid in (0, -1, 360 * 60000 + 1, '300', True):
                 call('sandbox.open', reject=True, job_id='sandbox-acceptance', attempt=2, budget_ms=invalid)
         opened = call('sandbox.open', job_id='sandbox-acceptance', attempt=2,
                       **({'budget_ms': 3000} if shared_budget else {}))
         assert opened['job_deadline'] == opened['job_env_pipe'] == 1
+        assert 'workspace_limit_bytes' not in opened, opened
         root = opened['path']
         assert Path(root).parent == home / '.jewel/jobs'
         call('exec.start', reject=True, argv=['true'])
@@ -103,6 +112,53 @@ def exercise(shared_budget=False, quota=None):
                 process.stdin.close()
                 assert process.wait(timeout=7) == 0
     assert not Path(root).exists()
+
+
+def slot_budget(limit, quota=None):
+    with tempfile.TemporaryDirectory() as state, sandbox_node(JEWEL_NODE_STATE_DIR=state) as (process, call, poll):
+        jobs = Path(state) / 'jobs'
+        leases = Path(state) / 'job-leases'
+        params = dict(job_id='slot-budget', attempt=1)
+        if limit == 1048576:
+            # A rejected open must leave the same channel free for the valid minimum.
+            for invalid in (None, -1, 0, 1048575, 2147483649, True, '1048576', 1048576.0, 1048576.5, [], {}):
+                call('sandbox.open', reject=True, workspace_limit_bytes=invalid, **params)
+                assert not any(jobs.glob('*')) and not any(leases.glob('*')), invalid
+        opened = call('sandbox.open', workspace_limit_bytes=limit, **params)
+        assert type(opened['workspace_limit_bytes']) is int and opened['workspace_limit_bytes'] == limit, opened
+        assert opened['job_deadline'] == opened['job_env_pipe'] == 1
+        root = Path(opened['path'])
+        lease = leases / root.name
+        assert root.parent == jobs and root.is_dir() and lease.is_file()
+        sibling = jobs / 'unrelated'
+        sibling.mkdir()
+        sentinel = sibling / 'keep'
+        sentinel.write_bytes(b'keep')
+
+        def step(script):
+            session = call('sandbox.start', cwd=str(root), argv=['sh', '-ec', script])
+            return poll(session, True)
+
+        # Only two sparse files: no directory charges, even at the exact byte boundary.
+        # Keep the explicit 2 GiB success case well below the per-file size limit.
+        target = min(limit, 2 * 1048576)
+        first = step('truncate -s 524288 a')
+        assert first['status'] == 0, first
+        second = step(f'test -s a; truncate -s {target - 524288} b; echo ready')
+        assert second['status'] == 0 and second['stdout'] == 'ready\n', second
+        assert (root / 'a').stat().st_size + (root / 'b').stat().st_size == target
+        if quota:
+            # Each file still fits alone. Only the combined workspace exceeds the slot by one byte.
+            assert target == limit
+            fill = 'truncate -s +1 b; echo written'
+            if quota == 'running':
+                fill += '; sleep 30 & wait'
+            out = step(fill)
+            assert out['status'] == -2 and out['stdout'] == 'written\n', out
+            call('sandbox.start', reject=True, cwd=str(root), argv=['true'])
+        process.stdin.close()
+        assert process.wait(timeout=7) == 0
+        assert not root.exists() and not lease.exists() and sentinel.read_bytes() == b'keep'
 
 
 def crash_cleanup():
@@ -238,3 +294,8 @@ if __name__ == '__main__':
     agent_channel(True)
     agent_channel(False)
     print('Agent sandbox: fixed gateway, isolated evaluation, channel restrictions, cancel, EOF and cleanup OK')
+    slot_budget(1048576)
+    slot_budget(2147483648)
+    for case in ('running', 'fast'):
+        slot_budget(4 * 1048576 // 3, quota=case)
+    print('Workspace slot budget: exact byte receipt, shared steps, live stop, final scan and scoped cleanup OK')

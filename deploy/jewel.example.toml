@@ -80,6 +80,9 @@ interval_seconds = 300
 max_parallel_per_workflow = 0
 # 1–1048576 MiB per workflow batch, including reserved uploads. 0 disables the cap.
 artifact_mib_per_workflow = 0
+# Optional sampled workspace budget: 1–2048 MiB per configured parallel slot.
+# Example: max_parallel_per_workflow = 2 and 1024 MiB give 512 MiB per attempt.
+workspace_mib_per_workflow = 0
 # 0 retains logs indefinitely. 1–3650 expires logs after completion (UTC days).
 log_retention_days = 0
 

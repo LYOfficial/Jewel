@@ -135,8 +135,13 @@ def exercise(directory, admin, db):
         assert current['state'] == 'failed' and current['attempts'] == 1
         assert current['state_version'] == before['state_version'] + 2  # claim and finish
         row, = assignments(current)
-        assert row == dict(attempt=1, server_id='worker', name='fixture', role='worker', state='failed',
-                           claimed_at=row['claimed_at'], ended_at=row['ended_at'])
+        key = current['job_key']
+        expected = dict(attempt=1, server_id='worker', name='fixture', role='worker', state='failed',
+                        claimed_at=row['claimed_at'], ended_at=row['ended_at'])
+        if key not in ('other', 'omitted'):
+            expected['cross_region'] = key in ('background', 'legacybackground', 'manual') or key.startswith('wait')
+            assert row['cross_region'] is expected['cross_region']
+        assert row == expected
         assert type(row['claimed_at']) is type(row['ended_at']) is int and 0 < row['claimed_at'] <= row['ended_at']
         url = 'jobs/' + current['id'] + '/attempts'
         receipts[url] = api(url, token=admin)
@@ -176,8 +181,19 @@ def exercise(directory, admin, db):
 
     execute('manual', blocked=True)
     execute('other')
+    with db:
+        db.execute("""INSERT INTO servers(id,name,host,port,user,role,region)
+                      VALUES('target','deployment','127.0.0.1',2222,'runner','deploy',' TeST ')""")
+        db.execute("INSERT INTO run_releases(run_id,server_id,config_digest,phase) VALUES(?,'target','fixture','finished')",
+                   (holder['run_id'],))
+
+    def region(value):
+        with db:
+            assert db.execute("UPDATE servers SET region=? WHERE id='target'", (value,)).rowcount == 1
+
     execute('legacy')
     execute('manual', blocked=True, token=fixture['STATIC'])
+    region('elsewhere')
     release(db)
     wait_for_scheduler(['background'])
     observed = wait_for_scheduler(['legacybackground'])
@@ -188,11 +204,13 @@ def exercise(directory, admin, db):
 
     reserve(db)
     for key, text in [('omitted', BASE), ('zero', ZERO)]:
+        region('   ' if key == 'omitted' else 'TEST')
         config.write_text(text, encoding='utf8')
         fixture['Provider'].restart()
         assert jobs()['holder'] == holder
         assert artifacts('manual') == dict(items=[])
         execute(key)
+    region('elsewhere')
     restart_with_env_limit()  # overrides zero in TOML
     assert jobs()['holder'] == holder
     execute('manual', blocked=True)
@@ -218,7 +236,7 @@ if __name__ == '__main__':
         with closing(sqlite3.connect(restored / 'jewel.db', timeout=10)) as db:
             assert not db.execute('PRAGMA foreign_key_check').fetchall()
             with db:
-                assert db.execute("UPDATE servers SET name='renamed' WHERE id='worker'").rowcount == 1
+                assert db.execute("UPDATE servers SET name='renamed',region='elsewhere' WHERE id='worker'").rowcount == 1
         assert receipts and all(api(path, token=admin) == data for path, data in receipts.items())
-        print('Job assignments: manual and scheduler, no claim on 409, offline restore and worker rename OK')
+        print('Job assignments: manual and scheduler, no claim on 409, offline restore, rename and claim-time regions OK')
     assert not directory.exists()

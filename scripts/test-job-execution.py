@@ -80,14 +80,24 @@ def exercise(base, run):
     scheduler(project, 'reserve')
     try:
         plan = 'name: ManualReceipt\njobs:\n' + ''.join(
-            f'  {name}:\n    steps: [{{run: echo wrong-plan}}]\n' for name in ('receipt', 'logout', 'disconnect'))
+            f'  {name}:\n    steps: [{{run: echo wrong-plan}}]\n' for name in ('receipt', 'logout', 'disconnect', 'budget'))
         jobs = api('runs/' + run + '/jobs', dict(workflow=plan), 201)['items']
-        assert len(jobs) == 3 and all(j['state'] == 'queued' for j in jobs)
+        assert len(jobs) == 4 and all(j['state'] == 'queued' for j in jobs)
         check = 'set -eu; test "$PWD" = /work; test "$JEWEL_JOB_ATTEMPT" = 1; test -z "${FORGED:-}"; '
         for job in jobs:
             path = 'jobs/' + job['id']
             url = path + '/execute'
             key = job['job_key']
+            if key == 'budget':
+                # This fits the default node ceiling and the batch but exceeds one slot by a byte.
+                size = (193 << 20) // 3 + 1
+                body = dict(expected_version=job['state_version'], argv=['sh', '-c', check + f'truncate -s {size} output; echo stored'])
+                result = api(url, body)
+                failed = result['job']
+                assert failed == api(path) and failed['state'] == 'failed' and failed['error'] == 'workspace limit'
+                assert failed['attempts'] == 1 < failed['max_attempts']
+                assert result['result'] == dict(status=-2, stdout='stored\n', stderr='')
+                continue
             script = check + ('echo verified; echo diagnostic >&2' if key == 'receipt' else 'sleep 3; echo finished')
             body = dict(expected_version=job['state_version'], argv=['sh', '-c', script],
                         env={'FORGED': 'first'}, step_env=[{'FORGED': 'second'}])

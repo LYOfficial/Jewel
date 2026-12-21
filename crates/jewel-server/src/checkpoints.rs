@@ -218,6 +218,20 @@ pub(super) struct HistoryQuery {
     /// Clamped to 1–100.
     #[param(default = 50)]
     limit: Option<u64>,
+    /// Full lowercase checkpoint ID from the first page. Requires offset.
+    head: Option<String>,
+    /// Zero-based position at the pinned head, in decimal digits. Requires head.
+    #[serde(default, deserialize_with = "history_offset")]
+    #[param(minimum = 0, maximum = 2147483647)]
+    offset: Option<u32>,
+}
+
+fn history_offset<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    let raw = String::deserialize(d)?;
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(serde::de::Error::custom("invalid checkpoint offset"));
+    }
+    raw.parse().map(Some).map_err(serde::de::Error::custom)
 }
 
 #[derive(Serialize, ToSchema)]
@@ -226,9 +240,51 @@ struct CheckpointHistory {
     #[schema(required = true)]
     head: Option<String>,
     items: Vec<jewel_git::CommitSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_offset: Option<usize>,
 }
 
-/// List the latest commits on this Run's private chain, newest first.
+fn history_page(
+    repo: &FsPath,
+    run_id: String,
+    query: HistoryQuery,
+) -> Result<CheckpointHistory, GitError> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 100) as usize;
+    let (head, offset) = match (query.head, query.offset) {
+        (None, None) => match checkpoint_head(repo, &run_id) {
+            Ok(head) => (head, 0),
+            Err(GitError::NotFound) => {
+                return Ok(CheckpointHistory {
+                    run_id,
+                    head: None,
+                    items: Vec::new(),
+                    next_offset: None,
+                })
+            }
+            Err(e) => return Err(e),
+        },
+        (Some(head), Some(offset))
+            if offset <= i32::MAX as u32 && !head.bytes().any(|c| c.is_ascii_uppercase()) =>
+        {
+            // A public code revision, or another Run's checkpoint, cannot serve as a cursor.
+            jewel_git::verify_checkpoint(repo, &run_id, &head)?;
+            (head, offset as usize)
+        }
+        _ => return Err(GitError::InvalidRef),
+    };
+    let (items, more) = jewel_git::commit_page(repo, &head, "", offset, limit)?;
+    let next_offset = more
+        .then_some(offset + limit)
+        .filter(|&n| n <= i32::MAX as usize);
+    Ok(CheckpointHistory {
+        run_id,
+        head: Some(head),
+        items,
+        next_offset,
+    })
+}
+
+/// Page through this Run's private chain at a fixed checkpoint, newest first.
 #[utoipa::path(get, path = "/api/v1/runs/{id}/checkpoints/history", tag = "Runs", operation_id = "checkpoint_history",
     params(HistoryQuery), responses((status = 200, body = CheckpointHistory), (status = 400), (status = 404), (status = 409), (status = 422)))]
 pub(super) async fn history(
@@ -241,24 +297,7 @@ pub(super) async fn history(
     let reader = ReplayReader::capture(server_access::optional_session(&auth, &headers)?)
         .map_err(store_error)?;
     read(&store, &id, &reader, move |repo, run_id| {
-        let (head, items) = match checkpoint_head(repo, &run_id) {
-            Ok(head) => {
-                let items = commit_history(
-                    repo,
-                    &head,
-                    "",
-                    query.limit.unwrap_or(50).clamp(1, 100) as usize,
-                )?;
-                (Some(head), items)
-            }
-            Err(GitError::NotFound) => (None, Vec::new()),
-            Err(e) => return Err(e),
-        };
-        Ok(CheckpointHistory {
-            run_id,
-            head,
-            items,
-        })
+        history_page(repo, run_id, query)
     })
     .await
 }

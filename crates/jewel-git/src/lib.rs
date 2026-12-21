@@ -2024,6 +2024,8 @@ pub fn verify_checkpoint(repo: &Path, run_id: &str, commit: &str) -> Result<(), 
     }
     let head = checkpoint_head(repo, run_id)?;
     if head.len() != commit.len()
+        // merge-base peels annotated tags. Only the commit itself is a valid page or replay key.
+        || !rev_parse(repo, &format!("{commit}^{{commit}}"))?.eq_ignore_ascii_case(commit)
         || !git_output(repo, "merge-base", &["--is-ancestor", commit, &head])?
             .status
             .success()
@@ -2429,6 +2431,17 @@ mod tests {
         assert!(!reconcile_checkpoint(&repo, "run-1", Some(&second.commit_id), business).unwrap());
         assert!(!reconcile_checkpoint(&repo, "empty", None, business).unwrap());
         verify_checkpoint(&repo, "run-1", &first.commit_id).unwrap();
+        let tag = git_with_input(
+            &repo,
+            &["mktag"],
+            &format!("object {}\ntype commit\ntag alias\ntagger Test <test@example.org> 1700000000 +0000\n\nalias\n", first.commit_id),
+        ).unwrap();
+        assert!(tag.status.success());
+        let alias = String::from_utf8(tag.stdout).unwrap();
+        assert!(matches!(
+            verify_checkpoint(&repo, "run-1", alias.trim()),
+            Err(GitError::NotFound)
+        ));
         assert!(verify_checkpoint(&repo, "run-1", business).is_err());
         assert!(verify_checkpoint(&repo, "run-1", "HEAD").is_err());
         assert_eq!(branch_head(&repo, "agent/run-1").unwrap(), business);

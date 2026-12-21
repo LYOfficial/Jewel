@@ -229,12 +229,29 @@ impl Store {
         attempt: i64,
         server: &str,
     ) -> Result<bool, StoreError> {
-        let row:Option<(bool,bool)>=sqlx::query_as("SELECT EXISTS(SELECT 1 FROM trusted_jobs WHERE job_id=j.id),
-            EXISTS(SELECT 1 FROM live_trusted_jobs x JOIN trusted_nodes n ON n.id=j.runner_server_id WHERE x.job_id=j.id)
+        Ok(self.attempt_policy(id, attempt, server).await?.trusted)
+    }
+
+    pub async fn attempt_policy(
+        &self,
+        id: &str,
+        attempt: i64,
+        server: &str,
+    ) -> Result<AttemptPolicy, StoreError> {
+        let row:Option<(bool,bool,bool)>=sqlx::query_as("SELECT EXISTS(SELECT 1 FROM trusted_jobs WHERE job_id=j.id),
+            EXISTS(SELECT 1 FROM live_trusted_jobs x JOIN trusted_nodes n ON n.id=j.runner_server_id WHERE x.job_id=j.id),
+            nullif(j.graph_id,'') IS NOT NULL
             FROM active_job_attempts j WHERE j.id=? AND j.attempts=? AND j.runner_server_id=?")
             .bind(id).bind(attempt).bind(server).fetch_optional(&self.pool).await?;
         match row {
-            Some((trusted, live)) if trusted == live => Ok(trusted),
+            Some((trusted, live, grouped)) if trusted == live => Ok(AttemptPolicy {
+                trusted,
+                workspace_limit_bytes: if grouped {
+                    self.workspace_per_slot()
+                } else {
+                    None
+                },
+            }),
             _ => Err(StoreError::Forbidden),
         }
     }

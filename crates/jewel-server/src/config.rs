@@ -298,6 +298,8 @@ pub struct Jobs {
     pub max_parallel_per_workflow: u16,
     #[serde(skip_serializing_if = "Jobs::uncapped")]
     pub artifact_mib_per_workflow: u32,
+    #[serde(skip_serializing_if = "Jobs::uncapped")]
+    pub workspace_mib_per_workflow: u32,
 }
 
 impl Jobs {
@@ -547,6 +549,12 @@ impl Settings {
             self.jobs.artifact_mib_per_workflow <= 1_048_576,
             "invalid jobs.artifact_mib_per_workflow"
         );
+        let slots = u32::from(self.jobs.max_parallel_per_workflow);
+        ensure!(
+            self.jobs.workspace_mib_per_workflow == 0
+                || (slots..=2048 * slots).contains(&self.jobs.workspace_mib_per_workflow),
+            "jobs.workspace_mib_per_workflow requires 1–2048 MiB per configured parallel slot"
+        );
         ensure!(
             matches!(self.probes.interval_seconds, 0 | 30..=86400),
             "invalid probes.interval_seconds"
@@ -595,6 +603,7 @@ const KEYS: &[&str] = &[
     "jobs.log_retention_days",
     "jobs.max_parallel_per_workflow",
     "jobs.artifact_mib_per_workflow",
+    "jobs.workspace_mib_per_workflow",
     "bench.max_cents",
     "import.total_mib",
     "import.max_mib",
@@ -686,6 +695,40 @@ pub fn init() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workflow_workspace_requires_bounded_slots() -> Result<()> {
+        let key = "workspace_mib_per_workflow";
+        let plain = BTreeMap::new();
+        for input in ["", "[jobs]\nworkspace_mib_per_workflow=0"] {
+            assert!(!toml::to_string(&parse(input, &plain)?)?.contains(key));
+        }
+        for (parallel, total) in [(1, 1), (3, 5), (256, 524288)] {
+            let vars = BTreeMap::from([(format!("jobs.{key}"), total.to_string())]);
+            let input = format!("[jobs]\nmax_parallel_per_workflow={parallel}");
+            let saved = toml::to_string(&parse(&input, &vars)?)?;
+            let jobs = parse(&saved, &plain)?.jobs;
+            assert_eq!(jobs.max_parallel_per_workflow, parallel);
+            assert_eq!(jobs.workspace_mib_per_workflow, total);
+        }
+        for (slots, bad) in [
+            (0, "1"),
+            (2, "1"),
+            (3, "6145"),
+            (256, "524289"),
+            (1, "-1"),
+            (1, "1.0"),
+            (1, "true"),
+            (1, "'private-value'"),
+        ] {
+            let error = check_snapshot(&format!(
+                "[jobs]\nmax_parallel_per_workflow={slots}\n{key}={bad}"
+            ))
+            .unwrap_err();
+            assert!(!format!("{error:#}").contains("private-value"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn workflow_artifact_quota_is_bounded_and_optional() -> Result<()> {

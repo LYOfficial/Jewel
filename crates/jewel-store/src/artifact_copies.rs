@@ -144,11 +144,14 @@ impl Store {
         if running.is_none() && artifact_bytes.is_none() {
             return Ok(None);
         }
+        let workspace_per_slot_bytes = running.and_then(|_| self.workspace_per_slot());
         Ok(Some(WorkflowUsage {
             running,
             parallel_limit: running.map(|_| i64::from(self.max_parallel_per_workflow)),
             artifact_bytes,
             artifact_limit_bytes: artifact_bytes.map(|_| self.workflow_artifact_bytes),
+            workspace_limit_bytes: workspace_per_slot_bytes.map(|_| self.workflow_workspace_bytes),
+            workspace_per_slot_bytes,
         }))
     }
 

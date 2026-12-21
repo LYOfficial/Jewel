@@ -56,6 +56,7 @@ def exercise(root):
                JEWEL_JOBS_LOG_RETENTION_DAYS='10', JEWEL__JOBS__LOG_RETENTION_DAYS='3650',
                JEWEL_JOBS_MAX_PARALLEL_PER_WORKFLOW='1', JEWEL__JOBS__MAX_PARALLEL_PER_WORKFLOW='3',
                JEWEL_JOBS_ARTIFACT_MIB_PER_WORKFLOW='64', JEWEL__JOBS__ARTIFACT_MIB_PER_WORKFLOW='512',
+               JEWEL_JOBS_WORKSPACE_MIB_PER_WORKFLOW='8', JEWEL__JOBS__WORKSPACE_MIB_PER_WORKFLOW='10',
                JEWEL_PROXY_GLOBAL_RPS='300', JEWEL__PROXY__DOMAIN_RPS='40', JEWEL__PROXY__HSTS_SECONDS='0')
     model_secret = secrets.token_hex(32)
     workflow_secret = secrets.token_hex(32)
@@ -105,6 +106,8 @@ def exercise(root):
     for invalid in [dict(JEWEL__HTTP__PORT='invalid'), dict(JEWEL__HTTP__PORT='0'),
                     dict(JEWEL__JOBS__MAX_PARALLEL_PER_WORKFLOW='257'),
                     dict(JEWEL__JOBS__ARTIFACT_MIB_PER_WORKFLOW='1048577'),
+                    dict(JEWEL__JOBS__WORKSPACE_MIB_PER_WORKFLOW='6145'),
+                    dict(JEWEL__JOBS__MAX_PARALLEL_PER_WORKFLOW='0'),
                     dict(JEWEL_CONFIG=str(root / 'missing')), dict(JEWEL__UNKNOWN__FIELD=key)]:
         result = subprocess.run([jewel, 'doctor'], env=dict(env, **invalid), capture_output=True,
                                 encoding='utf8', timeout=30)
@@ -345,6 +348,7 @@ def exercise(root):
     assert settings['jobs']['log_retention_days'] == 3650
     assert settings['jobs']['max_parallel_per_workflow'] == 3
     assert settings['jobs']['artifact_mib_per_workflow'] == 512
+    assert settings['jobs']['workspace_mib_per_workflow'] == 10
     assert settings['import']['total_mib'] == 128
     assert 'oauth' not in settings
     assert 'site_readers' not in settings['proxy'] and 'reader.apps.example.org' not in str(settings)

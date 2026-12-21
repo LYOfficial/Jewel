@@ -709,7 +709,9 @@ impl NodeSession {
             } else {
                 self.channel.data_bytes(line).await?;
             }
-            let reply = self.read_response(strict).await?;
+            let budgeted = request.method == "sandbox.open"
+                && request.params.get("workspace_limit_bytes").is_some();
+            let reply = self.read_response(strict || budgeted).await?;
             if reply.id != request.id {
                 return Err(SshClientError::ResponseMismatch);
             }
@@ -807,20 +809,35 @@ fn object_reply(bytes: &[u8]) -> Result<RpcResponse<Value>, SshClientError> {
     }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Reply {
+    struct Success {
         id: u64,
         #[serde(deserialize_with = "result")]
         result: Value,
     }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Failure {
+        id: u64,
+        error: jewel_node::RpcError,
+    }
     if !bytes.trim_ascii_start().starts_with(b"{") {
         return Err(SshClientError::ResponseMismatch);
     }
-    let reply: Reply =
+    if let Ok(reply) = serde_json::from_slice::<Success>(bytes) {
+        return Ok(RpcResponse {
+            id: reply.id,
+            result: Some(reply.result),
+            error: None,
+        });
+    }
+    // Keep a standalone storage error distinguishable from a bad receipt.
+    // request_object still rejects every failure because it requires a result.
+    let reply: Failure =
         serde_json::from_slice(bytes).map_err(|_| SshClientError::ResponseMismatch)?;
     Ok(RpcResponse {
         id: reply.id,
-        result: Some(reply.result),
-        error: None,
+        result: None,
+        error: Some(reply.error),
     })
 }
 
@@ -847,6 +864,24 @@ pub fn select_sandbox(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn budget_receipt_is_unambiguous_and_preserves_storage_failure() {
+        for bad in [
+            br#"{"id":0,"result":{"workspace_limit_bytes":1,"workspace_limit_\u0062ytes":2}}"#
+                .as_slice(),
+            br#"{"id":0,"result":{},"error":{"code":-32011,"message":"full"}}"#,
+            br#"{"id":0,"result":{},"result":{}}"#,
+            br#"{"id":0,"result":null}"#,
+            br#"{"id":0,"error":null}"#,
+        ] {
+            assert!(object_reply(bad).is_err());
+        }
+        let error = object_reply(br#"{"id":0,"error":{"code":-32011,"message":"full"}}"#).unwrap();
+        assert!(error.result.is_none());
+        assert_eq!(error.error.unwrap().code, jewel_node::STORAGE_FULL);
+        let ok = object_reply(br#"{"id":0,"result":{"workspace_limit_bytes":1048576}}"#).unwrap();
+        assert_eq!(ok.result.unwrap()["workspace_limit_bytes"], 1048576);
+    }
     #[test]
     fn retirement_requires_an_explicit_key_rejection() {
         use russh::MethodKind::{Password, PublicKey};

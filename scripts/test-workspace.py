@@ -219,6 +219,7 @@ def check_retry(page, url, shipped, job, worker):
     select = page.locator('select[data-job-log-filter]')
     for number, marker in [('1', 'retrying'), ('2', '[REDACTED]health version OK')]:
         expect(page.locator(f'[data-job-attempt="{number}"] code')).to_have_text(worker)
+        expect(page.locator(f'[data-job-attempt="{number}"] [data-attempt-region="cross"]')).to_be_visible()
         select.select_option(number)
         expect(select).to_have_value(number)
         expect(page.locator(f'[data-job-log-attempt]:not([data-job-log-attempt="{number}"])')).to_have_count(0)

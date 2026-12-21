@@ -218,10 +218,10 @@ async fn spawn_session(
     mut command: tokio::process::Command,
     task: Option<Vec<u8>>,
     timeout_ms: u64,
-    workspace: Option<PathBuf>,
+    workspace: Option<(PathBuf, u64)>,
 ) -> Result<ExecStartResponse, NodeRequestError> {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-    if let Some(root) = &workspace {
+    if let Some((root, _)) = &workspace {
         if !workspace_budget::headroom(root).await {
             return Err(NodeRequestError::StorageFull);
         }
@@ -264,11 +264,14 @@ async fn spawn_session(
     let stdout_task = tokio::spawn(drain_exec_output(stdout_pipe, stdout.clone()));
     let stderr_task = tokio::spawn(drain_exec_output(stderr_pipe, stderr.clone()));
     tokio::spawn(async move {
+        let workspace = workspace
+            .as_ref()
+            .map(|(root, bytes)| (root.as_path(), *bytes));
         let (exited, interrupted) = tokio::select! {
             result = child.wait() => (Some(result), -1),
             _ = tokio::time::sleep_until(deadline) => (None, -1),
             _ = &mut cancel_receiver => (None, -1),
-            _ = workspace_budget::watch(workspace.as_deref()) => (None, WORKSPACE_LIMIT),
+            _ = workspace_budget::watch_with_limit(workspace) => (None, WORKSPACE_LIMIT),
         };
         // A closed watch without a final status means cleanup failed. Never
         // acknowledge a reusable workspace on that path, even after a panic.
@@ -281,8 +284,8 @@ async fn spawn_session(
         let drained = tokio::join!(stdout_task, stderr_task);
         if signalled.is_ok() && matches!(drained, (Ok(Ok(())), Ok(Ok(())))) {
             // Include fast commands and the last write before cancellation.
-            if let Some(root) = &workspace {
-                if code != WORKSPACE_LIMIT && !workspace_budget::within(root).await {
+            if let Some((root, bytes)) = workspace {
+                if code != WORKSPACE_LIMIT && !workspace_budget::within_limit(root, bytes).await {
                     code = WORKSPACE_LIMIT;
                 }
             }
@@ -1204,7 +1207,8 @@ impl NodeConnection {
                 return invalid_params_response(request.id, "agent sandbox unavailable".into());
             };
             agent.phase = Phase::Closed;
-            return match spawn_session(cmd, Some(input), 600_000, Some(root.clone())).await {
+            let workspace = (root.clone(), workspace_budget::MAX_BYTES);
+            return match spawn_session(cmd, Some(input), 600_000, Some(workspace)).await {
                 Ok(session) => {
                     agent.phase = Phase::Running {
                         session: session.session_id.clone(),
@@ -1259,18 +1263,13 @@ impl NodeConnection {
         if request.method == "deploy.proxy_plan" && self.workspace.is_none() {
             return deployment_gate::start(&mut self.gate, request).await;
         }
-        let mut sandbox_deadline = None;
+        let mut sandbox_limits = None;
         let mut agent_port = None;
         if request.method == "sandbox.open" {
-            let limit = jewel_core::MAX_WORKFLOW_MINUTES as u64 * 60_000;
-            let budget = match request.params.get("budget_ms") {
-                None => jewel_core::DEFAULT_JOB_MINUTES as u64 * 60_000,
-                Some(value) => value.as_u64().unwrap_or_default(),
+            sandbox_limits = match sandbox::Limits::parse(&request.params) {
+                Ok(limits) => Some(limits),
+                Err(message) => return invalid_params_response(request.id, message.into()),
             };
-            if !(1..=limit).contains(&budget) {
-                return invalid_params_response(request.id, "invalid sandbox budget".into());
-            }
-            sandbox_deadline = Some(Instant::now() + Duration::from_millis(budget));
             if !sandbox::probe().await {
                 return invalid_params_response(request.id, "job sandbox unavailable".into());
             }
@@ -1289,9 +1288,13 @@ impl NodeConnection {
         let attempt = request.params["attempt"].as_u64().unwrap_or_default();
         match self.open_workspace(&node_state_root(), job, attempt) {
             Ok(path) => {
-                if let Some(deadline) = sandbox_deadline {
-                    self.sandbox = Some(sandbox::Attempt::new(path.clone(), attempt, deadline));
-                }
+                let result = if let Some(limits) = sandbox_limits {
+                    self.sandbox
+                        .insert(sandbox::Attempt::new(path, attempt, limits))
+                        .open_result()
+                } else {
+                    serde_json::json!({"agent_sandbox":1,"planner_harness":1})
+                };
                 if let Some(port) = agent_port {
                     self.agent = Some(runtime::Channel {
                         port,
@@ -1300,11 +1303,7 @@ impl NodeConnection {
                 }
                 RpcResponse {
                     id: request.id,
-                    result: Some(if sandbox_deadline.is_some() {
-                        serde_json::json!({"path":path,"job_deadline":1,"job_env_pipe":1})
-                    } else {
-                        serde_json::json!({"agent_sandbox":1,"planner_harness":1})
-                    }),
+                    result: Some(result),
                     error: None,
                 }
             }

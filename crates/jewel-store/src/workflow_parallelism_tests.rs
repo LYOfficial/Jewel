@@ -116,6 +116,7 @@ async fn concurrent_claims_share_two_slots_across_pools_and_workers() -> Result<
 #[tokio::test]
 async fn full_graph_rejects_both_claims_and_is_filtered_before_limit() -> Result<(), StoreError> {
     let (store, path) = fixture(1).await?;
+    let store = store.with_workflow_workspace_mib(5);
     let session = crate::tests::trigger_admin(&store).await?;
     let reader = with_request_actor("admin".into(), async {
         ReplayReader::capture(Some(&session))
@@ -127,7 +128,13 @@ async fn full_graph_rejects_both_claims_and_is_filtered_before_limit() -> Result
     assert_eq!(queued(&store, 2).await?, ["first", "other"]);
     let waiting = store.job("waiting").await?;
     let manual = || store.claim_manual_job("waiting", Some(waiting.state_version), &reader);
-    store.claim_job("first").await?;
+    let first = store.claim_job("first").await?;
+    let server = first.runner_server_id.as_deref().unwrap();
+    let policy = store.attempt_policy("first", 1, server).await?;
+    assert!(!policy.trusted);
+    assert_eq!(policy.workspace_limit_bytes, Some(5 << 20));
+    assert!(store.attempt_policy("first", 2, server).await.is_err());
+    assert!(store.attempt_policy("first", 1, "wrong").await.is_err());
     assert!(matches!(manual().await, Err(StoreError::Conflict)));
     assert_eq!(store.job("waiting").await?, waiting);
     assert!(matches!(
@@ -138,8 +145,13 @@ async fn full_graph_rejects_both_claims_and_is_filtered_before_limit() -> Result
     assert_eq!(queued(&store, 1).await?, ["other"]);
     store.claim_job("other").await?;
     store.finish_job_attempt("first", 1, true, None).await?;
+    assert!(store.attempt_policy("first", 1, server).await.is_err());
     assert_eq!(queued(&store, 1).await?, ["waiting"]);
     let running = manual().await?;
+    let policy = store
+        .attempt_policy("waiting", 1, running.runner_server_id.as_deref().unwrap())
+        .await?;
+    assert_eq!(policy.workspace_limit_bytes, Some(5 << 20));
     assert_eq!(running.attempts, 1);
     assert_eq!(running.state_version, waiting.state_version + 1);
     let executions: i64 = sqlx::query_scalar(
@@ -209,6 +221,7 @@ async fn zero_and_default_allow_siblings_of_running_jobs_after_restart() -> Resu
 #[tokio::test]
 async fn legacy_null_and_empty_graph_ids_do_not_share_slots() -> Result<(), StoreError> {
     let (store, path) = fixture(1).await?;
+    let store = store.with_workflow_workspace_mib(10);
     enqueue(&store, &["old1", "old2", "empty1", "empty2"]).await?;
     sqlx::query("UPDATE jobs SET graph_id=CASE WHEN id LIKE 'empty%' THEN '' END")
         .execute(store.pool())
@@ -217,8 +230,13 @@ async fn legacy_null_and_empty_graph_ids_do_not_share_slots() -> Result<(), Stor
         queued(&store, 10).await?,
         ["old1", "old2", "empty1", "empty2"]
     );
-    store.claim_job("old1").await?;
-    store.claim_job("empty1").await?;
+    for id in ["old1", "empty1"] {
+        let job = store.claim_job(id).await?;
+        let policy = store
+            .attempt_policy(id, 1, job.runner_server_id.as_deref().unwrap())
+            .await?;
+        assert_eq!(policy.workspace_limit_bytes, None);
+    }
     assert_eq!(queued(&store, 10).await?, ["old2", "empty2"]);
     store.claim_job("old2").await?;
     store.claim_job("empty2").await?;

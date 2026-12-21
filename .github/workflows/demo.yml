@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 75
     outputs:
       clean-install: ${{ steps.scope.outputs.install }}
+      archive-sha256: ${{ steps.export.outputs.archive }}
     env:
       JEWEL_E2E_IMAGE: jewel:verified-${{ github.sha }}
     steps:
@@ -37,12 +38,19 @@ jobs:
           if [[ -z "$BEFORE" ]] || ! git diff --quiet "$BEFORE" HEAD -- \
             .github/workflows/demo.yml Dockerfile docker-compose.yml .dockerignore \
             Cargo.toml Cargo.lock crates/ agent/jewel_agent/ web/ \
-            scripts/{boot-install-vm.sh,guest-install.sh,load-runtime.sh,test-compose-install.py,test-deploy-recovery.py,e2e-demo.sh,compose-demo.yml,Dockerfile.demo-node,demo*}; then
+            scripts/{boot-install-vm.sh,guest-install.sh,vm_ready.py,guest_install_receipts.py,test-vm-ready.py} \
+            scripts/{install_runtime.py,install_compose.py,test-install-runtime.py,test-install-compose.py} \
+            scripts/{load-runtime.sh,test-compose-install.py,test-deploy-recovery.py,e2e-demo.sh,compose-demo.yml,Dockerfile.demo-node,demo*}; then
             echo 'install=true' >> "$GITHUB_OUTPUT"
           fi
       - name: Check Compose and Linux traffic shaping
         run: |
           docker compose version
+          storage=$(docker info --format '{{json .DriverStatus}}')
+          if [[ $storage == *io.containerd.snapshotter* ]]; then
+            echo 'Archive acceptance requires classic Docker image storage' >&2
+            exit 1
+          fi
           docker compose -f docker-compose.yml -f scripts/compose-demo.yml --profile demo config --quiet
           sudo modprobe sch_netem
       - name: Allow nested user namespaces only for the demo worker
@@ -55,6 +63,12 @@ jobs:
       - run: python3 scripts/test-demo-engine.py
       - run: python3 scripts/test-demo-fixtures.py
       - run: python3 scripts/test-demo-worker-cluster.py
+      - run: python3 scripts/test-vm-ready.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-install-runtime.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-install-compose.py
+        timeout-minutes: 2
       - run: python3 -m pip install playwright==1.65.2 jsonschema==4.26.0
       - name: Run all 16 scenarios, browser handoff and fixture key checks
         env:
@@ -86,6 +100,7 @@ jobs:
           ls -A "$HOME/.local/state/jewel/acceptance" > "$RUNNER_TEMP/leases"
           test ! -s "$RUNNER_TEMP/leases"
       - name: Export the tested runtime image
+        id: export
         if: github.ref == 'refs/heads/main'
         shell: bash
         run: |
@@ -93,7 +108,16 @@ jobs:
           cd "$RUNNER_TEMP/verified"
           docker image inspect --format '{{.Id}}' "$JEWEL_E2E_IMAGE" > image.id
           docker save "$JEWEL_E2E_IMAGE" | gzip -1 > image.tar.gz
-          sha256sum image.tar.gz
+          checksum=$(sha256sum image.tar.gz)
+          python3 -I - "$GITHUB_WORKSPACE/scripts" "$GITHUB_SHA" "${checksum%% *}" <<'PY'
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, sys.argv[1])
+          from install_runtime import verify_archive
+          verify_archive(Path.cwd(), sys.argv[2], sys.argv[3])
+          PY
+          echo "$checksum"
+          echo "archive=${checksum%% *}" >> "$GITHUB_OUTPUT"
       - name: Scan the exact archive before publishing
         if: github.ref == 'refs/heads/main'
         timeout-minutes: 10
@@ -154,7 +178,9 @@ jobs:
       - name: Check fresh install, private push, cross-volume restore and all 16 scenarios
         if: matrix.guest != 'workers'
         timeout-minutes: 55
-        run: bash scripts/boot-install-vm.sh "${{ matrix.guest }}" "$RUNNER_TEMP/verified"
+        env:
+          ARCHIVE_SHA256: ${{ needs.demo.outputs.archive-sha256 }}
+        run: bash scripts/boot-install-vm.sh "${{ matrix.guest }}" "$RUNNER_TEMP/verified" "$ARCHIVE_SHA256"
       - name: Run post-merge jobs on three separate Debian VMs
         if: matrix.guest == 'workers'
         timeout-minutes: 26

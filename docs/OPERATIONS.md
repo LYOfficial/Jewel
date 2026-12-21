@@ -27,7 +27,7 @@ Sign in locally or over HTTPS, then change the initial password.
 ### Install from a verified archive
 
 For a **new Linux amd64 host** with Docker Engine, the Compose plugin, Bash,
-Python 3, curl and a checkout of the intended commit, you can skip compiling.
+Python 3.10+, Git and a clean checkout of the intended commit, you can skip compiling.
 Use the successful **Compose acceptance** main push for that full SHA and its
 `jewel-linux-amd64-<SHA>` ZIP (retained for one day). Check the scan from the
 same run and compare the **ZIP** SHA-256 to the Actions artifact digest before
@@ -41,56 +41,90 @@ config digest. On a new Engine 29+ host, set
 **before first starting Docker**, as the acceptance guests do. Do not switch
 storage backends on an existing host; use the source build there instead.
 
+Use a Compose plugin supporting `run --pull never` and `up --no-build --pull
+never --wait --wait-timeout`. The installer checks the plugin's available
+options before loading the archive. Use a dedicated local Docker daemon at
+`/var/run/docker.sock`. Run as the
+owner of the checkout with permission to use Docker. Use a fresh shell with
+no Docker, Compose or Jewel overrides. Keep the checkout, download and new
+installation in separate trusted directories. The two SHA-256 values below
+cover different files. For `tar_digest`, copy the 64 lowercase digits beside
+`image.tar.gz` in **Export the tested runtime image** in that same run.
+
 ```sh
 set -eu
 umask 077
-test ! -e .env && test ! -L .env || exit 1
-unset JEWEL_IMAGE JEWEL_MASTER_KEY JEWEL_API_TOKEN JEWEL_HTTP_BIND JEWEL_PUBLIC_BASE_URL
-unset COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_DISABLE_ENV_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME
-compose() { docker compose -p jewel -f docker-compose.yml "$@"; }
-containers=$(docker ps -aq --filter label=com.docker.compose.project=jewel)
-volumes=$(docker volume ls -q --filter 'name=^jewel_jewel-data$')
-test -z "$containers$volumes"
-sha=$(git rev-parse HEAD)
-# Replace the two paths and the digest (64 hex digits without the sha256: prefix).
+sha=REPLACE_WITH_FULL_ACCEPTED_COMMIT
 zip=/path/to/download.zip
-digest=REPLACE_WITH_ACTIONS_DIGEST
-printf '%s  %s\n' "$digest" "$zip" | sha256sum --check -
+zip_digest=REPLACE_WITH_64_HEX_DIGITS_WITHOUT_SHA256_PREFIX
+tar_digest=REPLACE_WITH_EXPORTED_ARCHIVE_DIGEST
+printf '%s  %s\n' "$zip_digest" "$zip" | sha256sum --check -
 archive=$(mktemp -d)
-python3 -m zipfile -e "$zip" "$archive"
-bash scripts/load-runtime.sh "$sha" "$archive"
-image=jewel:verified-$sha
-test "$(JEWEL_IMAGE="$image" compose config --images jewel)" = "$image"
-master=$(JEWEL_IMAGE="$image" compose run --rm --no-deps -T --pull never jewel gen-master-key)
-test -n "$master"
-(set -C; printf 'COMPOSE_PROJECT_NAME=jewel\nCOMPOSE_FILE=docker-compose.yml\nJEWEL_IMAGE=%s\nJEWEL_MASTER_KEY=%s\n' "$image" "$master" > .env)
-unset master
-test "$(compose config --images jewel)" = "$image"
-compose up -d --no-build --pull never --wait --wait-timeout 60 jewel
-test "$(docker inspect --format '{{.Image}}' "$(compose ps -q jewel)")" = "$(cat "$archive/image.id")"
-curl -fsS http://127.0.0.1:3000/readyz
-compose exec jewel cat /data/bootstrap-admin.txt
+python3 -I -m zipfile -e "$zip" "$archive"
+mkdir -m 700 "$HOME/jewel-live"
+python3 -I scripts/install_runtime.py "$archive" "$HOME/jewel-live" \
+  --commit "$sha" --sha256 "$tar_digest"
 ```
 
-Back up the master key separately, sign in locally and change the initial
-password. Keep `JEWEL_IMAGE` in `.env` for subsequent starts. The loader
-rejects an existing release tag; after an interrupted load, inspect the tag
-and compare its full ID to `image.id` before deciding how to resume.
+The installer verifies the checkout, archive, tag and image ID, generates a
+master key, writes a private `.env` and starts the stock service without a
+build or pull. It checks the container, `/readyz` and the embedded homepage.
+Open `http://127.0.0.1:3000/` on that host. To use another free loopback port,
+add `--port 3300` **on the first installation**. For a remote host, forward
+the loopback port over SSH. In a private terminal, run:
+
+```sh
+cd "$HOME/jewel-live"
+docker compose exec jewel cat /data/bootstrap-admin.txt
+```
+
+Sign in and change the initial password. Back up `.env` separately and
+privately; it contains the master key needed to recover encrypted data.
+Keep both `.env` and `docker-compose.yml` in that directory. Remove your
+temporary download and extraction directory when no longer needed.
+
+Run only one installation on the host. A directory lock and a Linux abstract
+socket prevent two copies of this command in the same network namespace from
+installing the same project concurrently. They cannot lock out other Docker
+clients. The installer refuses nonempty
+directories, existing project resources, an existing release tag and busy
+ports. It leaves configuration and data in place on failure. Before taking
+any further action, inspect `docker compose -p jewel ps -a` in the install
+directory, `docker volume ls` and `docker image inspect --format '{{.Id}}'
+"jewel:verified-$sha"`. Compare the image ID with `image.id`. Preserve
+any `.env` and volume together. Do not start over with a new key or use
+this command to upgrade an existing instance.
 
 ### Clean guest acceptance
 
 When runtime, installation or demo inputs change, the Compose workflow passes its
 scanned archive to separate KVM guests for Ubuntu 22.04 (`jammy`), Ubuntu
 24.04 (`noble`) and Debian 12 (`bookworm`). Manual main runs also exercise
-these guests. They use independent disks, kernels and Docker daemons. The
-600-second installation target starts **before loading the local archive**
-and ends at the first verified `/readyz` response, including key generation
-and startup. VM provisioning, file transfer and Docker installation are
-separate preparation costs. This is neither a cold source build measurement
-nor a download-time guarantee. Keep the per-guest times and target verdict
-even if later checks fail.
+these guests. They use independent disks, kernels and Docker daemons. Check
+two 600-second targets for each guest:
 
-The stock install test verifies the private push by reading the remote ref,
+- `VM start through first verified /readyz` uses the runner's monotonic clock
+  from the start of VM preparation through receipt of the guest's readiness
+  check over SSH. It includes source export, cloud image download and verification,
+  boot, cloud-init, file transfer, package and Docker installation, loading the
+  verified archive, key generation and startup. The runner has already checked
+  out the source, acquired the scanned Jewel archive and installed KVM tools.
+- `Local archive load through first verified /readyz` uses the guest's own
+  monotonic clock from just before archive loading. The separate key generation
+  measurement is a subset of this interval. Do not add the three readings.
+
+Use the printed target verdicts, which use unrounded elapsed times. A missed
+target leaves the remaining tests and cleanup running, then fails the VM job.
+Keep the first readiness measurements even if a later step fails. The final
+`VM result` also includes backup, restore, the demo and teardown. These times
+do not measure a source build or the initial download of the Jewel artifact.
+
+Each guest receives the digest separately from the export job and uses the
+same installation function as the CLI, with a unique test project and port.
+The runner verifies the source commit before exporting it without `.git`.
+Look for `Archive setup:` after the guest reopens the configuration and
+checks that a second installation was refused. The initial Compose job
+still exercises a stock installation directly. The test verifies the private push by reading the remote ref,
 backs up offline, restores onto a second volume, then compares the cloned
 commit, file bytes, paused Run and events. The 16-scenario demo runs on a
 separate temporary project using that same runtime ID, building only the

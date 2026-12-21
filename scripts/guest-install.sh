@@ -4,8 +4,8 @@
 set +x
 set -euo pipefail
 
-if [[ $# != 2 || ! $1 =~ ^(jammy|noble|bookworm)$ || ! $2 =~ ^[0-9a-f]{40}$ ]]; then
-  echo 'usage: bash scripts/guest-install.sh jammy|noble|bookworm <40-hex-commit>' >&2
+if [[ $# != 3 || ! $1 =~ ^(jammy|noble|bookworm)$ || ! $2 =~ ^[0-9a-f]{40}$ || ! $3 =~ ^[0-9a-f]{64}$ ]]; then
+  echo 'usage: bash scripts/guest-install.sh jammy|noble|bookworm <40-hex-commit> <archive-sha256>' >&2
   exit 2
 fi
 
@@ -18,6 +18,7 @@ fi
 
 suite=$1
 sha=$2
+archive_digest=$3
 ulimit -c 0
 umask 022
 tag=jewel:verified-$sha
@@ -45,7 +46,8 @@ esac
 [[ $(dpkg --print-architecture) == amd64 ]] || fail 'expected an amd64 guest'
 printf 'Guest: %s %s (%s) amd64 kernel=%s virt=%s commit=%s UTC=%s\n' \
   "$ID" "$VERSION_ID" "$suite" "$(uname -r)" "$virt" "$sha" "$(date -u +%FT%TZ)"
-for file in docker-compose.yml scripts/load-runtime.sh scripts/test-compose-install.py scripts/e2e-demo.sh scripts/demo_receipts.py "$profile" \
+for file in docker-compose.yml scripts/load-runtime.sh scripts/test-compose-install.py scripts/guest_install_receipts.py \
+            scripts/install_runtime.py scripts/install_compose.py scripts/e2e-demo.sh scripts/demo_receipts.py "$profile" \
             scripts/compose-demo.yml scripts/demo_fixtures.py scripts/demo_registry{,_checks,_seed}.py \
             scripts/demo_digest.py scripts/demo_check_preview.py scripts/demo_worker_{enroll,jobs}.py \
             "$archive" /var/tmp/verified/image.id; do
@@ -207,31 +209,18 @@ if [[ $suite == noble ]]; then
   export JEWEL_DEMO_WORKER_PROFILE=jewel-demo-worker
   echo "AppArmor: $JEWEL_DEMO_WORKER_PROFILE loaded for demo workers"
 fi
-sha256sum "$archive"
+checksum=$(sha256sum "$archive")
+[[ ${checksum%% *} == "$archive_digest" ]] || fail 'archive differs from exported digest'
+echo "$checksum"
 printf 'Guest preparation: %ds (before local archive load)\n' "$SECONDS"
-
-phase=load
-load_started=1
-start_ns=$(python3 -c 'import time; print(time.monotonic_ns())')
-timeout --foreground -k 15s 5m bash scripts/load-runtime.sh "$sha" /var/tmp/verified
-loaded_ns=$(python3 -c 'import time; print(time.monotonic_ns())')
-actual=$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$tag")
-[[ $actual == "$image_id linux/amd64" ]] || fail 'loaded runtime ID or platform mismatch'
-printf 'Verified runtime: %s %s load=%dms\n' "$tag" "$actual" "$(((loaded_ns - start_ns) / 1000000))"
 
 # Test diagnostics can contain API bodies, generated credentials or logs.
 # Publish only the installation receipts and demo milestones, even on failure.
 phase=install-restore
-JEWEL_IMAGE=$tag JEWEL_INSTALL_START_NS=$start_ns \
-  timeout --foreground -k 30s 10m python3 scripts/test-compose-install.py 2>&1 |
-  awk '
-    /^Key generation through first verified \/readyz: / {print; fflush()}
-    /^Local archive load through first verified \/readyz: / {timed=1; print; fflush()}
-    /^jewel-install-[0-9a-f]+(-restore)?: ready, / {ready++; print; fflush()}
-    /^Private push verified: main / {pushed=1; print; fflush()}
-    /^Restored jewel-install-/ {restored=1; print; fflush()}
-    /^Fresh Compose install, / {passed=1; print}
-    END {if (!timed || ready != 2 || !pushed || !restored || !passed) exit 1}'
+load_started=1
+timeout --foreground -k 30s 15m python3 -u scripts/test-compose-install.py \
+  --install-archive /var/tmp/verified "$sha" "$archive_digest" 2>&1 |
+  python3 -I -u scripts/guest_install_receipts.py
 
 phase=demo
 demo_start=$SECONDS

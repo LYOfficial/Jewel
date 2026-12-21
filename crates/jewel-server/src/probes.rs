@@ -196,6 +196,14 @@ pub(super) struct ProbeReceipt {
     link: Value,
 }
 
+impl ProbeReceipt {
+    pub(super) fn job_capable(&self) -> bool {
+        self.node["job_sandbox"] == 1
+            && self.node["job_deadline"] == 1
+            && (self.server.role != "trusted" || self.node["job_env_pipe"] == 1)
+    }
+}
+
 /// Check a pinned host using management or operator access. No body is required.
 #[utoipa::path(post, path = "/api/v1/servers/{id}/probe", operation_id = "probe_server", tag = "Servers",
     responses((status = 200, body = ProbeReceipt), (status = 404, description = "Unknown server"),
@@ -430,6 +438,8 @@ async fn measure(
         .required(NodeSession::connect_probe(options, scheduled))
         .await?
         .map_err(|(stage, e)| match e {
+            // A root worker sends its identity request before node.info.
+            SshClientError::RemoteExit(127) => ProbeFailure::Missing,
             SshClientError::FingerprintMismatch { .. } => ProbeFailure::Identity,
             SshClientError::Key(_)
             | SshClientError::Authentication
@@ -510,6 +520,12 @@ async fn capabilities(
         worker_checks: None,
         info,
     };
+    if session.diagnostic_only() {
+        snapshot.info.agent_sandbox = 0;
+        snapshot.info.job_sandbox = 0;
+        snapshot.info.job_env_pipe = 0;
+        return Ok((snapshot, None));
+    }
     let node = &snapshot.info;
     if worker && node.workspace_gc == 1 {
         let request = session.request(RpcRequest {

@@ -256,6 +256,10 @@ impl Runtime {
     }
 
     pub async fn probe() -> bool {
+        #[cfg(target_os = "linux")]
+        if nix::unistd::geteuid().is_root() || nix::unistd::getuid().is_root() {
+            return false;
+        }
         tokio::time::timeout(Duration::from_secs(4), Self::check())
             .await
             .is_ok_and(|r| r.is_some())

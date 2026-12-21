@@ -102,9 +102,12 @@ def session_client(port, login, canaries):
 
     def api(path, body=None, status=200, *, method=None):
         headers = {'Content-Type': 'application/json'}
+        if path.endswith('/prepare-worker') and status == 202:
+            headers['X-Jewel-Node-Receipt'] = '1'
         if session:
             headers['Authorization'] = 'Bearer ' + session
-        with closing(HTTPConnection('127.0.0.1', port, timeout=60)) as conn:
+        timeout = 360 if 'X-Jewel-Node-Receipt' in headers else 60
+        with closing(HTTPConnection('127.0.0.1', port, timeout=timeout)) as conn:
             conn.request(method or ('GET' if body is None else 'POST'), '/api/v1/' + path,
                          None if body is None else json.dumps(body).encode(), headers)
             with conn.getresponse() as response:
@@ -112,6 +115,9 @@ def session_client(port, login, canaries):
                     print(f'Worker API: HTTP {response.status} expected {status}', file=sys.stderr)
                     raise AssertionError
                 raw = response.read()
+                if 'X-Jewel-Node-Receipt' in headers:
+                    assert response.getheader('Cache-Control') == 'private, no-store, no-transform'
+                    assert response.getheader('X-Accel-Buffering') == 'no'
                 assert not any(value in raw for value in canaries)
                 if path.endswith(('/artifacts', '/follow-up', '/release', '/release/preview')):
                     assert response.getheader('Cache-Control') == 'private, no-store'
@@ -223,7 +229,7 @@ def enroll(api, guests, node_digest):
         assert api('servers/identity', address) == dict(fingerprint=guest.pin)
         trusted = label == 'report'
         role = 'deploy' if label == 'deploy' else 'trusted' if trusted else 'worker'
-        config = dict(**address, user='jewel', role=role, region='west', capacity=1,
+        config = dict(**address, user='root' if trusted else 'jewel', role=role, region='west', capacity=1,
                       labels=['linux' if trusted else label], host_key_confirmed=True, host_key_fingerprint=guest.pin)
         row = api('servers', dict(config, login=dict(method='private_key', private_key=guest.key)), 201)
         assert row['status'] == 'pending' and not row.get('last_probe')
@@ -234,10 +240,29 @@ def enroll(api, guests, node_digest):
         keys.add(key['previous'])
         expected = dict(config, id=row['id'], labels=json.dumps(config['labels']))
         receipt = api(prefix + '/install-node', dict(confirm=True))
+        if trusted:
+            node = receipt['node']
+            assert receipt['server']['user'] == 'root' and receipt['server']['status'] == 'ready'
+            assert node['job_sandbox'] == node['job_env_pipe'] == node['agent_sandbox'] == 0
+            assert node['worker_checks']['root'] is True and node['worker_checks']['bwrap'] is False
+            final = api(prefix + '/prepare-worker', dict(confirm=True), 202)
+            assert set(final) == {'status', 'body'} and type(final['status']) is int
+            if final['status'] != 200:
+                code = final['body'].get('error')
+                if code in ('worker_prepare_root', 'worker_prepare_os', 'worker_prepare_packages',
+                            'worker_prepare_account', 'worker_prepare_busy', 'worker_prepare_failed',
+                            'worker_prepare_update', 'worker_prepare_unavailable'):
+                    print('Worker preparation failed:', code, file=sys.stderr)
+                raise RuntimeError('Worker preparation rejected')
+            receipt = final['body']
+            guest.check_prepared()
+            assert api(prefix + '/prepare-worker', dict(confirm=True), 409)['error'] == 'worker_prepare_unavailable'
         if role == 'deploy':
             if not check_target(receipt, expected):
                 assert check_target(api(prefix + '/probe', {}), expected)
         elif not check_probe(receipt, expected, 'x86_64'):
+            assert check_probe(api(prefix + '/probe', {}), expected, 'x86_64')
+        if trusted:
             assert check_probe(api(prefix + '/probe', {}), expected, 'x86_64')
         assert api(prefix + '/node-update', dict(action='check')) == dict(
             arch='x86_64', installed_sha256=node_digest, bundled_sha256=node_digest)
@@ -605,6 +630,15 @@ def exercise(root, guests, node_digest):
         runners = None
         try:
             runners, target = enroll(api, guests, node_digest)
+            database = root / 'data' / 'jewel.db'
+            with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=3)) as db:
+                admin, = db.execute('SELECT user_id FROM auth_sessions').fetchall()
+                rows = db.execute("SELECT event FROM audit_log WHERE json_extract(event,'$.event')="
+                                  "'server.prepare_worker' ORDER BY id").fetchall()
+                assert [json.loads(event) for event, in rows] == [
+                    dict(event='server.prepare_worker', server_id=runners['report'], actor=admin[0], outcome=stage)
+                    for stage in ('checking_platform', 'started', 'prepared')]
+            print('Worker preparation: trusted-c root SSH, missing Bubblewrap installed, unprivileged node, environment pipe, repeat denial and audit OK')
             capacity(api, runners)
             with repository(api, port, root / 'repo', canaries) as git:
                 provider_url = f'http://127.0.0.1:{provider.server_port}'

@@ -5201,6 +5201,7 @@ def exercise(directory, admin, password, browser, extra_secrets):
     api('servers/' + target + '/node-update', dict(action='check'), manager, 403)
     api('servers/' + worker + '/docker', dict(method='info'), manager, 403)
     api('servers/' + worker + '/install-node', dict(confirm=False), manager, 400)
+    api('servers/' + worker + '/prepare-worker', dict(confirm=True), manager, 403)
     api(path + '/dispatch', {}, user, 403)
     api(path + '/children/diff/0', token=manager, status=403)
     api(path + '/children/diff/0', token=user, status=404)

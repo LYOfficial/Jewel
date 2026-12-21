@@ -421,6 +421,10 @@ fn isolated_command(
 }
 
 pub(super) async fn probe() -> bool {
+    #[cfg(target_os = "linux")]
+    if nix::unistd::geteuid().is_root() || nix::unistd::getuid().is_root() {
+        return false;
+    }
     if !cfg!(target_os = "linux") {
         return false;
     }

@@ -366,6 +366,146 @@ pub(super) async fn update_node(
     publish_node(store, id, confirmed, Some(request), headers).await
 }
 
+fn preparation_error(err: SshClientError) -> (StatusCode, &'static str) {
+    use SshClientError::RemoteExit;
+    match err {
+        RemoteExit(81) => (StatusCode::CONFLICT, "worker_prepare_root"),
+        RemoteExit(82) => (StatusCode::UNPROCESSABLE_ENTITY, "worker_prepare_os"),
+        RemoteExit(83) => (StatusCode::BAD_GATEWAY, "worker_prepare_packages"),
+        RemoteExit(84) => (StatusCode::CONFLICT, "worker_prepare_account"),
+        RemoteExit(85) => (StatusCode::TOO_MANY_REQUESTS, "worker_prepare_busy"),
+        _ => (StatusCode::BAD_GATEWAY, "worker_prepare_failed"),
+    }
+}
+
+fn admission_error(err: StoreError) -> Response {
+    match err {
+        StoreError::Conflict => error(StatusCode::CONFLICT, "worker_prepare_unavailable"),
+        other => store_error(other),
+    }
+}
+
+/// Human superadmin only. Prepare a pinned, managed, idle worker and remeasure
+/// its actual capabilities. A completed installation can still fail isolation.
+#[utoipa::path(post, path = "/api/v1/servers/{id}/prepare-worker", tag = "Servers", request_body = InstallNode,
+    params(("X-Jewel-Node-Receipt" = Option<String>, Header, description = "Set to 1 to stream the final receipt")),
+    responses((status = 200, body = probes::ProbeReceipt),
+        (status = 202, body = NodeReceipt, description = "Admitted; read final status, then check job capabilities"),
+        (status = 400, description = "Confirmation required"), (status = 404, description = "Unknown server"),
+        (status = 409, description = "Ineligible worker, changed identity, stale node or account conflict"),
+        (status = 413, description = "Body exceeds 4096 bytes"), (status = 422, description = "Invalid request or unsupported OS"),
+        (status = 429, description = "Host or installer busy"), (status = 502, description = "Connection, installation or probe failed"),
+        (status = 503, description = "Missing bundled executable")))]
+pub(super) async fn prepare_worker(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    auth: server_access::Session,
+    headers: HeaderMap,
+    Json(request): Json<InstallNode>,
+) -> Result<Response, Response> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let token = server_access::admin(&auth, &headers)?.to_owned();
+    if !request.confirm {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "node_install_confirmation_required",
+        ));
+    }
+    let actor = store
+        .check_server_access(&token, &id, ServerAccess::Manage)
+        .await
+        .map_err(store_error)?;
+    let busy = || login::limited(Duration::from_secs(10), "worker_prepare_busy");
+    let slot = SLOTS.try_acquire().map_err(|_| busy())?;
+    let guard = probes::Guard::acquire(&id).ok_or_else(busy)?;
+    let row = store.server(&id).await.map_err(store_error)?;
+    if row.status != "ready"
+        || row.host_key_confirmed != 1
+        || !matches!(row.role.as_str(), "worker" | "trusted")
+    {
+        return Err(error(StatusCode::CONFLICT, "worker_prepare_unavailable"));
+    }
+    let operator = actor.clone();
+    let audit = move |outcome: &str| {
+        json!({"event":"server.prepare_worker", "server_id":id, "actor":actor, "outcome":outcome})
+            .to_string()
+    };
+    store
+        .admit_worker_preparation(&token, &row, &audit("checking_platform"))
+        .await
+        .map_err(admission_error)?;
+    let task = jewel_store::with_request_actor(operator.clone(), async move {
+        let _slot = slot;
+        let check = async {
+            let options = managed_options(&store, &row)
+                .await
+                .map_err(admission_error)?;
+            let installer = NodeInstaller::connect(options).await.map_err(|e| {
+                let (status, code) = install_error(e);
+                error(status, code)
+            })?;
+            let bundled = async {
+                let exe = std::env::current_exe()?;
+                bundled_node(
+                    exe.parent().context("missing executable directory")?,
+                    installer.arch(),
+                )
+                .await
+            }
+            .await
+            .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "node_binary_unavailable"))?;
+            let digest = hex::encode(Sha256::digest(bundled));
+            let installed = installer.installed_digest().await.map_err(|e| {
+                let (status, code) = install_error(e);
+                error(status, code)
+            })?;
+            if installed != digest {
+                return Err(error(StatusCode::CONFLICT, "worker_prepare_update"));
+            }
+            store
+                .admit_worker_preparation(&token, &row, &audit("started"))
+                .await
+                .map_err(admission_error)?;
+            Ok(installer)
+        }
+        .await;
+        let installer = match check {
+            Ok(installer) => installer,
+            Err(response) => {
+                store
+                    .append_audit(&audit("check_failed"))
+                    .await
+                    .map_err(store_error)?;
+                return Err(response);
+            }
+        };
+        let installed = installer.prepare_worker().await.map_err(preparation_error);
+        // Even a failed or interrupted package transaction can change the host.
+        // Never infer a successful sandbox from a successful package manager.
+        let measured = probes::run(&store, guard, Some(&operator)).await;
+        let outcome = match (&installed, &measured) {
+            (Err((_, code)), _) => *code,
+            (_, Err(_)) => "probe_failed",
+            (_, Ok(receipt)) if !receipt.job_capable() => "sandbox_unavailable",
+            _ => "prepared",
+        };
+        store
+            .append_audit(&audit(outcome))
+            .await
+            .map_err(store_error)?;
+        store
+            .check_admin_session(&token)
+            .await
+            .map_err(store_error)?;
+        installed.map_err(|(status, code)| match status {
+            StatusCode::TOO_MANY_REQUESTS => busy(),
+            _ => error(status, code),
+        })?;
+        measured
+    });
+    Ok(node_receipt(headers, task).await)
+}
+
 // Once admitted, finish the bounded SSH operation and its audit even if a
 // proxy drops the request. The task owns both the host guard and upload slot.
 async fn node_receipt(
@@ -737,8 +877,16 @@ async fn connection_options(
         port: u16::try_from(row.port).map_err(|_| StoreError::InvalidValue("SSH port".into()))?,
         host_key_fingerprint: row.host_key_fingerprint.clone(),
     };
+    let scoped = |options: SshConnectOptions| match row.role.as_str() {
+        "worker" | "trusted" => options.for_worker(),
+        _ => options,
+    };
     if let Some(ciphertext) = store.server_key(&row.id).await? {
-        return Ok(managed(server, ciphertext, configured_master_key()?));
+        return Ok(scoped(managed(
+            server,
+            ciphertext,
+            configured_master_key()?,
+        )));
     }
     if !allow_legacy || row.role == "trusted" {
         return Err(StoreError::Conflict);
@@ -748,7 +896,10 @@ async fn connection_options(
         .ok_or_else(|| {
             StoreError::InvalidValue("JEWEL_SSH_PRIVATE_KEY is not configured".into())
         })?;
-    Ok(SshConnectOptions::with_default_timeout(server, path.into()))
+    Ok(scoped(SshConnectOptions::with_default_timeout(
+        server,
+        path.into(),
+    )))
 }
 
 fn enrollment_error(e: StoreError) -> Response {

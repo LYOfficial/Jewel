@@ -54,6 +54,7 @@ export function validProbe({ node, link }: Probe) {
     ].every((flag) => flag == null || typeof flag === "boolean") &&
     (checks == null ||
       ([checks.root, checks.bwrap, checks.prlimit, checks.git].every((flag) => typeof flag === "boolean") &&
+        (!("bwrap_size" in checks) || (checks.bwrap === true && typeof checks.bwrap_size === "boolean")) &&
         ["unavailable", "outdated", "failed", "ready"].includes(checks.python))) &&
     node.reserve_bytes === undefined &&
     (link == null || (count(link.rtt_us) && count(link.bytes_per_second)))

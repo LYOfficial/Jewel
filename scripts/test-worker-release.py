@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Offline acceptance of the worker demo's approval gate and first SSH delivery."""
-from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, nullcontext, redirect_stderr, redirect_stdout
 from copy import deepcopy
 from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -187,12 +189,56 @@ class Release(unittest.TestCase):
         self.assertEqual(worker.CONFIG.count('  require_approval: true\n'), 1)
         self.assertEqual(worker.CONFIG.replace('  require_approval: true\n', ''), expected)
 
+    def cluster_fixture(self, stack, runners, events):
+        import demo_worker_cluster as cluster
+
+        root = Path(stack.enter_context(TemporaryDirectory()))
+        (root / 'data').mkdir()
+        with closing(sqlite3.connect(root / 'data' / 'jewel.db')) as db, db:
+            db.execute('CREATE TABLE auth_sessions(user_id TEXT NOT NULL)')
+            db.execute('INSERT INTO auth_sessions VALUES (?)', (ADMIN,))
+            db.execute('CREATE TABLE audit_log(id INTEGER PRIMARY KEY, event TEXT NOT NULL)')
+            db.executemany('INSERT INTO audit_log(event) VALUES (?)',
+                           [(json.dumps(event),) for event in [dict(event='server.install_node'), *events]])
+        # Keep the real read-only audit check, without sockets, threads, Git or guests.
+        api, ui = Mock(), Mock()
+        stack.enter_context(patch.multiple(
+            cluster, Fixture=Mock(return_value=nullcontext(Mock(server_port=8080))),
+            controller=Mock(return_value=nullcontext((api, 3000, CANARY))), repository=Mock(return_value=nullcontext()),
+            mobile=Mock(return_value=nullcontext(ui)),
+            threading=Mock(), enroll=Mock(return_value=(runners, SERVER)), capacity=Mock(),
+            secrets=Mock(token_hex=Mock(return_value='f' * 64))))
+        cluster.threading.Thread.return_value.is_alive.return_value = False
+        return root, api, ui
+
+    def preparation(self):
+        return [dict(event='server.prepare_worker', server_id='trusted-c', actor=ADMIN, outcome=stage)
+                for stage in ('checking_platform', 'started', 'prepared')]
+
+    def test_cluster_rejects_invalid_preparation_before_repository(self):
+        import demo_worker_cluster as cluster
+
+        check, start, ready = self.preparation()
+        for fault, events in [('missing', [check, start]), ('duplicate', [check, start, ready, ready]),
+                              ('order', [start, check, ready]), ('actor', [check, start, dict(ready, actor=OTHER)]),
+                              ('server', [check, start, dict(ready, server_id='worker-a')]),
+                              ('blocked', [check, start, dict(ready, outcome='sandbox_unavailable')])]:
+            with self.subTest(fault=fault), ExitStack() as stack:
+                runners = dict(report='trusted-c')
+                root, api, _ = self.cluster_fixture(stack, runners, events)
+                with self.assertRaises(AssertionError):
+                    cluster.exercise(root, [Mock() for _ in range(4)], '0' * 64)
+                cluster.repository.assert_not_called()
+                cluster.capacity.assert_called_once_with(api, runners)  # finish_session only
+                api.assert_called_once_with('auth/logout', {}, 204)
+                self.assertNotIn('Worker preparation:', self.output.getvalue())
+
     def test_cluster_requires_both_w8_checks_before_deployment(self):
         import demo_worker_cluster as cluster
 
         guests = [Mock() for _ in range(4)]
         runners = dict(linux='worker-a', secondary='worker-d', report='trusted-c')
-        receipt, api, ui = object(), Mock(), Mock()
+        receipt = object()
         for failure, steps in (('verify', 2), ('inspect_artifact', 3), ('recheck', 4), ('deploy', 5),
                                ('exercise_rollback', 6), ('inspect_investigation', 7), (None, 7)):
             with self.subTest(failure=failure), ExitStack() as stack:
@@ -203,14 +249,8 @@ class Release(unittest.TestCase):
                 flow.deploy.return_value = DEPLOYMENT
                 if failure:
                     getattr(flow, failure).side_effect = RuntimeError('W8 failed')
-                # Exercise the real orchestration with no sockets, threads, Git or guests.
-                stack.enter_context(patch.multiple(
-                    cluster, Fixture=Mock(return_value=nullcontext(Mock(server_port=8080))),
-                    controller=Mock(return_value=nullcontext((api, 3000, CANARY))), repository=Mock(return_value=nullcontext()),
-                    mobile=Mock(return_value=nullcontext(ui)),
-                    threading=Mock(), enroll=Mock(return_value=(runners, SERVER)), capacity=Mock(),
-                    secrets=Mock(token_hex=Mock(return_value='f' * 64))))
-                cluster.threading.Thread.return_value.is_alive.return_value = False
+                root, api, ui = self.cluster_fixture(stack, runners, self.preparation())
+                database = root / 'data' / 'jewel.db'
                 stack.enter_context(patch('demo_worker_merge.merge', flow.merge))
                 stack.enter_context(patch('demo_worker_verify.verify', flow.verify))
                 stack.enter_context(patch.object(cluster, 'inspect_artifact', flow.inspect_artifact))
@@ -219,7 +259,7 @@ class Release(unittest.TestCase):
                 stack.enter_context(patch.object(cluster, 'exercise_rollback', flow.exercise_rollback))
                 stack.enter_context(patch.object(cluster, 'inspect_investigation', flow.inspect_investigation))
                 with self.assertRaisesRegex(RuntimeError, 'W8 failed') if failure else nullcontext():
-                    cluster.exercise(Path('.'), guests, '0' * 64)
+                    cluster.exercise(root, guests, '0' * 64)
                 create, bind, dispatch, check, inspect, approve, team, land = flow.merge.call_args.args[-8:]
                 self.assertIs(create.func, cluster.create_task)
                 self.assertIs(bind.func, cluster.bind_target)
@@ -228,23 +268,22 @@ class Release(unittest.TestCase):
                 self.assertEqual(dispatch.args, create.args)
                 self.assertIs(check.func, cluster.start_check)
                 self.assertEqual(check.args, create.args)
-                self.assertEqual(create.args, (api, Path('data/jewel.db'), 3000, CANARY, inspect.args[2]))
+                self.assertEqual(create.args, (api, database, 3000, CANARY, inspect.args[2]))
                 self.assertIs(inspect.func, cluster.inspect_review)
                 self.assertEqual(inspect.args[:2], (3000, CANARY))
                 self.assertIs(approve.func, cluster.approve_pr)
-                self.assertEqual(approve.args, (api, Path('data/jewel.db'), 3000, CANARY, inspect.args[2]))
+                self.assertEqual(approve.args, (api, database, 3000, CANARY, inspect.args[2]))
                 self.assertIs(team.func, cluster.team_approval)
                 self.assertEqual(team.args, (api, None, 3000, inspect.args[2]))
                 self.assertIs(land.func, cluster.land_pr)
-                self.assertEqual(land.args, (api, None, Path('data/jewel.db'), 3000, CANARY, inspect.args[2]))
+                self.assertEqual(land.args, (api, None, database, 3000, CANARY, inspect.args[2]))
                 expected = [call.merge(api, None, 'http://127.0.0.1:8080', 'f' * 64, runners, SERVER,
                                        create, bind, dispatch, check, inspect, approve, team, land),
                             call.verify(api, RUN, BASE, MERGED, runners, 'f' * 64, receipt),
                             call.inspect_artifact(api, 3000, CANARY, inspect.args[2], dict(id='linux'), MERGED, guests[:-1]),
                             call.recheck(api, receipt), call.deploy(api, BOUND, BASE, MERGED, guests[-1]),
                             call.exercise_rollback(api, None, runners, SERVER, guests[-1], RUN, MERGED, DEPLOYMENT, ui),
-                            call.inspect_investigation(api, None, 3000, CANARY, inspect.args[2], guests[-1], evidence,
-                                                       Path('data/jewel.db'))]
+                            call.inspect_investigation(api, None, 3000, CANARY, inspect.args[2], guests[-1], evidence, database)]
                 self.assertEqual(flow.method_calls, expected[:steps])
                 self.assertEqual(cluster.mobile.call_count, int(steps >= 6))
                 if not failure:

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import type { Metadata, Viewport } from "next";
+import { BOOTSTRAP_TIMEOUT_MS } from "../bootstrap";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -26,10 +27,11 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
               if (localStorage.jewel_theme === 'dark') html.dataset.theme = 'dark';
               const token = localStorage.getItem('jewel_token');
               if (!token || location.pathname !== '/') return;
+              const signal = AbortSignal.timeout(${BOOTSTRAP_TIMEOUT_MS});
               const pending = fetch('/api/v1/bootstrap', {
-                headers: {authorization: 'Bearer ' + token}, signal: AbortSignal.timeout(12000)
+                headers: {authorization: 'Bearer ' + token}, signal
               }).catch(() => null);
-              window.jewelBootstrap = current => current === token ? pending : null;
+              window.jewelBootstrap = current => current === token ? {pending, signal} : null;
             } catch {}
           })();`,
           }}

@@ -914,7 +914,7 @@ def check_quick_search(page, admin):
     picker = page.locator('main > header select').first
     expect(page.locator('#view h1')).to_be_visible()
     bundle, = [p.name for p in (ROOT / 'web/dist/_next/static/chunks').glob('*.js')
-               if b'aria-activedescendant' in p.read_bytes() and b'quickLimit' in p.read_bytes()]
+               if b'aria-activedescendant' in p.read_bytes() and b'("quickLimit",' in p.read_bytes()]
     assert bundle not in (ROOT / 'web/dist/index.html').read_text(encoding='utf8')
     assert not page.evaluate('name=>performance.getEntriesByType("resource").some(r=>r.name.includes(name))', bundle)
     listing = page.locator('#quick-results')
@@ -1099,10 +1099,20 @@ def check_lazy_routes(page):
     files = ROOT / 'web/dist/_next/static/chunks'
     initial = (ROOT / 'web/dist/index.html').read_text(encoding='utf8')
 
-    # The global and repository run lists share one deferred view. Exclude
-    # the first-load language catalogs, which also contain the message key.
-    runs, = [p.name for p in files.glob('*.js') if p.name not in initial and b'taskStatusOrRunId' in p.read_bytes()]
-    route = base + '/_next/static/chunks/' + runs + '*'
+    def chunk(*markers):
+        matches = []
+        for path in files.glob('*.js'):
+            source = path.read_bytes()
+            if all(marker in source for marker in markers):
+                matches.append(path.name)
+        assert len(matches) == 1, (markers, matches)
+        filename, = matches
+        assert filename not in initial, filename
+        return base + '/_next/static/chunks/' + filename + '*'
+
+    # Match translation calls: the deferred workspace catalog also lists
+    # the keys for both views, but never calls the translator.
+    route = chunk(b'("taskStatusOrRunId")')
     page.route(route, lambda r: r.fulfill(status=404, body=''))
     page.goto(base + '/#/runs')
     expect(alert).to_be_visible(timeout=10000)
@@ -1111,9 +1121,7 @@ def check_lazy_routes(page):
     expect(page.get_by_role('textbox', name=m['filterRuns'], exact=True)).to_be_visible()
     print('Deferred run list: missing script and explicit refresh recovery OK')
 
-    dashboard, = [p.name for p in files.glob('*.js') if p.name not in initial and b'needsAttention' in p.read_bytes()
-                  and b'recentDeployments' in p.read_bytes()]
-    route = base + '/_next/static/chunks/' + dashboard + '*'
+    route = chunk(b'("needsAttention")', b'("recentDeployments")')
     page.route(route, lambda r: r.fulfill(status=404, body=''))
     page.goto(base + '/#/')
     expect(alert).to_be_visible(timeout=10000)
@@ -1122,11 +1130,6 @@ def check_lazy_routes(page):
     expect(page.locator('#view h1')).to_have_text(m['dashboard'])
     expect(page.get_by_role('heading', name=m['recentRuns'], exact=True)).to_be_visible()
     print('Deferred dashboard: missing script and explicit refresh recovery OK')
-
-    def chunk(marker):
-        filename, = [p.name for p in files.glob('*.js') if marker in p.read_bytes()]
-        assert filename not in initial
-        return base + '/_next/static/chunks/' + filename + '*'
 
     pool = chunk(b'/node-update')
     form = chunk(b'/api/v1/servers/identity')

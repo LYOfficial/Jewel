@@ -73,6 +73,7 @@ fn accounts_and_servers(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(server_rotation::handle).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(server_revocation::handle).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(enrollment::install_node).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(enrollment::prepare_worker).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(enrollment::update_node).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(server_docker).layer(DefaultBodyLimit::max(4096)))
         .routes(

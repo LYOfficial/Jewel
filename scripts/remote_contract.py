@@ -10,7 +10,9 @@ from urllib.request import Request, urlopen
 # SSH worker and a deployment Engine can supply their success receipts.
 SSH = {'probe', 'install-node', 'node-update', 'key-rotation', 'revoke'}
 ENGINE = {'docker'}
-REMOTE = SSH | ENGINE
+# The isolated KVM guest exercises privileged package installation. Compose
+# does not have to grant sudo to any of its ordinary SSH accounts.
+REMOTE = SSH | ENGINE | {'prepare-worker'}
 ARTIFACTS = {'upload': ('/api/v1/jobs/{id}/artifacts', 'post'),
              'download': ('/api/v1/jobs/{id}/artifacts/{digest}', 'get')}
 EXECUTION = {'execute': ('/api/v1/jobs/{id}/execute', 'post')}

@@ -31,6 +31,26 @@ for (const locale of ["zh-TW", "en"]) {
 }
 console.log(`Verified ${Object.keys(reference.signature).length} messages and placeholders in all three languages`);
 
+// These messages must work before the workspace module arrives, including
+// when it fails. Keep shared messages here so later pages can reuse them.
+const loginKeys = new Set([
+  // LoginPage, language selection and offline recovery
+  "signInToJewel", "useYourLocalAdministratorAccountChangeYour", "username", "password", "signIn",
+  "useADeploymentToken", "tokenAccessIsIntendedForAutomationAnd", "language", "loginOffline",
+  "appOffline", "appReconnect", "retry",
+  // TokenModal and PageBoundary
+  "connectToJewelApi", "enterTheBearerTokenGeneratedDuringDeployment", "deploymentToken",
+  "close", "cancel", "saveAndConnect", "pageLoadFailed", "workspaceCatalogFailed", "refresh",
+  // OAuth login, registration, redirect validation and callback
+  "providerLogin", "providerRegister", "registrationHelp", "authorizationFailed",
+  "startAuthorizationFromTheJewelAddressConfigured", "authorizationWasCancelledOrExpiredTryAgain",
+  // Session and resource errors. Application evaluates both feedback hooks
+  // before it can return the loading screen, even for a deep link.
+  "sessionChanged", "logoutUnconfirmed", "signInFailed", "signInWithAnAdministratorAccountOr",
+  "couldNotLoadDataTryAgain", "apiRequestFailed", "operationFailed", "streamStopped",
+]);
+for (const key of loginKeys) assert.equal(typeof reference.messages[key], "string", `Unknown login message: ${key}`);
+
 // Give gzip separate columns for the base text and repeated-character masks.
 // All positions follow the reference keys, regardless of source file order.
 function pack(values) {
@@ -49,15 +69,24 @@ function pack(values) {
   });
   return { separator, repeat, keys: keys.join(separator), zh: zh.join(separator), tw: paired.join(separator), en: en.join(separator) };
 }
-if (process.argv.includes("--pack")) {
-  const groups = {
-    messages: pack(translations.map(({ terms, errors, ...messages }) => messages)),
-    terms: pack(translations.map((t) => t.terms)),
-    errors: pack(translations.map((t) => t.errors)),
-  };
-  // Keep each language's UI strings, terms and errors adjacent in the gzip window.
+function writeCatalog(name, groups) {
+  // Keep each language's strings adjacent in the gzip window.
   const packed = Object.fromEntries(Object.keys(groups.messages).map((key) => [
     key, Object.fromEntries(Object.entries(groups).map(([name, fields]) => [name, fields[key]])),
   ]));
-  writeFileSync(new URL("../src/i18n/catalog.generated.json", import.meta.url), JSON.stringify(packed));
+  writeFileSync(new URL(`../src/i18n/${name}.generated.json`, import.meta.url), JSON.stringify(packed));
+}
+if (process.argv.includes("--pack")) {
+  const messages = translations.map(({ terms, errors, ...rest }) => Object.entries(rest));
+  const packMessages = (login) => pack(messages.map((entries) =>
+    Object.fromEntries(entries.filter(([key]) => loginKeys.has(key) === login)),
+  ));
+  writeCatalog("login", {
+    messages: packMessages(true),
+    errors: pack(translations.map((t) => t.errors)),
+  });
+  writeCatalog("catalog", {
+    messages: packMessages(false),
+    terms: pack(translations.map((t) => t.terms)),
+  });
 }

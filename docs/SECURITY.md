@@ -37,6 +37,23 @@ independent of human sessions. Dedicated key rotation and removal also check
 the exact login before reading encrypted keys and at every durable transition,
 including after SSH authentication and before editing `authorized_keys`.
 
+For a root SSH worker, protect the controller and its managed key as root
+access to the host. Restrict management rights and trust the host OS, APT
+sources and bundled node. Only a human superadmin can explicitly prepare an
+idle, unschedulable worker. The controller checks the host pin, role, key,
+session and dispatch state both before connecting and after verifying the
+installed node digest. The fixed SSH script accepts no caller-supplied command,
+package, user or path. Preparation and subsequent capability checks are audited.
+
+The Linux worker entry point verifies the root-owned identity marker, system
+UID/GID, private home and non-login shell before starting runtime threads. It
+sets `no_new_privs`, clears supplementary groups, changes real, effective and
+saved IDs and replaces the environment. Each root worker channel requires an
+explicit positive `worker.identity` response before workload RPCs. Old nodes
+and missing identities only allow diagnostics; malformed replies fail closed.
+Sandbox checks run as the execution account. This mode does not apply to
+deployment servers. Keep trusted workers separate from ordinary workers.
+
 The disposable Compose acceptance run checks its own generated credentials and
 fixture markers in API responses, joined job logs, checkpoints, service logs,
 SQLite/WAL and node user/temporary files. It also checks for persistent Docker

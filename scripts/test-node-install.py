@@ -8,6 +8,7 @@ import hashlib
 import os
 from pathlib import Path
 import runpy
+import select
 import struct
 import subprocess
 import sys
@@ -63,11 +64,42 @@ def expect_publications(binary, count):
     assert changes == [moved_to] * count, changes
 
 
+@contextmanager
+def busy_node(node):
+    # Run the copied inode with a known invocation name. A multicall binary
+    # can select a different command when argv[0] is the fixture's filename.
+    echo = 'while IFS= read -r line; do printf "%s\\n" "$line" || exit 1; done'
+    with subprocess.Popen(['sh', '-c', echo], executable=node, bufsize=0,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            before = b'before replacement\n'
+            assert child.stdin.write(before) == len(before)
+            deadline = time.monotonic() + 5
+            reply = b''
+            while len(reply) < len(before):
+                ready = select.select([child.stdout], [], [], max(0, deadline - time.monotonic()))[0]
+                assert ready, 'busy fixture timed out before replacement'
+                chunk = child.stdout.read(len(before) - len(reply))
+                assert chunk, ('busy fixture exited before replacement', child.poll())
+                reply += chunk
+            assert reply == before and child.poll() is None, ('before replacement', reply, child.returncode)
+            yield
+            after = b'after replacement\n'
+            output, errors = child.communicate(after, timeout=5)
+            assert child.returncode == 0, ('after replacement', child.returncode)
+            assert output == after and not errors, ('after replacement', output, len(errors))
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.communicate(timeout=5)
+
+
 def exercise_busy_fixture(folder):
     simulate = runpy.run_path(str(Path(__file__).with_name('test-enroll.py')))['simulate_old_node']
     node = folder / 'jewel-node'
     source = folder / 'jewel-node.offline'
-    data = Path('/bin/cat').read_bytes() + bytes(1048576)
+    data = Path('/bin/sh').read_bytes() + bytes(1048576)
+    assert data.startswith(b'\x7fELF')
 
     def compose(host, *args, user):
         assert host == 'sshd-worker' and user == 'jewel' and args[:3] == ('python3', '-I', '-c')
@@ -77,7 +109,7 @@ def exercise_busy_fixture(folder):
         node.write_bytes(data)
         node.chmod(0o700)
         original = node.stat().st_ino
-        with subprocess.Popen([node], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        with node.open('rb') as held, busy_node(node):
             try:
                 with node.open('ab'):
                     raise AssertionError('Expected a busy executable')
@@ -97,14 +129,14 @@ def exercise_busy_fixture(folder):
                 simulate(compose, 'sshd-worker', str(node), sha(data), offline=offline)
             assert node.stat().st_ino != original and node.stat().st_mode & 0o7777 == 0o700
             assert node.read_bytes() == data + (b'offline-test' if offline else b'demo')
-            assert child.communicate(b'still running', timeout=5)[0] == b'still running' and child.returncode == 0
+            assert os.fstat(held.fileno()).st_nlink == 0 and held.read() == data
         if offline:
             assert source.read_bytes() == data and source.stat().st_nlink == 1
             assert source.stat().st_mode & 0o7777 == 0o600
             source.unlink()
         node.unlink()
         assert not list(folder.iterdir())
-    print('Node demo fixture: busy executable preserved, atomic replacement and offline source protection OK')
+    print('Node demo fixture: same process replied before and after atomic replacement, offline source protected OK')
 
 
 def exercise(script, home):

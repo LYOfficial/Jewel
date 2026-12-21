@@ -158,7 +158,7 @@ class CheckAudit(unittest.TestCase):
             self.reject(f'INSERT INTO {table} SELECT * FROM {table}')
         for table in UNUSED:
             self.reject(f'INSERT INTO {table} VALUES (?)', OTHER)
-        for field in 'run_id actor attempt pr_id failures due outcome'.split():
+        for field in ('run_id', 'actor', 'attempt', 'pr_id', 'failures', 'due', 'outcome'):
             self.reject(f'UPDATE merge_check_subscriptions SET {field}=?', OTHER)
 
     def test_audit_and_batch(self):
@@ -181,11 +181,11 @@ class CheckAudit(unittest.TestCase):
         self.reject("UPDATE audit_log SET event=CAST('private-canary'||x'ff' AS TEXT)")
 
     def test_job_and_association(self):
-        for field in 'job_id pr_id source_oid target_oid path instance'.split():
+        for field in ('job_id', 'pr_id', 'source_oid', 'target_oid', 'path', 'instance'):
             self.reject(f'UPDATE workflow_checks SET {field}=?', OTHER)
-        for field in ('id run_id workflow_name trust_level created_at commands env needs step_env matrix required_labels '
-                      'workflow_deadline timeout_minutes max_attempts delegated_by run_oid schedule_oid scheduled_at '
-                      'push_oid push_branch').split():
+        for field in ('id', 'run_id', 'workflow_name', 'trust_level', 'created_at', 'commands', 'env', 'needs',
+                      'step_env', 'matrix', 'required_labels', 'workflow_deadline', 'timeout_minutes', 'max_attempts',
+                      'delegated_by', 'run_oid', 'schedule_oid', 'scheduled_at', 'push_oid', 'push_branch'):
             self.reject(f'UPDATE jobs SET {field}=?', 'private-canary')
         self.reject('UPDATE jobs SET job_key=?', OTHER + ':rework')
         self.reject('UPDATE jobs SET job_key=?', BATCH + ':other')

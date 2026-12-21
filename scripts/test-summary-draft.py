@@ -119,6 +119,7 @@ def exercise(page, directory, admin, password):
         assert not slots()
         activate(save)
         ready()
+        expect(restore).to_be_focused()
         (key, value), = slots()
         assert value and all(s not in key + value for s in (token, admin, 'summary-8127', 'summary-9258'))
         assert page.evaluate('JSON.stringify(localStorage)') == local
@@ -126,6 +127,18 @@ def exercise(page, directory, admin, password):
 
     def resume(ident, text=BODY):
         ready()
+        # Observe the first committed restoration, before any later animation
+        # frame can hide a failed focus attempt on the disabled editor.
+        body.evaluate('''textarea => {
+            const panel = document.querySelector('[data-summary-draft]');
+            window.summaryFocus = null;
+            const observer = new MutationObserver(() => {
+                if (panel.dataset.summaryDraft !== 'restored' || textarea.disabled) return;
+                window.summaryFocus = document.activeElement === textarea;
+                observer.disconnect();
+            });
+            observer.observe(panel.parentElement, {attributes:true, subtree:true});
+        }''')
         endpoint = root + 'pull-requests/' + ident
         with (page.expect_response(endpoint) as current, page.expect_response(endpoint + '/diff') as diff):
             activate(restore)
@@ -134,6 +147,7 @@ def exercise(page, directory, admin, password):
         state('restored')
         expect(panel.get_by_role('status')).to_have_text(m['summaryDraftRestored'])
         expect(body).to_be_focused()
+        assert page.evaluate('window.summaryFocus') is True
         expect(body).to_have_value(text)
         expect(send).to_be_enabled()
         blocked(approve, changes)
@@ -141,6 +155,7 @@ def exercise(page, directory, admin, password):
     def remove():
         activate(discard)
         state('none')
+        expect(body).to_be_focused()
         assert not slots()
 
     def publish(ident, text, *, lose=False):

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 "use client";
 
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { asError, useErrorText, useFeedback, useLanguage } from "../i18n";
 import ApprovalList from "./ApprovalList";
 import { Icon } from "./Icon";
@@ -172,6 +172,17 @@ export default function PullRequestPage({
   } : undefined;
   const summary = useSummaryDraft(draftId, scope);
   const working = busy || summary.working;
+  const focusAfterDraft = useRef<"editor" | "restore" | null>(null);
+  // An animation frame can fire before React re-enables the editor. Focus only
+  // once, in the commit that applies the successful draft action to this PR.
+  useLayoutEffect(() => {
+    const target = focusAfterDraft.current;
+    if (!target || working) return;
+    focusAfterDraft.current = null;
+    if (!draftId || changing || editing || summary.status === "uncertain") return;
+    if (target === "editor") editor.current?.focus();
+    else editor.current?.parentElement?.querySelector<HTMLButtonElement>('[data-testid="summary-draft-restore"]')?.focus();
+  });
   useEffect(() => {
     if (!auto || !open || !pullRequestId || working || editing) return;
     let stopped = false;
@@ -233,9 +244,9 @@ export default function PullRequestPage({
     if (!scope || locked || editing || changing || preventComment || !["none", "ready"].includes(summary.status)) return;
     setActionError(null);
     if (await summary.save({ source: scope.source, target: scope.target, revision: scope.revision, body: comment })) {
+      focusAfterDraft.current = "restore";
       setComment("");
       setRestored(false);
-      requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('[data-testid="summary-draft-restore"]')?.focus());
     }
   };
   const restoreSummary = () => {
@@ -243,9 +254,9 @@ export default function PullRequestPage({
     setActionError(null);
     void summary.restore(verifyDraft, (draft) => {
       if (!editor.current || editor.current.value) return;
+      focusAfterDraft.current = "editor";
       setRestored(true);
       setComment(draft.body);
-      requestAnimationFrame(() => editor.current?.focus());
     });
   };
   const decide = async (decision: string, command?: string) => {
@@ -592,10 +603,10 @@ export default function PullRequestPage({
                   restore={restoreSummary}
                   discard={() => {
                     if (!summary.discard()) return;
+                    focusAfterDraft.current = "editor";
                     if (restored) setComment("");
                     setRestored(false);
                     setActionError(null);
-                    requestAnimationFrame(() => editor.current?.focus());
                   }}
                   failure={summary.failure}
                 />

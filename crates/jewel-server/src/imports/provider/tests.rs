@@ -3,6 +3,35 @@ use super::*;
 use jewel_store::imports::ImportAuthorization;
 use std::cell::Cell;
 
+#[test]
+fn provider_retry_headers_distinguish_denials_and_exhaustion() {
+    let mut h = HeaderMap::new();
+    let denied = StatusCode::FORBIDDEN;
+    let busy = StatusCode::TOO_MANY_REQUESTS;
+    let now = 1_700_000_000;
+    assert_eq!(retry_delay(denied, &h, 0, now), None);
+    assert_eq!(retry_delay(busy, &h, 2, now), Some(8));
+    h.insert("x-ratelimit-reset", "1700000060".parse().unwrap());
+    h.insert("retry-after", "-1".parse().unwrap());
+    assert_eq!(retry_delay(denied, &h, 0, now), None);
+    assert_eq!(retry_delay(busy, &h, 0, now), Some(60));
+    h.insert(
+        "retry-after",
+        "Tue, 14 Nov 2023 22:13:30 GMT".parse().unwrap(),
+    );
+    assert_eq!(retry_delay(denied, &h, 0, now), Some(10));
+    h.insert("x-ratelimit-remaining", "0".parse().unwrap());
+    assert_eq!(retry_delay(denied, &h, 0, now), Some(60));
+    assert_eq!(retry_delay(StatusCode::UNAUTHORIZED, &h, 0, now), None);
+    assert_eq!(retry_delay(StatusCode::OK, &h, 0, now), None);
+    h.remove("retry-after");
+    assert_eq!(retry_delay(denied, &h, 0, now), Some(60));
+    h.insert("retry-after", "0".parse().unwrap());
+    assert_eq!(retry_delay(busy, &h, 0, now + 61), Some(1));
+    h.insert("retry-after", "18446744073709551616".parse().unwrap());
+    assert_eq!(retry_delay(busy, &h, 0, now), Some(u64::MAX));
+}
+
 fn grant(access: &str, expires: Option<i64>) -> Grant {
     Grant {
         info: ImportAuthorization {

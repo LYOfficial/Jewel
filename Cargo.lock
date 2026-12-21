@@ -1658,6 +1658,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac",
+ "httpdate",
  "instant-acme",
  "jewel-actions",
  "jewel-agent-bridge",

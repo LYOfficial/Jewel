@@ -3622,7 +3622,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
             for table in ['import_jobs', 'import_items', 'import_queue', 'import_results']:
                 assert not db.execute('SELECT 1 FROM '+table).fetchall()
             db.execute('DROP TRIGGER reject_import')
-            Forge.pause = True
+            Forge.pause, Forge.retry_after = True, 30
             ticket = call(base, submit, 202)
             assert ticket['confirmation'] == submit['confirmation']
             job = ticket['id']
@@ -3634,7 +3634,12 @@ def exercise(spec, directory, admin, extra_secrets, password):
                 call(cancel, method='POST', token=token, status=status)
                 call(events, token=token, status=status)
             reader = session()
-            imports['wait'](path, admin, lambda j: '限流' in (j['cursor'] or ''))
+            paused = imports['wait'](path, admin, lambda j: bool(j.get('rate_limits')))
+            delays = paused['job']['rate_limits']
+            delay, = delays
+            assert set(delay) == {'item_id', 'retry_at'} and delay['item_id'] == paused['items'][0]['item']['id']
+            assert type(delay['retry_at']) is int and delay['retry_at'] > datetime.now(timezone.utc).timestamp()
+            assert call(path)['job']['rate_limits'] == call(base)['items'][0]['rate_limits'] == delays
             url = api.__globals__['base']+'/api/v1/'+events
             op = spec['paths']['/api/v1/import-jobs/{id}/events']['get']
             schema = op['responses']['200']['content']['text/event-stream']['schema']
@@ -3661,6 +3666,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
                 row = json.loads(fields['data'])
                 assert row.pop('sequence') == int(fields['id']) == 42 and row['id'] == job
                 check(spec['components']['schemas']['ImportJobRecord'], row, 'import event')
+                assert row['rate_limits'] == delays
                 seen.add(op['operationId'])
                 call('auth/logout', status=204, token=reader, method='POST')
                 assert response.readline() == b''
@@ -3668,12 +3674,15 @@ def exercise(spec, directory, admin, extra_secrets, password):
                 WHEN NEW.event->>'$.event'='import.finished' BEGIN SELECT RAISE(ABORT,'fixture'); END;""")
             call(cancel, method='POST', status=500)
             assert db.execute('SELECT job_id FROM import_queue').fetchall() == [(job,)]
+            assert call(path)['job']['rate_limits'] == delays
             db.execute('DROP TRIGGER reject_cancel')
             call(cancel, method='POST', status=204)
             call(cancel, method='POST', status=409)
-            assert call(path)['job']['state'] == 'cancelled'
+            stopped = call(path)['job']
+            assert stopped['state'] == 'cancelled' and 'rate_limits' not in stopped
+            assert not db.execute('SELECT 1 FROM import_rate_limits').fetchall()
             assert not db.execute('SELECT 1 FROM import_queue').fetchall()
-        Forge.pause = False
+        Forge.pause, Forge.retry_after = False, 1
         selection['name'] = 'from-github-complete'
         ticket = call(base, dict(plan, confirmation=call(preview, plan)['confirmation']), 202)
         path = base+'/'+ticket['id']

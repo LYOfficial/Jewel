@@ -410,6 +410,8 @@
   "gitOnly": "僅 Git",
   "oneTimeImportWorkflowsReviewsAndDeployments": "一次性遷入，不觸發工作流、審校和部署。限流時將等待後重試。維基、發行版、LFS 物件與機密不會遷入。",
   "importCounts": "遷入 {0} · 跳過 {1} · 失敗 {2}",
+  "importRateLimit": "讀取歷史時遇到限流。下次嘗試時間：",
+  "importWaiting": "因限流等待的倉庫：{0}",
   "viewRepository": "檢視倉庫 →",
   "branchesAndTags": "個分支和標籤 ·",
   "commits": "次提交 ·",

@@ -1164,6 +1164,25 @@ cancel stops unfinished work and keeps committed repositories. If actual
 sizes exceed the batch estimate, the first transfer that cannot fit fails
 with `import_size_limit`. Which repository finishes first is unspecified.
 
+If GitHub or Gitee limits requests for issues, pull requests or comments,
+open the import report to see each affected destination and the earliest
+next attempt in local time. A waiting repository keeps its parallel slot.
+Other active repositories can continue. Jewel saves the deadline in SQLite
+and checks it before contacting that source after a restart. Cached history
+pages are reused. A restart rechecks the provider account and source before
+continuing. Keep the server clock synchronized. Older binaries ignore the
+deadline, so finish or cancel active imports before downgrading.
+
+HTTP 429 or 403 with a valid `Retry-After` or zero remaining quota can
+trigger a wait. Jewel reads `Retry-After` in seconds or HTTP date format,
+and `X-RateLimit-Reset` in Unix seconds. With zero quota it honors the later
+deadline. Without a usable time the delays are 2, 4 and 8 seconds. Stored
+deadlines round up to the next second. A delay above one day or exhaustion
+of the four request attempts in a page read fails the item. A restart starts
+a new read, still subject to the original job timeout. A job can time out
+before the indicated retry. Cancelling discards pending retries. Discovery,
+preview, account checks and Git transfers do not create history retry records.
+
 `JEWEL_IMPORT_MAX_MIB` (1024) limits the declared and staged Git size;
 `JEWEL_IMPORT_BATCH_MIB` (4096) limits both the batch estimate and the sum
 of the latest sampled Git file lengths and completed imports. Each transfer

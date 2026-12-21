@@ -410,6 +410,8 @@
   "gitOnly": "Git only",
   "oneTimeImportWorkflowsReviewsAndDeployments": "One-time import. Workflows, reviews and deployments will not run. Rate-limited requests retry automatically. Wikis, releases, LFS objects and secrets are excluded.",
   "importCounts": "Imported {0} · Skipped {1} · Failed {2}",
+  "importRateLimit": "Rate limit reached while reading history. Next attempt:",
+  "importWaiting": "Rate-limited repositories: {0}",
   "viewRepository": "View repository →",
   "branchesAndTags": " branches and tags · ",
   "commits": " commits · ",

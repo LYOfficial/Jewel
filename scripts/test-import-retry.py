@@ -203,7 +203,7 @@ def check_race(directory, token, admin, original, plan, body):
     # Let another request commit while this one is already querying /user.
     # Recover its ID from the old report before looking at the winning ticket.
     tickets = []
-    Forge.pause_team, Forge.retry_after = True, 90
+    Forge.pause_team, Forge.retry_after = True, 4  # Persisted across the restart below.
     BaseForge.on_account = lambda: tickets.append(submit(body, token))
     api(JOBS, body, token, 409)
     receipt = report(parent, token)

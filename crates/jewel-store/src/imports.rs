@@ -11,11 +11,13 @@ use uuid::Uuid;
 
 mod grants;
 mod quota;
+mod rate;
 mod retry;
 pub const OCCUPIED_DESTINATION: &str = "occupied import destination";
 pub(super) use grants::diagnose;
 pub use grants::{Credential, Grant, GrantOwner, GrantToken, ImportAuthorization};
 pub use quota::{IMPORT_QUOTA_EXCEEDED, IMPORT_QUOTA_UNKNOWN};
+pub use rate::ImportRateLimit;
 
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     sqlx::raw_sql("CREATE TABLE IF NOT EXISTS import_queue (
@@ -57,6 +59,7 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
         FROM issues i JOIN repositories r ON i.repository_id=r.id LEFT JOIN import_attribution a ON a.local_id=i.id;
         CREATE VIEW IF NOT EXISTS forge_comments AS SELECT c.*,a.* FROM issue_comments c LEFT JOIN import_attribution a ON a.local_id=c.id;")
         .execute(pool).await?;
+    rate::migrate(pool).await?;
     grants::migrate(pool).await
 }
 
@@ -248,7 +251,18 @@ impl Store {
     ) -> Result<Vec<ImportJobRecord>, StoreError> {
         let mut tx = self.pool.begin().await?;
         human(&mut tx, reader).await?;
-        Ok(sqlx::query_as("SELECT j.* FROM import_jobs j WHERE user_id=? AND EXISTS(SELECT 1 FROM import_items i JOIN import_results r ON i.id=r.item_id WHERE i.job_id=j.id) ORDER BY j.rowid DESC").bind(reader.actor()).fetch_all(&mut *tx).await?)
+        let mut jobs = sqlx::query_as(
+            "SELECT j.* FROM import_jobs j WHERE user_id=? AND EXISTS(
+                SELECT 1 FROM import_items i JOIN import_results r ON i.id=r.item_id WHERE i.job_id=j.id
+             ) ORDER BY j.rowid DESC",
+        )
+        .bind(reader.actor())
+        .fetch_all(&mut *tx)
+        .await?;
+        for job in &mut jobs {
+            rate::attach(&mut tx, job).await?;
+        }
+        Ok(jobs)
     }
 
     pub async fn own_import(
@@ -257,7 +271,9 @@ impl Store {
         id: &str,
     ) -> Result<ImportJobRecord, StoreError> {
         let mut tx = self.pool.begin().await?;
-        own(&mut tx, reader, id).await
+        let mut job = own(&mut tx, reader, id).await?;
+        rate::attach(&mut tx, &mut job).await?;
+        Ok(job)
     }
 
     pub async fn import_report(
@@ -266,7 +282,8 @@ impl Store {
         id: &str,
     ) -> Result<(ImportJobRecord, Vec<ImportResult>), StoreError> {
         let mut tx = self.pool.begin().await?;
-        let job = own(&mut tx, reader, id).await?;
+        let mut job = own(&mut tx, reader, id).await?;
+        rate::attach(&mut tx, &mut job).await?;
         let rows: Vec<ImportItemRecord> =
             sqlx::query_as("SELECT * FROM import_items WHERE job_id=? ORDER BY rowid")
                 .bind(id)

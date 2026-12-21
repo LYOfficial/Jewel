@@ -131,6 +131,42 @@ fn identifier(v: &Value) -> Result<String> {
     Ok(s)
 }
 
+// A normal permission denial must not start a retry. A reset timestamp alone
+// is present even on GitHub responses with quota remaining.
+fn retry_delay(status: StatusCode, headers: &HeaderMap, attempt: u32, now: u64) -> Option<u64> {
+    let field = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let decimal = |v: &str| {
+        (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| v.parse::<u64>().unwrap_or(u64::MAX))
+    };
+    let after = field("retry-after").and_then(|v| {
+        decimal(v).or_else(|| {
+            let date = httpdate::parse_http_date(v).ok()?;
+            Some(
+                date.duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_secs()
+                    .saturating_sub(now),
+            )
+        })
+    });
+    let exhausted = field("x-ratelimit-remaining") == Some("0");
+    if status != StatusCode::TOO_MANY_REQUESTS
+        && !(status == StatusCode::FORBIDDEN && (after.is_some() || exhausted))
+    {
+        return None;
+    }
+    let reset = field("x-ratelimit-reset")
+        .and_then(decimal)
+        .map(|t| t.saturating_sub(now));
+    let delay = if exhausted {
+        after.max(reset)
+    } else {
+        after.or(reset)
+    };
+    Some(delay.unwrap_or(2 << attempt).max(1))
+}
+
 impl Forge {
     pub fn new(provider: ExternalProvider, token: &str) -> Result<Self> {
         ensure!((8..=4096).contains(&token.len()) && token.bytes().all(|c| c.is_ascii_graphic()));
@@ -236,28 +272,25 @@ impl Forge {
             if field("x-github-sso").is_some_and(|s| s.contains("required")) {
                 bail!(Diagnostic("请在 GitHub 为令牌完成该组织的 SAML SSO 授权"))
             }
-            if status == StatusCode::TOO_MANY_REQUESTS
-                || (status == StatusCode::FORBIDDEN
-                    && (field("retry-after").is_some()
-                        || field("x-ratelimit-remaining") == Some("0")))
-            {
-                let reset = field("x-ratelimit-reset")
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .map(|t| t.saturating_sub(jiff::Timestamp::now().as_second()).max(1) as u64);
-                let delay = field("retry-after")
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .or(reset)
-                    .unwrap_or(2 << attempt)
-                    .max(1);
-                if attempt == 3 || (cache.is_none() && delay > 5) {
+            if let Some(delay) = retry_delay(
+                status,
+                headers,
+                attempt,
+                jiff::Timestamp::now().as_second() as u64,
+            ) {
+                if attempt == 3 || delay > 86400 || (cache.is_none() && delay > 5) {
                     bail!(Diagnostic("提供方正在限流，请稍后重试"))
                 }
+                drop(response);
                 if let Some((store, item)) = cache {
+                    store.defer_import_history(item, delay).await?;
+                    wait_for_history(store, item).await?;
                     store
-                        .import_progress(item, &format!("等待限流恢复，预计 {delay} 秒"))
-                        .await?
+                        .import_progress(item, &format!("读取历史 {path}"))
+                        .await?;
+                } else {
+                    sleep(Duration::from_secs(delay)).await;
                 }
-                sleep(Duration::from_secs(delay.min(86400))).await;
                 continue;
             }
             if status == StatusCode::FORBIDDEN {

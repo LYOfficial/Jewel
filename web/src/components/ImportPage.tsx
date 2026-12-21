@@ -5,7 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { subscribe, type ReplayState } from "./replay";
 import type { Api, PullRequest } from "./JewelApp";
 import { useResource } from "./useResource";
-import { count, text, unique, uuid } from "./workflowTriggers";
+import { count, slot, text, unique, uuid } from "./workflowTriggers";
 import { ImportAccess } from "./OAuthPanel";
 import type { ImportGrant } from "./session";
 
@@ -149,6 +149,7 @@ type Job = {
   updated_at: string;
   state: string;
   cursor: string | null;
+  rate_limits?: { item_id: string; retry_at: number }[];
   imported: number;
   skipped: number;
   failed: number;
@@ -279,6 +280,7 @@ function validPreview(
 }
 
 function validJob(j: Job, user?: string) {
+  const limits = j?.rate_limits;
   return (
     !!user &&
     uuid(j?.id) &&
@@ -287,9 +289,30 @@ function validJob(j: Job, user?: string) {
     text(j.created_at) &&
     text(j.updated_at) &&
     (j.cursor === null || typeof j.cursor === "string") &&
+    (limits === undefined ||
+      (j.state === "running" &&
+        Array.isArray(limits) &&
+        limits.length > 0 &&
+        limits.length <= 4 &&
+        limits.every(
+          (l) =>
+            uuid(l?.item_id) &&
+            l.item_id !== j.id &&
+            slot(l.retry_at) &&
+            l.retry_at > 0 &&
+            Object.keys(l).length === 2,
+        ) &&
+        unique(limits.map((l) => l.item_id)))) &&
     [j.imported, j.skipped, j.failed].every(count) &&
-    j.imported + j.skipped + j.failed <= 20 &&
+    j.imported + j.skipped + j.failed + (limits?.length ?? 0) <= 20 &&
     (active(j) || ["cancelled", "succeeded", "failed"].includes(j.state))
+  );
+}
+
+// SSE snapshots carry no item states. An initially queued item may already be running.
+function knownLimits(job: Job, items: Report["items"], source: "report" | "sse") {
+  return (job.rate_limits ?? []).every((l) =>
+    items.some(({ item }) => item.id === l.item_id && (source === "sse" || item.state === "running")),
   );
 }
 
@@ -354,6 +377,7 @@ function validReport(r: Report, id: string, user?: string) {
     }
   }
   if (
+    !knownLimits(job, r.items, "report") ||
     r.items.some(({ item }) => linked.has(item.id)) ||
     !unique(r.items.map(({ item }) => item.id)) ||
     !unique(r.items.map(({ item }) => item.source_url))
@@ -558,13 +582,37 @@ export function ImportPage(props: ImportProps) {
   return <Imports key={`${props.user}:${props.id}`} {...props} />;
 }
 
+// Only expire the displayed waits locally. The stream supplies replacement snapshots.
+function useRateLimits(job?: Job) {
+  const [tick, setTick] = useState(0);
+  const now = Date.now();
+  const limits = job?.rate_limits?.filter((l) => l.retry_at * 1000 > now) ?? [];
+  const next = Math.min(...limits.map((l) => l.retry_at)) * 1000;
+  useEffect(() => {
+    if (!Number.isFinite(next)) return;
+    const timer = window.setTimeout(() => setTick((n) => n + 1), Math.min(next - Date.now(), 2_147_483_647));
+    return () => window.clearTimeout(timer);
+  }, [next, tick]);
+  return limits;
+}
+
+function WaitingCount({ job }: { job: Job }) {
+  const { tr } = useLanguage();
+  const n = useRateLimits(job).length;
+  return n ? <span data-import-waiting={job.id}>{tr("importWaiting", n)}</span> : null;
+}
+
 function Imports({ api, id, user, refresh }: ImportProps) {
-  const { tr, term, time, diagnostic } = useLanguage();
+  const { tr, term, time, diagnostic, locale } = useLanguage();
   function progress(cursor: string) {
     const prefix = cursor.match(/^[^:]+: /)?.[0] ?? "";
     const stage = cursor.slice(prefix.length);
     const delay = stage.match(/^等待限流恢复，预计 (\d+) 秒$/);
-    if (delay) return prefix + tr("rateLimitDelay", delay[1]);
+    if (delay) {
+      // A legacy cursor can outlive the structured wait it described.
+      if (hideWaits || job?.state !== "running" || report?.job.rate_limits || sawLimits) return "";
+      return prefix + tr("rateLimitDelay", delay[1]);
+    }
     const history = stage.match(/^读取历史 (.+)$/);
     if (history) return prefix + tr("readingHistory", history[1]);
     return prefix + diagnostic(stage);
@@ -599,6 +647,7 @@ function Imports({ api, id, user, refresh }: ImportProps) {
   const [preview, setPreview] = useState<Preview>();
   const [stream, setStream] = useState<ReplayState>();
   const [live, setLive] = useState<Job>();
+  const [sawLimits, setSawLimits] = useState(false);
   const [attempt, retry] = useState(0);
   const [uncertain, setUncertain] = useState(false);
   const [expanded, setExpanded] = useState<string>();
@@ -616,7 +665,9 @@ function Imports({ api, id, user, refresh }: ImportProps) {
   const plan = { access, repositories: selected, history, collision };
   const validJobs = useCallback(
     (v: { items: Job[] }) =>
-      Array.isArray(v?.items) && v.items.every((j) => validJob(j, user)) && unique(v.items.map((j) => j.id)),
+      Array.isArray(v?.items) &&
+      v.items.every((j) => validJob(j, user)) &&
+      unique(v.items.flatMap((j) => [j.id, ...(j.rate_limits ?? []).map((l) => l.item_id)])),
     [user],
   );
   const validate = useCallback(
@@ -657,12 +708,14 @@ function Imports({ api, id, user, refresh }: ImportProps) {
       if (!check) void refresh();
       return;
     }
+    if (report.job.rate_limits) setSawLimits(true);
     // A terminal snapshot is a signal to fetch the committed item summaries.
     const stop = subscribe<Job & { sequence: number }>(
       path + "/events",
       0,
       (rows) => {
         const job = rows.at(-1)!;
+        if (rows.some((j) => j.rate_limits)) setSawLimits(true);
         if (active(job)) setLive(job);
         else {
           stop();
@@ -674,12 +727,35 @@ function Imports({ api, id, user, refresh }: ImportProps) {
       (j) =>
         validJob(j, user) &&
         j.id === id &&
+        knownLimits(j, report.items, "sse") &&
         j.provider === report.job.provider &&
         j.created_at === report.job.created_at,
     );
     return stop;
   }, [id, path, refresh, report, reread, user, check]);
   const job = live ?? report?.job;
+  const hideWaits = stream === "stopped" || uncertain;
+  const limits = useRateLimits(hideWaits ? undefined : job);
+  function itemHeading(item: Item) {
+    const wait = limits.find((l) => l.item_id === item.id);
+    const date = wait && new Date(wait.retry_at * 1000);
+    return (
+      <>
+        <b>
+          {item.target_owner}/{item.target_name} · {states[wait ? "running" : item.state]}
+        </b>
+        <small>{item.source_url}</small>
+        {wait && date && (
+          <p role="status" data-import-rate-limit={item.id} className="text-[var(--warn)]">
+            {tr("importRateLimit")}{" "}
+            <time dateTime={date.toISOString()} data-retry-at={wait.retry_at}>
+              {date.toLocaleString(locale)}
+            </time>
+          </p>
+        )}
+      </>
+    );
+  }
   async function advance() {
     if (disabled || pending.current) return;
     if (step === 4 && !confirm(tr("cancelUnpublishedImportsImportedRepositoriesWillBe"))) return;
@@ -1023,17 +1099,14 @@ function Imports({ api, id, user, refresh }: ImportProps) {
             <>
               <p role="status">
                 {term(job.provider)} · {states[job.state]} ·{" "}
-                {job.cursor ? progress(job.cursor) : tr("importCounts", job.imported, job.skipped, job.failed)}
+                {(job.cursor && progress(job.cursor)) || tr("importCounts", job.imported, job.skipped, job.failed)}
               </p>
               {report.items.map(({ item, summary: s, retry }) => (
                 <section
                   key={item.id}
                   className="grid min-w-0 gap-2 rounded-lg bg-[var(--bg2)] p-4 [overflow-wrap:anywhere]"
                 >
-                  <b>
-                    {item.target_owner}/{item.target_name} · {states[item.state]}
-                  </b>
-                  <small>{item.source_url}</small>
+                  {itemHeading(item)}
                   {item.error && <p className="text-[var(--bad)]">{diagnostic(item.error)}</p>}
                   {retry &&
                     (retry.job_id ? (
@@ -1163,6 +1236,7 @@ function Imports({ api, id, user, refresh }: ImportProps) {
               <span>
                 {term(job.provider)} · {time(job.created_at)} · {job.id.slice(-8)}
               </span>
+              {job.rate_limits && <WaitingCount job={job} />}
               {states[job.state]} →
             </a>
           ))}

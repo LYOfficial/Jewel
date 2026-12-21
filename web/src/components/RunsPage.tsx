@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useLanguage } from "../i18n";
 import { Icon } from "./Icon";
-import { RunRow, type DataState } from "./JewelApp";
+import type { DataState } from "./JewelApp";
+import { RunRow } from "./RunRow";
 import { Empty, PageHead } from "./RunShared";
 
 export default function RunsPage({

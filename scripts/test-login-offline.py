@@ -69,6 +69,7 @@ def exercise(page, base, password, lang, touch, *, use_token=False):
     page.context.on('request', observe)
     page.on('pageerror', lambda error: errors.append(type(error).__name__))
     page.goto(url)
+    picker = page.get_by_role('combobox', name=m['language'], exact=True)
     username = page.locator('[autocomplete=username]')
     current = page.locator('[autocomplete=current-password]')
     form = page.locator('form').filter(has=current)
@@ -117,10 +118,28 @@ def exercise(page, base, password, lang, touch, *, use_token=False):
         expect(status).to_be_visible()
         expect(status).to_have_attribute('role', 'status')
         expect(status).to_have_text(m['loginOffline'])
+        return status
+
+    def reconnect(button, *, move_to=None):
+        expect(button).to_be_focused()
+        page.context.set_offline(True)
+        status = notice(form)
+        controls(True)
+        expect(status).to_be_focused()
+        expect(status).to_be_in_viewport()
+        if move_to is not None:
+            move_to.focus()
+            expect(move_to).to_be_focused()
+        anonymous()
+        page.context.set_offline(False)
+        expect(status).to_be_hidden()
+        controls(False)
+        expect(button if move_to is None else move_to).to_be_focused()
+        expect(button if move_to is None else move_to).to_be_in_viewport()
+        anonymous()
 
     controls(False)
     if touch:
-        picker = page.get_by_role('combobox', name=m['language'], exact=True)
         for control in (picker, username, current, sign_in, github, register, opener):
             expect(control).to_be_visible()
             assert control.evaluate('''el => {
@@ -153,6 +172,15 @@ def exercise(page, base, password, lang, touch, *, use_token=False):
     controls(False)
     expect(current).to_be_focused()
     anonymous()
+
+    if not use_token:
+        # Continue from the password field using each restored Tab stop.
+        for control in (sign_in, github, register, opener):
+            page.keyboard.press('Tab')
+            reconnect(control)
+        for target in (username, picker):
+            sign_in.focus()
+            reconnect(sign_in, move_to=target)
 
     # First dismiss while disconnected, then recover with the modal still open.
     for dismiss in (True, False):
@@ -193,6 +221,7 @@ def exercise(page, base, password, lang, touch, *, use_token=False):
         expect(page.locator('[data-login-offline]:visible')).to_have_count(0)
         if dismiss:
             controls(False)
+            expect(current).to_be_focused()
         else:
             expect(field).to_be_focused()
             assert field.evaluate('(el, value) => el.value === value', token)
@@ -244,6 +273,8 @@ if __name__ == '__main__':
                                          has_touch=touch, storage_state=state, service_workers='block') as context:
                     exercise(context.new_page(), base, password, lang, touch, use_token=use_token)
                 method = 'token' if use_token else 'password'
+                if not use_token:
+                    print(f'{lang} {width}x{height}: four login buttons restored, input and language focus preserved OK')
                 print(f'{lang} {width}x{height}: offline form and dialog, manual {method} and single bootstrap OK')
         finally:
             browser.close()

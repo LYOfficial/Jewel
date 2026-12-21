@@ -3449,6 +3449,85 @@ def check_unknown_reads(admin):
     print('Unknown API reads: anonymous and authenticated 404, protected routes 401, no path echo OK')
 
 
+def check_hook_history(call, directory, hooks, original, admin, member, revoked, extra_secrets):
+    # Isolate retained history from the live subscription and the delivery scheduler.
+    path_marker = secrets.token_hex(20)
+    sub = call(hooks, dict(url='https://history.invalid/'+path_marker, events=['deploy']), 201)
+    hook_secret = sub['secret']
+    extra_secrets.extend([path_marker, hook_secret])
+    hook = sub['id']
+    action = hooks+'/'+hook
+    path = action+'/deliveries'
+    empty = dict(hook_id=hook, failed=False, items=[])
+    assert call(path) == empty
+    for actor, status in ((None, 401), (fixture['STATIC'], 403), (member, 403), (revoked, 401)):
+        call(path+'?state=failed', status=status, token=actor)
+    call('repositories/'+str(uuid4())+'/webhooks/'+hook+'/deliveries', status=404)
+    call(hooks+'/'+str(uuid4())+'/deliveries', status=404)
+    for query in ('state=', 'state=pending', 'state=FAILED', 'state=failed&state=failed', 'before=',
+                  'before='+'a'*31, 'before='+'F'*32, 'before='+'g'*32, 'before='+'a'*33,
+                  'before='+'a'*32+'&before='+'a'*32, 'offset=20'):
+        call(path+'?'+query, status=400)
+
+    with closing(sqlite3.connect(directory/'jewel.db')) as db:
+        db.execute('UPDATE webhooks SET paused=1 WHERE id=?', (hook,))
+        ids = [uuid4().hex for _ in range(47)]
+        insert = '''INSERT INTO webhook_deliveries(id,hook,event,payload,state,attempts,status,error)
+                    VALUES(?,?,'deploy',?,?,?,?,?)'''
+        payload = json.dumps({'id': 'private-payload-'+secrets.token_hex(16)})
+        db.executemany(insert, [(value, hook, payload, *(
+            ('delivered', 1, 204, None) if i % 2 else ('failed', 5, 503, 'http')))
+            for i, value in enumerate(ids)])
+        db.commit()
+
+        def page(query, order, failed=False):
+            data = call(path+query)
+            rows = data['items']
+            expected = dict(hook_id=hook, failed=failed, items=rows)
+            if len(order) > 20:
+                expected['next_before'] = order[19]
+            assert data == expected and [r['id'] for r in rows] == order[:20]
+            for row in rows:
+                assert set(row) == {'id', 'event', 'created_at', 'state', 'attempts', 'status', 'error'}
+                assert row['event'] == 'deploy' and row['created_at']
+                if failed:
+                    assert (row['state'], row['attempts'], row['status'], row['error']) == ('failed', 5, 503, 'http')
+            assert all(v not in json.dumps(data) for v in [hook_secret, path_marker, 'private-payload-', 'history.invalid'])
+            return data
+
+        first = page('', ids[::-1])
+        with urlopen(Request(api.__globals__['base']+'/api/v1/'+path,
+                             headers={'Authorization': 'Bearer '+admin}), timeout=5) as res:
+            assert res.headers['Cache-Control'] == 'private, no-store' and json.load(res) == first
+        failed = page('?state=failed', ids[::-2], True)
+        db.execute(insert, (uuid4().hex, hook, payload, 'pending', 0, None, None))
+        db.commit()
+        with urlopen(Request(api.__globals__['base']+'/api/v1/'+hooks,
+                             headers={'Authorization': 'Bearer '+admin}), timeout=5) as res:
+            assert res.headers['Cache-Control'] == 'private, no-store'
+            recent, = [v['recent'] for v in json.load(res)['items'] if v['id'] == hook]
+        assert recent == call(path)['items'] and recent[0]['state'] == 'pending'
+        assert recent[1:] == first['items'][:-1]
+
+        def records():
+            return db.execute('SELECT * FROM webhook_deliveries WHERE hook=? ORDER BY seq', (hook,)).fetchall()
+
+        before = records()
+        second = page('?before='+first['next_before'], ids[::-1][20:])
+        page('?before='+second['next_before'], ids[::-1][40:])
+        page('?before='+ids[0], [])
+        page('?state=failed&before='+failed['next_before'], ids[::-2][20:], True)
+        call(path+'?state=failed&before='+ids[1], status=404)
+        call(original+'/deliveries?before='+ids[0], status=404)
+        assert records() == before
+        db.execute('DELETE FROM webhook_deliveries WHERE id=?', (first['next_before'],))
+        db.commit()
+        call(path+'?before='+first['next_before'], status=404)
+    call(action, dict(action='remove'), 204)
+    call(path, status=404)
+    print('Webhook history: retained pages, new arrivals, failed-only, private scope and expired cursor OK')
+
+
 def exercise(spec, directory, admin, extra_secrets, password):
     check_unknown_reads(admin)
     assert api('openapi.json', token=admin) == spec
@@ -3471,6 +3550,10 @@ def exercise(spec, directory, admin, extra_secrets, password):
                 security = [{'gateway': []}]
             assert op.get('security', spec['security']) == security
             assert public or {'401', '403'} <= op['responses'].keys()
+            if path.endswith('/webhooks/{hook}/deliveries'):
+                assert {p['name']: p['schema']['pattern'] for p in op['parameters']
+                        if p['in'] == 'query' and not p.get('required')} == {
+                            'state': '^failed$', 'before': '^[0-9a-f]{32}$'}
             if path == '/api/v1/deployments' and method == 'get':
                 assert {p['name'] for p in op['parameters'] if p['in'] == 'query' and not p.get('required')} == {
                     'limit', 'before', 'after', 'outcome', 'prefix'}
@@ -4122,6 +4205,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
             assert not any(v.encode() in data for v in extra_secrets), name
     finally:
         db.close()
+    check_hook_history(call, directory, hooks, action, admin, fresh, alice, extra_secrets)
     check_run_control(call, admin, fresh, task, directory)
     call(action, dict(action='remove'), 204)
     call(action, dict(action='test'), 404)

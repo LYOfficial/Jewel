@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 import traceback
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlsplit
@@ -244,6 +244,20 @@ def exercise(directory, admin):
         print(provider, 'OAuth TLS, PKCE, session binding, stable ID, aliases, disabled signup, rotation and unlink OK')
 
 
+def browser_port():
+    # Some Windows dynamic ranges start at 1024 and include blocked browser
+    # ports (e.g. 4045). Hold rejected sockets so the OS picks a new one.
+    blocked = {1719, 1720, 1723, 2049, 3659, 4045, 5060, 5061, 6000, 6566, *range(6665, 6670), 6697, 10080}
+    with ExitStack() as stack:
+        for _ in range(24):
+            sock = stack.enter_context(socket.socket())
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+            if port >= 1024 and port not in blocked:
+                return port
+    raise RuntimeError('No browser-compatible loopback port')
+
+
 @contextmanager
 def instance(handler=Provider, *, git_host_key=None, extra_secrets=(), config_text=''):
     global base
@@ -262,9 +276,7 @@ def instance(handler=Provider, *, git_host_key=None, extra_secrets=(), config_te
         provider.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         provider.tls.load_cert_chain(cert, key)
         threading.Thread(target=provider.serve_forever, daemon=True).start()
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0))
-            port = sock.getsockname()[1]
+        port = browser_port()
         base = f'http://127.0.0.1:{port}'
         config = directory / 'fixture.toml'
         config.write_text(config_text, encoding='utf8')

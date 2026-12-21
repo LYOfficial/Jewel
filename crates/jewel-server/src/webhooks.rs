@@ -2,7 +2,7 @@
 //! Signed, bounded, public HTTPS callbacks. No network access on the mutation path.
 use super::*;
 use hmac::{Hmac, KeyInit, Mac};
-use jewel_store::webhooks::{Claim, Event, Webhook, WebhookReceipt};
+use jewel_store::webhooks::{Claim, DeliveryPage, Event, Webhook, WebhookReceipt};
 use server_access::{admin, Session};
 use std::net::{IpAddr, SocketAddr};
 
@@ -62,12 +62,56 @@ pub(super) async fn list_webhooks(
     Path(repo): Path<String>,
     auth: Session,
     headers: HeaderMap,
-) -> Result<Json<openapi::Items<Webhook>>, Response> {
+) -> Result<Response, Response> {
     let items = store
         .webhooks(admin(&auth, &headers)?, &repo)
         .await
         .map_err(failure)?;
-    Ok(Json(openapi::Items { items }))
+    Ok(private_json(openapi::Items { items }))
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DeliveryQuery {
+    /// Omit to include every state. Only `failed` is accepted.
+    #[param(pattern = "^failed$")]
+    state: Option<String>,
+    /// Exclusive delivery ID from the preceding page for this hook and filter.
+    #[param(pattern = "^[0-9a-f]{32}$")]
+    before: Option<String>,
+}
+
+/// Read up to 20 retained deliveries, newest first. This never sends a callback.
+#[utoipa::path(get, path = "/api/v1/repositories/{id}/webhooks/{hook}/deliveries", tag = "Webhooks",
+    params(DeliveryQuery), responses((status = 200, body = DeliveryPage), (status = 400),
+    (status = 404, description = "Subscription or cursor no longer available in this selection")))]
+pub(super) async fn webhook_history(
+    State(store): State<Store>,
+    Path((repo, hook)): Path<(String, String)>,
+    auth: Session,
+    headers: HeaderMap,
+    Query(query): Query<DeliveryQuery>,
+) -> Result<Response, Response> {
+    let session = admin(&auth, &headers)?;
+    if !matches!(query.state.as_deref(), None | Some("failed"))
+        || query.before.as_ref().is_some_and(|id| {
+            id.len() != 32 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    {
+        return Err(StatusCode::BAD_REQUEST.into_response());
+    }
+    store
+        .webhook_history(
+            session,
+            &repo,
+            &hook,
+            query.state.is_some(),
+            query.before.as_deref(),
+        )
+        .await
+        .map(private_json)
+        .map_err(failure)
 }
 
 /// Create a subscription. Save the returned signing key now; it cannot be retrieved later.

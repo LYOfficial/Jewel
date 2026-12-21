@@ -197,6 +197,20 @@ subscriptions.
 - `GET` returns `{items:[{id,host,events,paused,dropped,created_at,pending,recent}]}`.
   The newest 20 deliveries per hook have `id,event,created_at,state,attempts,status,error`.
   State is `pending`, `delivered` or `failed`. Neither path nor secret is returned.
+- `GET /{hook}/deliveries` returns `{hook_id,failed,items,next_before?}` with
+  up to 20 retained deliveries in descending enqueue order. Items have the
+  same seven fields as `recent`. Use `?state=failed` for terminal failures
+  only (`failed:true`); omit `state` for all deliveries (`failed:false`).
+  If present, pass `next_before` as `before` with the same filter, for example
+  `?state=failed&before=79ef7fff3b0a4ec8a85cffa8ff8165ac`. The cursor is the
+  last row's delivery ID (32 lowercase hex digits), excluded from the next page.
+  Invalid, unknown or repeated parameters return 400. An unavailable hook,
+  wrong repository, trimmed cursor or cursor outside the selection returns 404.
+  Each page rechecks the human administrator session and reads a single SQLite
+  snapshot. New deliveries do not shift the boundary. State and retention can
+  change between pages; restart from the newest page to see new failures.
+  Both GET responses use `Cache-Control: private, no-store`. Reading history
+  never sends a callback or returns a payload, destination path or signing key.
 - `POST /{hook}` with `{"action":"test"}` queues a signed `ping`; `resume`
   enables future deliveries after restore; `remove` cancels queued work and
   deletes history. Success: 204. A pending ping, full queue, subscription

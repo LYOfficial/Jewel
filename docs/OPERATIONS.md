@@ -2205,6 +2205,52 @@ To recover manually, verify the backup against the previous digest, copy it
 to a fresh file in the same directory with mode 0700, rename that file over
 `jewel-node`, and check capabilities. Backups are retained until manually removed.
 
+### Update from a staged file
+
+Use this option when SSH can run short commands but cannot deliver the whole
+executable. You need an existing node, an independent authorized way to place
+a file on the worker, and a human superadmin session in Jewel. If that channel
+is unavailable, leave the host unchanged. Never export Jewel's managed SSH key.
+
+1. Check the host, SSH fingerprint, account and role. Finish key rotation and
+   drain work. The managed worker must have a successful connection probe and
+   be ineligible for **both** job and agent dispatch. Trusted workers need their
+   original trust registration. Open **Details → Check for node updates** and
+   compare both full digests. Record the architecture and the bundled digest.
+2. Obtain the exact node for that architecture from the accepted controller
+   image. For example, for the matching linux/amd64 Compose service, in a new
+   private directory on the controller host, copy the file without executing it:
+
+   ```sh
+   umask 077
+   docker compose cp jewel:/usr/local/bin/jewel-node ./jewel-node.offline
+   sha256sum ./jewel-node.offline
+   ```
+
+   Use the same Compose project and configuration as the running service.
+   Stop if the digest differs. Have the host administrator deliver the file
+   through the approved channel as `~/.jewel/bin/jewel-node.offline` under the
+   SSH account. Keep both directories private. Use a new regular file owned by
+   that account with mode 0600 and exactly one link. Do not overwrite an
+   existing path. Verify its SHA-256 on the worker. Allow room for a second
+   complete copy plus the usual 1 GiB reserve. Keep any interrupted upload intact.
+3. Recheck the digests. If different, select **Update from staged file and check
+   capabilities**. Verify the host, fingerprint and both hashes in the prompt.
+   Jewel checks the source under the directory lock, copies it to private staging,
+   then checks the candidate and publishes it with the same backup and rollback
+   rules as a regular update. It may reclaim a verified old upload slot. The
+   SSH session remains necessary. There is no automatic retry or upload.
+4. If the receipt is lost, check `server.update_node_offline`, the installed
+   digest and the follow-up probe. `updated` records publication. A sandbox can
+   still require preparation. The source stays in place even on success. Once
+   the result is known, have the administrator remove just the verified copies
+   they created. Keep the backup for recovery. If anything changed unexpectedly,
+   stop and inspect it before cleanup.
+
+Step 3 of the disposable Compose demo exercises a blocked worker, records
+received network bytes for the replacement and probe, checks the backup and
+unchanged source, rejects replay and verifies cleanup and restored readiness.
+
 ### Prepare a worker
 
 1. As a human superadmin, open the worker in the server pool. Check its name,

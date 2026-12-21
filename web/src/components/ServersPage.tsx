@@ -26,6 +26,7 @@ export default function ServersPage({
   refresh,
   transferring,
   preparing,
+  offlineUpdates,
   refreshServers,
 }: {
   api: Api;
@@ -35,6 +36,7 @@ export default function ServersPage({
   refresh: () => Promise<void>;
   transferring: boolean;
   preparing: string[];
+  offlineUpdates: string[];
   refreshServers: (signal: AbortSignal) => Promise<void>;
 }) {
   const { tr } = useLanguage();
@@ -95,7 +97,7 @@ export default function ServersPage({
           )
         }
       />
-      {humanAdmin && <WorkerCapacity key={data.identity?.user.id} api={api} preparing={preparing} />}
+      {humanAdmin && <WorkerCapacity key={data.identity?.user.id} api={api} preparing={[...preparing, ...offlineUpdates]} />}
       {failed && (
         <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-sm text-[var(--bad)]">
           {tr("serverRefreshFailed")}
@@ -119,6 +121,7 @@ export default function ServersPage({
               admin={!!data.identity?.is_superadmin}
               humanAdmin={humanAdmin}
               preparing={preparing.includes(server.id)}
+              updatingOffline={offlineUpdates.includes(server.id)}
               onProbe={(action) => onProbe(server.id, action)}
               onOffboard={(done) => {
                 setRemoved(done ? server.name : "");
@@ -286,6 +289,7 @@ function ServerCard({
   onOffboard,
   humanAdmin,
   preparing,
+  updatingOffline,
   admin,
 }: {
   api: Api;
@@ -295,6 +299,7 @@ function ServerCard({
   onOffboard: (done: boolean) => Promise<void>;
   humanAdmin: boolean;
   preparing: boolean;
+  updatingOffline: boolean;
   admin: boolean;
 }) {
   const { tr, term, time, locale } = useLanguage();
@@ -314,7 +319,8 @@ function ServerCard({
   const [saved, setSaved] = useState(false);
   const [expanded, setExpanded] = useState(pending);
   const [latest, setLatest] = useState<{ probe: Probe; previousAt: Server["probed_at"]; prepared: boolean }>();
-  const [prepareBlocked, setPrepareBlocked] = useState<"update" | "probe">();
+  // A remounted card cannot consume the old card's receipt. Require a fresh comparison.
+  const [prepareBlocked, setPrepareBlocked] = useState<"update" | "probe" | undefined>(updatingOffline ? "update" : undefined);
   // A refresh can fail or still contain the sample from before installation.
   const worker =
     latest && latest.previousAt === server.probed_at && humanAdmin && server.status === "ready"
@@ -332,10 +338,10 @@ function ServerCard({
   const gib = (value?: number | null) =>
     value == null ? "—" : `${(value / 2 ** 30).toLocaleString(locale, { maximumFractionDigits: 2 })} GiB`;
   const [localBusy, setBusy] = useState<
-    "probe" | "install" | "prepare" | "check" | "apply" | "key" | "offboard" | null
+    "probe" | "install" | "prepare" | "check" | "apply" | "offline" | "key" | "offboard" | null
   >(null);
   const upload = manage && server.node_upload;
-  const busy = localBusy ?? (preparing ? "prepare" : upload && (upload.updating ? "apply" : "install"));
+  const busy = localBusy ?? (preparing ? "prepare" : updatingOffline ? "offline" : upload && (upload.updating ? "apply" : "install"));
   const [update, setUpdate] = useState<NodeUpdate>();
   const [error, setError] = useFeedback();
   const canPrepare = eligible && !jobsReady && !prepareBlocked;
@@ -347,8 +353,16 @@ function ServerCard({
       if (!canPrepare || !window.confirm(`${target}\n\n${tr("prepareWorkerHint")}`)) return;
     }
     if (action === "install" && !window.confirm(tr("confirmNodeInstall", host))) return;
-    if (typeof action === "object" && !window.confirm(tr("confirmNodeUpdate", host))) return;
-    setBusy(typeof action === "object" ? "apply" : action);
+    if (typeof action === "object") {
+      const { installed_sha256, bundled_sha256 } = action.update;
+      if (action.kind === "offline" && (!eligible || jobsReady || installed_sha256 === bundled_sha256)) return;
+      const prompt =
+        action.kind === "offline"
+          ? tr("confirmOfflineNode", host, server.host_key_fingerprint, installed_sha256, bundled_sha256)
+          : tr("confirmNodeUpdate", host);
+      if (!window.confirm(prompt)) return;
+    }
+    setBusy(typeof action === "object" ? action.kind : action);
     setUpdate(undefined);
     setError("");
     setExpanded(true);
@@ -370,7 +384,7 @@ function ServerCard({
         setLatest({ probe, previousAt: server.probed_at, prepared: action === "prepare" });
         if (typeof action === "object" || (action === "probe" && prepareBlocked === "probe")) setPrepareBlocked(undefined);
         if (typeof action === "object") {
-          const { arch, bundled_sha256 } = action;
+          const { arch, bundled_sha256 } = action.update;
           setUpdate({ arch, installed_sha256: bundled_sha256, bundled_sha256 });
         }
       }
@@ -558,9 +572,13 @@ function ServerCard({
             </div>
           )}
           {manage && !!server.host_key_confirmed && (
-            <div className="space-y-2">
+            <div className="space-y-2 [&_.j-btn]:h-auto [&_.j-btn]:min-h-11 [&_.j-btn]:max-w-full [&_.j-btn]:whitespace-normal [&_.j-btn]:py-1">
               <button className="j-btn j-btn-sm" disabled={!!busy} onClick={() => probe("check")}>
-                {busy === "check" ? tr("checking") : busy === "apply" ? tr("nodeUpdating") : tr("checkNodeUpdate")}
+                {busy === "check"
+                  ? tr("checking")
+                  : busy === "apply" || busy === "offline"
+                    ? tr("nodeUpdating")
+                    : tr("checkNodeUpdate")}
               </button>
               {update && (
                 <div role="status" className="space-y-2">
@@ -579,9 +597,28 @@ function ServerCard({
                           {tr("nodeResumeVerified", update.resume.verified_bytes, update.resume.total_bytes)}
                         </p>
                       )}
-                      <button className="j-btn j-btn-sm j-btn-primary" disabled={!!busy} onClick={() => probe(update)}>
+                      <button
+                        className="j-btn j-btn-sm j-btn-primary"
+                        disabled={!!busy}
+                        onClick={() => probe({ kind: "apply", update })}
+                      >
                         {tr("applyNodeUpdate")}
                       </button>
+                      {eligible && !jobsReady && (
+                        <div className="space-y-2 border-t border-[var(--line)] pt-2 leading-relaxed">
+                          <p id={`offline-hint-${server.id}`}>{tr("offlineNodeHint")}</p>
+                          <button
+                            type="button"
+                            className="j-btn j-btn-sm"
+                            data-node-offline={server.id}
+                            aria-describedby={`offline-hint-${server.id}`}
+                            disabled={!!busy}
+                            onClick={() => probe({ kind: "offline", update })}
+                          >
+                            {tr("applyOfflineNode")}
+                          </button>
+                        </div>
+                      )}
                     </>
                   )}
                 </div>

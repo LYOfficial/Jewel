@@ -30,6 +30,7 @@ SERVER = str(uuid4())
 PIN = 'SHA256:' + 'D' * 42 + 'A'
 NAME = 'local-runner'
 PREPARE = '[data-prepare-worker]'
+OFFLINE = '[data-node-offline]'
 PACKAGES = 'worker_prepare_packages'
 INTERRUPTIONS = ('node_transfer_interrupted', 'node_upload_incomplete')
 LANGUAGES = ('zh-CN', 'zh-TW', 'en')
@@ -108,15 +109,16 @@ def activate(control):
         page.keyboard.press('Enter')
 
 
-def layout(card, lang, phase):
+def layout(card, lang, phase, *, capture=True):
     width = card.page.viewport_size['width']
     assert card.evaluate('''(el, width) => innerWidth === width && document.documentElement.scrollWidth <= width &&
         !document.body.innerText.includes(localStorage.jewel_token) &&
-        [el, ...el.querySelectorAll('[data-prepare-worker], [data-node-resume], li, p:not(.truncate), [role=alert]')].every(node => {
+        [el, ...el.querySelectorAll('[data-prepare-worker], [data-node-resume], [data-node-offline], ' +
+            'li, p:not(.truncate), [role=alert]')].every(node => {
             const box = node.getBoundingClientRect();
             return box.left >= -1 && box.right <= width + 1 && node.scrollWidth <= node.clientWidth + 1;
         })''', width), (lang, width, phase)
-    if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+    if capture and (folder := os.getenv('JEWEL_UI_SCREENSHOTS')):
         card.screenshot(path=Path(folder) / f'prepare-worker-{lang}-{width}-{phase}.png', animations='disabled',
                         mask=[card.locator('p').filter(has_text=PIN), card.get_by_text('root@127.0.0.1:')])
 
@@ -126,8 +128,12 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
     base = api.__globals__['base']
     bootstrap, pool = base + '/api/v1/bootstrap', base + '/api/v1/servers'
     endpoint = f'{pool}/{SERVER}/prepare-worker'
+    update = f'{pool}/{SERVER}/node-update'
+    hashes = dict(installed_sha256='a' * 64, bundled_sha256='b' * 64)
+    comparison = dict(arch='x86_64', **hashes)
     width, height = page.viewport_size['width'], page.viewport_size['height']
     errors, posts, dialogs, reads, held = [], [], [], [], []
+    calls = []
     destination = None
     accept = hold_read = False
 
@@ -169,6 +175,38 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
 
     def button(key):
         return card.get_by_role('button', name=m[key], exact=True)
+
+    check, apply, detect = map(button, ('checkNodeUpdate', 'applyNodeUpdate', 'checkCapabilities'))
+    offline = card.locator(OFFLINE)
+
+    def no_offline():
+        expect(page.locator(OFFLINE)).to_have_count(0)
+        expect(button('applyOfflineNode')).to_have_count(0)
+        expect(card.get_by_text(m['offlineNodeHint'], exact=True)).to_have_count(0)
+
+    def send(control, url, body, result, status=200, *, stream=None):
+        # Each gesture authorizes one exact request. All retries and other writes hit guard().
+        before = len(dialogs)
+
+        def respond(route):
+            req = route.request
+            receipt = '1' if body.get('action') in ('apply', 'offline') else None
+            if (req.method != 'POST' or req.headers.get('authorization') != 'Bearer ' + token or
+                    (receipt and (not accept or len(dialogs) != before + 1)) or
+                    req.headers.get('content-type') != 'application/json' or
+                    json.dumps(req.post_data_json, sort_keys=True) != json.dumps(body, sort_keys=True) or
+                    req.headers.get('x-jewel-node-receipt') != receipt):
+                return route.fallback()
+            calls.append(body.get('action', 'probe'))
+            if stream:
+                return route.continue_(url=stream, headers={'content-type': 'text/plain'})
+            route.fulfill(status=status, json=result)
+
+        page.route(url, respond, times=1)
+        with page.expect_response(lambda r: r.request.method == 'POST') as response:
+            activate(control)
+        assert response.value.status == status
+        return response.value
 
     def expand():
         expect(button('details')).to_be_enabled()
@@ -265,6 +303,7 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
     assert row['status'] == 'ready' and row['user'] == 'root' and row['last_probe'] == sample('missing')
     expect(page.locator('html')).to_have_attribute('lang', lang)
     expand()
+    no_offline()
     if manager:
         assert row['role'] == 'worker' and row['permissions']['manage']
         expect(button('editServer')).to_be_enabled()
@@ -278,6 +317,14 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
         layout(card, lang, 'worker-manager-jammy')
         assert not posts and not dialogs and not errors, errors
         print(f'{lang} {width}x{height}: worker manager can edit, preparation hidden, 0 POST')
+        if lang == 'en' and width == 1440:
+            send(check, update, dict(action='check'), comparison)
+            for digest in hashes.values():
+                expect(card.get_by_text(digest, exact=True)).to_be_visible()
+            expect(apply).to_be_enabled()
+            no_offline()
+            expect(page.locator(PREPARE)).to_have_count(0)
+            assert calls == ['check'] and not dialogs and not posts and not errors, errors
         return
 
     assert row['role'] == 'trusted'
@@ -286,16 +333,11 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
     assert all(word in prompt.lower() for word in (host, PIN.lower(), 'bubblewrap', 'util-linux', 'git', 'jewel-worker'))
     capabilities('missing')
     if interruption:
-        update = f'{pool}/{SERVER}/node-update'
         probe = f'{pool}/{SERVER}/probe'
-        check, apply, detect = map(button, ('checkNodeUpdate', 'applyNodeUpdate', 'checkCapabilities'))
-        hashes = dict(installed_sha256='a' * 64, bundled_sha256='b' * 64)
-        comparison = dict(arch='x86_64', **hashes)
         prefix = dict(verified_bytes=262144, total_bytes=10452592)
         maximum = dict(verified_bytes=255 * 262144, total_bytes=67108864)
         verified = interruption == 'node_transfer_interrupted'
         confirmation = ('confirm', m['confirmNodeUpdate'].format(host))
-        calls = []
 
         def resume_hint(info=None):
             expect(page.locator('[data-node-resume]')).to_have_count(int(info is not None))
@@ -308,30 +350,11 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
             for value in (*prefix.values(), *maximum.values()):
                 assert text.count(str(value)) == int(info is not None and value in info.values()), (lang, width, value)
 
-        def send(control, url, body, result, status=200, *, stream=None):
-            # Each gesture authorizes one exact request. All retries and other writes hit guard().
-            def respond(route):
-                req = route.request
-                if (req.method != 'POST' or req.headers.get('authorization') != 'Bearer ' + token or
-                        req.headers.get('content-type') != 'application/json' or
-                        json.dumps(req.post_data_json, sort_keys=True) != json.dumps(body, sort_keys=True) or
-                        req.headers.get('x-jewel-node-receipt') != ('1' if status == 202 else None)):
-                    return route.fallback()
-                calls.append(body.get('action', 'probe'))
-                if stream:
-                    return route.continue_(url=stream, headers={'content-type': 'text/plain'})
-                route.fulfill(status=status, json=result)
-
-            page.route(url, respond, times=1)
-            with page.expect_response(lambda r: r.request.method == 'POST') as response:
-                activate(control)
-            assert response.value.status == status
-            return response.value
-
-        def locked(hint='prepareWorkerUpdate'):
+        def locked(hint='prepareWorkerUpdate', *, expected_dialogs=None):
             expect(check).to_be_enabled()
             expect(detect).to_be_enabled()
             expect(apply).to_have_count(0)
+            no_offline()
             resume_hint()
             expect(prepare).to_be_disabled()
             expect(card.get_by_text(m[hint], exact=True)).to_be_visible()
@@ -344,7 +367,8 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
                 prepare.evaluate("el => el.scrollIntoView({block:'center'})")
                 box = prepare.bounding_box()
                 page.touchscreen.tap(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
-            assert dialogs == [confirmation] * 2 and not posts and not errors, errors
+            assert dialogs == ([confirmation] * 2 if expected_dialogs is None else expected_dialogs)
+            assert not posts and not errors, errors
 
         def manual_probe(stage):
             data = sample(stage)
@@ -355,6 +379,49 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
             expect(alert).to_have_count(0)
             resume_hint()
 
+        def watch_lock():
+            # Catch brief unlocks between the streamed receipt, bootstrap refresh and subsequent actions.
+            return card.evaluate_handle('''(card, selector) => {
+                let unlocked = false;
+                const observer = new MutationObserver(() => {
+                    if (card.querySelector(selector + ':enabled')) unlocked = true;
+                });
+                observer.observe(card, {subtree: true, childList: true, attributeFilter: ['disabled']});
+                return () => { observer.disconnect(); return !unlocked; };
+            }''', PREPARE)
+
+        def stream_update(control, body, envelope, expected_dialogs, *, revisit=False):
+            nonlocal accept
+            release = threading.Event()
+            path = '/' + str(uuid4())
+            sink.pending[path] = release, envelope
+            before = len(reads)
+            try:
+                accept = True
+                admitted = send(control, update, body, envelope, 202, stream=f'http://127.0.0.1:{sink.server_port}{path}')
+                accept = False
+                assert admitted.headers['x-accel-buffering'] == 'no' and dialogs == expected_dialogs
+                if revisit:
+                    page.evaluate("location.hash = '#/runs'")
+                    expect(card).to_have_count(0)
+                    page.evaluate("location.hash = '#/servers'")
+                    expect(button('editServer')).to_be_disabled()
+                    activate(button('details'))
+                expect(button('nodeUpdating')).to_be_disabled()
+                expect(detect).to_be_disabled()
+                expect(prepare).to_be_disabled()
+                expect(apply).to_have_count(0)
+                no_offline()
+                resume_hint()
+                assert len(reads) == before and not errors and not posts, errors
+                with page.expect_response(bootstrap) as refreshed:
+                    release.set()
+                assert admitted.json() == envelope and refreshed.value.status == 200
+            finally:
+                accept = False
+                release.set()
+                sink.pending.pop(path, None)
+
         resume_hint()
         send(check, update, dict(action='check'), dict(comparison, resume=prefix) if verified else comparison)
         for digest in hashes.values():
@@ -364,15 +431,7 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
             layout(card, lang, 'node-resume')
         expect(prepare).to_be_disabled()
         expect(card.get_by_text(m['prepareWorkerUpdate'], exact=True)).to_be_visible()
-        # Catch brief unlocks between the streamed receipt, bootstrap refresh and subsequent actions.
-        lock = card.evaluate_handle('''(card, selector) => {
-            let unlocked = false;
-            const observer = new MutationObserver(() => {
-                if (card.querySelector(selector + ':enabled')) unlocked = true;
-            });
-            observer.observe(card, {subtree: true, childList: true, attributeFilter: ['disabled']});
-            return () => { observer.disconnect(); return !unlocked; };
-        }''', PREPARE)
+        lock = watch_lock()
         activate(apply)  # Cancel; the comparison remains usable, but consent is never retained.
         expect(apply).to_be_enabled()
         resume_hint(prefix if verified else None)
@@ -380,27 +439,10 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
             expect(apply).to_be_focused()
         assert dialogs == [confirmation] and calls == ['check'] and not errors and not posts, errors
 
-        release = threading.Event()
-        path = '/' + str(uuid4())
         envelope = dict(status=502, body=dict(error=interruption))
-        sink.pending[path] = release, envelope
-        try:
-            accept = True
-            admitted = send(apply, update, dict(action='apply', confirm=True, **hashes), envelope, 202,
-                            stream=f'http://127.0.0.1:{sink.server_port}{path}')
-            accept = False
-            assert admitted.headers['x-accel-buffering'] == 'no' and dialogs == [confirmation] * 2
-            expect(button('nodeUpdating')).to_be_disabled()
-            expect(detect).to_be_disabled()
-            expect(prepare).to_be_disabled()
-            expect(apply).to_have_count(0)
-            resume_hint()
-            assert reads == ['GET'] and calls == ['check', 'apply'] and not errors, errors
-            with page.expect_response(bootstrap) as refreshed:
-                release.set()
-            assert admitted.json() == envelope and refreshed.value.status == 200
-        finally:
-            release.set()
+        assert reads == ['GET']
+        stream_update(apply, dict(action='apply', confirm=True, **hashes), envelope, [confirmation] * 2)
+        assert calls == ['check', 'apply'] and reads == ['GET'] * 2 and not errors, errors
         expect(alert).to_have_text(m['errors'][interruption])
         locked()
         with page.expect_response(pool) as online:
@@ -433,6 +475,103 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
         assert calls == ['check', 'apply', 'probe', 'check', 'check', 'probe'] and reads == ['GET'] * 4
         assert not posts and not errors and not sink.pending, errors
         if not verified:
+            # Reuse the recovered, still blocked Linux card. A fresh comparison must authorize each retry.
+            calls.clear()
+            dialogs.clear()
+            reads.clear()
+            no_offline()
+            source = '~/.jewel/bin/jewel-node.offline'
+            hint = m['offlineNodeHint']
+            assert source in hint and '0600' in hint
+
+            def compare_offline(pair, info=None):
+                result = dict(arch='x86_64', **pair)
+                if info:
+                    result['resume'] = info
+                send(check, update, dict(action='check'), result)
+                for digest in pair.values():
+                    expect(card.get_by_text(digest, exact=True)).to_be_visible()
+                expect(offline).to_have_attribute('data-node-offline', SERVER)
+                expect(offline).to_have_accessible_name(m['applyOfflineNode'])
+                expect(offline).to_have_accessible_description(hint)
+                expect(card.get_by_text(hint, exact=True)).to_be_visible()
+                expect(offline).to_be_enabled()
+                expect(apply).to_be_enabled()
+                expect(prepare).to_be_disabled()
+                expect(alert).to_have_count(0)
+                resume_hint(info)
+                args = host, PIN, pair['installed_sha256'], pair['bundled_sha256']
+                message = m['confirmOfflineNode'].format(*args)
+                assert all(value in message for value in args)
+                return 'confirm', message
+
+            first = compare_offline(hashes, prefix)
+            lock = watch_lock()
+            if width == 1440:
+                apply.focus()
+                page.keyboard.press('Tab')
+                expect(offline).to_be_focused()
+            activate(offline)  # Dismiss without arming a route: even one attempted write fails the guard.
+            expect(offline).to_be_enabled()
+            for digest in hashes.values():
+                expect(card.get_by_text(digest, exact=True)).to_be_visible()
+            if width == 1440:
+                expect(offline).to_be_focused()
+            resume_hint(prefix)
+            layout(card, lang, 'node-offline')
+            assert dialogs == [first] and calls == ['check'] and not reads and not posts and not errors, errors
+
+            refused = dict(status=409, body=dict(error='node_offline_source'))
+            stream_update(offline, dict(action='offline', confirm=True, **hashes), refused, [first] * 2)
+            expect(alert).to_have_text(m['errors']['node_offline_source'])
+            locked(expected_dialogs=[first] * 2)
+            layout(card, lang, 'node_offline_source', capture=False)
+            # Wait for a visibly newer sample before checking that a pool refresh cannot rearm the action.
+            refresh_probe('blocked', 1)
+            expect(card.get_by_text(m['nodeBwrapSizeHint'], exact=True)).to_be_visible()
+            locked(expected_dialogs=[first] * 2)
+            assert calls == ['check', 'offline'] and reads == ['GET'] and not sink.pending
+
+            # Refusal before admission also requires the receipt header, and consumes the comparison.
+            second_pair = dict(installed_sha256='c' * 64, bundled_sha256='d' * 64)
+            second = compare_offline(second_pair)
+            accept = True
+            with page.expect_response(bootstrap) as refreshed:
+                send(offline, update, dict(action='offline', confirm=True, **second_pair),
+                     dict(error='node_offline_unavailable'), 409)
+            accept = False
+            assert refreshed.value.status == 200
+            expect(alert).to_have_text(m['errors']['node_offline_unavailable'])
+            locked(expected_dialogs=[first, first, second])
+            layout(card, lang, 'node_offline_unavailable', capture=False)
+            fresh = dict(installed_sha256='e' * 64, bundled_sha256='f' * 64)
+            third = compare_offline(fresh)
+            assert lock.evaluate('finish => finish()'), 'Preparation enabled before the offline update succeeded'
+            lock.dispose()
+            assert dialogs == [first, first, second] and calls == ['check', 'offline'] * 2 + ['check']
+            assert reads == ['GET'] * 2 and not posts and not errors and not sink.pending, errors
+            if lang == 'en' and width == 1440:
+                data = sample('ready')
+                success = dict(status=200, body=dict(server=dict(row, last_probe=data), **data))
+                stream_update(offline, dict(action='offline', confirm=True, **fresh), success,
+                              [first, first, second, third])
+                expect(card.get_by_text(m['nodeMatches'], exact=True)).to_be_visible()
+                expect(card.get_by_text(fresh['bundled_sha256'], exact=True)).to_be_visible()
+                expect(apply).to_have_count(0)
+                expect(alert).to_have_count(0)
+                no_offline()
+                capabilities('ready')
+                # The same superadmin may still use normal updates on a ready host.
+                send(check, update, dict(action='check'), comparison)
+                expect(apply).to_be_enabled()
+                no_offline()
+                assert calls == ['check', 'offline'] * 3 + ['check'] and reads == ['GET'] * 3
+                assert dialogs == [first, first, second, third] and not posts and not errors and not sink.pending, errors
+            elif lang == 'en' and width == 390:
+                stream_update(offline, dict(action='offline', confirm=True, **fresh), refused,
+                              [first, first, second, third], revisit=True)
+                locked(expected_dialogs=[first, first, second, third])
+                assert calls == ['check', 'offline'] * 3 and reads == ['GET'] * 3 and not sink.pending
             return
 
         # Reuse the recovered card. No new browser contexts or permissions for background writes.
@@ -467,6 +606,7 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
             expect(check).to_be_enabled()
             expect(alert).to_have_text(m['errors']['node_check_invalid'])
             expect(apply).to_have_count(0)
+            no_offline()
             expect(prepare).to_be_disabled()
             expect(card.get_by_text(m['nodeMatches'], exact=True)).to_have_count(0)
             resume_hint()
@@ -486,6 +626,7 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
             assert reloaded.value.status == 200
             expand()
             expect(apply).to_have_count(0)
+            no_offline()
             resume_hint()
             check_prefix(prefix)
             data = sample('ready')
@@ -669,6 +810,7 @@ def run(browser, db, admin, listener, sink, markers):
                     assert not select.select([listener], [], [], 0)[0], 'Unexpected SSH connection'
                 finally:
                     page.context.close()
+    print('W31: 3 locales x keyboard/touch; private offline source, cancel, refusal, recheck, success, manager hidden, 0 fallback uploads OK')
     print('W30: 3 locales x keyboard/touch; verified resume bytes, omitted and invalid checks, layout, cancel; '
           'unchanged apply, probe/update/reload clear stale bytes, 0 retries OK')
     print('W29: 3 locales x keyboard/touch; 202 -> 502 node_transfer_interrupted / node_upload_incomplete; '

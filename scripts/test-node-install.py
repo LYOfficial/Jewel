@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise the exact SSH install and prefix check commands in a private Linux home."""
+from contextlib import contextmanager
+import ctypes
 import fcntl
 import hashlib
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -29,6 +32,33 @@ def snapshot(home):
                                        info.st_mode, info.st_nlink, info.st_size,
                                        info.st_mtime_ns, info.st_ctime_ns, content)
     return tree
+
+
+@contextmanager
+def expect_publications(binary, count):
+    # Observe each rename onto the live name and rule out an unlink, creation
+    # or in-place write during publication and rollback.
+    modify, opened, moved_from, moved_to, create, delete = 2, 32, 64, 128, 256, 512
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+    assert fd >= 0, ctypes.get_errno()
+    try:
+        # Include the health check's open so consecutive renames cannot coalesce.
+        mask = modify | opened | moved_from | moved_to | create | delete
+        assert libc.inotify_add_watch(fd, os.fsencode(binary.parent), mask) >= 0, ctypes.get_errno()
+        yield
+        events = os.read(fd, 65536)
+    finally:
+        os.close(fd)
+    header = struct.Struct('=iIII')
+    changes = []
+    while events:
+        _, event, _, length = header.unpack_from(events)
+        end = header.size + length
+        if event != opened and events[header.size:end].rstrip(b'\0') == os.fsencode(binary.name):
+            changes.append(event)
+        events = events[end:]
+    assert changes == [moved_to] * count, changes
 
 
 def exercise(script, home):
@@ -60,6 +90,10 @@ printf '%s\\n' '{"id":1,"result":{"pid":1,"status":"ok"}}'
     # Inject filesystem readings without filling or mounting a volume.
     stat = home / 'stat'
     stat.write_text('''#!/bin/sh
+# Simulate a foreign uid without needing chown in the unprivileged fixture.
+if test -e "$HOME/foreign-owner" && test "$3" -ef ./jewel-node.offline; then
+    case "$2" in %u*) exec /usr/bin/stat "$1" "4294967294${2#%u}" "$3" ;; esac
+fi
 if test "$1" != -f; then exec /usr/bin/stat "$@"; fi
 if test -e "$HOME/low"; then echo '262144 4096'; exit; fi
 if test -e "$HOME/suffix-only"; then echo '262272 4096'; exit; fi
@@ -272,6 +306,104 @@ exec /usr/bin/timeout "$@"
         update(0, prefix=two)
         print('Node prefix check: read-only 262161-byte interruption, whole blocks, busy lock and unsafe evidence OK')
 
+    source = folder / 'jewel-node.offline'
+
+    def offline(case, code, data=target, *, expected=previous_digest, size=None, extra=b''):
+        if size is None:
+            size = len(data)
+        request = f'{sha(data)}\noffline-v1:{expected}\n{size}\n'.encode()
+        before = snapshot(home)
+        result = subprocess.run(['sh', '-c', script], env=env, input=request + extra,
+                                stdout=subprocess.PIPE, timeout=15)
+        assert result.returncode == code, (case, result.returncode, code)
+        assert result.stdout == (b'offline-updated\n' if code == 0 else b''), (case, result.stdout)
+        after = snapshot(home)
+        # Refusal with an interrupted upload must leave even directory times
+        # intact. A fresh staging slot changes its parent's times during cleanup.
+        if slot.relative_to(home) not in before:
+            del before[folder.relative_to(home)], after[folder.relative_to(home)]
+        if code in (0, 77):
+            assert not backup.is_symlink() and backup.stat().st_ino == original and backup.read_bytes() == old
+            assert backup.stat().st_mode & 0o7777 == 0o700 and backup.stat().st_nlink == (2 if code == 77 else 1)
+            del before[binary.relative_to(home)], after[binary.relative_to(home)], after[backup.relative_to(home)]
+        assert after == before, case
+
+    def exercise_offline_refusal():
+        # Reuse an actual interrupted upload, including its unacknowledged tail.
+        assert stage.samefile(pin) and stage.read_bytes() == first + b'wrong tail'
+        other = home / source.name
+        other.write_bytes(target)
+        other.chmod(0o600)
+        offline('wrong location', 86)
+        source.symlink_to(other)
+        offline('symlink', 86)
+        source.unlink()
+        os.mkfifo(source, 0o600)
+        offline('not a regular file', 86)
+        source.unlink()
+        os.link(other, source)
+        offline('second hard link', 86)
+        other.unlink()
+        for mode in (0o644, 0o700, 0o400):
+            source.chmod(mode)
+            offline(f'mode {mode:o}', 86)
+        source.chmod(0o600)
+        # Separate length from digest failures so neither check can mask the other.
+        for size in (len(target) - 1, len(target) + 1):
+            offline(f'wrong declared length {size}', 86, size=size)
+        source.write_bytes(target[:-1] + b'x')
+        offline('wrong digest at correct length', 86)
+        source.write_bytes(target)
+        for name, code in (('foreign-owner', 86), ('suffix-only', 76)):
+            flag = home / name
+            flag.touch()
+            offline(name, code)
+            flag.unlink()
+        folder.chmod(0o770)
+        offline('group-writable bin', 86)
+        folder.chmod(0o700)
+        offline('missing previous digest', 74, expected='')
+        offline('changed installed digest', 75, expected=sha(b'stale'))
+        lock = os.open(folder, os.O_RDONLY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            offline('busy directory', 75)
+        finally:
+            os.close(lock)
+        for extra in (b'\0', b'\n'):
+            offline(f'unexpected body {extra!r}', 80, extra=extra)
+        foreign = slot / '.foreign'
+        foreign.write_bytes(b'keep')
+        offline('unsafe staging slot', 78)
+        foreign.unlink()
+        source.unlink()
+
+    def exercise_offline_update():
+        source.write_bytes(target)
+        source.chmod(0o600)
+        drop = home / 'drop'
+        drop.touch()
+        offline('reserve after copy', 76)
+        drop.unlink()
+        unhealthy = old + b'exit 1\n'
+        source.write_bytes(unhealthy)
+        offline('unhealthy staged program', 74, unhealthy)
+        broken = old + b'if test "$0" = ./jewel-node; then exit 1; fi\n'
+        source.write_bytes(broken)
+        with expect_publications(binary, 2):
+            offline('rollback', 77, broken)
+        assert binary.samefile(backup) and binary.read_bytes() == old and not binary.is_symlink()
+        backup.unlink()
+        source.write_bytes(target)
+        with expect_publications(binary, 1):
+            offline('publish', 0)
+        assert binary.read_bytes() == target and not binary.is_symlink()
+        assert binary.stat().st_mode & 0o7777 == 0o700 and binary.stat().st_nlink == 1
+        backup.replace(binary)
+        source.unlink()
+        unchanged()
+        print('Node offline update: private source, no upload, refusal, backup, rollback and cleanup OK')
+
     exercise_prefix_check()
     # Only interrupted, opted-in updates with at least one block are retained.
     install(target, 80, wire=first + b'tail')
@@ -281,6 +413,7 @@ exec /usr/bin/timeout "$@"
     for broken in (first[:-1], target + b'x', target[:-1] + b'x'):
         update(80, wire=broken)
     update(80, wire=first + b'wrong tail')
+    exercise_offline_refusal()
     # Verify ownership before disclosing a prefix. A wrong choice must never
     # advance to ready or consume the existing evidence.
     stage.chmod(0o644)
@@ -326,6 +459,7 @@ exec /usr/bin/timeout "$@"
     update(80, wire=corrupt)
     update(0, prefix=corrupt)
     print('Node resume: interrupted tails, unsafe evidence, 73/76 slot preservation, zero restart and publication OK')
+    exercise_offline_update()
 
     # Kill the installer during a real upload. Its writer inherits the lock
     # until the SSH input closes, even after the shell has been killed.

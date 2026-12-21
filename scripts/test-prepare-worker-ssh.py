@@ -225,6 +225,89 @@ def updates(admin, listener, pool, db, host, key, path):
     print('Controller resume: interrupted window, SSH suffix, five boundaries, reset, progress, refusal, invalid replies and byte audit OK')
 
 
+def offline_updates(admin, password, extra, listener, pool, db, host, key, path):
+    route = path + '/node-update'
+    old, digest = '1' * 64, sha256(ELF).hexdigest()
+    request = dict(action='offline', confirm=True, installed_sha256=old, bundled_sha256=digest)
+    assert api(route, dict(request, confirm=False), admin, 400)['error'] == 'node_install_confirmation_required'
+    for field in ('file', 'url', 'command', 'resume', 'arch'):
+        api(route, dict(request, **{field: 'invalid'}), admin, 422)
+    peer['quiet'](listener)
+
+    def streamed(token):
+        req = Request(api.__globals__['base'] + '/api/v1/' + route, json.dumps(request).encode(),
+                      {'Authorization': 'Bearer ' + token, 'X-Jewel-Node-Receipt': '1', 'Content-Type': 'application/json'})
+        with urlopen(req, timeout=15) as response:
+            assert response.status == 202
+            return json.load(response)
+
+    sid = path.split('/')[-1]
+    common = dict(event='server.update_node_offline', server_id=sid)
+    expected = []
+    for mode, status, outcome in [('stale', 409, 'node_update_changed'), ('logout', 403, 'forbidden'),
+                                  ('dispatch', 409, 'node_offline_unavailable'), ('source', 409, 'node_offline_source'),
+                                  ('wrong', 502, 'node_install_failed'), ('extra', 502, 'node_install_failed'),
+                                  ('rollback', 502, 'node_update_rolled_back'), ('late_logout', 403, 'updated'),
+                                  ('success', 200, 'updated')]:
+        token = admin
+        if mode in ('logout', 'late_logout'):
+            token = api('auth/login', dict(username='admin', password=password))['token']
+            extra.append(token)
+        with ExitStack() as stack:
+            admitted = mode not in ('stale', 'logout', 'dispatch')
+            future = pool.submit(streamed, token) if admitted else pool.submit(api, route, request, token, status)
+            conn = Connection(stack, listener, host, key=key)
+            inspect(stack, conn, b'uname -s && uname -m', b'Linux\nx86_64\n')
+            expected.append(dict(common, outcome='checking_platform', arch=None, sha256=None, previous_sha256=None))
+            if mode == 'logout':
+                api('auth/logout', {}, token, 204)
+            if mode == 'dispatch':
+                saved, = db.execute('SELECT last_probe FROM server_probes WHERE server_id=?', (sid,)).fetchone()
+                stack.callback(db.execute, 'UPDATE server_probes SET last_probe=? WHERE server_id=?', (saved, sid))
+                db.execute("UPDATE server_probes SET last_probe=json_set(last_probe,'$.node.job_sandbox',1) WHERE server_id=?", (sid,))
+            previous = digest if mode == 'stale' else old
+            detail = dict(common, arch='x86_64', sha256=digest, previous_sha256=previous)
+            inspect(stack, conn, b'sha256sum jewel-node', previous.encode() + b'  jewel-node\n')
+            if admitted:
+                expected.append(dict(detail, outcome='started'))
+                channel, stream = conn.channel(stack)
+                header = f'{digest}\noffline-v1:{old}\n{len(ELF)}\n'.encode()
+                assert stream.read(len(header) + 1) == header and not stream.read(1)
+                assert conn.commands[-1] == INSTALL
+                assert 'node_upload' not in api('servers', token=admin)['items'][0]
+                assert api(route, request, admin, 429)['error'] == 'probe_busy'
+                if mode == 'late_logout':
+                    api('auth/logout', {}, token, 204)
+                code = {'source': 86, 'rollback': 77}.get(mode, 0)
+                if not code:
+                    channel.sendall(b'ready\n' if mode == 'wrong' else b'offline-updated\n' + b'x' * (mode == 'extra'))
+                channel.send_exit_status(code)
+                channel.shutdown_write()
+                if outcome == 'updated':
+                    probe(stack, Connection(stack, listener, host, key=key), 'blocked')
+                result = future.result()
+                assert result['status'] == status, (mode, result['status'])
+                body = result['body']
+            else:
+                body = future.result()
+            if status == 200:
+                assert body['node']['worker_checks']['release'] == 'ubuntu_22_04'
+                assert body['node']['job_sandbox'] == 0
+            elif status == 403:
+                assert 'error' in body and 'node' not in body
+            else:
+                assert body['error'] == outcome, mode
+            assert len(conn.commands) == (3 if admitted else 2)
+            expected.append(dict(detail, outcome=outcome))
+    peer['quiet'](listener)
+    events = [json.loads(e) for e, in db.execute(
+        "SELECT event FROM audit_log WHERE json_extract(event,'$.event')='server.update_node_offline' ORDER BY id")]
+    actor = events[0]['actor']
+    assert actor and events == [dict(e, actor=actor) for e in expected]
+    assert not db.execute("SELECT 1 FROM audit_log WHERE json_extract(event,'$.event')='server.update_node'").fetchone()
+    print('Controller offline update: double admission, private header only, refusal, logout, reprobe and audit OK')
+
+
 def check_release_access(admin, extra, path, checks):
     data = api('admin/members', dict(username='observer'), admin, 201)
     password = data['initial_password']
@@ -235,6 +318,9 @@ def check_release_access(admin, extra, path, checks):
     grant = dict(user_id=data['user']['id'], manage=False, operate=False, can_use=False, deploy=False)
     for right in ('can_use', 'operate', 'manage', 'can_use', None):
         api(path + '/permissions', grant | ({right: True} if right else {}), admin)
+        if right == 'manage':
+            api(path + '/node-update', dict(action='offline', confirm=True, installed_sha256='1' * 64,
+                                            bundled_sha256=sha256(ELF).hexdigest()), token, 403)
         for endpoint, field in [('bootstrap', 'servers'), ('servers', 'items')]:
             rows = api(endpoint, token=token)[field]
             if right is None:
@@ -324,7 +410,10 @@ def exercise(admin, password, extra, listener, pool, db):
                 assert result['body']['server']['last_probe']['node'] == node
                 check_release_access(admin, extra, path, node['worker_checks'])
                 print('Worker SSH: installed Bubblewrap without --size, blocked receipt and stored probe OK')
+                offline_updates(admin, password, extra, listener, pool, db, host, key, path)
     assert api(route, dict(confirm=True), admin, 409)['error'] == 'worker_prepare_unavailable'
+    offline = dict(action='offline', confirm=True, installed_sha256='1' * 64, bundled_sha256=sha256(ELF).hexdigest())
+    assert api(path + '/node-update', offline, admin, 409)['error'] == 'node_offline_unavailable'
     print('Worker release: legacy omitted, Noble and Jammy persisted, permission changes and ready cleared OK')
     peer['quiet'](listener)
     rows = db.execute("SELECT event FROM audit_log WHERE json_extract(event,'$.event')='server.prepare_worker' ORDER BY id")

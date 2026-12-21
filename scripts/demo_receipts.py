@@ -41,6 +41,7 @@ FIELDS = {
 }
 PREFIX = 'Release diagnostic: '
 NODE_RESUME_OK = 'SSH node resume: interrupted at 262161, old node intact, read-only check matched 262144, reused 262144, published and cleaned OK'
+NODE_OFFLINE_OK = 'SSH node offline: private copy, under 1 MiB received, backup, reprobe, replay refusal and cleanup OK'
 TMPFS_OK = 'Job tmpfs: 64 MiB cumulative ENOSPC, concurrent isolation, reuse and cleanup OK'
 SLOT_OK = 'Workspace slot budget: exact byte receipt, shared steps, live stop, final scan and scoped cleanup OK'
 REGION_OK = 'Worker regions: both cross-region assignments matched the retry logs and bound target OK'
@@ -181,7 +182,7 @@ print(json.dumps(dict(journal=j.get('state'), failure=j.get('failure_phase'),
 def guest(image):
     steps = re.findall(r'^echo "(\[[0-9]+/16\] [^"]+)"$', Path(__file__).with_name('e2e-demo.sh').read_text(), re.M)
     step = probes = 0
-    node_resumed = tmpfs = False
+    node_resumed = offline = tmpfs = False
     sources = set()
     slot = artifact_quota = preview = region = workspace = sites = workers = False
     verified = passed = resumed = recovered = replayed = pulled = switched = proxied = failed = False
@@ -201,8 +202,12 @@ def guest(image):
             if node_resumed or step != 3 or slot:
                 failed = True
             node_resumed = True
+        elif line == NODE_OFFLINE_OK:
+            if offline or step != 3 or not node_resumed or tmpfs:
+                failed = True
+            offline = True
         elif line == TMPFS_OK:
-            if tmpfs or step != 3 or not node_resumed or slot:
+            if tmpfs or step != 3 or not offline or slot:
                 failed = True
             tmpfs = True
         elif line == SLOT_OK:

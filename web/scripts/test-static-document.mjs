@@ -53,6 +53,14 @@ test("requires visible text and a NUL-free string of at most 128 KiB UTF-8", () 
   assert.equal(staticDocument("a".repeat(131073)), null);
 });
 
+test("rejects lone UTF-16 surrogates and preserves multilingual text with HTML escaping", () => {
+  assert.equal(staticDocument("text\uD800"), null);
+  assert.equal(staticDocument("\uDC00text"), null);
+  assert.equal(body(`<p>你好𠮷 🌍 مرحبا &lt; & "'</p>`),
+    "<p>你好𠮷 🌍 مرحبا &lt; &amp; &quot;&#39;</p>");
+  assert.equal(body("<p>ok</p>"), "<p>ok</p>");
+});
+
 test("bounds parser work and counts discarded nodes", () => {
   for (const source of [
     "<div>".repeat(1000), "<template>".repeat(1000), "<b>".repeat(9000),

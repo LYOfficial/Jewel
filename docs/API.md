@@ -1325,6 +1325,10 @@ For a PR from `agent/<run_id>` into the same repository's default branch, a `req
 
 GET `/api/v1/jobs/{id}/artifacts` returns `items` for this job. A signed-in human superadmin also receives `workflow_usage` when at least one limit applies. Each enabled limit adds a pair of integers to the same SQLite snapshot. `running` and `parallel_limit` count concurrent jobs across the batch; `artifact_bytes` and `artifact_limit_bytes` include pending reservations in batch usage. Jobs without a batch ID have only individual artifact accounting. Usage can exceed a reduced limit. Members and API tokens receive only `items`, subject to their existing job access. Responses are `private, no-store`.
 
+When a [workspace budget](OPERATIONS.md#workspace-budget-per-workflow) applies, `workflow_usage` also includes `workspace_limit_bytes` and `workspace_per_slot_bytes` alongside `running` and `parallel_limit`. The first is the configured batch allowance in whole MiB expressed as bytes. The second is `floor(workspace_limit_bytes / parallel_limit)`, from 1048576 to 2147483648 bytes inclusive. Neither value reports disk usage. Disabled budgets and jobs without a batch ID omit both fields.
+
+For those batches the controller includes the per-slot integer as `workspace_limit_bytes` in `sandbox.open` and requires an exact match in the worker result before issuing a Git token or sending commands or trusted values. Clients cannot set this parameter through manual execution. On a failed node capacity check, the command status is `-2`, the job records `workspace limit`, and automatic retries stop. The node samples the workspace throughout checkout and execution and checks it at step completion.
+
 ```json
 {"items":[],"workflow_usage":{"running":2,"parallel_limit":2,"artifact_bytes":524289,"artifact_limit_bytes":1048576}}
 ```

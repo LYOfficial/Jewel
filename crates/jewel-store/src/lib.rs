@@ -653,6 +653,11 @@ pub struct WorkflowUsage {
     pub artifact_bytes: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artifact_limit_bytes: Option<i64>,
+    /// Configured budget across parallel slots, independent of disk usage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_limit_bytes: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_per_slot_bytes: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow)]
@@ -892,6 +897,7 @@ pub struct Store {
     password_workers: std::sync::Arc<tokio::sync::Semaphore>,
     max_parallel_per_workflow: u16,
     workflow_artifact_bytes: i64,
+    workflow_workspace_bytes: i64,
 }
 
 // Scope attribution to the authenticated request future. The connection pool
@@ -1283,6 +1289,7 @@ impl Store {
             password_workers: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
             max_parallel_per_workflow: 0,
             workflow_artifact_bytes: 0,
+            workflow_workspace_bytes: 0,
         })
     }
 
@@ -1298,6 +1305,19 @@ impl Store {
     pub fn with_workflow_artifact_bytes(mut self, limit: i64) -> Self {
         self.workflow_artifact_bytes = limit;
         self
+    }
+
+    /// The configured batch allowance is shared equally by the admission slots.
+    #[must_use]
+    pub fn with_workflow_workspace_mib(mut self, total: u32) -> Self {
+        self.workflow_workspace_bytes = i64::from(total) << 20;
+        self
+    }
+
+    fn workspace_per_slot(&self) -> Option<i64> {
+        self.workflow_workspace_bytes
+            .checked_div(i64::from(self.max_parallel_per_workflow))
+            .filter(|&bytes| bytes > 0)
     }
 
     pub fn pool(&self) -> &SqlitePool {

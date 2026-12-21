@@ -3,8 +3,8 @@
 //! independent of controller polling, and does not replace filesystem quotas.
 use std::{path::Path, time::Duration};
 
-#[cfg(any(target_os = "linux", test))]
-const MAX_BYTES: u64 = 2 << 30;
+pub(super) const MIN_BYTES: u64 = 1 << 20;
+pub(super) const MAX_BYTES: u64 = 2 << 30;
 #[cfg(any(target_os = "linux", test))]
 const MAX_ENTRIES: usize = 100_000;
 
@@ -25,6 +25,11 @@ impl Budget {
 
 #[cfg(target_os = "linux")]
 pub(super) fn inspect(root: &Path) -> std::io::Result<()> {
+    inspect_with_limit(root, MAX_BYTES)
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_with_limit(root: &Path, limit_bytes: u64) -> std::io::Result<()> {
     use std::{
         fs::{self, File},
         io::{self, ErrorKind},
@@ -71,7 +76,7 @@ pub(super) fn inspect(root: &Path) -> std::io::Result<()> {
         device,
         0,
         &mut Budget {
-            bytes: MAX_BYTES,
+            bytes: limit_bytes.min(MAX_BYTES),
             entries: MAX_ENTRIES,
         },
     )
@@ -95,21 +100,31 @@ pub(super) async fn headroom(root: &Path) -> bool {
 }
 
 pub(super) async fn within(root: &Path) -> bool {
+    within_limit(root, MAX_BYTES).await
+}
+
+pub(super) async fn within_limit(root: &Path, limit_bytes: u64) -> bool {
     #[cfg(target_os = "linux")]
     {
         let path = root.to_owned();
-        if !tokio::task::spawn_blocking(move || inspect(&path))
+        if !tokio::task::spawn_blocking(move || inspect_with_limit(&path, limit_bytes))
             .await
             .is_ok_and(|r| r.is_ok())
         {
             return false;
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = limit_bytes;
     headroom(root).await
 }
 
 pub(super) async fn watch(root: Option<&Path>) {
-    let Some(root) = root else {
+    watch_with_limit(root.map(|path| (path, MAX_BYTES))).await
+}
+
+pub(super) async fn watch_with_limit(workspace: Option<(&Path, u64)>) {
+    let Some((root, limit_bytes)) = workspace else {
         return std::future::pending().await;
     };
     let disk = async {
@@ -123,7 +138,7 @@ pub(super) async fn watch(root: Option<&Path>) {
     let workspace = async {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if !within(root).await {
+            if !within_limit(root, limit_bytes).await {
                 break;
             }
         }
@@ -150,6 +165,28 @@ mod tests {
         };
         empty.charge(0).unwrap();
         assert!(empty.charge(0).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_limit_counts_exact_bytes_and_cannot_raise_the_node_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let output = std::fs::File::create(root.join("output")).unwrap();
+        let bytes = 1_048_577;
+        output.set_len(bytes).unwrap();
+        inspect_with_limit(root, bytes).unwrap();
+        output.set_len(bytes + 1).unwrap();
+        assert_eq!(
+            inspect_with_limit(root, bytes).unwrap_err().kind(),
+            std::io::ErrorKind::QuotaExceeded
+        );
+        inspect(root).unwrap();
+        output.set_len(MAX_BYTES + 1).unwrap();
+        assert_eq!(
+            inspect_with_limit(root, u64::MAX).unwrap_err().kind(),
+            std::io::ErrorKind::QuotaExceeded
+        );
     }
 
     #[cfg(target_os = "linux")]

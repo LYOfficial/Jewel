@@ -40,6 +40,8 @@ FIELDS = {
     **{k: '[0-9]{1,10}' for k in ('manifests', 'confirmed', 'total', 'resumed_at', 'wait_ms')},
 }
 PREFIX = 'Release diagnostic: '
+SLOT_OK = 'Workspace slot budget: exact byte receipt, shared steps, live stop, final scan and scoped cleanup OK'
+WORKSPACE_OK = 'Workflow workspace budget: 193 MiB across three slots, automatic and manual stops, logs and cleanup OK'
 ARTIFACT_QUOTA_OK = 'Workflow artifact quota: full size reserved, HTTP 507 and no worker files OK'
 CHECK_PREVIEW_OK = 'Check preview: successful sandbox page matched the pre-merge job, attempt and both Git revisions OK'
 REGISTRY_OK = ('Private registry: untrusted CA, anonymous and bad login rejected; '
@@ -177,7 +179,7 @@ def guest(image):
     steps = re.findall(r'^echo "(\[[0-9]+/16\] [^"]+)"$', Path(__file__).with_name('e2e-demo.sh').read_text(), re.M)
     step = probes = 0
     sources = set()
-    artifact_quota = preview = sites = workers = False
+    slot = artifact_quota = preview = workspace = sites = workers = False
     verified = passed = resumed = recovered = replayed = pulled = switched = proxied = failed = False
     pattern = ' '.join(f'{k}=(?:{v}|unknown)' for k, v in FIELDS.items())
     for raw in sys.stdin.buffer:
@@ -191,6 +193,14 @@ def guest(image):
             sources.add(service)
         elif line == 'Verified controller image: ' + image:
             verified = True
+        elif line == SLOT_OK:
+            if slot or step != 3:
+                failed = True
+            slot = True
+        elif line == WORKSPACE_OK:
+            if workspace or step != 12:
+                failed = True
+            workspace = True
         elif line == ARTIFACT_QUOTA_OK:
             if artifact_quota or step != 7:
                 failed = True
@@ -239,7 +249,7 @@ def guest(image):
         else:
             continue
         print(line, flush=True)
-    if failed or len(sources) != 4 or not (step == len(steps) == 16 and verified and preview and recovered and passed):
+    if failed or len(sources) != 4 or not (step == len(steps) == 16 and verified and slot and preview and recovered and workspace and passed):
         raise SystemExit('Incomplete guest demo receipts')
 
 

@@ -575,6 +575,7 @@
   "artifacts": "產物",
   "workflowConcurrency": "本批並行作業：{0} / {1}",
   "workflowArtifactUsage": "本批產物（含預留）：{0} / {1} 位元組",
+  "workflowWorkspaceBudget": "本批工作目錄總預算 {0} 位元組，每個並行槽 {1} 位元組。工作機取樣檢查磁碟用量，可能漏掉兩次取樣之間的峰值。",
   "workflowLimitReached": "已達上限",
   "retentionUntil": "KiB · 保留至",
   "artifactDownload": "下載",

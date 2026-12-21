@@ -575,6 +575,7 @@
   "artifacts": "Artifacts",
   "workflowConcurrency": "Batch concurrency: {0} / {1}",
   "workflowArtifactUsage": "Batch artifacts (including reserved space): {0} / {1} bytes",
+  "workflowWorkspaceBudget": "Workspace budget: {0} bytes for this batch, {1} bytes per concurrency slot. Workers sample disk usage and may miss peaks between checks.",
   "workflowLimitReached": "Limit reached",
   "retentionUntil": "KiB · Retained until",
   "artifactDownload": "Download",

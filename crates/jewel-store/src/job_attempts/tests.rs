@@ -128,7 +128,7 @@ async fn trusted_assignment_survives_grant_revocation_and_server_changes() -> Re
          INSERT INTO merge_revisions(pr_id,source_oid,target_oid,merge_oid) VALUES('pr','src','base','merged');
          INSERT INTO agent_dispatch(run_id,phase,pr_id) VALUES('run','done','pr');
          INSERT INTO merge_check_subscriptions(run_id,actor,attempt,pr_id) VALUES('run','admin','check','pr');
-         UPDATE jobs SET trust_level='postsubmit' WHERE id='j';
+         UPDATE jobs SET trust_level='postsubmit',graph_id='graph' WHERE id='j';
          INSERT INTO merge_check_jobs(job_id,pr_id,path,instance) VALUES('j','pr','CI','build');
          INSERT INTO workflow_grants(run_id,actor,repository_id,branch,revision,path)
             VALUES('run','admin','repo','main','base','CI');
@@ -142,12 +142,26 @@ async fn trusted_assignment_survives_grant_revocation_and_server_changes() -> Re
     .execute(store.pool()).await?;
     store.claim_job("j").await?;
     assert!(store.trusted_attempt("j", 1, "b").await?);
+    assert_eq!(
+        store
+            .attempt_policy("j", 1, "b")
+            .await?
+            .workspace_limit_bytes,
+        None
+    );
+    let store = store
+        .with_workflow_parallelism(3)
+        .with_workflow_workspace_mib(5);
+    let policy = store.attempt_policy("j", 1, "b").await?;
+    assert!(policy.trusted);
+    assert_eq!(policy.workspace_limit_bytes, Some(1747626));
     assert_eq!(history(&store, &session).await?.items[0].role, "trusted");
     with_request_actor(
         "admin".into(),
         store.revoke_workflow_grant("run", &session, "main", "base", "CI"),
     )
     .await?;
+    assert!(store.attempt_policy("j", 1, "b").await.is_err());
     sqlx::query("UPDATE servers SET role='worker',name='changed' WHERE id='b'")
         .execute(store.pool())
         .await?;

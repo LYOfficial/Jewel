@@ -8,6 +8,13 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 mod trusted;
 pub use trusted::{Approval, Binding, PostMerge, Reference};
 
+/// Live authorization and the workspace share for the same claimed attempt.
+#[derive(Debug, Clone, Copy)]
+pub struct AttemptPolicy {
+    pub trusted: bool,
+    pub workspace_limit_bytes: Option<i64>,
+}
+
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     sqlx::query("CREATE TABLE IF NOT EXISTS workflow_values (
         scope TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('secret','variable')), name TEXT NOT NULL,

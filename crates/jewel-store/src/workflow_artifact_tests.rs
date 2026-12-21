@@ -86,6 +86,7 @@ async fn page_lists_job_items_and_counts_graph_reservations() -> Result<(), Stor
     let (store, path) = fixture().await?;
     let store = store
         .with_workflow_parallelism(3)
+        .with_workflow_workspace_mib(5)
         .with_workflow_artifact_bytes(20);
     let admin = admin_reader(&store).await?;
     sqlx::query("UPDATE jobs SET state='running' WHERE id IN ('test','remote','other')")
@@ -107,6 +108,7 @@ async fn page_lists_job_items_and_counts_graph_reservations() -> Result<(), Stor
     // The same digest on worker a counts once, on b once more. Overdue reservations still count.
     let usage = json!({
         "running": 2, "parallel_limit": 3,
+        "workspace_limit_bytes": 5242880, "workspace_per_slot_bytes": 1747626,
         "artifact_bytes": 16, "artifact_limit_bytes": 20,
     });
     let build = store.job_artifact_page("build", &admin).await?;
@@ -135,12 +137,20 @@ async fn page_omits_disabled_limits_and_keeps_zero_usage() -> Result<(), StoreEr
         json!(page),
         json!({"items": [], "workflow_usage": {"running": 0, "parallel_limit": 2}})
     );
+    let store = store.with_workflow_workspace_mib(4);
+    let page = store.job_artifact_page("build", &admin).await?;
+    assert_eq!(
+        json!(page),
+        json!({"items": [], "workflow_usage": {"running": 0, "parallel_limit": 2,
+        "workspace_limit_bytes": 4194304, "workspace_per_slot_bytes": 2097152}})
+    );
     sqlx::query("UPDATE jobs SET graph_id=NULL WHERE id='build'")
         .execute(store.pool())
         .await?;
     let page = store.job_artifact_page("build", &admin).await?;
     assert_eq!(json!(page), json!({"items": []}));
     let store = store
+        .with_workflow_workspace_mib(0)
         .with_workflow_parallelism(0)
         .with_workflow_artifact_bytes(7);
     let page = store.job_artifact_page("test", &admin).await?;
@@ -157,6 +167,7 @@ async fn page_rechecks_admin_and_job_access_for_each_read() -> Result<(), StoreE
     let (store, path) = fixture().await?;
     let store = store
         .with_workflow_parallelism(2)
+        .with_workflow_workspace_mib(8)
         .with_workflow_artifact_bytes(10);
     let reader = admin_reader(&store).await?;
     let automation =

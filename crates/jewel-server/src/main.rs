@@ -181,6 +181,7 @@ async fn serve() -> Result<()> {
         .await
         .context("connect database")?
         .with_workflow_parallelism(config::get().jobs.max_parallel_per_workflow)
+        .with_workflow_workspace_mib(config::get().jobs.workspace_mib_per_workflow)
         .with_workflow_artifact_bytes(config::get().jobs.workflow_artifact_bytes());
     repository_trash::recover(&store)
         .await
@@ -4942,7 +4943,7 @@ async fn execute_job_claimed(
     store: Store,
     job: jewel_store::JobRecord,
     commands: Vec<Vec<String>>,
-    mut request: JobExecutionRequest,
+    request: JobExecutionRequest,
     capture: bool,
 ) -> Result<(jewel_store::JobRecord, jewel_node::ExecSpawnResponse), String> {
     let attempt = job.attempts;
@@ -4971,14 +4972,14 @@ async fn execute_job_claimed(
         let server = job.runner_server_id.as_deref().ok_or("missing worker")?;
         // A cancellation can release the database slot before SSH has closed.
         let _access = server_revocation::access(server).ok_or("worker unavailable")?;
-        let trusted = store
-            .trusted_attempt(&job.id, attempt, server)
+        let policy = store
+            .attempt_policy(&job.id, attempt, server)
             .await
             .map_err(|_| "job authorization failed")?;
+        let trusted = policy.trusted;
         if trusted && capture {
             return Err("manual execution forbidden".into());
         }
-        request.allow_secrets = trusted;
         let mut session = tokio::time::timeout_at(deadline, async {
             if trusted {
                 trusted_job_session(&store, server).await
@@ -4997,7 +4998,7 @@ async fn execute_job_claimed(
                 request,
                 &mut session,
                 capture,
-                deadline,
+                JobSandbox { deadline, policy },
             ),
         )
         .await;
@@ -5034,6 +5035,110 @@ async fn execute_job_claimed(
     Ok((updated, result?))
 }
 
+struct JobSandbox {
+    deadline: tokio::time::Instant,
+    policy: jewel_store::workflow_values::AttemptPolicy,
+}
+
+impl JobSandbox {
+    fn open(&self, id: &str, attempt: i64) -> RpcRequest {
+        let remaining = self
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        let mut params =
+            json!({"job_id":id,"attempt":attempt,"budget_ms":remaining.as_millis() as u64});
+        if let Some(bytes) = self.policy.workspace_limit_bytes {
+            params["workspace_limit_bytes"] = json!(bytes);
+        }
+        RpcRequest {
+            id: 0,
+            method: "sandbox.open".into(),
+            params,
+        }
+    }
+
+    // Older nodes ignore unknown parameters. Require the exact integer before
+    // issuing a checkout token, opening trusted values or sending a command.
+    fn confirmed_root(&self, reply: jewel_node::RpcResponse) -> Option<String> {
+        let value = reply.result?;
+        if reply.error.is_some()
+            || reply.id != 0
+            || value["job_deadline"] != 1
+            || (self.policy.trusted && value["job_env_pipe"] != 1)
+            || self
+                .policy
+                .workspace_limit_bytes
+                .is_some_and(|bytes| value["workspace_limit_bytes"].as_i64() != Some(bytes))
+        {
+            return None;
+        }
+        value["path"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+}
+
+#[test]
+fn sandbox_budget_requires_the_exact_worker_receipt_before_dispatch() {
+    let bytes = 1_747_626;
+    for trusted in [false, true] {
+        let mut sandbox = JobSandbox {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+            policy: jewel_store::workflow_values::AttemptPolicy {
+                trusted,
+                workspace_limit_bytes: None,
+            },
+        };
+        let mut value = json!({"job_deadline":1,"job_env_pipe":1,"path":"/work"});
+        let reply = |v: &serde_json::Value| jewel_node::RpcResponse {
+            id: 0,
+            result: Some(v.clone()),
+            error: None,
+        };
+        assert!(sandbox
+            .open("job", 1)
+            .params
+            .get("workspace_limit_bytes")
+            .is_none());
+        assert_eq!(
+            sandbox.confirmed_root(reply(&value)).as_deref(),
+            Some("/work")
+        );
+        sandbox.policy.workspace_limit_bytes = Some(bytes);
+        let params = sandbox.open("job", 2).params;
+        assert_eq!(params["workspace_limit_bytes"].as_i64(), Some(bytes));
+        assert_eq!(params["attempt"], 2);
+        assert!(sandbox.confirmed_root(reply(&value)).is_none());
+        for bad in [
+            json!(null),
+            json!(false),
+            json!("1747626"),
+            json!(1747626.0),
+            json!(bytes + 1),
+            json!(bytes - 1),
+        ] {
+            value["workspace_limit_bytes"] = bad;
+            assert!(sandbox.confirmed_root(reply(&value)).is_none());
+        }
+        value["workspace_limit_bytes"] = json!(bytes);
+        assert_eq!(
+            sandbox.confirmed_root(reply(&value)).as_deref(),
+            Some("/work")
+        );
+        let mut conflict = reply(&value);
+        conflict.error = Some(jewel_node::RpcError {
+            code: -1,
+            message: "denied".into(),
+        });
+        assert!(sandbox.confirmed_root(conflict).is_none());
+        value["job_env_pipe"] = json!(0);
+        assert_eq!(sandbox.confirmed_root(reply(&value)).is_none(), trusted);
+        value["job_deadline"] = json!(0);
+        assert!(sandbox.confirmed_root(reply(&value)).is_none());
+    }
+}
+
 async fn run_job_steps(
     store: &Store,
     job: &jewel_store::JobRecord,
@@ -5041,7 +5146,7 @@ async fn run_job_steps(
     request: JobExecutionRequest,
     session: &mut NodeSession,
     capture: bool,
-    deadline: tokio::time::Instant,
+    sandbox: JobSandbox,
 ) -> Result<jewel_node::ExecSpawnResponse, String> {
     let id = job.id.as_str();
     let attempt = job.attempts;
@@ -5065,24 +5170,19 @@ async fn run_job_steps(
         task.repository_owner, task.repository_name
     );
     let opened = session
-        .request(RpcRequest {
-            id: 0,
-            method: "sandbox.open".into(),
-            params: json!({"job_id":id,"attempt":attempt,"budget_ms":deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64}),
-        })
+        .request(sandbox.open(id, attempt))
         .await
         .map_err(|e| e.to_string())?;
     if opened
         .error
+        .as_ref()
         .is_some_and(|e| e.code == jewel_node::STORAGE_FULL)
     {
         output.status = jewel_node::WORKSPACE_LIMIT;
         return Ok(output);
     }
-    let checkout_root = opened
-        .result
-        .filter(|v| v["job_deadline"] == 1 && (!request.allow_secrets || v["job_env_pipe"] == 1))
-        .and_then(|v| v["path"].as_str().map(str::to_owned))
+    let checkout_root = sandbox
+        .confirmed_root(opened)
         .ok_or("job sandbox unavailable")?;
     let mut working_cwd = checkout_root.clone();
     let mut planned = Vec::new();
@@ -5144,7 +5244,7 @@ async fn run_job_steps(
         } else {
             None
         };
-        let values = if request.allow_secrets && method == "sandbox.start" && index >= first_script
+        let values = if sandbox.policy.trusted && method == "sandbox.start" && index >= first_script
         {
             let key = configured_master_key().map_err(|_| "workflow key unavailable")?;
             let values = store

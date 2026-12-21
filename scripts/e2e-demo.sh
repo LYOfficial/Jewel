@@ -1340,7 +1340,7 @@ until docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.j
 done
 echo 'Workflow timeout stopped active SSH execution, expired a blocked job, denied retry and cleaned up OK'
 limited=$(api_curl -fsS -H 'content-type: application/json' \
-  -d '{"workflow":"name: Workspace\njobs:\n  quota:\n    steps:\n      - run: truncate -s 240M a b c d e\n      - run: truncate -s 240M f g h i && echo written\n      - run: echo unexpected\n"}' \
+  -d '{"workflow":"name: Workspace\njobs:\n  quota:\n    steps:\n      - run: truncate -s 40M a\n      - run: truncate -s 25M b && echo written\n      - run: echo unexpected\n"}' \
   "$BASE_URL/api/v1/runs/$run_id/jobs" | json_field '["items"][0]["id"]')
 limit_api="$BASE_URL/api/v1/jobs/$limited"
 i=0
@@ -1355,6 +1355,13 @@ api_curl -fsS "$limit_api/logs" | python3 -c 'import json,sys
 out="".join(row["content"] for row in json.load(sys.stdin)["items"]); assert "written" in out and "unexpected" not in out,out'
 echo 'Workspace limit: stopped after the second step, preserved logs and suppressed automatic retries OK'
 printf '%s\n' "$account" | python3 scripts/test-job-execution.py "$BASE_URL" "$run_id"
+i=0
+until docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'; do
+  i=$((i+1))
+  [ "$i" -lt 10 ] || fail "${LINENO:-1}"
+  sleep 1
+done
+echo 'Workflow workspace budget: 193 MiB across three slots, automatic and manual stops, logs and cleanup OK'
 python3 scripts/test-job-artifacts.py "$artifact_job" --verify-cleanup
 i=0
 until check_metric 'jewel_release_archive_receipts 1'; do

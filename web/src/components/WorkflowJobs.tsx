@@ -30,18 +30,31 @@ type WorkflowUsage = {
   parallel_limit?: number;
   artifact_bytes?: number;
   artifact_limit_bytes?: number;
+  workspace_limit_bytes?: number;
+  workspace_per_slot_bytes?: number;
 };
 type ArtifactPage = { items: JobArtifact[]; workflow_usage?: WorkflowUsage };
 
 function validWorkflowUsage(usage: WorkflowUsage) {
   if (!usage || typeof usage !== "object" || Array.isArray(usage)) return false;
   const { running, parallel_limit: parallel, artifact_bytes: bytes, artifact_limit_bytes: limit } = usage;
+  const { workspace_limit_bytes: workspace, workspace_per_slot_bytes: perSlot } = usage;
   const mib = 2 ** 20;
   return (
     (parallel !== undefined || limit !== undefined) &&
     (parallel === undefined
       ? running === undefined
       : running !== undefined && count(running) && count(parallel) && parallel >= 1 && parallel <= 256) &&
+    (workspace === undefined
+      ? perSlot === undefined
+      : parallel !== undefined &&
+        count(workspace) &&
+        workspace % mib === 0 &&
+        perSlot !== undefined &&
+        count(perSlot) &&
+        perSlot >= mib &&
+        perSlot <= 2 ** 31 &&
+        perSlot === Math.floor(workspace / parallel)) &&
     (limit === undefined
       ? bytes === undefined
       : bytes !== undefined && count(bytes) && count(limit) && limit >= mib && limit <= 2 ** 40 && limit % mib === 0)
@@ -72,7 +85,7 @@ function validArtifacts(list: ArtifactPage) {
   );
 }
 
-function JobArtifacts({ api, job, admin }: { api: Api; job: Job; admin: boolean }) {
+function JobArtifacts({ api, job, showUsage }: { api: Api; job: Job; showUsage: boolean }) {
   const { tr } = useLanguage();
   const [revision, reload] = useState(0);
   const { value, error } = useResource<ArtifactPage>(
@@ -82,7 +95,7 @@ function JobArtifacts({ api, job, admin }: { api: Api; job: Job; admin: boolean 
     15000,
     validArtifacts,
   );
-  const usage = admin ? value?.workflow_usage : undefined;
+  const usage = showUsage ? value?.workflow_usage : undefined;
   function usageRow(kind: "parallel" | "artifacts", used?: number, limit?: number) {
     if (used === undefined || limit === undefined) return null;
     return (
@@ -112,6 +125,11 @@ function JobArtifacts({ api, job, admin }: { api: Api; job: Job; admin: boolean 
         <div data-workflow-usage role="status" className="mt-1 leading-5 tabular-nums [overflow-wrap:anywhere]">
           {usageRow("parallel", usage.running, usage.parallel_limit)}
           {usageRow("artifacts", usage.artifact_bytes, usage.artifact_limit_bytes)}
+          {usage.workspace_limit_bytes !== undefined && usage.workspace_per_slot_bytes !== undefined && (
+            <p data-usage="workspace">
+              {tr("workflowWorkspaceBudget", usage.workspace_limit_bytes, usage.workspace_per_slot_bytes)}
+            </p>
+          )}
         </div>
       )}
       {error ? (
@@ -821,6 +839,7 @@ function JobOutput({ api, job, admin, human, showHistory }: {
   const { tr } = useLanguage();
   const [logs, setLogs] = useState<JobLog[]>([]);
   const [stream, setStream] = useState<ReplayState>();
+  const showUsage = admin && human && showHistory;
   useEffect(() => {
     const expired = (row: JobLog) => row.stream === "expired" && row.content === "" && row.attempt == null;
     return subscribe<JobLog>(
@@ -871,7 +890,7 @@ function JobOutput({ api, job, admin, human, showHistory }: {
       ) : stream === "live" ? (
         <p className="j-muted py-3 text-xs">{tr("noLogSegmentsYet")}</p>
       ) : null}
-      {stream !== "stopped" && <JobArtifacts key={String(admin)} api={api} job={job} admin={admin} />}
+      {stream !== "stopped" && <JobArtifacts key={String(showUsage)} api={api} job={job} showUsage={showUsage} />}
     </>
   );
 }

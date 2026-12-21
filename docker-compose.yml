@@ -20,6 +20,7 @@ services:
       # Leave unset so a mounted [jobs] policy remains effective.
       JEWEL_JOBS_MAX_PARALLEL_PER_WORKFLOW:
       JEWEL_JOBS_ARTIFACT_MIB_PER_WORKFLOW:
+      JEWEL_JOBS_WORKSPACE_MIB_PER_WORKFLOW:
       JEWEL_RELAY_BYTES_PER_SECOND: ${JEWEL_RELAY_BYTES_PER_SECOND:-0}
     volumes:
       - jewel-data:/data

@@ -379,6 +379,43 @@ refresh the job and check its batch and worker availability. A rejected
 claim consumes no attempt. This setting limits concurrent jobs; disk space,
 CPU time and total jobs across batches need separate controls.
 
+### Workspace budget per workflow
+
+Upgrade all ordinary and trusted Linux workers first. Drain running jobs,
+then configure `[jobs]` and restart the controller:
+
+```toml
+[jobs]
+max_parallel_per_workflow = 3
+workspace_mib_per_workflow = 193
+```
+
+For Compose, set `JEWEL_JOBS_MAX_PARALLEL_PER_WORKFLOW` and
+`JEWEL_JOBS_WORKSPACE_MIB_PER_WORKFLOW`. Omit the workspace setting or
+set it to 0 to retain the node's default 2 GiB check. Otherwise the total
+must be an integer from 1 to 2048 MiB times the configured slot count.
+The controller divides the total bytes equally and drops the remainder.
+In this example each slot gets 67458389 bytes, even if the other two slots
+are idle. A retry starts with a fresh directory and the same share under
+unchanged settings. Other batches have separate budgets. Legacy jobs
+without a batch ID and agent workspaces retain the node default.
+
+As a human superadmin, open **Run → Jobs**, expand a job and refresh
+**Artifacts** to see the current batch and slot budgets in bytes. The
+figures describe the current configuration. They do not measure disk usage
+or reconstruct the limits applied to completed or in-flight attempts.
+Before downgrading, drain jobs, unset the override and remove this key.
+Older controllers cannot restore snapshots containing this setting.
+
+The node must confirm its share before checkout or command execution. If
+a job reports an unavailable sandbox after enabling the budget, verify
+that all workers have been upgraded. For `workspace limit`, check the
+attempt log and reduce checkout size or intermediate output before retrying.
+The node samples the directory during execution and checks it again after
+each step. Allow headroom for bursts, open unlinked files and directories
+still being cleaned up after cancellation or disconnection. Use a bounded
+volume or filesystem quota for a hard storage limit.
+
 ### Job log retention
 
 In **Run → Jobs**, expand a job and select an attempt number to compare its output with a retry. All log readers can do this. The menu lists attempts with retained output. When the log also contains older segments without an attempt number, select **Unknown** to isolate them. A log containing only legacy output shows each segment as unknown. Selecting a filter keeps the stream open. Select **All** to see messages that arrived for other attempts. Expiry clears the filter and earlier output together.
@@ -1847,7 +1884,8 @@ worker. During checkout, workflow steps, agent runs and evaluations the node
 samples free space every 250 ms and starts a tree scan one second after the
 previous scan finishes. It checks the 1 GiB reserve at launch and checks the
 tree again on completion, including fast commands. The whole attempt shares
-2 GiB, 100,000 entries and 64 directory levels. Each entry counts the greater
+2 GiB by default (or the [configured slot budget](#workspace-budget-per-workflow)),
+100,000 entries and 64 directory levels. Each entry counts the greater
 of its apparent and allocated bytes; symlinks are not followed. Handoff edits
 must fit with the original and temporary file both present.
 

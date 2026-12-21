@@ -101,7 +101,7 @@ declare global {
 }
 export type ModelSelection = { role: string; model_id: string; model: string; protocol: string; harness: string };
 export type NodeUpdate = { arch: "x86_64" | "aarch64"; installed_sha256: string; bundled_sha256: string };
-export type ProbeAction = "probe" | "install" | NodeUpdate;
+export type ProbeAction = "probe" | "install" | "prepare" | NodeUpdate;
 export type Probe = {
   node: DiskSample & {
     os: string;
@@ -1786,6 +1786,7 @@ function Application() {
   const [formError, setFormError] = useState<Error | null>(null);
   const [saving, setSaving] = useState(false);
   const [nodeTransfers, setNodeTransfers] = useState(0);
+  const [preparing, setPreparing] = useState<string[]>([]);
   const loadVersion = useRef(0);
   // Bootstrap, the pool and notification deep links share one list. Order
   // successful reads by request start, even when the user changes pages.
@@ -2362,7 +2363,10 @@ function Application() {
     }
   };
   const probeServer = async (id: string, action: ProbeAction = "probe") => {
-    const endpoint = typeof action === "object" ? "node-update" : action === "install" ? "install-node" : "probe";
+    const endpoint =
+      typeof action === "object"
+        ? "node-update"
+        : { probe: "probe", install: "install-node", prepare: "prepare-worker" }[action];
     const body =
       typeof action === "object"
         ? {
@@ -2371,10 +2375,12 @@ function Application() {
             installed_sha256: action.installed_sha256,
             bundled_sha256: action.bundled_sha256,
           }
-        : action === "install"
-          ? { confirm: true }
-          : {};
-    if (action !== "probe") setNodeTransfers((n) => n + 1);
+        : action === "probe"
+          ? {}
+          : { confirm: true };
+    // Keep the host busy across navigation until the final receipt and refresh.
+    if (action === "prepare") setPreparing((ids) => [...ids, id]);
+    else if (action !== "probe") setNodeTransfers((n) => n + 1);
     try {
       type Checked = Probe & { server: Server };
       const result = await api<Checked | { status: number; body: Checked & { error?: string } }>(
@@ -2383,7 +2389,7 @@ function Application() {
           method: "POST",
           body: JSON.stringify(body),
           headers: action === "probe" ? undefined : { "X-Jewel-Node-Receipt": "1" },
-          signal: AbortSignal.timeout(action === "probe" ? 60000 : 1440000),
+          signal: AbortSignal.timeout(action === "probe" ? 60000 : action === "prepare" ? 480000 : 1440000),
         },
       );
       if (!result || typeof result !== "object")
@@ -2396,7 +2402,8 @@ function Application() {
         typeof result.body?.error === "string" &&
         result.body.error
       ) {
-        if (result.status === 403 && action !== "probe") throw new ApiError("node_receipt_denied", 403);
+        if (result.status === 403 && action !== "probe" && action !== "prepare")
+          throw new ApiError("node_receipt_denied", 403);
         throw new ApiError(result.body.error, result.status);
       }
       const receipt = "status" in result ? (result.status === 200 ? result.body : undefined) : result;
@@ -2406,6 +2413,7 @@ function Application() {
         !validProbe(receipt) ||
         typeof receipt.node?.version !== "string" ||
         !receipt.node.version.trim() ||
+        (action === "prepare" && receipt.node.os !== "linux") ||
         (typeof action === "object" && receipt.node.arch !== action.arch)
       )
         throw new ApiError(action === "probe" ? "node_invalid_capabilities" : "node_receipt_unknown", 502);
@@ -2422,8 +2430,9 @@ function Application() {
         throw new ApiError("node_receipt_unknown", 502);
       throw e;
     } finally {
-      if (action !== "probe") setNodeTransfers((n) => n - 1);
+      if (action !== "probe" && action !== "prepare") setNodeTransfers((n) => n - 1);
       await load();
+      if (action === "prepare") setPreparing((ids) => ids.filter((serverId) => serverId !== id));
     }
   };
 
@@ -2615,6 +2624,7 @@ function Application() {
         onProbe={probeServer}
         refresh={load}
         transferring={nodeTransfers > 0}
+        preparing={preparing}
         refreshServers={refreshServers}
       />
     );

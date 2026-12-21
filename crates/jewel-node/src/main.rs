@@ -6,6 +6,9 @@ use serde::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+#[cfg(target_os = "linux")]
+mod worker_identity;
+
 // Value collapses repeated keys. Count the original entries without copying
 // the credential strings, and compare against the parsed map before dispatch.
 fn field_count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
@@ -48,8 +51,19 @@ fn request(line: &str) -> Option<RpcRequest> {
     Some(rpc)
 }
 
+fn main() -> anyhow::Result<()> {
+    // Change credentials before creating any runtime threads or consuming RPC input.
+    let worker = match std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => None,
+        #[cfg(target_os = "linux")]
+        [mode] if mode == "worker" => Some(worker_identity::enter()?),
+        _ => anyhow::bail!("unsupported node operation"),
+    };
+    serve(worker)
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn serve(worker: Option<bool>) -> anyhow::Result<()> {
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
     let mut stdout = tokio::io::stdout();
@@ -59,6 +73,19 @@ async fn main() -> anyhow::Result<()> {
             let decoded = request(&line);
             drop(line);
             let response = match decoded {
+                Some(request) if worker.is_some() && request.method == "worker.identity" => {
+                    jewel_node::RpcResponse {
+                        id: request.id,
+                        result: Some(serde_json::json!({"unprivileged":worker})),
+                        error: None,
+                    }
+                }
+                Some(request)
+                    if worker == Some(false)
+                        && !matches!(request.method.as_str(), "node.info" | "node.health") =>
+                {
+                    anyhow::bail!("worker preparation required");
+                }
                 Some(request) => connection.dispatch(request).await,
                 None => jewel_node::RpcResponse {
                     id: 0,

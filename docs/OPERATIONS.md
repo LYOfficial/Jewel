@@ -151,7 +151,10 @@ The `workers` matrix entry uses its own disposable KVM runner. It checks the
 release tag, config digest and layer hashes before reading the static controller
 and node from the scanned archive. The controller listens on loopback. Four
 Debian 12 guests use separate disks, boot IDs, pinned SSH identities and
-unprivileged accounts. Each guest reaches the host checkout endpoint through
+unprivileged execution accounts. The trusted guest starts without Bubblewrap.
+The controller enrolls it with root SSH, prepares the worker and rechecks the
+sandbox. The fixture verifies the process credentials, environment pipe,
+audit and duplicate request denial. Each guest reaches the host checkout endpoint through
 QEMU's `10.0.2.2` alias. No production host or model credential is needed.
 
 If guest preparation fails, check `Worker setup failed` for the last stage.
@@ -2128,7 +2131,39 @@ To recover manually, verify the backup against the previous digest, copy it
 to a fresh file in the same directory with mode 0700, rename that file over
 `jewel-node`, and check capabilities. Backups are retained until manually removed.
 
-Workers need Git,
+### Prepare a worker
+
+1. As a human superadmin, open the worker in the server pool. Check its name,
+   fingerprint and role. Use a dedicated host and a managed SSH key. Drain
+   attempts, finish key rotation, then probe. Install or update the bundled
+   node first, checking both digests when replacing an existing executable.
+2. On a connected worker that cannot accept jobs or agent attempts, choose
+   **Install job environment and recheck**. Confirm the host and changes.
+   Supported hosts are Ubuntu 22.04, Ubuntu 24.04 and Debian 12. Use root SSH
+   or an existing non-interactive `sudo -n` authorization for the fixed command.
+   Do not grant blanket sudo to a worker. Manual and scheduled probes only read
+   capabilities; neither installs software.
+3. Jewel uses the configured APT sources to install missing `bubblewrap`,
+   `util-linux` and `git` with required new dependencies. Existing packages
+   cannot be upgraded, downgraded or removed by this operation. A working
+   `flock` is required before APT starts. Check package locks and repository
+   health after package errors. The command has a 240-second timeout; a
+   timeout can leave partial changes. Check APT and dpkg state on the host,
+   then read the latest probe and audit before another attempt.
+4. Root stays the SSH login. The bundled node remains in `/root/.jewel/bin`;
+   worker state lives in `/var/lib/jewel-worker/.jewel`. Jewel creates a locked
+   system user and group `jewel-worker`. An existing account or home without a
+   valid `/etc/jewel-worker-v1` marker blocks preparation. After interruption,
+   inspect local ownership, UID/GID, account history and contents with the host
+   administrator. Never fabricate the marker or delete an unknown account.
+   Offboarding or rolling back the controller leaves the packages, account and
+   files in place. Drain and reprobe after rollback before allowing new work.
+5. Review the automatic capability check. If isolation still fails, check user
+   namespaces, host security logs and workspace permissions. Jewel leaves
+   Python, AppArmor and kernel policy unchanged. The environment pipe is tested
+   inside the actual sandbox and has no separate package.
+
+Coding workers need Git,
 Python 3.11+ (`python3`), and SSH loopback forwarding. The node includes
 the Python agent and Harness profiles. It extracts them outside the checkout
 for the SSH channel, runs with `-I -S -B`, and removes them on normal close.
@@ -2138,7 +2173,7 @@ temporary storage needs attention. A ready SSH connection alone does not
 establish that the worker can run the agent.
 
 **Agents and Harness evaluations** require Linux, `bubblewrap`, `util-linux`,
-unprivileged user namespaces and a non-root SSH account. Drain active attempts,
+unprivileged user namespaces and an unprivileged execution account. Drain active attempts,
 update the forge, install its bundled node and probe again. Look for **Agent and
 evaluation sandbox** in addition to the Python check. The probe runs the embedded
 package with system Python in isolation, verifies Git, a workspace write and a
@@ -2154,7 +2189,7 @@ dispatching such groups. Omitting the planner choice uses the effective coder
 Harness and does not require this extra capability.
 
 For **workflow jobs**, install `bubblewrap` and `util-linux` on a Linux worker
-with unprivileged user namespaces, `/usr/bin/git` and a non-root SSH account.
+with unprivileged user namespaces, `/usr/bin/git` and an unprivileged execution account.
 Update `jewel-node`, probe the worker and check **Offline job sandbox** and
 **Job deadline enforcement** before
 dispatching jobs. The basic Bubblewrap badge alone does not qualify. Workers
@@ -2299,9 +2334,9 @@ On Linux, if a required sandbox check fails, Jewel uses up to five seconds of
 the remaining probe deadline for a read-only check on the same pinned SSH
 connection. It also works with older installed nodes. Managers and operators
 can see which system executable is missing or not executable and whether the
-SSH session runs as root. For a root login, prepare a dedicated unprivileged
-account, drain the worker and enroll it again under that account. Changing a
-display name does not change the SSH identity.
+SSH session runs as root. The SSH identity can differ from the execution
+account. For a root login, [prepare the worker](#prepare-a-worker) and verify
+its sandbox results. Changing a display name does not change the SSH identity.
 
 Check `/usr/bin/bwrap` (Bubblewrap), `/usr/bin/prlimit` (util-linux),
 `/usr/bin/git`, and for agents `/usr/bin/python3` (3.11 or later). A Python

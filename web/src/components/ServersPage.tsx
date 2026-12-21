@@ -24,6 +24,7 @@ export default function ServersPage({
   onProbe,
   refresh,
   transferring,
+  preparing,
   refreshServers,
 }: {
   api: Api;
@@ -32,6 +33,7 @@ export default function ServersPage({
   onProbe: (id: string, action: ProbeAction) => Promise<Probe>;
   refresh: () => Promise<void>;
   transferring: boolean;
+  preparing: string[];
   refreshServers: (signal: AbortSignal) => Promise<void>;
 }) {
   const { tr } = useLanguage();
@@ -39,6 +41,7 @@ export default function ServersPage({
   const [failed, setFailed] = useState(false);
   const retry = useRef<() => void>(() => {});
   const servers = data.servers;
+  const humanAdmin = data.identity?.is_superadmin === true && data.identity.user.kind === "human";
   useEffect(() => setFailed(false), [servers]);
   useEffect(() => {
     const controller = new AbortController();
@@ -91,9 +94,7 @@ export default function ServersPage({
           )
         }
       />
-      {data.identity?.is_superadmin === true && data.identity.user.kind === "human" && (
-        <WorkerCapacity key={data.identity.user.id} api={api} />
-      )}
+      {humanAdmin && <WorkerCapacity key={data.identity?.user.id} api={api} preparing={preparing} />}
       {failed && (
         <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-sm text-[var(--bad)]">
           {tr("serverRefreshFailed")}
@@ -115,7 +116,8 @@ export default function ServersPage({
               server={server}
               refresh={refresh}
               admin={!!data.identity?.is_superadmin}
-              canOffboard={data.identity?.is_superadmin === true && data.identity.user.kind === "human"}
+              humanAdmin={humanAdmin}
+              preparing={preparing.includes(server.id)}
               onProbe={(action) => onProbe(server.id, action)}
               onOffboard={(done) => {
                 setRemoved(done ? server.name : "");
@@ -147,7 +149,7 @@ export default function ServersPage({
   );
 }
 
-function WorkerCapacity({ api }: { api: Api }) {
+function WorkerCapacity({ api, preparing }: { api: Api; preparing: string[] }) {
   const { tr } = useLanguage();
   const [open, setOpen] = useState(false);
   return (
@@ -167,7 +169,7 @@ function WorkerCapacity({ api }: { api: Api }) {
         <div id="worker-readiness" data-worker-readiness className="j-card mt-2 p-4 text-sm">
           <PageBoundary inline>
             <Suspense fallback={<p role="status">{tr("loadingDetails")}</p>}>
-              <WorkerReadiness api={api} />
+              <WorkerReadiness key={preparing.join(",")} api={api} />
             </Suspense>
           </PageBoundary>
         </div>
@@ -199,8 +201,10 @@ function WorkerChecks({ server, expanded }: { server: Server; expanded: boolean 
         <ul className="list-disc space-y-1 pl-4">
           {refresh && <li>{tr("nodeRefreshHint")}</li>}
           {node.job_deadline !== 1 && <li>{tr("nodeFeatureHint", tr("nodeDeadline"))}</li>}
-          {server.role === "trusted" && node.job_env_pipe !== 1 && <li>{tr("nodeFeatureHint", tr("nodeEnvPipe"))}</li>}
-          {checks?.root && <li>{tr("nodeRootHint")}</li>}
+          {server.role === "trusted" && node.job_env_pipe !== 1 && (
+            <li>{node.job_sandbox === 1 ? tr("nodeFeatureHint", tr("nodeEnvPipe")) : tr("nodePipeSandboxHint")}</li>
+          )}
+          {(checks?.root ?? server.user === "root") && <li>{tr("nodeRootHint")}</li>}
           {checks?.bwrap === false && <li>{tr("nodeProgramHint", "/usr/bin/bwrap", "Bubblewrap")}</li>}
           {checks?.prlimit === false && <li>{tr("nodeProgramHint", "/usr/bin/prlimit", "util-linux")}</li>}
           {(node.git === false || checks?.git === false) && <li>{tr("nodeGitHint")}</li>}
@@ -250,7 +254,8 @@ function ServerCard({
   server,
   onProbe,
   onOffboard,
-  canOffboard,
+  humanAdmin,
+  preparing,
   admin,
 }: {
   api: Api;
@@ -258,7 +263,8 @@ function ServerCard({
   server: Server;
   onProbe: (action: ProbeAction) => Promise<Probe>;
   onOffboard: (done: boolean) => Promise<void>;
-  canOffboard: boolean;
+  humanAdmin: boolean;
+  preparing: boolean;
   admin: boolean;
 }) {
   const { tr, term, time, locale } = useLanguage();
@@ -277,17 +283,40 @@ function ServerCard({
   }, [editing]);
   const [saved, setSaved] = useState(false);
   const [expanded, setExpanded] = useState(pending);
-  const [latest, setLatest] = useState<Probe | null>(null);
-  const result = server.last_probe ?? latest;
+  const [latest, setLatest] = useState<{ probe: Probe; previousAt: Server["probed_at"]; prepared: boolean }>();
+  const [prepareBlocked, setPrepareBlocked] = useState<"update" | "probe">();
+  // A refresh can fail or still contain the sample from before installation.
+  const worker =
+    latest && latest.previousAt === server.probed_at && humanAdmin && server.status === "ready"
+      ? { ...server, last_probe: latest.probe }
+      : server;
+  const result = worker.last_probe ?? latest?.probe;
+  const eligible =
+    humanAdmin &&
+    server.status === "ready" &&
+    server.host_key_confirmed === 1 &&
+    !!server.host_key_fingerprint.trim() &&
+    (server.role === "worker" || server.role === "trusted") &&
+    worker.last_probe?.node.os === "linux";
+  const jobsReady = jobWorker(worker);
   const gib = (value?: number | null) =>
     value == null ? "—" : `${(value / 2 ** 30).toLocaleString(locale, { maximumFractionDigits: 2 })} GiB`;
-  const [localBusy, setBusy] = useState<"probe" | "install" | "check" | "apply" | "key" | "offboard" | null>(null);
+  const [localBusy, setBusy] = useState<
+    "probe" | "install" | "prepare" | "check" | "apply" | "key" | "offboard" | null
+  >(null);
   const upload = manage && server.node_upload;
-  const busy = localBusy ?? (upload && (upload.updating ? "apply" : "install"));
+  const busy = localBusy ?? (preparing ? "prepare" : upload && (upload.updating ? "apply" : "install"));
   const [update, setUpdate] = useState<NodeUpdate>();
   const [error, setError] = useFeedback();
+  const needsUpdate = prepareBlocked === "update" || (update && update.installed_sha256 !== update.bundled_sha256);
+  const canPrepare = eligible && !jobsReady && !needsUpdate && prepareBlocked !== "probe";
   async function probe(action: ProbeAction | "check" = "probe") {
+    if (busy) return;
     const host = `${server.user}@${server.host}:${server.port}`;
+    if (action === "prepare") {
+      const target = tr("confirmPrepareWorker", host, server.host_key_fingerprint);
+      if (!canPrepare || !window.confirm(`${target}\n\n${tr("prepareWorkerHint")}`)) return;
+    }
     if (action === "install" && !window.confirm(tr("confirmNodeInstall", host))) return;
     if (typeof action === "object" && !window.confirm(tr("confirmNodeUpdate", host))) return;
     setBusy(typeof action === "object" ? "apply" : action);
@@ -309,11 +338,19 @@ function ServerCard({
         )
           throw new ApiError("node_check_invalid", 502);
         setUpdate(next);
+        if (prepareBlocked === "update" && next.installed_sha256 === next.bundled_sha256) setPrepareBlocked("probe");
       } else {
-        setLatest(await onProbe(action));
+        const probe = await onProbe(action);
+        setLatest({ probe, previousAt: server.probed_at, prepared: action === "prepare" });
+        setPrepareBlocked(undefined);
         if (typeof action === "object") setUpdate({ ...action, installed_sha256: action.bundled_sha256 });
       }
     } catch (e) {
+      if (action === "prepare") {
+        setLatest(undefined);
+        if (e instanceof ApiError && e.code === "worker_prepare_update") setPrepareBlocked("update");
+        if (e instanceof ApiError && e.code === "node_receipt_unknown") setPrepareBlocked("probe");
+      }
       setError(asError(e));
     } finally {
       setBusy(null);
@@ -405,7 +442,7 @@ function ServerCard({
               ),
           )}
       </div>
-      <WorkerChecks server={server} expanded={expanded} />
+      <WorkerChecks server={worker} expanded={expanded} />
       {server.host_key_fingerprint && (
         <p className="truncate font-mono text-[10px] text-[var(--faint)]" title={server.host_key_fingerprint}>
           {server.host_key_fingerprint}
@@ -463,6 +500,31 @@ function ServerCard({
               )}
             </div>
           )}
+          {eligible && (latest?.prepared || !jobsReady || busy === "prepare") && (
+            <div className="space-y-2 leading-relaxed">
+              {latest?.prepared && !busy && (
+                <p role="status" className={jobsReady ? "text-[var(--ok)]" : "text-[var(--warn)]"}>
+                  {tr(jobsReady ? "workerPrepared" : "workerStillBlocked")}
+                </p>
+              )}
+              {(!jobsReady || busy === "prepare") && (
+                <>
+                  <p>
+                    {tr(needsUpdate ? "prepareWorkerUpdate" : prepareBlocked ? "prepareWorkerProbe" : "prepareWorkerHint")}
+                  </p>
+                  <button
+                    type="button"
+                    className="j-btn j-btn-sm h-auto min-h-9 max-w-full whitespace-normal py-1 max-sm:min-h-11"
+                    data-prepare-worker={server.id}
+                    disabled={!!busy || !canPrepare}
+                    onClick={() => probe("prepare")}
+                  >
+                    {tr(busy === "prepare" ? "preparingWorker" : "prepareWorker")}
+                  </button>
+                </>
+              )}
+            </div>
+          )}
           {manage && !!server.host_key_confirmed && (
             <div className="space-y-2">
               <button className="j-btn j-btn-sm" disabled={!!busy} onClick={() => probe("check")}>
@@ -507,7 +569,7 @@ function ServerCard({
               <ProbeHistory api={api} server={server} />
             </PageBoundary>
           )}
-          {canOffboard && !!server.host_key_confirmed && (
+          {humanAdmin && !!server.host_key_confirmed && (
             <PageBoundary inline>
               <OffboardServer
                 api={api}
@@ -535,7 +597,7 @@ function ServerCard({
       <div className="grid grid-cols-2 gap-2 [&_.j-btn]:h-auto [&_.j-btn]:min-h-8 [&_.j-btn]:whitespace-normal [&_.j-btn]:py-1 max-[620px]:[&_.j-btn]:min-h-11">
         <button
           className="j-btn j-btn-sm"
-          disabled={busy === "offboard" || busy === "key"}
+          disabled={busy === "offboard" || busy === "key" || (busy === "prepare" && expanded)}
           aria-expanded={expanded}
           onClick={() => setExpanded(!expanded)}
         >

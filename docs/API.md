@@ -78,18 +78,36 @@ node transfer. HEAD responses have no body.
 
 After `cargo build --workspace --locked`, run `uv run --no-project --with
 openapi-spec-validator==0.8.5 --with paramiko==5.1.0 python scripts/test-openapi.py` to validate the
-document, exercise the local operations and check denial paths for 22 remote
-operations. For the latter's successful requests and responses, install
+document, exercise the 200 local operations and check denial paths for 23 remote
+operations. The workers KVM job exercises `prepare-worker` against a fresh
+Debian guest. For the other 22 remote operations, install
 `jsonschema==4.26.0` for Python 3 and run `JEWEL_E2E_OPENAPI=1 bash scripts/e2e-demo.sh`
 on a Linux Compose host. CI runs both suites. The Compose checks use the live
 document from the same instance as the SSH and Docker operations. They validate
 both direct and streamed receipts, including a rejected second installation.
 
-`key-rotation`, `revoke`, `install-node`, `node-update` and `docker` accept up to
+`key-rotation`, `revoke`, `install-node`, `node-update`, `prepare-worker` and `docker` accept up to
 4096 bytes of JSON each. `probe` requires no body. For installation and update
 apply, `X-Jewel-Node-Receipt: 1` requests HTTP 202 after admission. Read through
 the leading whitespace to the final `{status,body}`. Only an inner status of 200
 with a probe receipt indicates success. Check the installed digest if disconnected.
+
+### Prepare a worker
+
+`POST /api/v1/servers/{id}/prepare-worker` takes exactly `{"confirm":true}`
+from a human superadmin session. The server must be a ready, pinned, managed
+worker or trusted worker with a stored probe, no eligible dispatch path, no
+active job or reserved slot and no concurrent maintenance. The installed node
+must match the bundled Linux executable for that architecture. On 409
+`worker_prepare_update`, check the node digests and apply the update first.
+
+Use `X-Jewel-Node-Receipt: 1` for the same 202 stream described above.
+A final 200 carries a fresh `ProbeReceipt`. Check integer `node.job_sandbox`
+and `node.job_deadline` for 1; trusted jobs also require `node.job_env_pipe`
+equal to 1. Check `node.agent_sandbox` separately for ordinary coding workers.
+The controller probes after a package failure too. Read back the probe and
+`server.prepare_worker` audit after an interrupted response before deciding
+whether to retry. See [host prerequisites](OPERATIONS.md#prepare-a-worker).
 
 ### OAuth sessions and revisions
 
@@ -520,6 +538,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | POST | `/api/v1/servers/{id}/revoke` | Human superadmin only. [Check and confirm removal](OPERATIONS.md#enroll-an-ssh-server). With a non-pending check, `{action:"disable",confirm:true,name,expected}` requires the exact server name and full preview. Returns `{phase:"disabled_local",key}` without contacting SSH; the registration is now `revoking`. Refresh and check again before `apply` to finish remote removal. Only `phase:"revoked"` releases the name. Registering again creates a fresh ID and managed key, without copying permissions, probes or deployment bindings. Historical IDs and trust boundaries survive removal. |
 | POST | `/api/v1/servers/{id}/key-rotation` | Human superadmin or manager. `{"action":"check"}` returns `{phase,previous,next}`. Confirm with `{action:"apply",confirm:true,previous,next}` from the current preview. Recheck fingerprints before resuming an interrupted rotation. |
 | POST | `/api/v1/servers/{id}/probe` | Superadmin, manager or operator. Verify the pinned SSH host key and request node capabilities before marking ready. Returns `server`, `node` and `link` (`rtt_us`, estimated `bytes_per_second`, or null if measurement failed). Server lists and bootstrap include `last_probe: {node,link}` and UTC `probed_at`, both null until first success. A missing node (exit 127) returns 502 with `status: pending` before the first success, `degraded` thereafter. Resource fields `parallelism`, `memory_total_bytes`, `disk_available_bytes`, `user_namespace` and `systemd_user` may be null. 409 for missing confirmation or changed identity; 429 when a check or installation is in progress or all slots are busy. |
+| POST | `/api/v1/servers/{id}/prepare-worker` | Human superadmin only. `{"confirm":true}` [installs missing job dependencies and reprobes](#prepare-a-worker). 409 for ineligible host, old node, insufficient sudo rights or account conflict; 422 for unsupported distribution, 429 when busy, 502 for package or probe failure. |
 | GET | `/api/v1/servers/{id}/probe-history` | Same permissions as probing. Returns `{interval_seconds,items,recheck_after_seconds?}` with up to 96 checks newest first; interval 0 means manual only. Optional `recheck_after_seconds:30` measures one earlier check from the latest `checked_at` after `ready` → automatic `offline` with `probe_handshake_interrupted_twice`. It is omitted when the interval is 30 seconds or less. Each item includes `id`, `checked_at` (UTC), `automatic`, `status`, and nullable `error`, `rtt_us`, `bytes_per_second`, `disk_available_bytes`. No raw SSH output. For the latest workspace sweep see `last_probe.node.workspace_cleanup`: `{removed,errors,pressure}` or `{failed:true}`. Only `worker` and `trusted` probes with `workspace_gc:1` request a sweep; the `workspace.gc` node RPC accepts only `{}`. |
 | POST | `/api/v1/servers/{id}/install-node` | Superadmin or host manager; `{"confirm":true}` installs the [matching Linux node](OPERATIONS.md#enroll-an-ssh-server) as the SSH account and checks capabilities. The pinned session determines x86_64 or aarch64. No client-supplied architecture, file, URL or command. Returns the probe response, 409 for an existing path, busy directory, changed host identity or ambiguous staging evidence (`node_update_inspection`), 422 for an unsupported platform or incompatible program, 429 when both upload slots are busy, 502 for failed SSH authentication (`probe_credentials`), interrupted transfer (`node_transfer_interrupted`) or a rejected upload length or digest (`node_upload_incomplete`), 503 for a missing or invalid local executable, or 507 `node_storage_full` if the 1 GiB reserve cannot be verified before or after upload. |
 | POST | `/api/v1/servers/{id}/node-update` | Same permissions and limits as installation. `{"action":"check"}` returns `{arch,installed_sha256,bundled_sha256}` without changing the node, or 409 `node_not_installed` for a missing program. If different, send `{"action":"apply","confirm":true,"installed_sha256":"…","bundled_sha256":"…"}` using both full digests. Backs up the old executable before replacement, then returns the probe response. 409 `node_update_changed` for a stale or identical pair, an unsafe path, lock contention or a conflicting backup. Both install and update may return 502 `node_upload_incomplete` or `node_transfer_interrupted`; check again before retrying. A failed startup at the final path returns 502 `node_update_rolled_back` after verified restoration, or 409 `node_update_inspection` if the installed version cannot be confirmed. |
@@ -580,7 +599,7 @@ check the server list, audit and host before submitting another request.
 
 ### Long-running node installation and updates
 
-For `install-node` and `node-update` with `action:apply`, send `X-Jewel-Node-Receipt: 1`
+For `install-node`, `prepare-worker` and `node-update` with `action:apply`, send `X-Jewel-Node-Receipt: 1`
 to receive HTTP 202 after admission. The body is one JSON object with leading
 whitespace heartbeats every ten seconds: `{"status":200,"body":{...}}` or,
 for example, `{"status":409,"body":{"error":"node_already_exists"}}`.

@@ -25,7 +25,7 @@ utoipa = { workspace = true, optional = true }
 zstd.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.32", features = ["signal", "fs"] }
+nix = { version = "0.32", features = ["signal", "fs", "user"] }
 
 [target.'cfg(all(target_os = "linux", target_pointer_width = "64"))'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }

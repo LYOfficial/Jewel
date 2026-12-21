@@ -147,6 +147,7 @@ pub enum SandboxBackend {
 #[derive(Clone)]
 pub struct SshConnectOptions {
     pub server: SshServer,
+    root_worker: bool,
     credential: Credential,
     pub connect_timeout: Duration,
 }
@@ -162,10 +163,16 @@ enum Credential {
 }
 
 impl SshConnectOptions {
+    pub fn for_worker(mut self) -> Self {
+        self.root_worker = self.server.user == "root";
+        self
+    }
+
     pub fn with_default_timeout(server: SshServer, private_key_path: PathBuf) -> Self {
         Self {
             server,
             credential: Credential::File(private_key_path),
+            root_worker: false,
             connect_timeout: Duration::from_secs(15),
         }
     }
@@ -174,6 +181,7 @@ impl SshConnectOptions {
         Self {
             server,
             credential: Credential::Managed(revision, load),
+            root_worker: false,
             connect_timeout: Duration::from_secs(15),
         }
     }
@@ -189,6 +197,7 @@ impl SshConnectOptions {
 
     pub fn same_target(&self, other: &Self) -> bool {
         self.server == other.server
+            && self.root_worker == other.root_worker
             && match (&self.credential, &other.credential) {
                 (Credential::File(a), Credential::File(b)) => a == b,
                 (Credential::Managed(a, _), Credential::Managed(b, _)) => a == b,
@@ -301,6 +310,7 @@ pub struct NodeSession {
     channel: Channel<client::Msg>,
     session: client::Handle<ClientHandler>,
     forward: Forward,
+    diagnostic_only: bool,
 }
 
 /// Where a probe stopped, without any address, key or remote error text.
@@ -348,15 +358,53 @@ impl NodeSession {
         transport: Transport,
         stage: &mut ConnectStage,
     ) -> Result<Self, SshClientError> {
+        let root_worker = options.root_worker;
+        let probing = matches!(transport, Transport::Probe { .. });
         let (session, forward) = authenticate_at(options, transport, stage).await?;
         *stage = ConnectStage::NodeChannel;
         let channel = session.channel_open_session().await?;
-        channel.exec(true, b"~/.jewel/bin/jewel-node").await?;
-        Ok(Self {
+        let command: &[u8] = if root_worker {
+            b"~/.jewel/bin/jewel-node worker"
+        } else {
+            b"~/.jewel/bin/jewel-node"
+        };
+        channel.exec(true, command).await?;
+        let mut node = Self {
             channel,
             session,
             forward,
-        })
+            diagnostic_only: false,
+        };
+        if root_worker {
+            // Old nodes silently ignore arguments. Require positive evidence on
+            // every new channel, even if a previous probe passed before rollback.
+            let reply = node
+                .exchange(
+                    RpcRequest {
+                        id: 0,
+                        method: "worker.identity".into(),
+                        params: serde_json::json!({}),
+                    },
+                    Duration::from_secs(8),
+                    None,
+                    true,
+                )
+                .await?;
+            node.diagnostic_only = match (reply.result, reply.error) {
+                (Some(result), None) if result == serde_json::json!({"unprivileged":true}) => false,
+                (Some(result), None) if result == serde_json::json!({"unprivileged":false}) => true,
+                (None, Some(error)) if error.code == -32601 => true,
+                _ => return Err(SshClientError::ResponseMismatch),
+            };
+            if node.diagnostic_only && !probing {
+                return Err(SshClientError::ResponseMismatch);
+            }
+        }
+        Ok(node)
+    }
+
+    pub fn diagnostic_only(&self) -> bool {
+        self.diagnostic_only
     }
 }
 
@@ -695,6 +743,9 @@ impl NodeSession {
         bytes_per_second: Option<std::num::NonZeroU32>,
         strict: bool,
     ) -> Result<RpcResponse<Value>, SshClientError> {
+        if self.diagnostic_only && !matches!(request.method.as_str(), "node.info" | "node.health") {
+            return Err(SshClientError::ResponseMismatch);
+        }
         let line = Bytes::from(encode_line(&request)?);
         let exchange = async {
             if let Some(rate) = bytes_per_second {

@@ -72,6 +72,8 @@ PermitOpen 127.0.0.1:*
 PermitListen 127.0.0.1:*
 '''
 
+_BWRAP = 'bwrap --unshare-user --unshare-net --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --chdir / /usr/bin/true'
+
 _PROBE = '''set -eu
 test "$(id -u)" -ne 0
 test "$(id -Gn)" = jewel
@@ -81,8 +83,35 @@ git --version >/dev/null
 test -x /usr/bin/prlimit
 command -v flock >/dev/null
 python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 11))'
-bwrap --unshare-user --unshare-net --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --chdir / /usr/bin/true
+''' + _BWRAP + '''
 cat /proc/sys/kernel/random/boot_id
+'''
+
+_PREPARED = r'''from pathlib import Path
+import json, os, pwd, subprocess
+
+account = pwd.getpwnam('jewel-worker')
+uid, gid = account.pw_uid, account.pw_gid
+assert 100 <= uid < 1000 and 100 <= gid < 1000 and os.getgrouplist('jewel-worker', gid) == [gid]
+assert account.pw_shell == '/usr/sbin/nologin' and account.pw_dir == '/var/lib/jewel-worker'
+marker = Path('/etc/jewel-worker-v1')
+assert marker.lstat().st_mode == 0o100644 and marker.stat().st_uid == marker.stat().st_gid == 0
+assert marker.read_bytes() == f'{uid}:{gid}\n'.encode()
+assert os.access('/usr/bin/bwrap', os.X_OK)
+assert not Path('/root/.jewel/jobs').exists()
+state = Path(account.pw_dir) / '.jewel'
+assert state.lstat().st_mode == 0o40700 and state.stat().st_uid == uid and state.stat().st_gid == gid
+with subprocess.Popen(['/root/.jewel/bin/jewel-node', 'worker'], stdin=-1, stdout=-1, text=True) as child:
+    child.stdin.write('{"id":0,"method":"worker.identity","params":{}}\n')
+    child.stdin.flush()
+    assert json.loads(child.stdout.readline()) == {'id':0,'result':{'unprivileged':True}}
+    fields = dict(line.split(':', 1) for line in Path(f'/proc/{child.pid}/status').read_text().splitlines())
+    assert fields['Uid'].split() == [str(uid)] * 4 and fields['Gid'].split() == [str(gid)] * 4
+    assert not fields['Groups'].split() and int(fields['NoNewPrivs']) == 1
+    assert all(int(fields[key],16) == 0 for key in ('CapEff','CapPrm','CapAmb'))
+    child.stdin.close()
+    assert child.wait(timeout=3) == 0
+print(Path('/proc/sys/kernel/random/boot_id').read_text().strip())
 '''
 
 _CLEAN = '''from pathlib import Path
@@ -290,6 +319,9 @@ def _seed(folder, image):
         ],
         'runcmd': [_PROVISION],
     }
+    if folder.name == 'trusted':
+        config['runcmd'] = [_PROVISION.replace('python3 bubblewrap util-linux', 'python3 util-linux')]
+        config['ssh_authorized_keys'].append('restrict ' + (folder / 'bootstrap.pub').read_text().strip())
     if folder.name == 'deploy':
         config['write_files'].append({
             'path': '/usr/local/bin/demo-release', 'owner': 'root:root', 'permissions': '0644',
@@ -366,13 +398,27 @@ class Worker:
         if observed != self.boot_id:
             raise RuntimeError('Worker boot ID changed')
 
+    def check_prepared(self) -> None:
+        assert self._folder.name == 'trusted'
+        self._check(_PREPARED)
+
     def check_clean(self) -> None:
-        self._check(_CLEAN)
+        if self._folder.name == 'trusted':
+            self.check_prepared()
+            self._check(_CLEAN.replace('/home/jewel/', '/var/lib/jewel-worker/'),
+                        '/usr/sbin/runuser -u jewel-worker -- /usr/bin/python3 -I -S -')
+        else:
+            self._check(_CLEAN)
 
     def check_artifact(self, digest: str, present: bool) -> None:
         if type(digest) is not str or not re.fullmatch('[a-f0-9]{64}', digest) or type(present) is not bool:
             raise ValueError('Invalid worker artifact check')
-        self._check(_ARTIFACT % (digest, present), '/usr/sbin/runuser -u jewel -- /usr/bin/python3 -I -S -')
+        script = _ARTIFACT % (digest, present)
+        if self._folder.name == 'trusted':
+            self._check(script.replace('/home/jewel/', '/var/lib/jewel-worker/'),
+                        '/usr/sbin/runuser -u jewel-worker -- /usr/bin/python3 -I -S -')
+        else:
+            self._check(script, '/usr/sbin/runuser -u jewel -- /usr/bin/python3 -I -S -')
 
     def _check_release(self, revision: str | None, merged: str | None = None) -> None:
         expected = sha256((_SCRIPTS / 'demo-service/health.py').read_bytes()).hexdigest() if revision else None
@@ -417,6 +463,8 @@ def _ready(folder, host, port, pin, deadline):
     if observed.split()[1:2] != [pin]:
         raise RuntimeError('Unexpected worker host key')
     probe = _PROBE
+    if folder.name == 'trusted':
+        probe = probe.replace(_BWRAP, 'test ! -e /usr/bin/bwrap && test ! -e /etc/jewel-worker-v1 || exit 1')
     if folder.name == 'deploy':
         digest = sha256((_SCRIPTS / 'demo-release.py').read_bytes()).hexdigest()
         probe += f'''test ! -w /usr/local/bin

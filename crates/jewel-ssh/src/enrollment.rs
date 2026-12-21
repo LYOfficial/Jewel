@@ -178,6 +178,22 @@ impl NodeInstaller {
         self.arch
     }
 
+    /// The SSH login, target, package list and worker identity cannot be
+    /// overridden by the HTTP caller. Never relay the remote shell's output.
+    pub async fn prepare_worker(self) -> Result<(), SshClientError> {
+        let reply = tokio::time::timeout(
+            Duration::from_secs(260),
+            inspect(&self.session, include_bytes!("prepare-worker.sh")),
+        )
+        .await
+        .map_err(|_| SshClientError::Timeout)??;
+        if reply == b"ready\n" {
+            Ok(())
+        } else {
+            Err(SshClientError::ResponseMismatch)
+        }
+    }
+
     pub async fn installed_digest(&self) -> Result<String, SshClientError> {
         const CHECK: &[u8] = br#"set -eu
 cd "$HOME"
@@ -417,6 +433,7 @@ impl Enrollment {
         let line = Self::line(&server.id, dedicated)?;
         let options = SshConnectOptions {
             server,
+            root_worker: false,
             credential,
             connect_timeout: DEADLINE,
         };

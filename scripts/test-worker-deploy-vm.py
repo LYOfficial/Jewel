@@ -144,6 +144,10 @@ class Guests(unittest.TestCase):
                 with patch.object(vms, '_ssh', side_effect=['complete', '256 ' + pin, BOOT]) as ssh:
                     vms._ready(folder, 'host', 22, pin, 0)
                 probe = ssh.call_args.kwargs['data']
+                self.assertEqual(' bubblewrap ' in config['runcmd'][0], name != 'trusted')
+                self.assertEqual('test ! -e /usr/bin/bwrap' in probe, name == 'trusted')
+                self.assertEqual('restrict fixture-bootstrap.pub' in config['ssh_authorized_keys'], name == 'trusted')
+                self.assertEqual(vms._BWRAP in probe, name != 'trusted')
                 if name == 'deploy':
                     file, = files
                     self.assertEqual((file['owner'], file['permissions']), ('root:root', '0644'))

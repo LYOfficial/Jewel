@@ -1925,9 +1925,10 @@ def check_server_permissions(call, directory, admin, alice, server):
 
 def check_remote_actions(call, spec, server, admin, alice):
     # The host is unconfirmed. Reject the requests locally, before any SSH
-    # connection; successful operations are verified in the Compose fixture.
+    # connection; successes are verified in the Compose and isolated KVM fixtures.
     root = Draft202012Validator(spec)
     cases = {'probe': (None, 409), 'install-node': (dict(confirm=True), 400),
+             'prepare-worker': (dict(confirm=True), 409),
              'node-update': (dict(action='check'), 400), 'key-rotation': (dict(action='check'), 409),
              'revoke': (dict(action='check'), 409), 'docker': (dict(method='info'), 409)}
     assert cases.keys() == REMOTE
@@ -1968,7 +1969,9 @@ def check_remote_actions(call, spec, server, admin, alice):
                 for bad in ('', 'a' * 63, 'B' * 64, 'c' * 65):
                     assert not schema.is_valid(dict(update, **{key: bad}))
             assert not schema.is_valid(dict(update, arch='x86_64'))
-        if name in ('install-node', 'node-update'):
+        if name == 'prepare-worker':
+            call(path, dict(confirm=False), 400, token=admin)
+        if name in ('install-node', 'node-update', 'prepare-worker'):
             header, = op['parameters']
             assert header['in'] == 'header' and header['name'] == 'X-Jewel-Node-Receipt' and not header['required']
             envelope = root.evolve(schema=op['responses']['202']['content']['application/json']['schema'])
@@ -4305,7 +4308,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     compose = {spec['paths'][path][verb]['operationId'] for path, verb in ROUTES.values()}
     assert ids - seen == compose, ids - seen
     print(f"OpenAPI {spec['openapi']}: {len(spec['paths'])} paths, {len(seen)} live operations, "
-          f"{len(compose)} remote denials (success requires Compose), {len(spec['components']['schemas'])} schemas; "
+          f"{len(compose)} remote denials (success requires Compose or KVM), {len(spec['components']['schemas'])} schemas; "
           "CLI/HTTP, roles, body limits and revisions OK")
 
 

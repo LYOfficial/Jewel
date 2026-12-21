@@ -1,0 +1,364 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Offline Chrome acceptance for preparing a worker from the server card.
+
+Requires JEWEL_TEST_BINARY with the current Web UI, OpenSSL, Playwright and
+Chrome. Only disposable probe data and the streamed installation are simulated.
+JEWEL_UI_SCREENSHOTS optionally saves masked server cards.
+"""
+import json
+import os
+import re
+import runpy
+import secrets
+import select
+import socket
+import sqlite3
+import threading
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener, install_opener
+from uuid import uuid4
+
+from playwright.sync_api import expect, sync_playwright
+
+
+ROOT = Path(__file__).resolve().parents[1]
+fixture = runpy.run_path(str(ROOT / 'scripts/test-oauth.py'))
+api = fixture['api']
+SERVER = str(uuid4())
+PIN = 'SHA256:' + 'D' * 42 + 'A'
+NAME = 'local-runner'
+PREPARE = '[data-prepare-worker]'
+PACKAGES = 'worker_prepare_packages'
+LANGUAGES = ('zh-CN', 'zh-TW', 'en')
+SIZES = ((1440, 900), (390, 844))
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        raise AssertionError('Unexpected redirect from loopback Jewel')
+
+
+class Receipt(BaseHTTPRequestHandler):
+    """Flush admission first. The test releases the final JSON only after checking busy controls."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        pending = self.server.pending.pop(self.path, None)
+        if not pending or 'Authorization' in self.headers or 'Cookie' in self.headers:
+            return self.send_error(400)
+        release, envelope = pending
+        self.rfile.read(int(self.headers['Content-Length']))
+        self.send_response(202)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Cache-Control', 'private, no-store, no-transform')
+        self.send_header('X-Accel-Buffering', 'no')
+        self.send_header('Content-Encoding', 'identity')
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.end_headers()
+        self.wfile.write(b'\n\n')
+        self.wfile.flush()
+        if release.wait(20):
+            self.wfile.write(json.dumps(envelope).encode())
+
+
+def sample(stage):
+    installed, ready = stage != 'missing', stage == 'ready'
+    node = dict(version='1.0.0', os='linux', arch='x86_64', hostname=NAME, parallelism=2,
+                git=True, docker=False, podman=False, bubblewrap=installed, agent_sandbox=0,
+                job_deadline=1, job_sandbox=int(ready), job_env_pipe=int(ready))
+    if not ready:
+        node['worker_checks'] = dict(root=True, bwrap=installed, prlimit=True, git=True, python='ready')
+    return dict(node=node, link=None)
+
+
+def publish(db, stage):
+    # Keep the sample times distinct even when all three reads occur within one second.
+    minute = {'missing': 0, 'blocked': 1, 'ready': 2}[stage]
+    with db:
+        db.execute('INSERT OR REPLACE INTO server_probes(server_id,last_probe,probed_at) VALUES(?,?,?)',
+                   (SERVER, json.dumps(sample(stage)), f'2026-01-01 12:0{minute}:00'))
+
+
+def activate(control):
+    expect(control).to_be_visible()
+    expect(control).to_be_enabled()
+    control.evaluate("el => el.scrollIntoView({block:'center'})")
+    page = control.page
+    if page.viewport_size['width'] == 390:
+        box = control.bounding_box()
+        assert min(box['width'], box['height']) >= 44, box
+        control.tap()
+    else:
+        assert control.evaluate('el => el.tabIndex >= 0')
+        control.focus()
+        expect(control).to_be_focused()
+        page.keyboard.press('Enter')
+
+
+def layout(card, lang, phase):
+    width = card.page.viewport_size['width']
+    assert card.evaluate('''(el, width) => innerWidth === width && document.documentElement.scrollWidth <= width &&
+        !document.body.innerText.includes(localStorage.jewel_token) &&
+        [el, ...el.querySelectorAll('[data-prepare-worker], li, p:not(.truncate), [role=alert]')].every(node => {
+            const box = node.getBoundingClientRect();
+            return box.left >= -1 && box.right <= width + 1 && node.scrollWidth <= node.clientWidth + 1;
+        })''', width), (lang, width, phase)
+    if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+        card.screenshot(path=Path(folder) / f'prepare-worker-{lang}-{width}-{phase}.png', animations='disabled',
+                        mask=[card.locator('p').filter(has_text=PIN), card.get_by_text('root@127.0.0.1:')])
+
+
+def exercise(page, db, sink, token, lang, *, manager=False):
+    m = json.loads((ROOT / 'web/src/i18n' / f'{lang}.json').read_text(encoding='utf8'))
+    base = api.__globals__['base']
+    bootstrap, pool = base + '/api/v1/bootstrap', base + '/api/v1/servers'
+    endpoint = f'{pool}/{SERVER}/prepare-worker'
+    width, height = page.viewport_size['width'], page.viewport_size['height']
+    errors, posts, dialogs, reads, held = [], [], [], [], []
+    destination = None
+    accept = hold_read = False
+
+    def guard(route):
+        nonlocal destination
+        req = route.request
+        if req.method == 'GET' and req.url.startswith(base + '/'):
+            if req.url == bootstrap:
+                reads.append(req.method)
+                if hold_read:
+                    return held.append(route)
+            return route.continue_()
+        if req.method == 'POST' and req.url == endpoint:
+            posts.append(req.method)
+            if (destination and req.headers.get('authorization') == 'Bearer ' + token and
+                    req.headers.get('x-jewel-node-receipt') == '1' and
+                    req.headers.get('content-type') == 'application/json' and
+                    re.fullmatch(r'\s*\{\s*"confirm"\s*:\s*true\s*\}\s*', req.post_data or '')):
+                # Only a single admitted request can consume this URL. Never send credentials to the sink.
+                url, destination = destination, None
+                return route.continue_(url=url, headers={'content-type': 'text/plain'})
+        errors.append('unexpected destination, write, duplicate or invalid request')
+        route.abort()
+
+    def confirm(dialog):
+        dialogs.append((dialog.type, dialog.message))
+        if accept:
+            dialog.accept()
+        else:
+            dialog.dismiss()
+
+    page.context.route('**/*', guard)
+    page.context.route_web_socket('**/*', lambda ws: ws.close())
+    page.on('pageerror', lambda _: errors.append('JavaScript error'))
+    page.on('dialog', confirm)
+    card = page.locator('#view .j-card').filter(has=page.get_by_role('heading', name=NAME, exact=True))
+    prepare = card.locator(PREPARE)
+    alert = card.get_by_role('alert')
+
+    def button(key):
+        return card.get_by_role('button', name=m[key], exact=True)
+
+    def expand():
+        expect(button('details')).to_be_enabled()
+        expect(page.locator(PREPARE)).to_have_count(0)
+        activate(button('details'))
+        expect(card.get_by_text(m['noProbes'], exact=True)).to_be_visible()
+        expect(button('checkCapabilities')).to_be_enabled()
+
+    def capabilities(stage):
+        node = sample(stage)['node']
+        for label, flag in (('Bubblewrap', 'bubblewrap'), (m['nodeSandbox'], 'job_sandbox'),
+                            (m['nodeDeadline'], 'job_deadline'), (m['nodeEnvPipe'], 'job_env_pipe')):
+            badge = m['nodeDetected' if node[flag] else 'nodeNotDetected']
+            expect(card.get_by_text(f'{label} · {badge}', exact=True)).to_be_visible()
+        blocked = stage != 'ready'
+        for key in ('nodeJobsBlocked', 'nodePipeSandboxHint', 'nodeRootHint'):
+            expect(card.get_by_text(m[key], exact=True)).to_have_count(int(blocked))
+        missing = m['nodeProgramHint'].format('/usr/bin/bwrap', 'Bubblewrap')
+        expect(card.get_by_text(missing, exact=True)).to_have_count(int(stage == 'missing'))
+        expect(card.get_by_text(m['nodePolicyHint'], exact=True)).to_have_count(int(stage == 'blocked'))
+        if blocked:
+            expect(prepare).to_have_attribute('data-prepare-worker', SERVER)
+            expect(prepare).to_have_accessible_name(m['prepareWorker'])
+            expect(prepare).to_be_enabled()
+            expect(card.get_by_text(m['prepareWorkerHint'], exact=True)).to_be_visible()
+        else:
+            expect(prepare).to_have_count(0)
+
+    def busy():
+        expect(prepare).to_have_accessible_name(m['preparingWorker'])
+        for control in (prepare, button('checkCapabilities'), button('checkNodeUpdate'), button('editServer')):
+            expect(control).to_be_disabled()
+        expect(alert).to_have_count(0)
+        for key in ('workerPrepared', 'workerStillBlocked'):
+            expect(card.get_by_text(m[key], exact=True)).to_have_count(0)
+
+    publish(db, 'missing')
+    with page.expect_response(bootstrap) as initial:
+        page.goto(base + '/#/servers')
+    snapshot = initial.value.json()
+    identity = snapshot['identity']
+    assert identity['user']['kind'] == 'human' and identity['is_superadmin'] is (not manager)
+    row, = snapshot['servers']
+    assert row['id'] == SERVER and row['host_key_fingerprint'] == PIN and row['host_key_confirmed'] == 1
+    assert row['status'] == 'ready' and row['user'] == 'root' and row['last_probe'] == sample('missing')
+    expect(page.locator('html')).to_have_attribute('lang', lang)
+    expand()
+    if manager:
+        assert row['role'] == 'worker' and row['permissions']['manage']
+        expect(button('editServer')).to_be_enabled()
+        expect(button('checkNodeUpdate')).to_be_enabled()
+        expect(page.locator(PREPARE)).to_have_count(0)
+        expect(card.get_by_text(m['prepareWorkerHint'], exact=True)).to_have_count(0)
+        assert not posts and not dialogs and not errors, errors
+        print(f'{lang} {width}x{height}: worker manager can edit, preparation hidden, 0 POST')
+        return
+
+    assert row['role'] == 'trusted'
+    host = f"root@127.0.0.1:{row['port']}"
+    prompt = m['confirmPrepareWorker'].format(host, PIN) + '\n\n' + m['prepareWorkerHint']
+    assert all(word in prompt.lower() for word in (host, PIN.lower(), 'bubblewrap', 'util-linux', 'git', 'jewel-worker'))
+    capabilities('missing')
+    layout(card, lang, 'missing')
+    if width == 1440:
+        button('editServer').focus()
+        page.keyboard.press('Tab')
+        expect(prepare).to_be_focused()
+    activate(prepare)
+    expect(prepare).to_be_enabled()
+    assert dialogs == [('confirm', prompt)] and not posts and reads == ['GET'] and not errors, errors
+
+    for count, stage in enumerate(('failure', 'blocked', 'ready'), 1):
+        before = len(reads)
+        if stage == 'failure':
+            envelope = dict(status=502, body=dict(error=PACKAGES))
+        else:
+            probe = sample(stage)
+            envelope = dict(status=200, body=dict(server=dict(row, last_probe=probe), **probe))
+        release = threading.Event()
+        path = '/' + str(uuid4())
+        sink.pending[path] = release, envelope
+        destination = f'http://127.0.0.1:{sink.server_port}{path}'
+        accept = True
+        try:
+            with page.expect_response(lambda r: r.request.method == 'POST') as admitted:
+                activate(prepare)
+            accept = False
+            assert admitted.value.status == 202 and admitted.value.headers['x-accel-buffering'] == 'no'
+            assert dialogs == [('confirm', prompt)] * (count + 1) and posts == ['POST'] * count
+            busy()
+            if width == 390:
+                prepare.evaluate("el => el.scrollIntoView({block:'center'})")
+                box = prepare.bounding_box()
+                page.touchscreen.tap(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+            else:
+                page.keyboard.press('Enter')
+            busy()
+            assert len(reads) == before and not errors, errors
+            # Hold the automatic readback as well: a final receipt must not enable a second write early.
+            hold_read = True
+            with page.expect_request(bootstrap) as read:
+                release.set()
+            assert read.value.method == 'GET' and admitted.value.json() == envelope
+            busy()
+            assert len(held) == 1 and len(reads) == before + 1
+            hold_read = False
+            if stage == 'ready':
+                publish(db, stage)
+            with page.expect_response(bootstrap) as refreshed:
+                held.pop().continue_()
+            assert refreshed.value.status == 200
+            row, = refreshed.value.json()['servers']
+            assert row['last_probe'] == sample('ready' if stage == 'ready' else 'missing')
+        finally:
+            release.set()
+        if stage == 'failure':
+            expect(alert).to_have_text(m['errors'][PACKAGES])
+            capabilities('missing')
+        else:
+            expect(alert).to_have_count(0)
+            key = 'workerPrepared' if stage == 'ready' else 'workerStillBlocked'
+            expect(card.get_by_role('status').filter(has_text=m[key])).to_be_visible()
+            capabilities(stage)
+            if stage == 'blocked':
+                # The stale bootstrap above forces the UI to use the receipt. Now let the pool catch up.
+                publish(db, stage)
+                with page.expect_response(pool) as current:
+                    page.evaluate("window.dispatchEvent(new Event('online'))")
+                row, = current.value.json()['items']
+                assert row['last_probe'] == sample(stage)
+                capabilities(stage)
+        layout(card, lang, stage)
+        assert posts == ['POST'] * count and len(dialogs) == count + 1 and not errors, errors
+        assert len(reads) == before + 1
+
+    with page.expect_response(bootstrap) as reloaded:
+        page.reload()
+    assert reloaded.value.json()['servers'][0]['last_probe'] == sample('ready')
+    expand()
+    capabilities('ready')
+    expect(card.get_by_text(m['workerPrepared'], exact=True)).to_have_count(0)
+    expect(alert).to_have_count(0)
+    assert len(posts) == 3 and len(reads) == 5 and len(dialogs) == 4 and not errors and not sink.pending, errors
+    print(f'{lang} {width}x{height} {"touch" if width == 390 else "keyboard"}: cancel 0 POST; '
+          '3 confirmed POST, 202 -> worker_prepare_packages / blocked / ready; refresh, reload, 0 duplicates OK')
+
+
+def run(browser, db, admin, listener, sink, markers):
+    base = api.__globals__['base']
+    assert re.fullmatch(r'http://127\.0\.0\.1:\d+', base)
+    password = api('admin/members', dict(username='manager'), admin, 201)['initial_password']
+    member = api('auth/login', dict(username='manager', password=password))['token']
+    replacement = secrets.token_hex(24)
+    api('auth/change-password', dict(username='manager', password=replacement), member)
+    markers.extend([password, member, replacement])
+    listener.bind(('127.0.0.1', 0))
+    listener.listen(4)
+    db.execute('PRAGMA foreign_keys=ON')
+    with db:
+        db.execute('''INSERT INTO servers(id,name,host,port,user,role,region,status,host_key_confirmed,host_key_fingerprint)
+                      VALUES(?,?,'127.0.0.1',?,'root','trusted','local','ready',1,?)''',
+                   (SERVER, NAME, listener.getsockname()[1], PIN))
+    for manager, token in ((False, admin), (True, member)):
+        if manager:
+            # Trusted hosts are never visible to members. Use a granted worker with the same failed checks.
+            with db:
+                db.execute("UPDATE servers SET role='worker' WHERE id=?", (SERVER,))
+                db.execute('''INSERT INTO server_grants(server_id,user_id,manage,operate,can_use,deploy)
+                              SELECT ?,id,1,1,0,0 FROM users WHERE username='manager' ''', (SERVER,))
+        for lang in LANGUAGES:
+            storage = [dict(name='jewel_token', value=token), dict(name='jewel_locale', value=lang)]
+            for width, height in SIZES:
+                page = browser.new_page(viewport=dict(width=width, height=height), service_workers='block',
+                                        is_mobile=width == 390, has_touch=width == 390,
+                                        storage_state=dict(cookies=[], origins=[dict(origin=base, localStorage=storage)]))
+                page.set_default_timeout(12000)
+                try:
+                    exercise(page, db, sink, token, lang, manager=manager)
+                    assert not select.select([listener], [], [], 0)[0], 'Unexpected SSH connection'
+                finally:
+                    page.context.close()
+
+
+if __name__ == '__main__':
+    if not __debug__:
+        raise SystemExit('Enable Python assertions')
+    install_opener(build_opener(ProxyHandler({}), NoRedirect()))
+    markers = []
+    with (fixture['instance'](config_text='[probes]\ninterval_seconds=0\n', extra_secrets=markers) as (directory, admin, _),
+          closing(sqlite3.connect(directory / 'jewel.db')) as db, socket.socket() as listener,
+          ThreadingHTTPServer(('127.0.0.1', fixture['browser_port']()), Receipt) as sink, sync_playwright() as pw):
+        browser = pw.chromium.launch(channel='chrome', args=[
+            '--disable-background-networking', '--proxy-server=http://127.0.0.1:1', '--proxy-bypass-list=127.0.0.1',
+            '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+        ])
+        sink.pending = {}
+        threading.Thread(target=sink.serve_forever, daemon=True).start()
+        try:
+            run(browser, db, admin, listener, sink, markers)
+        finally:
+            browser.close()
+            sink.shutdown()

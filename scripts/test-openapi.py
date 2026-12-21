@@ -2568,7 +2568,7 @@ def check_workflow_triggers(call, directory, admin, member, replay):
     check_pull_checks(call, admin, member, run, path, oid, directory)
 
 
-def check_checkpoints(call, directory, run, admin, member, revoked):
+def check_checkpoints(call, directory, run, other, admin, member, revoked):
     repo = directory/'repos'/'admin'/'demo.git'
 
     def git(*args):
@@ -2580,13 +2580,18 @@ def check_checkpoints(call, directory, run, admin, member, revoked):
     path = f'runs/{run}/checkpoints'
     history = path + '/history'
     assert call(history) == dict(run_id=run, head=None, items=[])
-    usage = dict(input_tokens=3, output_tokens=4)
-    transcript = ''.join(json.dumps(dict(kind=k, run_id=run, data=d)) + '\n' for k, d in (
-        ('run.started', dict(prompt='test')), ('message', dict(text='done')),
-        ('run.finished', dict(steps=1, usage=usage))))
-    files = {'transcript.ndjson': transcript, 'tools.ndjson': 'discard', 'plan.md': fixture['STATIC'],
-             'manifest.json': json.dumps(dict(run_id=run, role='coder')), 'usage.json': json.dumps(usage)}
-    body = dict(business_commit=business, files=[dict(path=k, content=v) for k, v in files.items()])
+    call(f'{history}?head={business}&offset=0', status=404)
+
+    def bundle(run_id, plan=fixture['STATIC']):
+        usage = dict(input_tokens=3, output_tokens=4)
+        transcript = ''.join(json.dumps(dict(kind=k, run_id=run_id, data=d)) + '\n' for k, d in (
+            ('run.started', dict(prompt='test')), ('message', dict(text='done')),
+            ('run.finished', dict(steps=1, usage=usage))))
+        files = {'transcript.ndjson': transcript, 'tools.ndjson': 'discard', 'plan.md': plan,
+                 'manifest.json': json.dumps(dict(run_id=run_id, role='coder')), 'usage.json': json.dumps(usage)}
+        return dict(business_commit=business, files=[dict(path=k, content=v) for k, v in files.items()])
+
+    body = bundle(run)
     api(path, dict(body, files=body['files'][:-1]), admin, 422)
     check_outer_limit(path, admin)
     call(path, dict(body, files=[body['files'][0]]*5), 422)
@@ -2604,7 +2609,8 @@ def check_checkpoints(call, directory, run, admin, member, revoked):
     assert value == call(replay, token=fixture['STATIC'])
     assert (value['run_id'], value['commit']) == (run, old)
     saved = value['files']
-    assert set(saved) == set(files) and saved['plan.md'] == '[REDACTED]' and saved['tools.ndjson'] == ''
+    assert set(saved) == {f['path'] for f in body['files']}
+    assert saved['plan.md'] == '[REDACTED]' and saved['tools.ndjson'] == ''
     assert json.loads(saved['manifest.json']) == dict(run_id=run, business_commit=business, role='coder', redactions=1)
     for token, status in [(None, 401), (member, 403), (revoked, 401)]:
         call(history, token=token, status=status)
@@ -2653,11 +2659,55 @@ def check_checkpoints(call, directory, run, admin, member, revoked):
         db.execute("DELETE FROM checkpoint_intents WHERE attempt='ambiguous'")
         db.commit()
         assert git('rev-parse', branch) == business and git('rev-parse', ref) == new
+
     page = call(history, token=fixture['STATIC'])
-    assert page['head'] == new and [r['id'] for r in page['items']] == [new, old]
-    assert call(history+'?limit=0')['items'] == page['items'][:1]
+    items = page['items']
+    assert page == dict(run_id=run, head=new, items=items) and [r['id'] for r in items] == [new, old]
+    assert call(history+'?limit=2') == call(history+'?limit=101') == page
+    start = call(history+'?limit=1')
+    assert start == dict(page, items=items[:1], next_offset=1) and type(start['next_offset']) is int
+    assert call(history+'?limit=0') == start
+    pinned = f"{history}?head={start['head']}&offset="
+    continuation = pinned + str(start['next_offset']) + '&limit=1'
+    last = dict(page, items=items[1:])
+    assert call(continuation) == last
+    for token, status in [(None, 401), (member, 403), (revoked, 401)]:
+        call(continuation, token=token, status=status)
+
+    # A fresh read advances while both pinned pages and the original replay stay unchanged.
+    latest = call(path, dict(bundle(run, 'updated plan'), expected_commit=new), 201)['commit_id']
+    assert git('rev-parse', ref) == latest and git('rev-parse', latest+'^') == new
+    current = call(history+'?limit=2')
+    assert current['head'] == latest and current['next_offset'] == 2
+    assert [r['id'] for r in current['items']] == [latest, new]
+    middle = dict(run_id=run, head=latest, items=items[:1], next_offset=2)
+    assert call(f'{history}?head={latest}&offset=1&limit=1') == middle
+    assert call(pinned+'0&limit=1') == start
+    assert call(continuation, token=fixture['STATIC']) == last
+    for offset in (2, 2147483647):
+        assert call(pinned+str(offset)) == dict(page, items=[])
+
+    call(history+'?head='+new, status=400)
+    call(history+'?offset=0', status=400)
+    for offset in ('', '-1', '%2B1', '%201', '1.0', '1e0', 'x', '2147483648', '18446744073709551616', '1&offset=1'):
+        call(pinned+offset, status=400)
+    for head in ('', 'HEAD', new[:-1], 'A'*len(new), 'g'+new[1:]):
+        call(f'{history}?head={head}&offset=0', status=400)
+
+    other_path = f'runs/{other}/checkpoints'
+    other_branch = 'refs/heads/agent/' + other
+    git('update-ref', other_branch, business, '')
+    try:
+        foreign = call(other_path, bundle(other), 201)['commit_id']
+        assert call(other_path+'/history')['head'] == git('rev-parse', 'refs/jewel/runs/'+other) == foreign
+        for head in (business, foreign):
+            call(f'{history}?head={head}&offset=0', status=404)
+        call(f'{history}?head={foreign}&offset=0', token=member, status=403)
+        call(path+'/'+foreign, status=404)
+    finally:
+        git('update-ref', '-d', other_branch, business)
     assert call(replay) == value
-    print('Checkpoints: pinned private replay, dual CAS, redaction, audit failure and restart before/after publication OK')
+    print('Checkpoints: pinned pages across appends, private replay, dual CAS, redaction, audit failure and restart OK')
 
 
 def check_snapshots(call, directory, run, member, revoked):
@@ -3976,7 +4026,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     task = call('tasks', project, 201)
     call('tasks')
     call('tasks/' + task['id'])
-    call('tasks/' + task['id'] + '/runs', {}, 201)
+    other_run = call('tasks/' + task['id'] + '/runs', {}, 201)['id']
     preview = dict(repository_id=repo['id'], default_branch='main', models=models,
                    issue=dict(id=issue['id'], expected_revision=linked['edit_revision']))
     request = dict(request_id=secrets.token_hex(16), task=project, preview=preview)
@@ -3989,7 +4039,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     call('runs/missing/children', status=404)
     call(children, token=fresh, status=403)
     check_snapshots(call, directory, run['id'], fresh, alice)
-    check_checkpoints(call, directory, run['id'], admin, fresh, alice)
+    check_checkpoints(call, directory, run['id'], other_run, admin, fresh, alice)
     call('tasks/' + task['id'], token=fresh, status=403)
     for endpoint in ('bootstrap', 'notifications', 'tasks', 'tasks/'+task['id'], 'runs', children,
                      'users', 'organizations', 'servers', 'repositories', 'deployments', 'deployments?limit=4',

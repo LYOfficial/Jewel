@@ -2390,6 +2390,16 @@ node keeps its journal and target lock. After repair the scheduler requests
 the original journal, never a second execution. Follow the normal inspection
 procedure if the node cannot confirm a safe outcome.
 
+### Review earlier checkpoints
+
+Open the run's **Checkpoints** tab. The first page shows up to 50 commits,
+newest first. Use the page controls to find an older entry, select it, then
+choose the file to replay. Paging keeps the displayed file on the selected
+commit until you choose another. Each page uses the same private Git history
+even if the agent appends a new checkpoint while you are reviewing it.
+Reopen the tab to load the latest history. A link from a pull request still
+opens the checkpoint referenced by that publication.
+
 ### Interrupted direct checkpoint appends
 
 Direct API appends reserve `checkpoint_intents` while Git holds the business

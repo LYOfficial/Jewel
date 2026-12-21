@@ -17,8 +17,8 @@ use jewel_actions::{build_job_plan, parse_deployment_config, parse_workflow, Dep
 use jewel_core::{ExternalProvider, MergeMethod, RunState};
 use jewel_git::{
     append_checkpoint_checked, bare_repo_path, branch_head, branches, checkpoint_head,
-    commit_edit_cas, commit_history, create_branch_cas, diff_branches, list_tree, read_blob,
-    read_edit_snapshot, EditTarget, FileChange, GitError,
+    commit_edit_cas, create_branch_cas, diff_branches, list_tree, read_blob, read_edit_snapshot,
+    EditTarget, FileChange, GitError,
 };
 use jewel_node::{
     ArtifactGetChunkRequest, ArtifactPutChunkRequest, DeployIdRequest, DeployPlanRequest,

@@ -43,6 +43,7 @@ import type { PrDetailState } from "./PullRequestPage";
 import type { AutoMergeReceipt } from "./AutoMergeSetup";
 import { useInstallApp } from "./InstallApp";
 import { InboxDialog, useInbox, type Inbox } from "./Inbox";
+import { BOOTSTRAP_TIMEOUT_MS } from "../bootstrap";
 import type { Grant } from "./ServerAccess";
 import type { Origin } from "./attribution";
 
@@ -96,7 +97,7 @@ export type Repository = {
 export type Api = <T>(path: string, init?: RequestInit, expectedStatus?: number) => Promise<T>;
 declare global {
   interface Window {
-    jewelBootstrap?: (token: string | null) => Promise<Response | null> | null;
+    jewelBootstrap?: (token: string | null) => { pending: Promise<Response | null>; signal: AbortSignal } | null;
   }
 }
 export type ModelSelection = { role: string; model_id: string; model: string; protocol: string; harness: string };
@@ -1768,7 +1769,7 @@ export default function JewelApp() {
   );
 }
 function Application() {
-  const { tr } = useLanguage();
+  const { tr, workspace, loadWorkspace } = useLanguage();
   const installation = useInstallApp();
   const [path, setPath] = useState("/");
   const [initialCheckpoint, setInitialCheckpoint] = useState("");
@@ -1795,11 +1796,17 @@ function Application() {
   const prVersion = useRef(0);
   const [filter, setFilter] = useState("");
   const [mustChangePassword, setMustChangePassword] = useState(false);
+  // Start alongside session restoration, without remounting the application
+  // or making OAuth and bootstrap depend on the language module's lifecycle.
   useEffect(() => {
-    if (!loaded) return;
+    if (token) loadWorkspace();
+  }, [token, loadWorkspace]);
+  const workspaceReady = workspace === "ready";
+  useEffect(() => {
+    if (!loaded || (token && !workspaceReady)) return;
     const page = !token ? "signInToJewel" : mustChangePassword ? "personalSettings" : pageLabel(path);
     document.title = `${tr(page)} · Jewel`;
-  }, [loaded, token, mustChangePassword, path, tr]);
+  }, [loaded, token, workspaceReady, mustChangePassword, path, tr]);
 
   const readRoute = useCallback((event?: HashChangeEvent) => {
     if (
@@ -1835,19 +1842,23 @@ function Application() {
       if (options.body) headers.set("content-type", "application/json");
       const currentToken = sessionToken();
       if (currentToken) headers.set("authorization", `Bearer ${currentToken}`);
-      let early: Promise<Response | null> | null | undefined;
-      if (endpoint === "/api/v1/bootstrap") {
-        early = window.jewelBootstrap?.(currentToken);
-        delete window.jewelBootstrap;
-      }
-      const response =
-        (await early) ??
-        (await fetch(endpoint, { ...options, headers }).catch((error) => {
-          if (error instanceof TypeError) throw new ApiError("Failed to fetch", 0);
-          if (error?.name === "TimeoutError") throw new ApiError("signal timed out", 0);
-          throw error;
-        }));
-      const body = await response.json().catch(() => ({}));
+      const bootstrap = endpoint === "/api/v1/bootstrap";
+      const early = bootstrap ? window.jewelBootstrap?.(currentToken) : null;
+      if (bootstrap) delete window.jewelBootstrap;
+      const deadline = bootstrap ? early?.signal ?? options.signal : null;
+      // A matching prefetch owns this read, even when it fails before headers.
+      // Only an explicit refresh should start another request for that session.
+      const response = await (early?.pending ?? fetch(endpoint, { ...options, headers })).catch((error) => {
+        if (error instanceof TypeError) throw new ApiError("Failed to fetch", 0);
+        if (error?.name === "TimeoutError") throw new ApiError("signal timed out", 0);
+        throw error;
+      });
+      if (!response) throw new ApiError(deadline?.aborted ? "signal timed out" : "Failed to fetch", 0);
+      const body = await response.json().catch((error) => {
+        if (deadline?.aborted) throw new ApiError("signal timed out", 0);
+        if (bootstrap && error instanceof TypeError) throw new ApiError("Failed to fetch", 0);
+        return {};
+      });
       if (currentToken !== sessionToken()) throw new MessageError("sessionChanged");
       if (!response.ok) {
         const failure = ApiError.fromResponse(response.status, body);
@@ -1888,9 +1899,9 @@ function Application() {
     const read = ++serverReads.current.started;
     const session = localStorage.getItem("jewel_token");
     try {
-      const signal = AbortSignal.timeout(12000);
+      const signal = AbortSignal.timeout(BOOTSTRAP_TIMEOUT_MS);
       const snapshot = await api<DataState>("/api/v1/bootstrap", { signal }, 200);
-      signal.throwIfAborted();
+      if (signal.aborted) throw new ApiError("signal timed out", 0);
       if (version !== loadVersion.current || session !== localStorage.getItem("jewel_token")) return;
       if (!validDashboard(snapshot)) {
         setApiError("couldNotLoadDataTryAgain");
@@ -2050,7 +2061,7 @@ function Application() {
     if (token && path.startsWith("/run/")) void loadActivity().catch(() => {});
   }, [token, path]);
   useEffect(() => {
-    if (token && data.status && path.startsWith("/run/")) {
+    if (workspaceReady && token && data.status && path.startsWith("/run/")) {
       const id = decodeURIComponent(path.slice(5));
       setDetail(null);
       setDetailError("");
@@ -2129,13 +2140,13 @@ function Application() {
     }
     setDetail(null);
     return undefined;
-  }, [api, loadRun, path, token, !!data.status, runRetry, initialJob]);
+  }, [api, loadRun, path, token, workspaceReady, !!data.status, runRetry, initialJob]);
   useEffect(() => {
-    if (token && data.status && path.startsWith("/pr/")) {
+    if (workspaceReady && token && data.status && path.startsWith("/pr/")) {
       void loadPullRequest().catch(() => {});
       void loadPr(decodeURIComponent(path.slice(4)));
     } else setPrDetail(null);
-  }, [loadPr, path, token, !!data.status]);
+  }, [loadPr, path, token, workspaceReady, !!data.status]);
   useEffect(() => {
     if (!modal) {
       setFormError(null);
@@ -2196,6 +2207,15 @@ function Application() {
       setApiError(error instanceof Error ? error : "couldNotUpdateCredentials");
     }
   };
+  // A registration or node operation may outlive its initiating session.
+  // Check the original render's token before chaining requests or showing errors.
+  const sameSession = () => {
+    try {
+      return !!token && sessionToken() === token;
+    } catch {
+      return false;
+    }
+  };
   const submit = async (type: FormModalName, payload: FormPayload) => {
     if (saving) return;
     setSaving(true);
@@ -2218,6 +2238,7 @@ function Application() {
           throw new ApiError("repository_publication_failed", 0);
       }
       if (type === "server") {
+        if (!sameSession()) throw new MessageError("sessionChanged");
         const {
           name,
           host,
@@ -2264,13 +2285,15 @@ function Application() {
           row.host_key_confirmed !== 1
         )
           throw new ApiError("server_registration_unknown", 0);
+        if (!sameSession()) return;
         setModal(null);
         window.location.hash = destination;
         await load();
+        if (!sameSession()) return;
         try {
           await probeServer(row.id);
         } catch (e) {
-          if (!(e instanceof ApiError && e.code === "remote node exited with status 127"))
+          if (sameSession() && !(e instanceof ApiError && e.code === "remote node exited with status 127"))
             setApiError("serverAddedButTheCapabilityCheckFailed");
         }
         return;
@@ -2301,7 +2324,7 @@ function Application() {
             ].includes(error.identifier ?? "")))
       ) {
         setFormError(new ApiError("server_registration_unknown", error.status));
-        void load();
+        if (sameSession()) void load();
       } else if (
         type === "repo" &&
         error instanceof ApiError &&
@@ -2363,6 +2386,7 @@ function Application() {
     }
   };
   const probeServer = async (id: string, action: ProbeAction = "probe") => {
+    if (!sameSession()) throw new MessageError("sessionChanged");
     const endpoint =
       typeof action === "object"
         ? "node-update"
@@ -2431,14 +2455,14 @@ function Application() {
       throw e;
     } finally {
       if (action !== "probe" && action !== "prepare") setNodeTransfers((n) => n - 1);
-      await load();
+      if (sameSession()) await load();
       if (action === "prepare") setPreparing((ids) => ids.filter((serverId) => serverId !== id));
     }
   };
 
   // The static export is shared by anonymous visitors and signed-in deep links.
   // Keep workspace controls out of the document until session startup finishes.
-  if (!loaded)
+  if (!loaded || (token && workspace === "pending"))
     return (
       <main data-session-loading className="flex min-h-[60dvh] flex-col items-center justify-center gap-4" role="status">
         <img src="/logo.svg" alt="Jewel" width={48} height={48} />
@@ -2458,6 +2482,20 @@ function Application() {
         </div>
         <LoginPage api={api} onLogin={login} onToken={() => setModal("token")} error={apiError} />
         {tokenDialog}
+      </main>
+    );
+  if (workspace === "failed")
+    return (
+      <main className="j-sign-in px-4">
+        <div className="flex justify-end pt-4">
+          <LanguagePicker />
+        </div>
+        <div data-workspace-catalog-error className="j-card mx-auto mt-[12vh] max-w-[480px] p-8">
+          <p role="alert">{tr("workspaceCatalogFailed")}</p>
+          <button className="j-btn j-btn-primary mt-5 min-h-11 w-full" onClick={() => window.location.reload()}>
+            {tr("refresh")}
+          </button>
+        </div>
       </main>
     );
   const username = data.identity?.user.username || (data.status ? tr("apiToken") : "");
@@ -2483,12 +2521,20 @@ function Application() {
       className="mb-4 flex items-center gap-2 rounded-xl bg-[var(--bad-soft)] p-3 text-sm text-[var(--bad)]"
     >
       <span className="flex-1 break-words">{apiError}</span>
-      <button className="j-btn j-btn-sm" onClick={() => void load()}>
+      <button
+        className="j-btn j-btn-sm"
+        onClick={() => {
+          if (!data.status && !mustChangePassword) setApiError(null);
+          void load();
+        }}
+      >
         {tr("refresh")}
       </button>
-      <button aria-label={tr("dismiss")} onClick={() => setApiError(null)}>
-        ×
-      </button>
+      {(data.status || mustChangePassword) && (
+        <button aria-label={tr("dismiss")} onClick={() => setApiError(null)}>
+          ×
+        </button>
+      )}
     </div>
   );
   if (mustChangePassword)

@@ -781,6 +781,7 @@
   "automaticMergingRequiresSeparateCodingAndReview": "Automatic merging requires separate coding and review models. Update the repository settings and recreate the task.",
   "retry": "Retry",
   "pageLoadFailed": "This page could not load. Check your connection and refresh.",
+  "workspaceCatalogFailed": "The workspace language file could not be loaded. Please refresh the page.",
   "streamRetrying": "Live updates interrupted. Reconnecting from the last update…",
   "streamStopped": "Live updates stopped. Refresh to check access.",
   "automaticMergingConfirmed": "Automatic merging confirmed ·",

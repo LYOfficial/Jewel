@@ -8,7 +8,7 @@ COPY web/tsconfig.json web/next-env.d.ts web/next.config.ts web/postcss.config.m
 COPY web/src ./src
 COPY web/public ./public
 COPY web/scripts ./scripts
-RUN npm run build
+RUN npm run build && node scripts/test-catalog.mjs && npm run check:bundle
 
 FROM public.ecr.aws/docker/library/rust:1.100-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends musl-tools \

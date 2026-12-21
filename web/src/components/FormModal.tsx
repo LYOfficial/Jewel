@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 "use client";
 
-import { type FormEvent, lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type FormEvent, lazy, type ReactNode, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, asError, MessageError, useErrorText, useLanguage } from "../i18n";
 import type { Api, DataState, FormModalName, FormPayload } from "./JewelApp";
 import { modelProtocols } from "./modelBindings";
@@ -12,6 +12,21 @@ import { useResource } from "./useResource";
 
 const loadKeys = () => import("./PersonalKeys").then((m) => ({ default: m.PersonalKeys }));
 const PersonalKeys = lazy(loadKeys);
+
+// Keep scrolling on a normal flex item. A fieldset's anonymous content box
+// can otherwise scroll the entire dialog and overlap the action buttons.
+function ScrollableFields({ disabled, children }: { disabled: boolean; children: ReactNode }) {
+  return (
+    <div className="min-h-0 overflow-y-auto overscroll-contain">
+      <fieldset
+        disabled={disabled}
+        className="grid min-w-0 grid-cols-2 gap-4 p-5 max-[620px]:grid-cols-1 max-[620px]:p-4 max-[620px]:[&_.j-input]:h-11 max-[620px]:[&_.j-input]:text-base"
+      >
+        {children}
+      </fieldset>
+    </div>
+  );
+}
 
 export default function FormModal({
   type,
@@ -160,10 +175,7 @@ export default function FormModal({
   };
   return (
     <form ref={form} onSubmit={submit} className="flex min-h-0 flex-col">
-      <fieldset
-        disabled={saving || checking || uncertain}
-        className="grid min-h-0 min-w-0 grid-cols-2 gap-4 overflow-y-auto overscroll-contain p-5 max-[620px]:grid-cols-1 max-[620px]:p-4 max-[620px]:[&_.j-input]:h-11 max-[620px]:[&_.j-input]:text-base"
-      >
+      <ScrollableFields disabled={saving || checking || uncertain}>
         {type === "repo" && (
           <>
             <Field label={tr("owner")}>
@@ -484,7 +496,7 @@ export default function FormModal({
             </Field>
           </>
         )}
-      </fieldset>
+      </ScrollableFields>
       {failure && (
         <p
           id="create-error"

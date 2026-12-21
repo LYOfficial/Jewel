@@ -812,6 +812,20 @@ reports a connection. You can still cancel an open token dialog to clear its
 input. Continue manually once the notice disappears. Reconnecting does not
 submit credentials or establish that the server is reachable.
 
+The sign-in page includes its own translations. When connecting or restoring
+a session, Jewel downloads the workspace translations alongside the session
+check. If that script fails or takes over 30 seconds, check the connection
+and choose **Refresh**. The page reloads the current link and checks the saved
+session again. It does not submit the password again. If the problem persists
+after an upgrade, check whether the HTTPS endpoint serves the JavaScript
+files referenced by the current release under `/_next/static/chunks/`.
+
+The separate request for workspace data (`GET /api/v1/bootstrap`) has a
+30-second timeout including the response body. If the connection drops or
+the request times out on startup, choose **Refresh** in the alert to read
+the data again on the same page. Jewel does not retry the failed prefetch
+automatically or resubmit credentials.
+
 ## Administration reports
 
 Sign in as a human superadmin and open **Admin → Audit log** (`/#/admin`).
@@ -1826,6 +1840,12 @@ is no registration, check the controller warning for the server ID and
 inspect the matching account's `authorized_keys` with the host administrator.
 Confirm the key is unused before removing it. A 404 `ssh_key_missing` requires
 selecting a current vault key.
+
+If the sign-in page appears after adding a server, sign in again and check
+the server pool before submitting another registration. A registration can
+already be saved when the session expires. The browser stops the automatic
+capability check if it detects a session change during the first refresh.
+Match the host and fingerprint, then check capabilities on the existing entry.
 
 **Edit server** lets a host manager or superadmin rename a server or adjust
 region, scheduling labels and concurrency. Changes apply to subsequent

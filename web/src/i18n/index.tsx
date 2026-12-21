@@ -1,22 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 "use client";
 
-import { createContext, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
-import catalog from "./catalog.generated.json";
+import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import catalog from "./login.generated.json";
 import { unpackGroup } from "./unpack";
 import type reference from "./zh-CN.json";
 
 const columns = { "zh-CN": 0, "zh-TW": 1, en: 2 };
 type Locale = keyof typeof columns;
 export type Message = Exclude<keyof typeof reference, "terms" | "errors">;
-const messages = unpackGroup(catalog, "messages");
-const terms = unpackGroup(catalog, "terms");
+const login = unpackGroup(catalog, "messages");
 const errors = unpackGroup(catalog, "errors");
+type Workspace = typeof import("./workspace");
 export type Translator = {
   tr: (id: Message, ...values: (string | number | null | undefined)[]) => string;
   term: (code?: string | null) => string;
 };
 type Language = Translator & {
+  workspace: "pending" | "ready" | "failed";
+  loadWorkspace: () => void;
   locale: Locale;
   change: (next: Locale) => void;
   time: (value?: string) => string;
@@ -46,6 +48,25 @@ export function useLanguage() {
 export function LanguageProvider({ children }: { children: ReactNode }) {
   // Match the exported HTML during hydration, then apply the saved preference before painting.
   const [locale, setLocale] = useState<Locale>("zh-CN");
+  const [workspace, setWorkspace] = useState<Workspace | "failed">();
+  const requested = useRef(false);
+  // All three locales share this public module. A reload can fetch a new
+  // build after an upgrade retires a chunk; never replay a login to retry it.
+  const loadWorkspace = useCallback(() => {
+    if (requested.current) return;
+    requested.current = true;
+    const timer = window.setTimeout(() => setWorkspace("failed"), 30000);
+    void import("./workspace").then(
+      (module) => {
+        window.clearTimeout(timer);
+        setWorkspace((previous) => previous ?? module);
+      },
+      () => {
+        window.clearTimeout(timer);
+        setWorkspace("failed");
+      },
+    );
+  }, []);
   useLayoutEffect(() => {
     setLocale(current());
     const sync = (event: StorageEvent) => {
@@ -59,6 +80,7 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<Language>(() => {
+    const ready = workspace && workspace !== "failed" ? workspace : undefined;
     const column = columns[locale];
     const dates = new Intl.DateTimeFormat(locale, {
       month: "numeric",
@@ -67,6 +89,8 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
       minute: "2-digit",
     });
     return {
+      workspace: ready ? "ready" : workspace === "failed" ? "failed" : "pending",
+      loadWorkspace,
       locale,
       diagnostic: (code) => (Object.hasOwn(errors, code) ? errors[code][column] : code),
       change(next) {
@@ -80,15 +104,16 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
         }
       },
       tr(id, ...values) {
-        return messages[id][column].replace(/\{(\d+)\}/g, (_, i) => String(values[Number(i)] ?? "—"));
+        const message = login[id] ?? ready?.messages[id];
+        return (message ?? login.workspaceCatalogFailed)[column].replace(/\{(\d+)\}/g, (_, i) => String(values[Number(i)] ?? "—"));
       },
       term(code) {
         if (!code || typeof code !== "string") return "—";
         // Only translate known codes. Leave resource names, user text and logs intact.
         const [key, ...rest] = /^(repository|organization|personal):/.test(code) ? code.split(":") : [code];
         const normalized = key.toLowerCase();
-        if (!Object.hasOwn(terms, normalized)) return code;
-        const label = terms[normalized][column];
+        if (!ready || !Object.hasOwn(ready.terms, normalized)) return code;
+        const label = ready.terms[normalized][column];
         return rest.length ? `${label} · ${rest.join(":")}` : label;
       },
       time(input) {
@@ -97,7 +122,7 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
         return Number.isNaN(date.getTime()) ? input : dates.format(date);
       },
     };
-  }, [locale]);
+  }, [locale, workspace, loadWorkspace]);
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 

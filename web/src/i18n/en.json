@@ -188,6 +188,7 @@
   "nodeProgramHint": "{0} is missing or not executable. Check the installation and permissions for {1}.",
   "nodePythonOld": "/usr/bin/python3 is older than 3.11. Run agents on a system with Python 3.11 or later.",
   "nodePythonFailed": "The /usr/bin/python3 startup check failed or timed out. Check it as the node user.",
+  "nodeBwrapSizeHint": "/usr/bin/bwrap --help does not list the --size option. “Install job environment and recheck” does not upgrade installed packages. Use a supported Bubblewrap system package or host, then check capabilities again.",
   "nodePolicyHint": "Bubblewrap and prlimit were found, but the sandbox check failed. Check namespace restrictions, security policies and workspace permissions.",
   "nodeIsolationHint": "Sandbox check failed. Check the unprivileged execution account, Bubblewrap, util-linux and unprivileged user namespaces, then check capabilities again.",
   "waitingForSandbox": "No ready worker supports both offline isolation and job deadlines. Ask a server manager to update and recheck the node. Queue time counts toward the workflow limit.",

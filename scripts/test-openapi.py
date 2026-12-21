@@ -46,6 +46,8 @@ def export():
     assert document['components']['securitySchemes']['session']['scheme'].lower() == 'bearer'
     assert document['components']['securitySchemes']['gateway'] == {
         'type': 'apiKey', 'in': 'header', 'name': 'x-jewel-gateway-token'}
+    checks = document['components']['schemas']['WorkerChecks']
+    assert 'bwrap_size' not in checks['required'] and checks['properties']['bwrap_size']['type'] == 'boolean'
     ranges = Draft202012Validator(document['components']['schemas']['RunEditSnapshot']['properties']['ranges'])
     assert ranges.is_valid([]) and ranges.is_valid([[1, 2]] * 1024)
     for invalid in ([[1]], [[1, 2, 3]], [[0, 1]], [[1, 1.5]], [[1, 2]] * 1025):

@@ -49,7 +49,7 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 - **外部智能体**：超级管理员可签发[限时 Git 令牌](docs/OPERATIONS.md#external-agent-git-tokens)，允许读取一个仓库，只能推送到指定分支前缀
 - **编辑器问答**：通过 [ACP v1](docs/ACP.md) 发送代码片段并追问，使用指定运行的共享模型额度。仅发送提供的文字与引用显示名，不自动读取文件或改动仓库
 - **SSH 纳管服务器**:分别注册工作机与部署目标，核验主机指纹后再执行任务
-- **工作机准备**：可保留 root SSH 纳管。人类超级管理员在服务器详情确认[安装作业环境并复测](docs/OPERATIONS.md#prepare-a-worker)，由平台补装 Bubblewrap 等缺失依赖，使用低权限账号验证沙箱和环境管道
+- **工作机准备**：可保留 root SSH 纳管。人类超级管理员在服务器详情确认[安装作业环境并复测](docs/OPERATIONS.md#prepare-a-worker)，由平台补装 Bubblewrap 等缺失依赖，使用低权限账号验证沙箱和环境管道。Ubuntu 22.04 官方 Bubblewrap 0.6.1 缺少 [工作机必需的 `--size` 选项](docs/OPERATIONS.md#bubblewrap-compatibility)，可将控制端装在该系统，另用 Debian 12 工作机
 - **工作流并发**：管理员可[限制每批工作流同时运行的作业数](docs/OPERATIONS.md#parallel-jobs-per-workflow)，为其他批次留出工作机容量。默认关闭
 - **产物容量**：管理员可[限制每批工作流上传的产物总量](docs/OPERATIONS.md#artifact-quota-per-workflow)。首个分块按文件总长度预留，同批同机的相同内容只计一次。默认关闭
 - **查看用量**：启用任一限制后，超级管理员登录运行详情，展开作业并刷新“产物”，即可核对本批的并发数、含预留的产物字节数和相应上限
@@ -62,15 +62,15 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 
 在已安装 Docker 与 Compose 插件的 Linux 上，从仓库根目录运行。Linux amd64 新机可[直接用 Actions ZIP 安装](docs/OPERATIONS.md#install-from-a-verified-archive)，无需手动解压或本机编译。请核对同一提交的三系统验收与扫描结果，从工作流取得 ZIP 和内部镜像归档的两个 SHA-256 摘要。
 
-在 `7198176` 的[独立虚拟机验收](https://github.com/LYOfficial/Jewel/actions/runs/50776745061)中，三套新系统均通过私有推送、备份跨卷恢复、16 步演示和清理。就绪以首次核实 `/readyz` 为准。
+在 `d9f06b6` 的[独立虚拟机验收](https://github.com/LYOfficial/Jewel/actions/runs/50790777182)中，三套新系统均通过私有推送、备份跨卷恢复、16 步演示和清理。就绪以首次核实 `/readyz` 为准。
 
 | 系统 | 从准备虚拟机到就绪 | 从加载本地归档到就绪 | 含演示和清理总计 |
 |---|---:|---:|---:|
-| Ubuntu 22.04 | 65.65 秒 | 9.29 秒 | 726 秒 |
-| Ubuntu 24.04 | 52.39 秒 | 7.91 秒 | 689 秒 |
-| Debian 12 | 41.60 秒 | 8.53 秒 | 645 秒 |
+| Ubuntu 22.04 | 60.98 秒 | 7.99 秒 | 694 秒 |
+| Ubuntu 24.04 | 73.32 秒 | 10.02 秒 | 777 秒 |
+| Debian 12 | 46.96 秒 | 8.12 秒 | 640 秒 |
 
-开始前已取得源码和构建好的归档。准备时间包含导出源码、下载及校验系统镜像、启动、传输和 Docker 安装。三台虚拟机使用已解压的归档；[原始 ZIP 安装](https://github.com/LYOfficial/Jewel/actions/runs/50776745061/job/156692674566)在临时 Linux 宿主另行验证了首次就绪和拒绝重复安装。Actions 产物保留一天，安装时请选择同一提交所有验收均通过且仍有效的产物。
+开始前已取得源码和构建好的归档。准备时间包含导出源码、下载及校验系统镜像、启动、传输和 Docker 安装。三台虚拟机使用已解压的归档；[原始 ZIP 安装](https://github.com/LYOfficial/Jewel/actions/runs/50790777182/job/156740185823)在临时 Linux 宿主另行验证了首次就绪和拒绝重复安装。Actions 产物保留一天，安装时请选择同一提交所有验收均通过且仍有效的产物。
 
 如需从源码构建，在新的检出目录执行：
 

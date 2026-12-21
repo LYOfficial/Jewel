@@ -631,7 +631,10 @@ If a Linux worker fails a required agent or job sandbox test, the controller
 can add `node.worker_checks` to the probe result and `last_probe` snapshot.
 Only the superadmin and members with `operate` or `manage` see this field.
 `root` is the effective SSH account's root flag. `bwrap`, `prlimit` and `git`
-are booleans for executable files in `/usr/bin`. `python` reports the system
+are booleans for executable files in `/usr/bin`. With `bwrap:true`, the
+optional boolean `bwrap_size` indicates whether a successful, recognizable
+`/usr/bin/bwrap --help` lists `--size`. It is absent for older probes,
+inconclusive checks and missing executables. `python` reports the system
 interpreter as `unavailable`, `outdated` (before 3.11), `failed` (including
 timeout) or `ready`. This optional SSH check accepts no user arguments. A
 missing result is inconclusive. These flags do not grant scheduling eligibility.

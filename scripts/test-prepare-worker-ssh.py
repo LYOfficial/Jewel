@@ -28,6 +28,7 @@ Connection = peer['Connection']
 Connection.check_auth_publickey.__globals__['USER'] = 'root'
 api, fixture = peer['api'], peer['fixture']
 COMMAND = (ROOT / 'crates/jewel-ssh/src/prepare-worker.sh').read_bytes()
+CHECKS = (ROOT / 'crates/jewel-ssh/src/worker-checks.sh').read_bytes()
 # An inert architecture header in a private directory next to a controller copy.
 ELF = b'\x7fELF\x02\x01\x01' + bytes(11) + b'\x3e\x00' + bytes(44)
 
@@ -70,8 +71,8 @@ def probe(stack, conn, mode):
         channel.sendall(json.dumps(dict(id=request['id'], result=result)).encode() + b'\n')
     assert not stream.readline(4096)
     if mode != 'ready':
-        inspect(stack, conn, b'fi', b'10113\n')
-        assert len(conn.commands) == 2 and b'/usr/bin/bwrap' in conn.commands[-1]
+        inspect(stack, conn, CHECKS, b'12113\n' if mode == 'blocked' else b'10113\n')
+        assert len(conn.commands) == 2 and conn.commands[-1] == CHECKS
 
 
 def exercise(admin, password, extra, listener, pool, db):
@@ -99,6 +100,7 @@ def exercise(admin, password, extra, listener, pool, db):
     node = result['node']
     assert node['job_sandbox'] == node['job_env_pipe'] == node['agent_sandbox'] == 0
     assert node['worker_checks']['root'] is True and node['worker_checks']['bwrap'] is False
+    assert 'bwrap_size' not in node['worker_checks']
     route = path + '/prepare-worker'
 
     def prepare(token):
@@ -130,6 +132,12 @@ def exercise(admin, password, extra, listener, pool, db):
                 assert result['body']['error'] == error
             if status == 200:
                 assert result['body']['node']['job_sandbox'] == int(mode == 'ready')
+            if mode == 'blocked':
+                node = result['body']['node']
+                assert node['worker_checks']['bwrap'] is True and node['worker_checks']['bwrap_size'] is False
+                assert node['job_env_pipe'] == node['agent_sandbox'] == 0
+                assert result['body']['server']['last_probe']['node'] == node
+                print('Worker SSH: installed Bubblewrap without --size, blocked receipt and stored probe OK')
     assert api(route, dict(confirm=True), admin, 409)['error'] == 'worker_prepare_unavailable'
     peer['quiet'](listener)
     rows = db.execute("SELECT event FROM audit_log WHERE json_extract(event,'$.event')='server.prepare_worker' ORDER BY id")

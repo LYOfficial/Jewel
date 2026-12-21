@@ -2159,7 +2159,8 @@ to a fresh file in the same directory with mode 0700, rename that file over
    node first, checking both digests when replacing an existing executable.
 2. On a connected worker that cannot accept jobs or agent attempts, choose
    **Install job environment and recheck**. Confirm the host and changes.
-   Supported hosts are Ubuntu 22.04, Ubuntu 24.04 and Debian 12. Use root SSH
+   Package installation is available on Ubuntu 22.04, Ubuntu 24.04 and Debian 12.
+   Check the Bubblewrap requirement below before selecting a host. Use root SSH
    or an existing non-interactive `sudo -n` authorization for the fixed command.
    Do not grant blanket sudo to a worker. Manual and scheduled probes only read
    capabilities; neither installs software.
@@ -2178,7 +2179,9 @@ to a fresh file in the same directory with mode 0700, rename that file over
    administrator. Never fabricate the marker or delete an unknown account.
    Offboarding or rolling back the controller leaves the packages, account and
    files in place. Drain and reprobe after rollback before allowing new work.
-5. Review the automatic capability check. If isolation still fails, check user
+5. Review the automatic capability check. When the details say `--size` is
+   missing, see [Bubblewrap compatibility](#bubblewrap-compatibility).
+   If isolation still fails with that option available, check user
    namespaces, host security logs and workspace permissions. Jewel leaves
    Python, AppArmor and kernel policy unchanged. The environment pipe is tested
    inside the actual sandbox and has no separate package.
@@ -2357,6 +2360,22 @@ can see which system executable is missing or not executable and whether the
 SSH session runs as root. The SSH identity can differ from the execution
 account. For a root login, [prepare the worker](#prepare-a-worker) and verify
 its sandbox results. Changing a display name does not change the SSH identity.
+
+### Bubblewrap compatibility
+
+The worker uses `--size 67108864 --tmpfs /tmp` to limit private temporary
+storage to 64 MiB. Check `/usr/bin/bwrap --help` on the worker. A basic
+Bubblewrap badge can pass even when the installed command lacks `--size`.
+The [Ubuntu 22.04 package](https://manpages.ubuntu.com/manpages/jammy/en/man1/bwrap.1.html)
+at `0.6.1-1ubuntu0.3` lacks this option. Upstream [added it in 0.7.0](https://github.com/containers/bubblewrap/releases/tag/v0.7.0).
+Installing the controller on Ubuntu 22.04 does not require a native worker
+on the same host. Repeating preparation will not upgrade Bubblewrap.
+
+Use a dedicated worker with a maintained, non-setuid system package that
+supports `--size`, such as Debian 12. Keep the host's security policy in
+place. Recheck capabilities and verify the job sandbox and deadline; a
+trusted worker also needs the environment pipe. A successful help check
+alone never enables jobs. Check the agent sandbox separately for coding.
 
 Check `/usr/bin/bwrap` (Bubblewrap), `/usr/bin/prlimit` (util-linux),
 `/usr/bin/git`, and for agents `/usr/bin/python3` (3.11 or later). A Python

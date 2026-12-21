@@ -72,12 +72,14 @@ def sample(stage):
                 job_deadline=1, job_sandbox=int(ready), job_env_pipe=int(ready))
     if not ready:
         node['worker_checks'] = dict(root=True, bwrap=installed, prlimit=True, git=True, python='ready')
+        if stage in ('blocked', 'size-supported'):
+            node['worker_checks']['bwrap_size'] = stage == 'size-supported'
     return dict(node=node, link=None)
 
 
 def publish(db, stage):
-    # Keep the sample times distinct even when all three reads occur within one second.
-    minute = {'missing': 0, 'blocked': 1, 'ready': 2}[stage]
+    # Keep the sample times distinct even when all reads occur within one second.
+    minute = {'missing': 0, 'size-supported': 1, 'blocked': 2, 'legacy': 3, 'ready': 4}[stage]
     with db:
         db.execute('INSERT OR REPLACE INTO server_probes(server_id,last_probe,probed_at) VALUES(?,?,?)',
                    (SERVER, json.dumps(sample(stage)), f'2026-01-01 12:0{minute}:00'))
@@ -179,7 +181,18 @@ def exercise(page, db, sink, token, lang, *, manager=False):
             expect(card.get_by_text(m[key], exact=True)).to_have_count(int(blocked))
         missing = m['nodeProgramHint'].format('/usr/bin/bwrap', 'Bubblewrap')
         expect(card.get_by_text(missing, exact=True)).to_have_count(int(stage == 'missing'))
-        expect(card.get_by_text(m['nodePolicyHint'], exact=True)).to_have_count(int(stage == 'blocked'))
+        size_hint = card.get_by_text(m['nodeBwrapSizeHint'], exact=True)
+        policy_hint = card.get_by_text(m['nodePolicyHint'], exact=True)
+        if stage == 'blocked':
+            expect(size_hint).to_be_visible()
+            expect(size_hint).to_contain_text('--size')
+            expect(policy_hint).to_have_count(0)
+        elif stage in ('size-supported', 'legacy'):
+            expect(policy_hint).to_be_visible()
+            expect(size_hint).to_have_count(0)
+        else:
+            expect(size_hint).to_have_count(0)
+            expect(policy_hint).to_have_count(0)
         if blocked:
             expect(prepare).to_have_attribute('data-prepare-worker', SERVER)
             expect(prepare).to_have_accessible_name(m['prepareWorker'])
@@ -284,13 +297,18 @@ def exercise(page, db, sink, token, lang, *, manager=False):
             expect(card.get_by_role('status').filter(has_text=m[key])).to_be_visible()
             capabilities(stage)
             if stage == 'blocked':
-                # The stale bootstrap above forces the UI to use the receipt. Now let the pool catch up.
-                publish(db, stage)
-                with page.expect_response(pool) as current:
-                    page.evaluate("window.dispatchEvent(new Event('online'))")
-                row, = current.value.json()['items']
-                assert row['last_probe'] == sample(stage)
-                capabilities(stage)
+                # The stale bootstrap forces the UI to use the receipt. Alternate hints so a stale
+                # render cannot pass either policy check when the pool publishes newer probes.
+                layout(card, lang, 'bwrap-size')
+                for probe_stage in ('size-supported', 'blocked', 'legacy'):
+                    publish(db, probe_stage)
+                    with page.expect_response(pool) as current:
+                        page.evaluate("window.dispatchEvent(new Event('online'))")
+                    assert current.value.status == 200 and current.value.request.method == 'GET'
+                    row, = current.value.json()['items']
+                    assert row['last_probe'] == sample(probe_stage)
+                    capabilities(probe_stage)
+                    expect(card.get_by_role('status').filter(has_text=m['workerStillBlocked'])).to_be_visible()
         layout(card, lang, stage)
         assert posts == ['POST'] * count and len(dialogs) == count + 1 and not errors, errors
         assert len(reads) == before + 1
@@ -305,6 +323,8 @@ def exercise(page, db, sink, token, lang, *, manager=False):
     assert len(posts) == 3 and len(reads) == 5 and len(dialogs) == 4 and not errors and not sink.pending, errors
     print(f'{lang} {width}x{height} {"touch" if width == 390 else "keyboard"}: cancel 0 POST; '
           '3 confirmed POST, 202 -> worker_prepare_packages / blocked / ready; refresh, reload, 0 duplicates OK')
+    print(f'{lang} {width}x{height}: blocked, bwrap=true; bwrap_size=false -> nodeBwrapSizeHint (--size) only; '
+          'true/omitted -> nodePolicyHint only; 0 extra POST OK')
 
 
 def run(browser, db, admin, listener, sink, markers):

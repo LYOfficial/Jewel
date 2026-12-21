@@ -77,6 +77,36 @@ fake_apt() {
 '''
 
 
+def diagnostics(root):
+    script = SCRIPT.with_name('worker-checks.sh').read_text()
+    for name in ('bwrap', 'git', 'prlimit', 'python3'):
+        script = script.replace(f' /usr/bin/{name}', f' ./{name}')
+    script = script.replace('uid=$(id -u)', 'uid=0')
+    bwrap = root / 'bwrap'
+
+    def check(flag):
+        result = subprocess.run([SH, '-c', script], cwd=root, capture_output=True, timeout=6)
+        assert (result.returncode, result.stdout, result.stderr) == (0, b'1' + flag + b'000\n', b''), flag
+
+    check(b'0')
+    common = 'usage: /usr/bin/bwrap [OPTIONS...] [--] COMMAND [ARGS...]\n    --args FD\n    --tmpfs DEST\n'
+    end = '\n    --chmod OCTAL PATH\n'
+    for text, code, flag in [('', 0, b'1'), ('--size BYTES', 0, b'1'), (common, 0, b'1'),
+                             (common + end, 0, b'2'), (common + '  --size-limit BYTES\n  note --size' + end, 0, b'2'),
+                             (common + '  --size' + end, 0, b'1'), (common + '  --size BYTES' + end, 0, b'3'),
+                             (common + end + 'OK', 1, b'1'), (common + end, 124, b'1')]:
+        bwrap.write_bytes(f'''#!/bin/sh
+test "$*" = --help || exit 1
+echo PRIVATE >&2
+echo '{text}
+PRIVATE'
+exit {code}
+'''.encode())
+        bwrap.chmod(0o755)
+        check(flag)
+    print('Worker checks: missing, inconclusive, unsupported and supported --size; no raw output OK')
+
+
 def exercise(root):
     script = SCRIPT.read_text()
     for old, new in [
@@ -166,5 +196,7 @@ def exercise(root):
 
 
 if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as tmp:
+        diagnostics(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         exercise(Path(tmp))

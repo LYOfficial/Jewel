@@ -86,6 +86,9 @@ impl Inspection {
 pub struct WorkerChecks {
     root: bool,
     bwrap: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(nullable = false))]
+    bwrap_size: Option<bool>,
     prlimit: bool,
     git: bool,
     python: PythonCheck,
@@ -111,9 +114,18 @@ impl WorkerChecks {
             b'1' => Some(true),
             _ => None,
         };
+        // Keep the original five-byte reply. 1 means executable but the
+        // option check was unavailable (also the original diagnostic).
+        let bwrap_size = match bwrap {
+            b'0' | b'1' => None,
+            b'2' => Some(false),
+            b'3' => Some(true),
+            _ => return None,
+        };
         Some(Self {
             root: flag(root)?,
-            bwrap: flag(bwrap)?,
+            bwrap: bwrap != b'0',
+            bwrap_size,
             prlimit: flag(prlimit)?,
             git: flag(git)?,
             python: match python {
@@ -131,23 +143,7 @@ impl NodeSession {
     /// Run on a separate channel over the same pinned connection. Check the
     /// system paths used by the sandbox, independent of the login shell PATH.
     pub async fn worker_checks(&self) -> Option<WorkerChecks> {
-        const CHECK: &[u8] = br#"set -eu
-PATH=/usr/bin:/bin
-export PATH
-uid=$(id -u)
-case "$uid" in 0) printf 1 ;; ''|*[!0-9]*) exit 1 ;; *) printf 0 ;; esac
-for file in /usr/bin/bwrap /usr/bin/prlimit /usr/bin/git; do
-    if test -f "$file" && test -x "$file"; then printf 1; else printf 0; fi
-done
-if ! test -f /usr/bin/python3 || ! test -x /usr/bin/python3; then
-    echo 0
-elif timeout -k 1 2 /usr/bin/python3 -I -S -B -c 'import sys; sys.exit(0 if sys.version_info >= (3,11) else 42)' >/dev/null 2>&1; then
-    echo 3
-elif test "$?" = 42; then
-    echo 1
-else
-    echo 2
-fi"#;
+        const CHECK: &[u8] = include_bytes!("worker-checks.sh");
         WorkerChecks::parse(&inspect(&self.session, CHECK).await.ok()?)
     }
 }
@@ -504,6 +500,8 @@ mod tests {
             })
         );
         for invalid in [
+            "14113\n",
+            "12123\n",
             "",
             "1011\n",
             "10114\n",
@@ -512,6 +510,17 @@ mod tests {
             "11113\r\n",
         ] {
             assert!(WorkerChecks::parse(invalid.as_bytes()).is_none());
+        }
+        for (reply, size) in [
+            (b"11113\n", None),
+            (b"12113\n", Some(false)),
+            (b"13113\n", Some(true)),
+        ] {
+            let checks = WorkerChecks::parse(reply).unwrap();
+            assert!(checks.bwrap);
+            assert_eq!(checks.bwrap_size, size);
+            let value = serde_json::to_value(checks).unwrap();
+            assert_eq!(value.get("bwrap_size").is_some(), size.is_some());
         }
     }
 

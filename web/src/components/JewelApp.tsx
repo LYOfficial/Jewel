@@ -116,6 +116,7 @@ export type Probe = {
     worker_checks?: {
       root: boolean;
       bwrap: boolean;
+      bwrap_size?: boolean;
       prlimit: boolean;
       git: boolean;
       python: "unavailable" | "outdated" | "failed" | "ready";

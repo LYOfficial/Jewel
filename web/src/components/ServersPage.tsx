@@ -190,6 +190,7 @@ function WorkerChecks({ server, expanded }: { server: Server; expanded: boolean 
   const sandbox = (agent && node.agent_sandbox === 0) || (jobs && node.job_sandbox === 0);
   const refresh = (agent && node.agent_sandbox !== 0) || (jobs && node.job_sandbox !== 0 && node.job_sandbox !== 1);
   const checks = node.worker_checks;
+  const missingSize = sandbox && checks?.bwrap === true && checks.bwrap_size === false;
   const python = agent && checks?.python;
   return (
     <div className="space-y-1 rounded-lg bg-[var(--warn-soft)] px-3 py-2 text-xs leading-relaxed">
@@ -218,7 +219,8 @@ function WorkerChecks({ server, expanded }: { server: Server; expanded: boolean 
             <li>{tr("nodeRuntimeHint")}</li>
           ) : null}
           {sandbox && !checks && <li>{tr("nodeIsolationHint")}</li>}
-          {sandbox && checks?.bwrap && checks.prlimit && <li>{tr("nodePolicyHint")}</li>}
+          {missingSize && <li>{tr("nodeBwrapSizeHint")}</li>}
+          {sandbox && !missingSize && checks?.bwrap && checks.prlimit && <li>{tr("nodePolicyHint")}</li>}
         </ul>
       )}
     </div>

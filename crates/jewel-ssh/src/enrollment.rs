@@ -3,6 +3,8 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 const DEADLINE: Duration = Duration::from_secs(15);
+const INSPECTION_LIMIT: usize = 128;
+const CHECKED_DIGEST_LIMIT: usize = 176;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeArch {
@@ -37,10 +39,17 @@ async fn inspect(
     session: &client::Handle<ClientHandler>,
     command: &'static [u8],
 ) -> Result<Vec<u8>, SshClientError> {
+    inspect_bounded::<INSPECTION_LIMIT>(session, command).await
+}
+
+async fn inspect_bounded<const LIMIT: usize>(
+    session: &client::Handle<ClientHandler>,
+    command: &'static [u8],
+) -> Result<Vec<u8>, SshClientError> {
     let mut channel = session.channel_open_session().await?;
     channel.exec(true, command).await?;
     channel.eof().await?;
-    let mut reply = Inspection::default();
+    let mut reply = BoundedInspection::<LIMIT>::default();
     while let Some(message) = channel.wait().await {
         if reply.accept(message)? {
             return Ok(reply.output);
@@ -49,20 +58,22 @@ async fn inspect(
     Err(SshClientError::ChannelClosed)
 }
 
+type Inspection = BoundedInspection<INSPECTION_LIMIT>;
+
 // SSH exit-status reports process termination, not the end of stdout. OpenSSH
 // may still have pipe data to forward after reaping a short-lived command.
 #[derive(Default)]
-struct Inspection {
+struct BoundedInspection<const LIMIT: usize> {
     output: Vec<u8>,
     exited: bool,
     eof: bool,
 }
 
-impl Inspection {
+impl<const LIMIT: usize> BoundedInspection<LIMIT> {
     fn accept(&mut self, message: ChannelMsg) -> Result<bool, SshClientError> {
         match message {
             ChannelMsg::Data { data } => {
-                if self.eof || self.output.len() + data.len() > 128 {
+                if self.eof || data.len() > LIMIT - self.output.len() {
                     return Err(SshClientError::ResponseMismatch);
                 }
                 self.output.extend_from_slice(&data);
@@ -202,6 +213,36 @@ fn resume_offset(line: &[u8], binary: &[u8]) -> Option<usize> {
     })
 }
 
+// Unlike admission, a read-only check sends no size to the worker. Even a
+// matching prefix is unusable if the unrounded file already reaches EOF.
+fn parse_checked_digest(reply: &[u8], binary: &[u8]) -> Option<(String, Option<usize>)> {
+    let (installed, rest) = std::str::from_utf8(reply)
+        .ok()?
+        .split_once("  jewel-node\n")?;
+    if !valid_sha256(installed) {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some((installed.to_owned(), None));
+    }
+    let (offer, raw) = rest.strip_suffix('\n')?.rsplit_once(' ')?;
+    let bytes = raw.parse::<usize>().ok()?;
+    if raw != bytes.to_string() || !(BLOCK..64 * 1024 * 1024).contains(&bytes) {
+        return None;
+    }
+    let offset = bytes / BLOCK * BLOCK;
+    let hash = offer.strip_prefix(&format!("resume {offset} "))?;
+    if !valid_sha256(hash) {
+        return None;
+    }
+    let matched = if bytes < binary.len() {
+        resume_offset(format!("{offer}\n").as_bytes(), binary).filter(|&n| n > 0)
+    } else {
+        None
+    };
+    Some((installed.to_owned(), matched))
+}
+
 async fn admission_line(reader: &mut russh::ChannelReadHalf) -> Result<Vec<u8>, SshClientError> {
     let mut line = Vec::new();
     let mut eof = false;
@@ -282,6 +323,22 @@ sha256sum jewel-node"#;
             .filter(|digest| valid_sha256(digest))
             .map(str::to_owned)
             .ok_or(SshClientError::ResponseMismatch)
+    }
+
+    /// Explicit update checks only. Installation negotiates its own prefix
+    /// under the receiver's lock, independent of this read-only observation.
+    pub async fn checked_digest(
+        &self,
+        binary: &[u8],
+    ) -> Result<(String, Option<usize>), SshClientError> {
+        const CHECK: &[u8] = include_bytes!("check-node-prefix.sh");
+        let output = tokio::time::timeout(
+            DEADLINE,
+            inspect_bounded::<CHECKED_DIGEST_LIMIT>(&self.session, CHECK),
+        )
+        .await
+        .map_err(|_| SshClientError::Timeout)??;
+        parse_checked_digest(&output, binary).ok_or(SshClientError::ResponseMismatch)
     }
 
     /// An absent expected digest means create-only. Updates compare under a
@@ -607,6 +664,95 @@ mod tests {
             None
         );
         assert_eq!(check(&format!("ready {BLOCK} {hash}\n")), None);
+    }
+
+    #[test]
+    fn checked_digest_only_reports_matching_whole_blocks_of_a_partial_file() {
+        let binary = vec![7; 2 * BLOCK + 1];
+        let installed = "a".repeat(64);
+        let first = format!("{installed}  jewel-node\n");
+        let hash = hex::encode(Sha256::digest(&binary[..BLOCK]));
+        let two = hex::encode(Sha256::digest(&binary[..2 * BLOCK]));
+        let check = |line: &str, size| {
+            let reply = format!("{first}{line}");
+            let (digest, offset) = parse_checked_digest(reply.as_bytes(), &binary[..size]).unwrap();
+            assert_eq!(digest, installed);
+            offset
+        };
+        assert_eq!(check("", binary.len()), None);
+        let tail = format!("resume {BLOCK} {hash} 262161\n");
+        assert_eq!(check(&tail, BLOCK + 18), Some(BLOCK));
+        assert_eq!(check(&tail, BLOCK + 17), None);
+        assert_eq!(check(&tail, BLOCK + 1), None);
+        assert_eq!(check(&tail, BLOCK - 1), None);
+        let exact = format!("resume 524288 {two} 524288\n");
+        assert_eq!(check(&exact, binary.len()), Some(2 * BLOCK));
+        assert_eq!(check(&exact, 2 * BLOCK), None);
+        assert_eq!(
+            check(&format!("resume {BLOCK} {two} 262144\n"), binary.len()),
+            None
+        );
+    }
+
+    #[test]
+    fn checked_digest_rejects_malformed_or_extra_data_even_for_inapplicable_offers() {
+        let hash = "a".repeat(64);
+        let first = format!("{hash}  jewel-node\n");
+        let line = format!("resume {BLOCK} {hash} 262161\n");
+        for invalid in [
+            String::new(),
+            first.to_uppercase(),
+            first.replace("  ", " "),
+            first.replace('\n', "\r\n"),
+            first.trim_end().to_owned(),
+            format!("{first}\n"),
+            format!("{first}{line}{line}"),
+            format!("{first}{line}extra"),
+            format!("{first}resume {BLOCK} {hash}\n"),
+            format!("{first}resume {BLOCK} {hash} 262161"),
+            format!("{first}resume {BLOCK} {} 262161\n", hash.to_uppercase()),
+            format!("{first}resume {BLOCK} {hash} 262161\r\n"),
+            format!("{first}resume {BLOCK} {hash}  262161\n"),
+            format!("{first}resume 0 {hash} 1\n"),
+            format!("{first}resume 262145 {hash} 262161\n"),
+            format!("{first}resume 0262144 {hash} 262161\n"),
+            format!("{first}resume +262144 {hash} 262161\n"),
+        ] {
+            assert!(parse_checked_digest(invalid.as_bytes(), &[]).is_none());
+        }
+        for raw in [
+            "",
+            "0",
+            "0262161",
+            "+262161",
+            "262143",
+            "524288",
+            "18446744073709551616",
+        ] {
+            let reply = format!("{first}resume {BLOCK} {hash} {raw}\n");
+            assert!(parse_checked_digest(reply.as_bytes(), &[]).is_none());
+        }
+        let mut invalid = format!("{first}{line}").into_bytes();
+        invalid[0] = 0xff;
+        assert!(parse_checked_digest(&invalid, &[]).is_none());
+    }
+
+    #[test]
+    fn checked_digest_bounds_fragmented_output() {
+        let mut reply = BoundedInspection::<CHECKED_DIGEST_LIMIT>::default();
+        for len in [128, 48] {
+            assert!(!reply
+                .accept(ChannelMsg::Data {
+                    data: Bytes::from(vec![0; len])
+                })
+                .unwrap());
+        }
+        assert!(matches!(
+            reply.accept(ChannelMsg::Data {
+                data: Bytes::from_static(b"x")
+            }),
+            Err(SshClientError::ResponseMismatch)
+        ));
     }
 
     #[test]

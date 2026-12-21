@@ -33,6 +33,7 @@ CHECKS = (ROOT / 'crates/jewel-ssh/src/worker-checks.sh').read_bytes()
 ELF = b'\x7fELF\x02\x01\x01' + bytes(11) + b'\x3e\x00' + bytes(44)
 BLOCK = 256 * 1024
 INSTALL = (ROOT / 'crates/jewel-ssh/src/install-node.sh').read_bytes()
+PREFIX = (ROOT / 'crates/jewel-ssh/src/check-node-prefix.sh').read_bytes()
 
 
 def inspect(stack, conn, command, output, status=0):
@@ -76,6 +77,55 @@ def probe(stack, conn, mode):
         reply = {'blocked': b'121111\n', 'apt': b'101132\n', 'legacy': b'10113\n'}
         inspect(stack, conn, CHECKS, reply[mode])
         assert len(conn.commands) == 2 and conn.commands[-1] == CHECKS
+
+
+def check_prefix(admin, password, extra, listener, pool, db, host, key, path):
+    data = ELF.ljust(BLOCK, b'A') + b'B' * BLOCK + b'C'
+    (Path(api.__globals__['JEWEL']).parent / 'jewel-node-x86_64').write_bytes(data)
+    digest = sha256(data).hexdigest()
+    old = '1' * 64
+    prefix = sha256(data[:BLOCK]).hexdigest()
+    extra.append(prefix)
+    line = f'resume {BLOCK} {prefix} {BLOCK + 17}\n'
+    route = path + '/node-update'
+    outcomes = []
+    for case, installed, detail, status, verified in [
+            ('absent', old, '', 200, None), ('tail', old, line, 200, BLOCK),
+            ('aligned', old, f'resume {2*BLOCK} {sha256(data[:-1]).hexdigest()} {2*BLOCK}\n', 200, 2*BLOCK),
+            ('changed', old, line.replace(prefix, '0' * 64), 200, None), ('same', digest, line, 200, None),
+            ('duplicate', old, line * 2, 502, None), ('invalid', old, 'resume x\n', 502, None),
+            ('logout', old, line, 403, None)]:
+        with ExitStack() as stack:
+            token = admin
+            if case == 'logout':
+                token = api('auth/login', dict(username='admin', password=password))['token']
+                extra.append(token)
+            future = pool.submit(api, route, dict(action='check'), token, status)
+            conn = Connection(stack, listener, host, key=key)
+            inspect(stack, conn, b'uname -s && uname -m', b'Linux\nx86_64\n')
+            if case == 'logout':
+                api('auth/logout', {}, token, 204)
+            inspect(stack, conn, PREFIX, f'{installed}  jewel-node\n{detail}'.encode())
+            result = future.result()
+            assert conn.commands == [b'uname -s && uname -m', PREFIX]
+            if status == 200:
+                expected = dict(arch='x86_64', installed_sha256=installed, bundled_sha256=digest)
+                if verified:
+                    expected['resume'] = dict(verified_bytes=verified, total_bytes=len(data))
+                    assert all(type(n) is int for n in result['resume'].values())
+                assert result == expected, case
+                outcomes.append('checked')
+            else:
+                assert 'error' in result and 'resume' not in result and digest not in json.dumps(result)
+                outcomes.append('forbidden' if status == 403 else 'node_install_failed')
+    peer['quiet'](listener)
+    events = [json.loads(row[0]) for row in db.execute(
+        "SELECT event FROM audit_log WHERE json_extract(event,'$.event')='server.check_node_update' ORDER BY id")]
+    assert [e['outcome'] for e in events] == [stage for end in outcomes for stage in ('checking_platform', end)]
+    for event in events:
+        assert event.keys() == {'event', 'server_id', 'actor', 'outcome', 'arch', 'sha256', 'previous_sha256'}
+    assert 'node_upload' not in api('servers', token=admin)['items'][0]
+    print('Controller prefix check: matching blocks, omitted hints, invalid replies, logout and audit OK')
 
 
 def updates(admin, listener, pool, db, host, key, path):
@@ -282,6 +332,7 @@ def exercise(admin, password, extra, listener, pool, db):
         item for outcome in ('worker_prepare_packages', 'sandbox_unavailable', 'prepared')
         for item in ('checking_platform', 'started', outcome)]
     print('Worker SSH: root, strict identity, legacy, digest, concurrent denial, logout, failure reprobe and audit OK')
+    check_prefix(admin, password, extra, listener, pool, db, host, key, path)
     updates(admin, listener, pool, db, host, key, path)
 
 

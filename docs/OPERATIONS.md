@@ -2149,6 +2149,15 @@ capabilities again. A successful update includes its own probe. Reopening
 the page clears this local state; the controller always verifies the installed
 digest before preparing a worker.
 
+After an interrupted update, **Check for node updates** can show the number of
+matching bytes and the size of the bundled program. Checking reads the installed
+program and any eligible saved blocks in one SSH command. It does not start an
+upload or remove the candidate. For example, 262161 retained bytes can yield
+262144 verified bytes. A busy directory, missing candidate, unsafe file layout
+or digest mismatch can leave the count unavailable. Do not infer a zero count
+or use an earlier audit event as a substitute. Recheck the connection before
+confirming an update; the actual number reused can change.
+
 Only updates can resume. An interrupted transfer can leave one private,
 non-executable candidate under the SSH account, smaller than the executable
 (64 MiB maximum). On a newly confirmed update, Jewel checks the installed
@@ -2175,8 +2184,9 @@ unclear, recheck the installed digest before considering another update.
 
 In step 3 of the disposable Compose demo, the worker deliberately stops
 receiving after one full block plus 17 bytes. The test checks the failed
-receipt and unchanged executable, checks both digests again, then confirms
-another update. `SSH node resume:` records a 262161-byte partial file and a
+receipt and unchanged executable, checks both digests and the reported byte
+counts, and compares the file metadata and contents across the check before
+confirming another update. `SSH node resume:` records a 262161-byte partial file and a
 262144-byte verified prefix before the next SSH body read. It also requires
 successful installation, backup verification and staging cleanup. Never
 interrupt a production update to test this path.

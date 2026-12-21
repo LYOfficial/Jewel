@@ -101,7 +101,12 @@ declare global {
   }
 }
 export type ModelSelection = { role: string; model_id: string; model: string; protocol: string; harness: string };
-export type NodeUpdate = { arch: "x86_64" | "aarch64"; installed_sha256: string; bundled_sha256: string };
+export type NodeUpdate = {
+  arch: "x86_64" | "aarch64";
+  installed_sha256: string;
+  bundled_sha256: string;
+  resume?: { verified_bytes: number; total_bytes: number };
+};
 export type ProbeAction = "probe" | "install" | "prepare" | NodeUpdate;
 export type Probe = {
   node: DiskSample & {

@@ -53,6 +53,15 @@ def export():
     if '$ref' in release:
         release = document['components']['schemas'][release['$ref'].rsplit('/', 1)[1]]
     assert release['type'] == 'string' and sorted(release['enum']) == ['debian_12', 'ubuntu_22_04', 'ubuntu_24_04']
+    comparison = document['components']['schemas']['NodeComparison']
+    assert 'resume' not in comparison['required']
+    assert comparison['properties']['resume']['$ref'] == '#/components/schemas/NodeResume'
+    resume = Draft202012Validator(document['components']['schemas']['NodeResume'])
+    valid = dict(verified_bytes=262144, total_bytes=262145)
+    assert resume.is_valid(valid) and resume.is_valid(dict(verified_bytes=66846720, total_bytes=67108864))
+    for invalid in (None, {}, dict(valid, extra=1), dict(valid, verified_bytes=0), dict(valid, verified_bytes=262145),
+                    dict(valid, total_bytes=262144), dict(valid, total_bytes=67108865)):
+        assert not resume.is_valid(invalid)
     ranges = Draft202012Validator(document['components']['schemas']['RunEditSnapshot']['properties']['ranges'])
     assert ranges.is_valid([]) and ranges.is_valid([[1, 2]] * 1024)
     for invalid in ([[1]], [[1, 2, 3]], [[0, 1]], [[1, 1.5]], [[1, 2]] * 1025):

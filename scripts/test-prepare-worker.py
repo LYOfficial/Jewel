@@ -112,7 +112,7 @@ def layout(card, lang, phase):
     width = card.page.viewport_size['width']
     assert card.evaluate('''(el, width) => innerWidth === width && document.documentElement.scrollWidth <= width &&
         !document.body.innerText.includes(localStorage.jewel_token) &&
-        [el, ...el.querySelectorAll('[data-prepare-worker], li, p:not(.truncate), [role=alert]')].every(node => {
+        [el, ...el.querySelectorAll('[data-prepare-worker], [data-node-resume], li, p:not(.truncate), [role=alert]')].every(node => {
             const box = node.getBoundingClientRect();
             return box.left >= -1 && box.right <= width + 1 && node.scrollWidth <= node.clientWidth + 1;
         })''', width), (lang, width, phase)
@@ -291,16 +291,31 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
         check, apply, detect = map(button, ('checkNodeUpdate', 'applyNodeUpdate', 'checkCapabilities'))
         hashes = dict(installed_sha256='a' * 64, bundled_sha256='b' * 64)
         comparison = dict(arch='x86_64', **hashes)
+        prefix = dict(verified_bytes=262144, total_bytes=10452592)
+        maximum = dict(verified_bytes=255 * 262144, total_bytes=67108864)
+        verified = interruption == 'node_transfer_interrupted'
         confirmation = ('confirm', m['confirmNodeUpdate'].format(host))
         calls = []
+
+        def resume_hint(info=None):
+            expect(page.locator('[data-node-resume]')).to_have_count(int(info is not None))
+            if info:
+                hint = card.locator('[data-node-resume]')
+                expect(hint).to_be_visible()
+                expect(hint).to_have_text(m['nodeResumeVerified'].format(info['verified_bytes'], info['total_bytes']))
+            # Require raw decimal bytes exactly once, and catch stale text outside the marked element.
+            text = page.locator('body').inner_text()
+            for value in (*prefix.values(), *maximum.values()):
+                assert text.count(str(value)) == int(info is not None and value in info.values()), (lang, width, value)
 
         def send(control, url, body, result, status=200, *, stream=None):
             # Each gesture authorizes one exact request. All retries and other writes hit guard().
             def respond(route):
                 req = route.request
                 if (req.method != 'POST' or req.headers.get('authorization') != 'Bearer ' + token or
-                        req.headers.get('content-type') != 'application/json' or req.post_data_json != body or
-                        req.headers.get('x-jewel-node-receipt') != ('1' if stream else None)):
+                        req.headers.get('content-type') != 'application/json' or
+                        json.dumps(req.post_data_json, sort_keys=True) != json.dumps(body, sort_keys=True) or
+                        req.headers.get('x-jewel-node-receipt') != ('1' if status == 202 else None)):
                     return route.fallback()
                 calls.append(body.get('action', 'probe'))
                 if stream:
@@ -317,6 +332,7 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
             expect(check).to_be_enabled()
             expect(detect).to_be_enabled()
             expect(apply).to_have_count(0)
+            resume_hint()
             expect(prepare).to_be_disabled()
             expect(card.get_by_text(m[hint], exact=True)).to_be_visible()
             expect(card.get_by_text(m['prepareWorkerHint'], exact=True)).to_have_count(0)
@@ -337,10 +353,15 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
             assert refreshed.value.json()['servers'][0]['last_probe'] == sample('missing')
             expect(detect).to_be_enabled()
             expect(alert).to_have_count(0)
+            resume_hint()
 
-        send(check, update, dict(action='check'), comparison)
+        resume_hint()
+        send(check, update, dict(action='check'), dict(comparison, resume=prefix) if verified else comparison)
         for digest in hashes.values():
             expect(card.get_by_text(digest, exact=True)).to_be_visible()
+        resume_hint(prefix if verified else None)
+        if verified:
+            layout(card, lang, 'node-resume')
         expect(prepare).to_be_disabled()
         expect(card.get_by_text(m['prepareWorkerUpdate'], exact=True)).to_be_visible()
         # Catch brief unlocks between the streamed receipt, bootstrap refresh and subsequent actions.
@@ -354,6 +375,7 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
         }''', PREPARE)
         activate(apply)  # Cancel; the comparison remains usable, but consent is never retained.
         expect(apply).to_be_enabled()
+        resume_hint(prefix if verified else None)
         if width == 1440:
             expect(apply).to_be_focused()
         assert dialogs == [confirmation] and calls == ['check'] and not errors and not posts, errors
@@ -372,6 +394,7 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
             expect(detect).to_be_disabled()
             expect(prepare).to_be_disabled()
             expect(apply).to_have_count(0)
+            resume_hint()
             assert reads == ['GET'] and calls == ['check', 'apply'] and not errors, errors
             with page.expect_response(bootstrap) as refreshed:
                 release.set()
@@ -409,6 +432,76 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
         assert dialogs == [confirmation] * 2 + [('confirm', prompt)]
         assert calls == ['check', 'apply', 'probe', 'check', 'check', 'probe'] and reads == ['GET'] * 4
         assert not posts and not errors and not sink.pending, errors
+        if not verified:
+            return
+
+        # Reuse the recovered card. No new browser contexts or permissions for background writes.
+        calls.clear()
+        dialogs.clear()
+        reads.clear()
+
+        def check_prefix(info):
+            send(check, update, dict(action='check'), dict(comparison, resume=info))
+            expect(apply).to_be_enabled()
+            expect(alert).to_have_count(0)
+            resume_hint(info)
+
+        check_prefix(maximum)
+        manual_probe('blocked')
+        expect(apply).to_have_count(0)
+        expect(prepare).to_be_disabled()
+        check_prefix(prefix)
+        invalid = [dict(comparison, resume=None)]
+        # Exercise the remaining malformed replies once, on an existing desktop page.
+        if lang == 'en' and width == 1440:
+            invalid.extend(dict(comparison, resume=value) for value in (
+                False, [], '262144', {}, dict(verified_bytes=262144), dict(total_bytes=10452592),
+                dict(prefix, extra=True), dict(prefix, verified_bytes=None), dict(prefix, total_bytes=None),
+                *(dict(prefix, verified_bytes=n) for n in (True, '262144', -262144, 0, 1, 262144.5, 262145)),
+                *(dict(prefix, total_bytes=n) for n in (True, '10452592', 262143, 262144, 10452592.5, 67108865, 2**53)),
+            ))
+            invalid.extend((dict(comparison, extra=True), dict(comparison, resume=prefix, extra=True),
+                            dict(comparison, installed_sha256=hashes['bundled_sha256'], resume=prefix)))
+        for reply in invalid:
+            send(check, update, dict(action='check'), reply)
+            expect(check).to_be_enabled()
+            expect(alert).to_have_text(m['errors']['node_check_invalid'])
+            expect(apply).to_have_count(0)
+            expect(prepare).to_be_disabled()
+            expect(card.get_by_text(m['nodeMatches'], exact=True)).to_have_count(0)
+            resume_hint()
+        assert calls == ['check', 'probe', 'check'] + ['check'] * len(invalid) and reads == ['GET']
+        assert not dialogs and not posts and not errors, errors
+        if lang == 'en' and width == 1440:
+            calls.clear()
+            check_prefix(prefix)
+            send(check, update, dict(action='check'), comparison)
+            resume_hint()
+            expect(check).to_be_enabled()
+            expect(apply).to_be_enabled()
+            expect(alert).to_have_count(0)
+            check_prefix(maximum)
+            with page.expect_response(bootstrap) as reloaded:
+                page.reload()
+            assert reloaded.value.status == 200
+            expand()
+            expect(apply).to_have_count(0)
+            resume_hint()
+            check_prefix(prefix)
+            data = sample('ready')
+            success = dict(status=200, body=dict(server=dict(row, last_probe=data), **data))
+            accept = True
+            with page.expect_response(bootstrap) as refreshed:
+                send(apply, update, dict(action='apply', confirm=True, **hashes), success, 202)
+            accept = False
+            assert refreshed.value.status == 200
+            expect(card.get_by_text(m['nodeMatches'], exact=True)).to_be_visible()
+            expect(apply).to_have_count(0)
+            expect(alert).to_have_count(0)
+            resume_hint()
+            assert dialogs == [confirmation] and reads == ['GET'] * 3
+            assert calls == ['check'] * 4 + ['apply']
+            assert not posts and not errors and not sink.pending, errors
         return
 
     layout(card, lang, 'missing')
@@ -576,6 +669,8 @@ def run(browser, db, admin, listener, sink, markers):
                     assert not select.select([listener], [], [], 0)[0], 'Unexpected SSH connection'
                 finally:
                     page.context.close()
+    print('W30: 3 locales x keyboard/touch; verified resume bytes, omitted and invalid checks, layout, cancel; '
+          'unchanged apply, probe/update/reload clear stale bytes, 0 retries OK')
     print('W29: 3 locales x keyboard/touch; 202 -> 502 node_transfer_interrupted / node_upload_incomplete; '
           'probe and failed check stay locked; matching digests + manual probe unlock; cancel, 0 retries OK')
     print('W28: 3 locales x keyboard/touch; Ubuntu 22.04 / Ubuntu 24.04 / Debian 12; no legacy guess; '

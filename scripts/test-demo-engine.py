@@ -74,11 +74,10 @@ def check_guest():
              *steps[10:12], receipts.WORKSPACE_OK, steps[12], receipts.RECOVERY_OK, steps[13], receipts.REGISTRY_OK, receipts.DIGEST_OK,
              *steps[14:], receipts.PROXY_OK, receipts.SITES_OK, receipts.WORKERS_OK, 'E2E demo passed (16/16)']
 
-    def check(visible, *, accepted=False, obsolete=False):
+    def check(visible, *, accepted=False, obsolete=None):
         supplied = visible.copy()
         if obsolete:
-            supplied.insert(supplied.index(receipts.SLOT_OK),
-                            'SSH node resume: verified 262144-byte prefix before first SSH read, publication and cleanup OK')
+            supplied.insert(supplied.index(receipts.TMPFS_OK), obsolete)
         data = '\n'.join([*supplied, MISSING + ' secret', MISSING.replace('config_missing', 'secret'),
                           MISSING.replace('exit=1', 'exit=42'), receipts.ARTIFACT_QUOTA_OK + ' secret',
                           receipts.CHECK_PREVIEW_OK + ' secret', receipts.WORKERS_OK + ' secret',
@@ -99,7 +98,10 @@ def check_guest():
 
     check(lines, accepted=True)
     # A manually seeded prefix does not prove a failed update can resume.
-    check([line for line in lines if line != receipts.NODE_RESUME_OK], obsolete=True)
+    without_resume = [line for line in lines if line != receipts.NODE_RESUME_OK]
+    check(without_resume, obsolete='SSH node resume: verified 262144-byte prefix before first SSH read, publication and cleanup OK')
+    # The former receipt proves reuse but does not attest to the read-only comparison.
+    check(without_resume, obsolete=receipts.NODE_RESUME_OK.replace('read-only check matched 262144', 'rechecked'))
     for source in sources:
         missing = [line for line in lines if line != source]
         check(missing)

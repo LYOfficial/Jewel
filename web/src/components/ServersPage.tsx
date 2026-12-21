@@ -10,7 +10,7 @@ import type { Api, DataState, NodeUpdate, Probe, ProbeAction, Server } from "./J
 import { NodeDisk } from "./NodeDisk";
 import { PageBoundary } from "./PageBoundary";
 import { Chip, Empty, Field, PageHead, statusKind } from "./RunShared";
-import { workerReleaseName } from "./serverRead";
+import { count, workerReleaseName } from "./serverRead";
 
 const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ProbeHistory })));
 const KeyRotation = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.KeyRotation })));
@@ -256,6 +256,28 @@ function UploadProgress({ upload }: { upload: NonNullable<Server["node_upload"]>
   );
 }
 
+function validNodeUpdate(next: NodeUpdate) {
+  if (
+    !next || typeof next !== "object" || Array.isArray(next) ||
+    (next.arch !== "x86_64" && next.arch !== "aarch64") ||
+    ![next.installed_sha256, next.bundled_sha256].every(
+      (hash) => typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash),
+    )
+  )
+    return false;
+  if (!("resume" in next)) return Object.keys(next).length === 3;
+  const { resume } = next;
+  if (!resume || typeof resume !== "object" || Array.isArray(resume)) return false;
+  const { verified_bytes: verified, total_bytes: total } = resume;
+  return (
+    Object.keys(next).length === 4 &&
+    next.installed_sha256 !== next.bundled_sha256 &&
+    Object.keys(resume).length === 2 &&
+    count(verified) && verified > 0 && verified % 262144 === 0 &&
+    count(total) && verified < total && total <= 67108864
+  );
+}
+
 function ServerCard({
   api,
   refresh,
@@ -337,13 +359,7 @@ function ServerCard({
           body: JSON.stringify({ action: "check" }),
           signal: AbortSignal.timeout(45000),
         });
-        if (
-          (next?.arch !== "x86_64" && next?.arch !== "aarch64") ||
-          ![next.installed_sha256, next.bundled_sha256].every(
-            (hash) => typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash),
-          )
-        )
-          throw new ApiError("node_check_invalid", 502);
+        if (!validNodeUpdate(next)) throw new ApiError("node_check_invalid", 502);
         setUpdate(next);
         // Discarding the displayed hashes must not clear a known mismatch.
         // A successful probe alone can be from the old, still-running node.
@@ -353,7 +369,10 @@ function ServerCard({
         const probe = await onProbe(action);
         setLatest({ probe, previousAt: server.probed_at, prepared: action === "prepare" });
         if (typeof action === "object" || (action === "probe" && prepareBlocked === "probe")) setPrepareBlocked(undefined);
-        if (typeof action === "object") setUpdate({ ...action, installed_sha256: action.bundled_sha256 });
+        if (typeof action === "object") {
+          const { arch, bundled_sha256 } = action;
+          setUpdate({ arch, installed_sha256: bundled_sha256, bundled_sha256 });
+        }
       }
     } catch (e) {
       if (typeof action === "object") setPrepareBlocked("update");
@@ -555,6 +574,11 @@ function ServerCard({
                       <p>
                         {tr("bundledNodeHash")} <code>{update.bundled_sha256}</code>
                       </p>
+                      {update.resume && (
+                        <p data-node-resume={server.id}>
+                          {tr("nodeResumeVerified", update.resume.verified_bytes, update.resume.total_bytes)}
+                        </p>
+                      )}
                       <button className="j-btn j-btn-sm j-btn-primary" disabled={!!busy} onClick={() => probe(update)}>
                         {tr("applyNodeUpdate")}
                       </button>

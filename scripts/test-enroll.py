@@ -44,21 +44,28 @@ exec /usr/bin/head "$@"
         compose(host, 'test', '-f', '/home/jewel/.resume-cut')
     finally:
         compose(host, 'rm', '-f', wrapper, '/home/jewel/.resume-cut')
-    retained = compose(host, 'sh', '-ec', '''
-        cd /home/jewel/.jewel/bin
-        test ! -e "$1" && test ! -L "$1" || exit 1
-        test ! -e /home/jewel/.resume-first
-        test ! -L .jewel-node.stage-v1/candidate
-        test "$(stat -c '%U:%a' .jewel-node.stage-v1)" = jewel:700
-        test "$(stat -c '%U:%a:%h:%s' .jewel-upload-v1)" = jewel:600:2:262161
-        test .jewel-upload-v1 -ef .jewel-node.stage-v1/candidate
-        stat -c %i jewel-node
-        sha256sum jewel-node .jewel-upload-v1
-    ''', 'sh', backup, user='jewel')
-    assert retained.split() == [inode.strip(), apply['installed_sha256'], 'jewel-node',
-                                partial.split()[0], '.jewel-upload-v1']
+
+    def retained():
+        return compose(host, 'sh', '-ec', '''
+            cd /home/jewel/.jewel/bin
+            test ! -e "$1" && test ! -L "$1" || exit 1
+            test ! -e /home/jewel/.resume-first
+            test ! -L .jewel-node.stage-v1/candidate
+            test "$(stat -c '%U:%a' .jewel-node.stage-v1)" = jewel:700
+            test "$(stat -c '%U:%a:%h:%s' .jewel-upload-v1)" = jewel:600:2:262161
+            test .jewel-upload-v1 -ef .jewel-node.stage-v1/candidate
+            stat -c '%i:%a:%h:%y:%z' jewel-node .jewel-upload-v1 .jewel-node.stage-v1
+            sha256sum jewel-node .jewel-upload-v1
+        ''', 'sh', backup, user='jewel')
+
+    before = retained()
+    assert before.split(':', 1)[0] == inode.strip()
+    assert before.splitlines()[-2:] == [apply['installed_sha256'] + '  jewel-node',
+                                       partial.split()[0] + '  .jewel-upload-v1']
     checked = post(update, dict(action='check'), 200)
-    assert checked == dict(current, installed_sha256=apply['installed_sha256'])
+    assert checked == dict(current, installed_sha256=apply['installed_sha256'],
+                           resume=dict(verified_bytes=262144, total_bytes=size))
+    assert retained() == before
     confirmed = dict(action='apply', confirm=True, installed_sha256=checked['installed_sha256'],
                      bundled_sha256=checked['bundled_sha256'])
     # Ignore head reading a path or a regular file on stdin (hashing or

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise the exact SSH installation command in a private Linux home."""
+"""Exercise the exact SSH install and prefix check commands in a private Linux home."""
 import fcntl
 import hashlib
 import os
@@ -12,6 +12,23 @@ import time
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def snapshot(home):
+    # Reads may change atime. Include directory timestamps to catch temporary
+    # entries and ctime to catch writes or chmod followed by restoration.
+    tree = {}
+    for path in (home, *home.rglob('*')):
+        info = path.lstat()
+        content = None
+        if path.is_symlink():
+            content = os.readlink(path)
+        elif path.is_file():
+            content = sha(path.read_bytes())
+        tree[path.relative_to(home)] = (info.st_dev, info.st_ino, info.st_uid, info.st_gid,
+                                       info.st_mode, info.st_nlink, info.st_size,
+                                       info.st_mtime_ns, info.st_ctime_ns, content)
+    return tree
 
 
 def exercise(script, home):
@@ -163,8 +180,100 @@ exec /usr/bin/timeout "$@"
         else:
             assert not os.path.lexists(slot) and not os.path.lexists(pin)
 
-    # Only interrupted, opted-in updates with at least one block are retained.
     first = target[:block]
+
+    def exercise_prefix_check():
+        command = (Path(__file__).resolve().parents[1] / 'crates/jewel-ssh/src/check-node-prefix.sh').read_text()
+
+        def check(case, prefix=b'', raw=None, installed=old):
+            expected = f'{sha(installed)}  jewel-node\n'.encode()
+            if prefix:
+                expected += f'resume {len(prefix)} {sha(prefix)} {raw}\n'.encode()
+            before = snapshot(home)
+            result = subprocess.run(['sh', '-c', command], env=env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, timeout=10)
+            assert snapshot(home) == before, case
+            assert result.returncode == 0 and result.stdout == expected, (case, result.returncode, result.stdout)
+
+        check('no staging slot')
+        # Leave a real, acknowledged block plus an unacknowledged tail on disk.
+        update(80, wire=target[:262161])
+        check('interrupted tail', first, 262161)
+        lock = os.open(folder, os.O_RDONLY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            check('busy directory')
+        finally:
+            os.close(lock)
+        two = target[:2 * block]
+        update(80, prefix=first, wire=two[block:])
+        check('two complete blocks', two, len(two))
+        # The worker reports the actual bytes. Only the controller can compare
+        # their digest with the corresponding prefix of the bundled program.
+        corrupt = b'x' + first[1:]
+        stage.write_bytes(corrupt + b'tail')
+        check('corrupt block', corrupt, block + 4)
+        stage.write_bytes(first[:-1])
+        check('short block')
+        stage.write_bytes(two)
+
+        for path, mode in ((slot, 0o755), (stage, 0o644), (stage, 0o700)):
+            original_mode = path.stat().st_mode & 0o7777
+            path.chmod(mode)
+            check(f'{path.name} mode {mode:o}')
+            path.chmod(original_mode)
+        extra = slot / '.hidden\nfile'
+        extra.write_bytes(b'keep')
+        check('unexpected entry')
+        extra.unlink()
+        extra = folder / 'foreign-link'
+        os.link(pin, extra)
+        check('third hard link')
+        extra.unlink()
+        for path, other in ((stage, pin), (pin, stage)):
+            path.unlink()
+            check(f'missing {path.name}')
+            # Keep the target's link count valid even if a check follows the symlink.
+            os.link(other, extra)
+            path.symlink_to(other)
+            check(f'symlink {path.name}')
+            path.unlink()
+            extra.replace(path)
+        slot.rename(extra)
+        slot.symlink_to(extra)
+        check('symlink slot')
+        slot.unlink()
+        extra.rename(slot)
+        # Give each inode two links and identical bytes, modes and ownership.
+        stage.unlink()
+        os.link(pin, extra)
+        stage.write_bytes(two)
+        stage.chmod(0o600)
+        alias = folder / 'other-link'
+        os.link(stage, alias)
+        check('different candidate and pin inodes')
+        alias.unlink()
+        stage.unlink()
+        extra.replace(stage)
+
+        # Model a crash on either side of the installer's publication rename.
+        saved = slot / 'candidate.old'
+        pending = slot / 'candidate.new'
+        os.link(binary, saved)
+        check('old publication operand')
+        stage.chmod(0o700)
+        os.link(stage, pending)
+        check('pending publication')
+        pending.replace(binary)
+        check('published candidate inode', installed=two)
+        saved.replace(binary)
+        stage.chmod(0o600)
+        check('restored slot', two, len(two))
+        update(0, prefix=two)
+        print('Node prefix check: read-only 262161-byte interruption, whole blocks, busy lock and unsafe evidence OK')
+
+    exercise_prefix_check()
+    # Only interrupted, opted-in updates with at least one block are retained.
     install(target, 80, wire=first + b'tail')
     unchanged()
     refused(header(''), 74)

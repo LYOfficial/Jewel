@@ -40,7 +40,7 @@ FIELDS = {
     **{k: '[0-9]{1,10}' for k in ('manifests', 'confirmed', 'total', 'resumed_at', 'wait_ms')},
 }
 PREFIX = 'Release diagnostic: '
-NODE_RESUME_OK = 'SSH node resume: interrupted at 262161, old node intact, rechecked, reused 262144, published and cleaned OK'
+NODE_RESUME_OK = 'SSH node resume: interrupted at 262161, old node intact, read-only check matched 262144, reused 262144, published and cleaned OK'
 TMPFS_OK = 'Job tmpfs: 64 MiB cumulative ENOSPC, concurrent isolation, reuse and cleanup OK'
 SLOT_OK = 'Workspace slot budget: exact byte receipt, shared steps, live stop, final scan and scoped cleanup OK'
 REGION_OK = 'Worker regions: both cross-region assignments matched the retry logs and bound target OK'

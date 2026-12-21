@@ -25,6 +25,7 @@ jobs:
       - run: node --test scripts/test-review-rounds.mjs
       - run: node --test scripts/test-review-draft.mjs
       - run: node --test scripts/test-code-draft.mjs
+      - run: node --test scripts/test-artifact-file.mjs
       - run: node --test scripts/test-editor-commands.mjs
       - run: npm run build
       - run: node scripts/test-catalog.mjs
@@ -66,6 +67,8 @@ jobs:
         timeout-minutes: 3
       - run: python scripts/test-workflow-usage-web.py
         timeout-minutes: 4
+      - run: python scripts/test-artifact-stream.py
+        timeout-minutes: 4
       - run: python scripts/test-job-attempts.py
         timeout-minutes: 4
       - run: python scripts/test-job-log-attempts.py
@@ -99,6 +102,10 @@ jobs:
         timeout-minutes: 4
       - run: python scripts/test-deployment-follow-up.py
         timeout-minutes: 4
+      - run: python scripts/test-rollback-changes.py
+        timeout-minutes: 3
+      - run: python scripts/test-rollback-changes-web.py
+        timeout-minutes: 4
       - run: python scripts/test-deployment-search.py
         timeout-minutes: 4
       - run: python scripts/test-deployment-sites.py
@@ -106,6 +113,10 @@ jobs:
       - run: python scripts/test-review-draft.py
         timeout-minutes: 3
       - run: python scripts/test-summary-draft.py
+        timeout-minutes: 4
+      - run: python scripts/test-approve-only-web.py
+        timeout-minutes: 4
+      - run: python scripts/test-merge-approved-web.py
         timeout-minutes: 4
       - run: python scripts/test-mobile-editor.py
         timeout-minutes: 3

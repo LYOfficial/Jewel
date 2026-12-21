@@ -131,6 +131,7 @@ fn deployment_routes(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
             routes!(list_deployments, create_deployment).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .routes(routes!(get_deployment))
+        .routes(routes!(deployment_follow_up::rollback_changes))
         .routes(
             routes!(
                 deployment_follow_up::deployment_investigation,

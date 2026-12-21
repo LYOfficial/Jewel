@@ -1550,7 +1550,10 @@ def check_artifact_download(page, files, panel, item):
     artifact = dict(item, digest=digest, size=len(data), media_type='text/html')
     page.route(files, lambda r: r.fulfill(json={'items': [artifact, dict(item, size=2**25+1)]}), times=1)
     panel.get_by_role('button', name=m['refresh']).click()
-    expect(panel.get_by_text(m['artifactLimit'])).to_be_visible()
+    if page.evaluate("window.isSecureContext && typeof window.showSaveFilePicker === 'function'"):
+        expect(panel.get_by_role('button', name=m['artifactSaveLarge'], exact=True)).to_be_enabled()
+    else:
+        expect(panel.get_by_text(m['artifactLimit'])).to_be_visible()
     first = files + '/' + digest + '?offset=0&length=262144'
     second = files + '/' + digest + '?offset=262144&length=3'
     block = dict(digest=digest, total_size=len(data), data=base64.b64encode(data[:-3]).decode(), offset=0, complete=False)

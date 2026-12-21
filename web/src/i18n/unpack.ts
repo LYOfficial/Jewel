@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 type Column = { keys: string; zh: string; tw: string; en: string; separator: string; repeat: string };
+type Group = "messages" | "terms" | "errors";
+
+export function unpackGroup(catalog: Record<keyof Column, Record<Group, string>>, group: Group) {
+  const { keys, zh, tw, en, separator, repeat } = catalog;
+  return unpack({ keys: keys[group], zh: zh[group], tw: tw[group], en: en[group],
+    separator: separator[group], repeat: repeat[group] });
+}
 
 export function unpack(data: Column) {
   const [keys, zh, tw, en] = [data.keys, data.zh, data.tw, data.en].map((column) => column.split(data.separator));

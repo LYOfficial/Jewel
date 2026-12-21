@@ -113,6 +113,15 @@ impl Lease {
         identity(workspace).is_ok_and(|id| id == self.identity)
     }
 
+    // Simulate a dead owner without removing its record. A concurrent fork in
+    // the test runner can keep both open file descriptions alive until exec.
+    #[cfg(test)]
+    pub(super) fn abandon_for_test(self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        self._directory.unlock()?;
+        self.lock.unlock()
+    }
+
     pub(super) fn release(self) {
         if same_record(&self.lock, &self.path).unwrap_or(false) {
             let _ = fs::remove_file(self.path);
@@ -447,6 +456,12 @@ mod tests {
             .unwrap();
     }
 
+    fn abandon(mut node: NodeConnection) {
+        node.workspace.take();
+        let lease = node.workspace_lease.take().unwrap();
+        lease.abandon_for_test().unwrap();
+    }
+
     #[test]
     fn pressure_reclaims_only_abandoned_attempts_and_rechecks_free_space() {
         let root = tempfile::tempdir().unwrap();
@@ -456,8 +471,7 @@ mod tests {
         age(root, &current, 4000);
         let mut lost = NodeConnection::default();
         let abandoned = lost.open_workspace(root, "task", 2).unwrap();
-        lost.workspace.take();
-        drop(lost);
+        abandon(lost);
         age(root, &abandoned, 120);
         let legacy = root.join("jobs/task-1-1234567890123456789");
         fs::create_dir(&legacy).unwrap();
@@ -477,14 +491,12 @@ mod tests {
         for i in 0..BATCH + 1 {
             let mut node = NodeConnection::default();
             let path = node.open_workspace(root, &format!("old-{i}"), 1).unwrap();
-            node.workspace.take();
-            drop(node);
+            abandon(node);
             age(root, &path, 4000);
         }
         let mut recent = NodeConnection::default();
         let path = recent.open_workspace(root, "recent", 1).unwrap();
-        recent.workspace.take();
-        drop(recent);
+        abandon(recent);
         assert_eq!(sweep(root, false).unwrap(), (BATCH, 0));
         assert_eq!(sweep(root, false).unwrap(), (1, 0));
         assert_eq!(sweep(root, true).unwrap(), (0, 0));
@@ -496,6 +508,24 @@ mod tests {
         age(root, &path, 4000);
         assert_eq!(sweep(root, false).unwrap(), (0, 1));
         assert!(path.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn abandoned_fixture_unlocks_both_inherited_descriptors() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let path = root.join("jobs/task-1-1234567890123456789");
+        fs::create_dir_all(&path)?;
+        let lease = Lease::claim(root, &path)?.unwrap();
+        let record = lease.lock.try_clone()?;
+        let directory = lease._directory.try_clone()?;
+        age(root, &path, 4000);
+        assert_eq!(sweep(root, false)?, (0, 0));
+        lease.abandon_for_test()?;
+        assert_eq!(sweep(root, false)?, (1, 0));
+        drop((record, directory));
+        Ok(())
     }
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]

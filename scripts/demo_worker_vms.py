@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Three disposable Bookworm workers on a credential-free, KVM-enabled runner."""
+"""Three disposable Bookworm workers and a deployment target on a KVM runner."""
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,9 @@ from tempfile import TemporaryDirectory
 import time
 
 
+_SCRIPTS = Path(__file__).resolve().parent
+_GUESTS = ('ordinary1', 'ordinary2', 'trusted', 'deploy')
+
 # The pinned Bookworm sudo (1.9.13p3) returns success when root lists a
 # user's privileges, even for an empty list. Require its explicit denial.
 _NO_SUDO = '''host=$(hostname -s)
@@ -23,7 +27,7 @@ report=$(LC_ALL=C sudo -n -l -U jewel 2>&1)
 test "$report" = "User jewel is not allowed to run sudo on $host."
 '''
 
-# Run this in cloud-final so all three guests install packages concurrently.
+# Run this in cloud-final so all guests install packages concurrently.
 _PROVISION = r'''set -eu
 phase() { echo "$1" > /run/jewel-worker-phase; }
 phase platform
@@ -97,6 +101,149 @@ while True:
 print(Path('/proc/sys/kernel/random/boot_id').read_text().strip())
 '''
 
+_ARTIFACT = r'''from hashlib import sha256
+import os
+from pathlib import Path
+import re
+
+digest, present = %r, %r
+root = Path('/home/jewel/.jewel')
+directory = root / 'artifacts'
+assert root.is_dir() and not root.is_symlink() and not directory.is_symlink()
+assert not os.path.lexists(directory) or directory.is_dir()
+file = directory / ('job-' + digest)
+marker = file.with_suffix('.lock')
+assert not os.path.lexists(file.with_suffix('.part'))
+if present:
+    assert file.is_file() and not file.is_symlink() and file.stat().st_size == 33554437
+    assert marker.is_file() and not marker.is_symlink() and marker.stat().st_size == 45
+    assert re.fullmatch(rb'jewel-job-v1:[0-9a-f]{12}7[0-9a-f]{19}', marker.read_bytes())
+    actual = sha256()
+    with file.open('rb') as stream:
+        for _ in range(32):
+            block = stream.read(1048576)
+            assert len(block) == 1048576
+            actual.update(block)
+        assert stream.read(6) == b'\x00\xffEND'
+        actual.update(b'\x00\xffEND')
+    assert actual.hexdigest() == digest
+else:
+    assert not os.path.lexists(file) and not os.path.lexists(marker)
+print(Path('/proc/sys/kernel/random/boot_id').read_text().strip())
+'''
+
+# Run as jewel, with isolated Python and no guest code imports. Only the boot
+# ID leaves the guest; in particular never return process or archive contents.
+_DEPLOY = r'''from hashlib import sha256
+from http.client import HTTPConnection
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+
+revision = %r
+expected = %r
+merged = %r
+
+def read(path, limit):
+    assert path.is_file() and not path.is_symlink()
+    with path.open('rb') as f:
+        data = f.read(limit + 1)
+    assert len(data) <= limit
+    return data
+
+def variable(env, prefix):
+    value, = [item[len(prefix):] for item in env if item.startswith(prefix)]
+    return value.decode('ascii')
+
+def check_archive(artifacts, digest, commit, source):
+    assert re.fullmatch('[0-9a-f]{64}', digest)
+    raw = read(artifacts / digest, 64 * 1024**2)
+    assert sha256(raw).hexdigest() == digest
+    files = {'health.py': source, 'health.md': b'GET /healthz returns JSON.\n'}
+    tree = {}
+    with tarfile.open(fileobj=BytesIO(raw), mode='r:') as tar:
+        assert tar.pax_headers.get('comment') == commit
+        for entry in tar:
+            name = entry.name
+            assert name not in tree
+            if entry.isdir():
+                tree[name] = (entry.mode, None)
+                continue
+            assert entry.isfile() and not entry.issparse() and 0 <= entry.size <= len(raw)
+            content = tar.extractfile(entry).read()
+            if name in files:
+                assert content == files.pop(name)
+            # Compare the two Git trees except for the separately verified edit.
+            tree[name] = (entry.mode, sha256(content).digest() if name != 'health.py' else b'')
+    assert not files
+    return tree
+
+if not __debug__:
+    raise SystemExit(1)
+state = Path('/home/jewel/.jewel')
+assert not state.is_symlink()
+listeners = subprocess.check_output(['/usr/bin/ss', '-Hltnp', 'sport = :8080'], timeout=5).splitlines()
+if revision is None:
+    assert not listeners
+    if state.exists():
+        assert {'current', 'health.pid', 'health.log', 'releases'}.isdisjoint(p.name for p in state.iterdir())
+else:
+    assert read(state / 'current', 40) == revision.encode()
+    pid = read(state / 'health.pid', 10)
+    assert re.fullmatch(rb'[1-9][0-9]*', pid)
+    listener, = listeners
+    assert listener.split()[3] == b'127.0.0.1:8080' and re.findall(rb'\bpid=([0-9]+),', listener) == [pid]
+    proc = Path('/proc') / pid.decode()
+    service = state / 'releases' / (revision + '.py')
+    assert not service.parent.is_symlink()
+    args = (proc / 'cmdline').read_bytes().split(b'\0')
+    assert args == [os.fsencode(sys.executable), b'-I', os.fsencode(service), b'']
+    source = read(service, 1024**2)
+    assert sha256(source).hexdigest() == expected
+
+    # Restore starts the previous service with the failed deployment's environment.
+    # An untouched healthy process would still identify the previous transfer.
+    env = (proc / 'environ').read_bytes().split(b'\0')
+    assert variable(env, b'JEWEL_REVISION=') == (merged or revision)
+    digest = variable(env, b'JEWEL_ARCHIVE_SHA256=')
+    artifacts = state / 'artifacts'
+    assert not artifacts.is_symlink()
+    if merged is None:
+        check_archive(artifacts, digest, revision, source)
+    else:
+        assert variable(env, b'JEWEL_ROLLBACK_REVISION=') == revision
+        failed = read(service.with_name(merged + '.py'), 1024**2)
+        assert source.count(b'send_response(200)') == 1
+        assert failed == source.replace(b'send_response(200)', b'send_response(503)')
+        attempted = check_archive(artifacts, digest, merged, failed)
+        # On this fresh, deploy-only guest the first success is pinned and the
+        # second transfer is still within retention. Ignore per-digest locks.
+        previous_digest, = [p.name for p in artifacts.iterdir()
+                            if p.name != digest and re.fullmatch('[0-9a-f]{64}', p.name)]
+        assert check_archive(artifacts, previous_digest, revision, source) == attempted
+
+    client = HTTPConnection('127.0.0.1', 8080, timeout=3)
+    try:
+        client.request('GET', '/healthz')
+        with client.getresponse() as response:
+            assert response.status == 200 and response.headers.get_content_type() == 'application/json'
+            body = response.read(1025)
+            assert len(body) <= 1024 and json.loads(body, object_pairs_hook=list) == [('status', 'ok')]
+    finally:
+        client.close()
+print(Path('/proc/sys/kernel/random/boot_id').read_text().strip())
+'''
+
+
+def _validate_revision(revision):
+    if type(revision) is not str or not re.fullmatch('[a-f0-9]{40}', revision):
+        raise ValueError('Invalid deployment revision')
+
 
 def _env(folder):
     return dict(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C', HOME=str(folder), TMPDIR=str(folder),
@@ -143,6 +290,11 @@ def _seed(folder, image):
         ],
         'runcmd': [_PROVISION],
     }
+    if folder.name == 'deploy':
+        config['write_files'].append({
+            'path': '/usr/local/bin/demo-release', 'owner': 'root:root', 'permissions': '0644',
+            'content': (_SCRIPTS / 'demo-release.py').read_bytes().decode('utf-8'),
+        })
     (folder / 'user-data').write_text('#cloud-config\n' + json.dumps(config) + '\n')
     (folder / 'meta-data').write_text(f'instance-id: {folder.name}\nlocal-hostname: jewel-{folder.name}\n')
     _run(folder, 'cloud-localds', 'seed.img', 'user-data', 'meta-data')
@@ -209,10 +361,37 @@ class Worker:
     boot_id: str
     _folder: Path = field(repr=False)
 
-    def check_clean(self) -> None:
-        observed = _ssh(self._folder, self.host, self.port, 'python3 -I -S -', data=_CLEAN, timeout=20)
+    def _check(self, script, command='python3 -I -S -') -> None:
+        observed = _ssh(self._folder, self.host, self.port, command, data=script, timeout=20)
         if observed != self.boot_id:
             raise RuntimeError('Worker boot ID changed')
+
+    def check_clean(self) -> None:
+        self._check(_CLEAN)
+
+    def check_artifact(self, digest: str, present: bool) -> None:
+        if type(digest) is not str or not re.fullmatch('[a-f0-9]{64}', digest) or type(present) is not bool:
+            raise ValueError('Invalid worker artifact check')
+        self._check(_ARTIFACT % (digest, present), '/usr/sbin/runuser -u jewel -- /usr/bin/python3 -I -S -')
+
+    def _check_release(self, revision: str | None, merged: str | None = None) -> None:
+        expected = sha256((_SCRIPTS / 'demo-service/health.py').read_bytes()).hexdigest() if revision else None
+        self._check(_DEPLOY % (revision, expected, merged),
+                    '/usr/sbin/runuser -u jewel -- /usr/bin/python3 -I -S -')
+
+    def check_unpublished(self) -> None:
+        self._check_release(None)
+
+    def check_deployed(self, revision: str) -> None:
+        _validate_revision(revision)
+        self._check_release(revision)
+
+    def check_rolled_back(self, previous: str, merged: str) -> None:
+        _validate_revision(previous)
+        _validate_revision(merged)
+        if previous == merged:
+            raise ValueError('Expected distinct deployment revisions')
+        self._check_release(previous, merged)
 
 
 def _wait_ssh(folder, vm, host, port, deadline):
@@ -237,7 +416,15 @@ def _ready(folder, host, port, pin, deadline):
     observed = _ssh(folder, host, port, 'ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub')
     if observed.split()[1:2] != [pin]:
         raise RuntimeError('Unexpected worker host key')
-    boot_id = _ssh(folder, host, port, 'sh -s', user='jewel', data=_PROBE)
+    probe = _PROBE
+    if folder.name == 'deploy':
+        digest = sha256((_SCRIPTS / 'demo-release.py').read_bytes()).hexdigest()
+        probe += f'''test ! -w /usr/local/bin
+test "$(stat -c '%u:%g:%a' /usr/local/bin/demo-release)" = 0:0:644
+test ! -w /usr/local/bin/demo-release
+echo '{digest}  /usr/local/bin/demo-release' | sha256sum --status -c -
+'''
+    boot_id = _ssh(folder, host, port, 'sh -s', user='jewel', data=probe)
     if not re.fullmatch('[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', boot_id):
         raise RuntimeError('Invalid worker boot ID')
     return Worker(host, port, pin, (folder / 'bootstrap').read_text(), boot_id, folder)
@@ -249,7 +436,7 @@ def _cancel(signum, frame):
 
 @contextmanager
 def workers(image: Path, root: Path) -> Iterator[list[Worker]]:
-    """Use a verified base image and an empty private directory; yield ordinary1, ordinary2, trusted."""
+    """Yield ordinary1, ordinary2, trusted, deploy from a verified image and empty private directory."""
     kvm = Path('/dev/kvm')
     if os.geteuid() == 0 or not kvm.is_char_device() or not os.access(kvm, os.R_OK | os.W_OK):
         raise RuntimeError('Expected a non-root runner with KVM access')
@@ -267,7 +454,7 @@ def workers(image: Path, root: Path) -> Iterator[list[Worker]]:
                 stack.callback(signal.signal, sig, previous)
         work = Path(stack.enter_context(TemporaryDirectory(dir=root.resolve())))
         guests = []
-        for index, name in enumerate(('ordinary1', 'ordinary2', 'trusted'), 2):
+        for index, name in enumerate(_GUESTS, 2):
             folder = work / name
             folder.mkdir(mode=0o700)
             pin = _seed(folder, image)
@@ -284,6 +471,7 @@ def workers(image: Path, root: Path) -> Iterator[list[Worker]]:
         nodes = [_ready(*endpoint, start + 600) for endpoint in endpoints]
         if any(vm.poll() is not None for _, vm, _, _ in guests):
             raise RuntimeError('QEMU exited during provisioning')
-        if len({w.boot_id for w in nodes}) != 3 or len({w.pin for w in nodes}) != 3 or len({w.key for w in nodes}) != 3:
+        if not (len({w.boot_id for w in nodes}) == len({w.pin for w in nodes})
+                == len({w.key for w in nodes}) == len(_GUESTS)):
             raise RuntimeError('Duplicate worker identity')
         yield nodes

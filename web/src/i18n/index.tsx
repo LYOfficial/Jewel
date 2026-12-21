@@ -3,15 +3,15 @@
 
 import { createContext, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import catalog from "./catalog.generated.json";
-import { unpack } from "./unpack";
+import { unpackGroup } from "./unpack";
 import type reference from "./zh-CN.json";
 
 const columns = { "zh-CN": 0, "zh-TW": 1, en: 2 };
 type Locale = keyof typeof columns;
 export type Message = Exclude<keyof typeof reference, "terms" | "errors">;
-const messages = unpack(catalog.messages);
-const terms = unpack(catalog.terms);
-const errors = unpack(catalog.errors);
+const messages = unpackGroup(catalog, "messages");
+const terms = unpackGroup(catalog, "terms");
+const errors = unpackGroup(catalog, "errors");
 export type Translator = {
   tr: (id: Message, ...values: (string | number | null | undefined)[]) => string;
   term: (code?: string | null) => string;

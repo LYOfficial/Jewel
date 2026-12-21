@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { ApiError, useLanguage, type Message } from "../i18n";
+import { ArtifactSaveError, canSaveArtifact, createTransfer, interrupted, memoryLimit, type Transfer } from "./artifactTransfer";
 import type { Api } from "./JewelApp";
 import { sessionToken } from "./session";
 import { Icon } from "./Icon";
@@ -12,111 +13,111 @@ export type JobArtifact = {
   retention_until: string;
   created_at: string;
 };
-type Chunk = { digest: string; offset: number; total_size: number; data: string; complete: boolean };
-type Transfer = { digest: string; bytes: Uint8Array<ArrayBuffer>; offset: number; controller: AbortController };
-type Progress = { digest: string; offset: number; message?: Message };
-
-// Web Crypto needs a contiguous input. Keep only one bounded transfer, in memory,
-// and never expose even a partial Blob to the browser before the hash matches.
-const limit = 32 * 1024 * 1024;
-
-function append(transfer: Transfer, chunk: Chunk, length: number) {
-  const { bytes, offset, digest } = transfer;
-  if (
-    chunk?.digest !== digest ||
-    chunk.total_size !== bytes.length ||
-    chunk.offset !== offset ||
-    chunk.complete !== (offset + length === bytes.length) ||
-    typeof chunk.data !== "string" ||
-    chunk.data.length !== Math.ceil(length / 3) * 4
-  )
-    throw new Error();
-  const raw = atob(chunk.data);
-  if (raw.length !== length || btoa(raw) !== chunk.data) throw new Error();
-  for (let i = 0; i < length; i++) bytes[offset + i] = raw.charCodeAt(i);
-  transfer.offset += length;
-}
+type Target = { job: string; digest: string; size: number };
+type Attempt = { target: Target; transfer: Transfer; token: string | null; paused: boolean };
+type Progress = { target: Target; offset: number; message?: Message };
 
 export default function ArtifactList({ api, job, items }: { api: Api; job: string; items: JobArtifact[] }) {
   const { tr, time } = useLanguage();
-  const current = useRef<Transfer | null>(null);
+  const current = useRef<Attempt | null>(null);
   const [progress, show] = useState<Progress>();
+  const target = progress?.target;
 
   function discard() {
-    current.current?.controller.abort();
+    const attempt = current.current;
     current.current = null;
+    attempt?.transfer.cancel();
   }
   function cancel() {
     discard();
     show(undefined);
   }
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const file = current.current?.target ?? target;
+    if (file && (job !== file.job || !items.some((i) => i.digest === file.digest && i.size === file.size)))
+      cancel();
+  }, [job, items, target]);
+
+  useLayoutEffect(() => {
     function changed(event: StorageEvent) {
-      if (!event.key || event.key === "jewel_token") cancel();
+      if (event.key === null || event.key === "jewel_token") cancel();
+    }
+    function recheck() {
+      const attempt = current.current;
+      if (!attempt) return;
+      try {
+        // A native file picker can hide the tab without leaving the job.
+        if (attempt.token !== sessionToken()) cancel();
+      } catch {
+        cancel();
+      }
     }
     window.addEventListener("storage", changed);
+    window.addEventListener("pagehide", cancel);
+    window.addEventListener("focus", recheck);
+    document.addEventListener("visibilitychange", recheck);
     return () => {
       window.removeEventListener("storage", changed);
+      window.removeEventListener("pagehide", cancel);
+      window.removeEventListener("focus", recheck);
+      document.removeEventListener("visibilitychange", recheck);
       discard();
     };
   }, []);
 
-  async function download({ digest, size }: JobArtifact) {
-    if (current.current && (current.current.digest !== digest || progress?.message !== "artifactInterrupted")) return;
-    const transfer = current.current ?? {
-      digest,
-      bytes: new Uint8Array(size),
-      offset: 0,
-      controller: new AbortController(),
-    };
-    current.current = transfer;
-    const { signal } = transfer.controller;
-    show({ digest, offset: transfer.offset });
+  async function download(item: JobArtifact) {
+    const { digest, size } = item;
+    let attempt = current.current;
+    if (attempt && (!attempt.paused || attempt.target !== target || attempt.target.digest !== digest)) return;
+    const file = attempt?.target ?? { job, digest, size };
+    let offset = attempt ? progress?.offset ?? 0 : 0;
     try {
       const token = sessionToken();
-      while (transfer.offset < size) {
-        const length = Math.min(256 * 1024, size - transfer.offset);
-        const chunk = await api<Chunk>(
-          `/api/v1/jobs/${encodeURIComponent(job)}/artifacts/${digest}?offset=${transfer.offset}&length=${length}`,
-          { cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(60000)]) },
-          200,
-        );
-        signal.throwIfAborted();
-        append(transfer, chunk, length);
-        show({ digest, offset: transfer.offset });
-      }
-      const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", transfer.bytes));
-      signal.throwIfAborted();
-      if (sessionToken() !== token || Array.from(hash, (b) => b.toString(16).padStart(2, "0")).join("") !== digest)
-        throw new Error();
-      const link = document.createElement("a");
-      link.href = URL.createObjectURL(new Blob([transfer.bytes], { type: "application/octet-stream" }));
-      link.download = `jewel-${digest}.bin`;
-      window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-      link.click();
+      if (attempt && attempt.token !== token) return cancel();
+      // A resume reuses the transfer, but only callbacks from the latest run may update the panel.
+      const transfer = attempt?.transfer ?? createTransfer(api, job, item);
+      const run = { target: file, transfer, token, paused: false };
+      current.current = attempt = run;
+      show({ target: file, offset });
+      await transfer.run((next) => {
+        if (current.current !== run || run.paused) return;
+        offset = next;
+        show({ target: file, offset });
+      });
+      if (current.current !== attempt) return;
       current.current = null;
-      show({ digest, offset: size, message: "artifactVerified" });
+      show({ target: file, offset: size, message: "artifactVerified" });
     } catch (error) {
-      if (signal.aborted) return;
-      if (error instanceof ApiError && [0, 408, 429, 502, 503, 504].includes(error.status)) {
-        show({ digest, offset: transfer.offset, message: "artifactInterrupted" });
+      if (current.current !== attempt) return;
+      if (error instanceof DOMException && error.name === "AbortError") return cancel();
+      if (attempt && interrupted(error)) {
+        attempt.paused = true;
+        show({ target: file, offset, message: "artifactInterrupted" });
       } else {
         discard();
         show({
-          digest,
+          target: file,
           offset: 0,
-          message: error instanceof ApiError ? "couldNotLoadDataTryAgain" : "artifactInvalid",
+          message:
+            error instanceof ApiError
+              ? "couldNotLoadDataTryAgain"
+              : error instanceof ArtifactSaveError
+                ? "artifactSaveFailed"
+                : "artifactInvalid",
         });
       }
     }
   }
 
   const busy = progress && (!progress.message || progress.message === "artifactInterrupted");
-  const button = "j-btn j-btn-sm max-[820px]:min-h-11";
+  const button = "j-btn j-btn-sm min-h-11 min-w-11";
   return (
     <ul className="mt-1 divide-y divide-[var(--line2)]">
       {items.map((item) => {
-        const state = progress?.digest === item.digest ? progress : undefined;
+        const large = item.size > memoryLimit;
+        const available = large ? canSaveArtifact() : !!crypto.subtle;
+        const action = large ? "artifactSaveLarge" : "artifactDownload";
+        const state = target?.digest === item.digest ? progress : undefined;
         const active = busy && state;
         const ok = state?.message === "artifactVerified";
         return (
@@ -128,15 +129,15 @@ export default function ArtifactList({ api, job, items }: { api: Api; job: strin
                 {Math.ceil(item.size / 1024)} {tr("retentionUntil")} {time(item.retention_until)}
               </p>
             </div>
-            {item.size > limit || !crypto.subtle ? (
+            {!available ? (
               <p className="j-muted basis-full">{tr("artifactLimit")}</p>
             ) : (
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
                 {active && (
                   <>
                     <progress
                       className="w-20 accent-[var(--brand)]"
-                      aria-label={tr("artifactDownload")}
+                      aria-label={tr(action)}
                       value={state.offset}
                       max={item.size}
                     />
@@ -144,17 +145,29 @@ export default function ArtifactList({ api, job, items }: { api: Api; job: strin
                   </>
                 )}
                 {(!active || state.message) && (
-                  <button className={button} disabled={busy && !active} onClick={() => void download(item)}>
-                    {tr(active ? "resume" : state?.message && !ok ? "retry" : "artifactDownload")}
+                  <button
+                    className={button}
+                    disabled={busy && !active}
+                    onClick={(event) => {
+                      if (event.detail < 2) void download(item);
+                    }}
+                  >
+                    {tr(active ? "resume" : state?.message && !ok ? "retry" : action)}
                   </button>
                 )}
                 {active && (
-                  <button className={button} onClick={cancel}>
+                  <button
+                    className={button}
+                    onClick={(event) => {
+                      if (event.detail < 2) cancel();
+                    }}
+                  >
                     {tr("cancel")}
                   </button>
                 )}
               </div>
             )}
+            {large && available && <p className="j-muted basis-full leading-5">{tr("artifactSaveHint")}</p>}
             {state?.message && (
               <p
                 role={ok ? "status" : "alert"}

@@ -2,7 +2,7 @@
 "use client";
 
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { asError, useErrorText, useFeedback, useLanguage } from "../i18n";
+import { asError, MessageError, useErrorText, useFeedback, useLanguage } from "../i18n";
 import ApprovalList from "./ApprovalList";
 import { Icon } from "./Icon";
 import type { Api, PullRequest } from "./JewelApp";
@@ -10,7 +10,10 @@ import { PageBoundary } from "./PageBoundary";
 import { teamName, type PathApproval } from "./pathApprovals";
 import { ReviewBody, ReviewDiff, type DiffFile, type DiffJump, type Review } from "./ReviewDiff";
 import { CardHead, Chip, Empty, shortId } from "./RunShared";
-import { mergePull, samePull, sendReview, validPullDiff, type ReloadPull } from "./pullRequests";
+import {
+  manualApproval, matchesApprovedMerge, mergePull, samePull, sendReview, validPullDiff, verifyManualApproval, type ReloadPull,
+} from "./pullRequests";
+import { sessionToken } from "./session";
 import { useResource } from "./useResource";
 import { useSummaryDraft } from "./useReviewDraft";
 import { SummaryDraftControls } from "./SummaryDraftControls";
@@ -128,6 +131,9 @@ export default function PullRequestPage({
   const [changing, setChanging] = useState(false);
   const pullRequestId = detail?.pullRequest.source_provider ? undefined : detail?.pullRequest.id;
   const [busy, setBusy] = useState(false);
+  const approving = useRef(false);
+  const [approvalFailed, setApprovalFailed] = useState(false);
+  const expectedMerge = useRef<DiffSummary | null>(null);
   const [revision, refresh] = useState(0);
   const [comment, setComment] = useState("");
   const editor = useRef<HTMLTextAreaElement>(null);
@@ -137,6 +143,7 @@ export default function PullRequestPage({
   const auto = !!pool?.run_id;
   const candidate = pool?.candidate;
   const open = detail?.pullRequest.state === "open";
+  const checkpoint = detail?.pullRequest.publication?.checkpoint;
   const { id, edit_revision, source_branch, target_branch, state } = detail?.pullRequest ?? {};
   const validate = useCallback(
     (value: DiffSummary) =>
@@ -145,8 +152,9 @@ export default function PullRequestPage({
       !!source_branch &&
       !!target_branch &&
       !!state &&
-      validPullDiff(value, { id, edit_revision, source_branch, target_branch, state }),
-    [id, edit_revision, source_branch, target_branch, state],
+      validPullDiff(value, { id, edit_revision, source_branch, target_branch, state }) &&
+      (state !== "merged" || !expectedMerge.current || matchesApprovedMerge(value, expectedMerge.current, checkpoint)),
+    [id, edit_revision, source_branch, target_branch, state, checkpoint],
   );
   const diffKey = JSON.stringify([
     revision,
@@ -154,6 +162,8 @@ export default function PullRequestPage({
     edit_revision,
     source_branch,
     target_branch,
+    detail?.pullRequest.publication?.source_oid,
+    checkpoint,
     candidate?.source_oid,
     candidate?.target_oid,
     candidate?.awaiting_signatures,
@@ -172,6 +182,12 @@ export default function PullRequestPage({
   } : undefined;
   const summary = useSummaryDraft(draftId, scope);
   const working = busy || summary.working;
+  const manual = username && detail && diff ? manualApproval(detail, diff, username) : undefined;
+  const approval = admin && human ? manual : undefined;
+  const approvalCheck = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => approvalCheck.current?.abort(), [
+    admin, human, username, detail, diff, restored, editing, changing, summary.status, summary.working, comment,
+  ]);
   const focusAfterDraft = useRef<"editor" | "restore" | null>(null);
   // An animation frame can fire before React re-enables the editor. Focus only
   // once, in the commit that applies the successful draft action to this PR.
@@ -216,16 +232,76 @@ export default function PullRequestPage({
   const signatureOnly = auto || pending.some((r) => r.username !== username);
   const ordinary = !auto && !publication && !pr.source_branch.startsWith("agent/");
   const chooseMethod = !signatureOnly && ordinary;
-  const blocked = ordinary && gate?.conflict;
+  const blocked = (ordinary && gate?.conflict) || (!auto && publication && (!manual || !!manual.approved));
   const trimmed = comment.replace(/\u0085/g, " ").trim();
   const reserved = ["/hold", "/unhold", "/retest"].includes(trimmed);
   const canSign = pending.some((r) => r.username === username);
-  const locked = working || !!detail.refreshError;
+  const locked = working || !!detail.refreshError || approvalFailed;
   const uncertain = summary.status === "uncertain";
   const preventDecision = restored || uncertain || summary.loading;
   const invalidComment = reserved || !trimmed || /[\0\ud800-\udfff]/u.test(comment) ||
     comment.length > 100000 || new TextEncoder().encode(comment).length > 100000;
   const preventComment = invalidComment || uncertain || summary.loading || (restored && !summary.saved);
+  const preventApproval = locked || editing || changing || preventDecision || !!approval?.approved ||
+    (comment !== "" && invalidComment);
+  const preventMerge = locked || editing || changing || preventDecision || comment !== "" ||
+    !approval?.canMerge || !!actionError || !!summary.failure || summary.status === "invalid";
+  const manualDecision = async (action: "approve" | "merge") => {
+    if (!approval || !diff || !username || approving.current) return;
+    const approved = approval.approved;
+    if (action === "merge" ? !approved || preventMerge || editor.current?.value !== "" : preventApproval) return;
+    approving.current = true;
+    const check = new AbortController();
+    approvalCheck.current = check;
+    setBusy(true);
+    setActionError(null);
+    try {
+      const session = sessionToken();
+      if (!session) throw new MessageError("sessionChanged");
+      const before = await verifyManualApproval(api, detail, diff, username, check.signal, approved);
+      if (check.signal.aborted || location.hash.split("?")[0] !== `#/pr/${encodeURIComponent(pr.id)}`) return;
+      if (sessionToken() !== session) throw new MessageError("sessionChanged");
+      approvalCheck.current = null;
+      if (action === "merge") {
+        if (!approved || editor.current?.value !== "") return;
+        expectedMerge.current = diff;
+        await mergePull(api, reload, { current: before, session, approved }, pr, diff, "merge");
+        await onMerged();
+        return;
+      }
+      const { current, review } = await sendReview(api, reload, pr, username, "approve", comment, diff);
+      if (
+        before.reviews.some((r) => r.id === review.id) || !samePull(current.pullRequest, pr) ||
+        current.pullRequest.publication?.checkpoint !== publication?.checkpoint ||
+        manualApproval(current, diff, username)?.approved !== review.id
+      ) throw new MessageError("pullUnconfirmed");
+      setComment("");
+    } catch (error) {
+      if (check.signal.aborted) return;
+      // writePull already reads back ambiguous writes. Keep the text and
+      // require an explicit refresh before any further review or merge.
+      setApprovalFailed(true);
+      setActionError(asError(error));
+    } finally {
+      approvalCheck.current = null;
+      approving.current = false;
+      setBusy(false);
+    }
+  };
+  const refreshDiff = async () => {
+    if (busy || editing || approving.current) return;
+    setBusy(true);
+    try {
+      if (await reload(pr.id)) {
+        expectedMerge.current = null;
+        setApprovalFailed(false);
+        setActionError(null);
+        refresh((n) => n + 1);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
   const verifyDraft = async () => {
     if (!diff) return false;
     const path = `/api/v1/pull-requests/${encodeURIComponent(pr.id)}`;
@@ -260,7 +336,8 @@ export default function PullRequestPage({
     });
   };
   const decide = async (decision: string, command?: string) => {
-    if (!diff || locked || editing || changing) return;
+    if (!diff || locked || editing || changing || approving.current) return;
+    if (decision === "approve" && blocked) return;
     const plain = decision === "comment" && !command;
     if (plain ? preventComment : preventDecision) return;
     setBusy(true);
@@ -371,11 +448,7 @@ export default function PullRequestPage({
               <button
                 disabled={busy || editing}
                 className="j-btn j-btn-sm j-diff-refresh"
-                onClick={() => {
-                  setActionError(null);
-                  void reload(pr.id);
-                  refresh((n) => n + 1);
-                }}
+                onClick={() => void refreshDiff()}
               >
                 {tr("refreshDiff")}
               </button>
@@ -553,10 +626,7 @@ export default function PullRequestPage({
                 source={diff?.source_oid ?? ""}
                 target={diff?.target_oid ?? ""}
                 locked={locked || editing || changing}
-                refreshDiff={() => {
-                  void reload(pr.id);
-                  refresh((n) => n + 1);
-                }}
+                refreshDiff={() => void refreshDiff()}
               />
             </Suspense>
           )}
@@ -566,6 +636,9 @@ export default function PullRequestPage({
               {reviews.length ? (
                 reviews.map((r) => (
                   <div
+                    data-review-id={r.id}
+                    data-current={current(r)}
+                    data-decision={r.decision}
                     className={`mb-2 rounded-lg p-3 last:mb-0 ${!current(r) || r.decision === "comment" ? "bg-[var(--bg2)]" : r.decision === "approve" ? "bg-[var(--ok-soft)]" : "bg-[var(--warn-soft)]"}`}
                     key={r.id}
                   >
@@ -581,6 +654,17 @@ export default function PullRequestPage({
               )}
             </div>
           </div>
+          {approvalFailed && (
+            <div role="alert" className="space-y-2 text-sm text-[var(--bad)]">
+              <p>{actionError}</p>
+              <button type="button" className="j-btn min-h-11" disabled={busy} onClick={() => void refreshDiff()}>
+                {tr("refresh")}
+              </button>
+            </div>
+          )}
+          {!open && comment && (
+            <textarea readOnly className="j-input min-h-24 py-2 text-sm" aria-label={tr("reviews")} value={comment} />
+          )}
           {pr.state === "open" && (
             <>
               <textarea
@@ -620,10 +704,27 @@ export default function PullRequestPage({
                   {tr("comment")}
                 </button>
               )}
-              {actionError && (
+              {actionError && !approvalFailed && (
                 <p role="alert" className="text-sm text-[var(--bad)]">
                   {actionError}
                 </p>
+              )}
+              {approval && (
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    data-approve-only
+                    className="j-btn h-auto min-h-11 w-full whitespace-normal py-2"
+                    disabled={preventApproval}
+                    onClick={() => void manualDecision("approve")}
+                  >
+                    <Icon name="check" size={15} />
+                    {tr("approveOnly")}
+                  </button>
+                  {approval.approved && !approvalFailed && (
+                    <p role="status" className="text-sm text-[var(--ok)]">{tr("approvedCurrentVersion")}</p>
+                  )}
+                </div>
               )}
               {chooseMethod && (
                 <label className="grid min-w-0 gap-1 text-[13px]">
@@ -660,6 +761,17 @@ export default function PullRequestPage({
                     onClick={() => void decide("comment")}
                   >
                     {tr("comment")}
+                  </button>
+                ) : approval?.approved ? (
+                  <button
+                    type="button"
+                    data-merge-approved
+                    className="j-btn flex-1 bg-[var(--ok-fill)] text-white hover:bg-[var(--ok-fill)] hover:brightness-95"
+                    disabled={preventMerge}
+                    onClick={() => void manualDecision("merge")}
+                  >
+                    <Icon name="check" size={15} />
+                    {tr("mergeApproved")}
                   </button>
                 ) : (
                   <button

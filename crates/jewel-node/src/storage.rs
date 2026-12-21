@@ -528,9 +528,12 @@ mod tests {
         fs::create_dir(&legacy)?;
         sweep_scratch(root)?;
         assert!(path.is_dir());
-        drop(lease);
+        assert!(marker.is_file());
+        lease.abandon_for_test()?;
         sweep_scratch(root)?;
-        assert!(!path.exists() && !marker.exists() && legacy.is_dir());
+        assert!(!path.try_exists()?, "abandoned scratch remains");
+        assert!(!marker.try_exists()?, "abandoned lease remains");
+        assert!(legacy.is_dir(), "legacy scratch was removed");
         Ok(())
     }
 
@@ -559,6 +562,7 @@ mod tests {
         for file in [&live, &current, &legacy, &recent] {
             assert!(file.with_extension("part").exists());
         }
+        held.unlock()?;
         drop(held);
         expire(dir, &current, Area::Incoming)?;
         assert!(!live.with_extension("lock").exists());

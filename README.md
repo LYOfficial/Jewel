@@ -59,11 +59,11 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 
 ## 本机快速开始
 
-在已安装 Docker 与 Compose 插件的 Linux 上，从仓库根目录运行。Linux amd64 新机也可[使用已验收的镜像归档](docs/OPERATIONS.md#install-from-a-verified-archive)，跳过本机编译。请核对所用版本的三系统验收记录，确认安装步骤已通过。
+在已安装 Docker 与 Compose 插件的 Linux 上，从仓库根目录运行。Linux amd64 新机可[直接用 Actions ZIP 安装](docs/OPERATIONS.md#install-from-a-verified-archive)，无需手动解压或本机编译。请核对同一提交的三系统验收与扫描结果，从工作流取得 ZIP 和内部镜像归档的两个 SHA-256 摘要。
 
 在 `d35c338` 的[独立虚拟机验收](https://github.com/LYOfficial/Jewel/actions/runs/50729615484)中，Ubuntu 22.04、Ubuntu 24.04 和 Debian 12 从加载已验证的本地归档到首次就绪分别用时 9.41、8.06 和 8.37 秒，包含生成主密钥和启动。此轮另计虚拟机准备、传输和 Docker 安装。三套系统均通过私有推送、跨卷恢复和 16 步演示，含演示和清理的总耗时为 651–755 秒。
 
-要估计从准备干净系统到可用的等待时间，请在后续[虚拟机验收](docs/OPERATIONS.md#clean-guest-acceptance)日志查找 `VM start through first verified /readyz`。这项 10 分钟目标包含系统镜像下载、启动、传输、Docker 安装和 Jewel 首次就绪；计时开始前，验收机已取得 Jewel 源码和构建好的镜像归档。
+[首次完整就绪计时](https://github.com/LYOfficial/Jewel/actions/runs/50736087174)中，以上三套系统从准备虚拟机到首次就绪分别用时 67.02、74.06 和 81.93 秒。计时包含系统镜像下载、启动、传输和 Docker 安装；开始前已取得 Jewel 源码和构建好的归档。该轮 `73242f2` 的浏览器 CI 未通过，仅作计时参考。安装时请选择同一提交所有验收均通过的产物。
 
 如需从源码构建，在新的检出目录执行：
 

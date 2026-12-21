@@ -96,7 +96,7 @@ def load_image(stage, image, image_id):
     return started
 
 
-def prepare(root, project, port, archive, sha, digest, report):
+def prepare(root, project, port, archive, sha, digest, report, *, zip_digest=None):
     if (not re.fullmatch(r'jewel(?:-install-[a-f0-9]{16})?', project)
             or type(port) is not int or not 1024 <= port <= 65535):
         raise ValueError('Invalid project or port')
@@ -109,10 +109,23 @@ def prepare(root, project, port, archive, sha, digest, report):
             guard.bind(b'\0jewel-install:' + project.encode('ascii'))
         except OSError:
             raise RuntimeError('Could not reserve the local Compose project') from None
-        _prepare_locked(root, project, port, archive, sha, digest, report)
+        _prepare_locked(root, project, port, archive, sha, digest, report, zip_digest)
 
 
-def _prepare_locked(root, project, port, archive, sha, digest, report):
+def _stage_archive(archive, stage, sha, digest, zip_digest):
+    if zip_digest is not None:
+        from install_zip import unpack
+
+        unpack(archive, zip_digest, stage)
+    else:
+        if not stat.S_ISDIR(archive.lstat().st_mode):
+            raise ValueError('Use --zip-sha256 with the downloaded ZIP or provide the extracted directory')
+        for name, limit in [('image.id', 72), ('image.tar.gz', LIMIT)]:
+            (stage / name).write_bytes(read_file(archive / name, limit))
+    return verify_archive(stage, sha, digest)
+
+
+def _prepare_locked(root, project, port, archive, sha, digest, report, zip_digest):
     try:
         fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
@@ -126,11 +139,7 @@ def _prepare_locked(root, project, port, archive, sha, digest, report):
         # Never pass a replaceable download path to docker load after validation.
         with tempfile.TemporaryDirectory(prefix='jewel-archive-', dir='/tmp') as directory:
             stage = Path(directory)
-            if not stat.S_ISDIR(archive.lstat().st_mode):
-                raise ValueError('Invalid archive directory')
-            for name, limit in [('image.id', 72), ('image.tar.gz', LIMIT)]:
-                (stage / name).write_bytes(read_file(archive / name, limit))
-            image_id = verify_archive(stage, sha, digest)
+            image_id = _stage_archive(archive, stage, sha, digest, zip_digest)
             image = 'jewel:verified-' + sha
             started = None
             reported = False
@@ -169,10 +178,11 @@ def check_checkout(commit):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('archive', type=Path, help='directory containing image.tar.gz and image.id')
+    parser.add_argument('archive', type=Path, help='Actions ZIP with --zip-sha256, or directory with image.tar.gz and image.id')
     parser.add_argument('directory', type=Path, help='empty, private installation directory (0700)')
     parser.add_argument('--commit', required=True, help='full accepted Git commit')
     parser.add_argument('--sha256', required=True, help='image.tar.gz digest from the same Compose run')
+    parser.add_argument('--zip-sha256', help='Actions artifact SHA-256, 64 lowercase hex digits, required for ZIP input')
     parser.add_argument('--port', type=int, default=3000, help='loopback port (default: 3000)')
     args = parser.parse_args()
     if not sys.flags.isolated or sys.platform != 'linux':
@@ -184,7 +194,8 @@ def main():
 
     try:
         check_checkout(args.commit)
-        prepare(args.directory.absolute(), 'jewel', args.port, args.archive, args.commit, args.sha256, report)
+        prepare(args.directory.absolute(), 'jewel', args.port, args.archive, args.commit, args.sha256, report,
+                zip_digest=args.zip_sha256)
     except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
         reason = str(exc) if type(exc) in (RuntimeError, ValueError) else 'Check Git, Docker and file permissions'
         sys.exit(f'Install stopped: {reason}. Inspect the project and preserve any .env and data before retrying.')

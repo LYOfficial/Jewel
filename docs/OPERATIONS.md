@@ -30,10 +30,10 @@ For a **new Linux amd64 host** with Docker Engine, the Compose plugin, Bash,
 Python 3.10+, Git and a clean checkout of the intended commit, you can skip compiling.
 Use the successful **Compose acceptance** main push for that full SHA and its
 `jewel-linux-amd64-<SHA>` ZIP (retained for one day). Check the scan from the
-same run and compare the **ZIP** SHA-256 to the Actions artifact digest before
-extracting. The ID inside the ZIP alone does not authenticate the download.
-Use a private empty directory for extraction; the two files should be
-`image.tar.gz` and `image.id`. Do not run this sequence against an existing
+same run and copy the **ZIP** digest from the artifact listing. For `zip_digest`,
+use the 64 lowercase hex digits after `sha256:`. The installer checks the entire
+download against this digest before opening it and accepts exactly `image.tar.gz`
+and `image.id` at the top level. Do not run this sequence against an existing
 Compose project, `.env` or data volume. Use a clean checkout. This path
 requires Docker's classic image store so the loaded image ID is the scanned
 config digest. On a new Engine 29+ host, set
@@ -58,13 +58,17 @@ sha=REPLACE_WITH_FULL_ACCEPTED_COMMIT
 zip=/path/to/download.zip
 zip_digest=REPLACE_WITH_64_HEX_DIGITS_WITHOUT_SHA256_PREFIX
 tar_digest=REPLACE_WITH_EXPORTED_ARCHIVE_DIGEST
-printf '%s  %s\n' "$zip_digest" "$zip" | sha256sum --check -
-archive=$(mktemp -d)
-python3 -I -m zipfile -e "$zip" "$archive"
 mkdir -m 700 "$HOME/jewel-live"
-python3 -I scripts/install_runtime.py "$archive" "$HOME/jewel-live" \
-  --commit "$sha" --sha256 "$tar_digest"
+python3 -I scripts/install_runtime.py "$zip" "$HOME/jewel-live" \
+  --commit "$sha" --zip-sha256 "$zip_digest" --sha256 "$tar_digest"
 ```
+
+The ZIP may be up to 257 MiB and `image.tar.gz` up to 256 MiB. The installer
+uses a private temporary directory under `/tmp` and removes it on normal exit
+or a handled failure. It leaves the original download in place. If you already
+verified the ZIP separately and extracted it into a private directory, pass
+that directory in place of `"$zip"` and omit `--zip-sha256`. Both modes require
+the independent `--sha256` value from the export step.
 
 The installer verifies the checkout, archive, tag and image ID, generates a
 master key, writes a private `.env` and starts the stock service without a
@@ -80,8 +84,8 @@ docker compose exec jewel cat /data/bootstrap-admin.txt
 
 Sign in and change the initial password. Back up `.env` separately and
 privately; it contains the master key needed to recover encrypted data.
-Keep both `.env` and `docker-compose.yml` in that directory. Remove your
-temporary download and extraction directory when no longer needed.
+Keep both `.env` and `docker-compose.yml` in that directory. Remove the
+download when no longer needed.
 
 Run only one installation on the host. A directory lock and a Linux abstract
 socket prevent two copies of this command in the same network namespace from
@@ -91,7 +95,7 @@ directories, existing project resources, an existing release tag and busy
 ports. It leaves configuration and data in place on failure. Before taking
 any further action, inspect `docker compose -p jewel ps -a` in the install
 directory, `docker volume ls` and `docker image inspect --format '{{.Id}}'
-"jewel:verified-$sha"`. Compare the image ID with `image.id`. Preserve
+"jewel:verified-$sha"`. Compare the image ID with `image.id` from the verified ZIP. Preserve
 any `.env` and volume together. Do not start over with a new key or use
 this command to upgrade an existing instance.
 
@@ -132,6 +136,14 @@ fixture worker. The initial Compose job also covers browser handoff, OpenAPI
 and interrupted lease recovery. Check each guest's cleanup and the host's VM
 teardown before counting it as passed. Run the VM scripts only on disposable
 KVM runners; the guest setup installs packages as root.
+
+After the worker guests shut down, the disposable `workers` runner
+downloads the same artifact again with automatic extraction disabled. Its own
+clean checkout exercises the ZIP command on local Docker, checks the homepage
+and `/readyz`, and tries both the same directory and another empty directory.
+Require `ZIP installation:` with the commit, image ID, archive and ZIP digests,
+both refusals, unchanged configuration and container, and successful cleanup.
+This additional check runs outside the three guest timers.
 
 ### Verify post-merge placement on separate kernels
 

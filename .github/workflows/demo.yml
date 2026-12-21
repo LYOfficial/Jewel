@@ -20,6 +20,7 @@ jobs:
     outputs:
       clean-install: ${{ steps.scope.outputs.install }}
       archive-sha256: ${{ steps.export.outputs.archive }}
+      zip-sha256: ${{ steps.runtime.outputs.artifact-digest }}
     env:
       JEWEL_E2E_IMAGE: jewel:verified-${{ github.sha }}
     steps:
@@ -40,6 +41,7 @@ jobs:
             Cargo.toml Cargo.lock crates/ agent/jewel_agent/ web/ \
             scripts/{boot-install-vm.sh,guest-install.sh,vm_ready.py,guest_install_receipts.py,test-vm-ready.py} \
             scripts/{install_runtime.py,install_compose.py,test-install-runtime.py,test-install-compose.py} \
+            scripts/{install_zip.py,test-install-zip.py,test-install-cli.py} \
             scripts/{load-runtime.sh,test-compose-install.py,test-deploy-recovery.py,e2e-demo.sh,compose-demo.yml,Dockerfile.demo-node,demo*}; then
             echo 'install=true' >> "$GITHUB_OUTPUT"
           fi
@@ -68,6 +70,8 @@ jobs:
       - run: python3 scripts/test-install-runtime.py
         timeout-minutes: 2
       - run: python3 scripts/test-install-compose.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-install-zip.py
         timeout-minutes: 2
       - run: python3 -m pip install playwright==1.65.2 jsonschema==4.26.0
       - name: Run all 16 scenarios, browser handoff and fixture key checks
@@ -140,6 +144,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 1
       - uses: actions/upload-artifact@v7
+        id: runtime
         if: github.ref == 'refs/heads/main'
         with:
           name: jewel-linux-amd64-${{ github.sha }}
@@ -185,3 +190,17 @@ jobs:
         if: matrix.guest == 'workers'
         timeout-minutes: 26
         run: timeout -k 30s 25m bash scripts/boot-install-vm.sh workers "$RUNNER_TEMP/verified"
+      - uses: actions/download-artifact@v8
+        if: matrix.guest == 'workers'
+        with:
+          name: jewel-linux-amd64-${{ github.sha }}
+          path: ${{ runner.temp }}/runtime-zip
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Install from the actual Actions ZIP on the disposable runner
+        if: matrix.guest == 'workers'
+        timeout-minutes: 6
+        env:
+          ARCHIVE_SHA256: ${{ needs.demo.outputs.archive-sha256 }}
+          ZIP_SHA256: ${{ needs.demo.outputs.zip-sha256 }}
+        run: timeout -k 20s 5m python3 -I -B scripts/test-install-cli.py

@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+import zipfile
 
 import install_runtime
 
@@ -62,6 +63,13 @@ class Fixture(unittest.TestCase):
         # Even an invalid manifest must reach the inner checks with a valid digest.
         self.digest = sha256(self.image.read_bytes()).hexdigest()
 
+    def download(self):
+        path = self.base / 'release.zip'
+        with zipfile.ZipFile(path, 'x', compression=zipfile.ZIP_DEFLATED) as package:
+            for member in (self.identity, self.image):
+                package.write(member, member.name)
+        return path, sha256(path.read_bytes()).hexdigest()
+
     def symlink(self, link, target):
         try:
             link.symlink_to(target, target_is_directory=target.is_dir())
@@ -78,9 +86,11 @@ class Fixture(unittest.TestCase):
 
 
 class Command(Fixture):
-    def invoke(self, git, prepare, port='3300'):
-        args = ['install_runtime.py', str(self.archive), str(self.base / 'live'), '--commit', SHA,
-                '--sha256', self.digest, '--port', port]
+    def invoke(self, git, prepare, port='3300', package=None):
+        args = ['install_runtime.py', str(package[0] if package else self.archive), str(self.base / 'live'),
+                '--commit', SHA, '--sha256', self.digest, '--port', port]
+        if package:
+            args.extend(['--zip-sha256', package[1]])
         with patch.object(sys, 'argv', args), patch.object(sys, 'platform', 'linux'), \
                 patch.object(sys, 'flags', Mock(isolated=True)), patch.object(os, 'umask'), \
                 patch.object(subprocess, 'run', side_effect=git), patch.object(install_runtime, 'prepare', prepare):
@@ -94,13 +104,22 @@ class Command(Fixture):
             prepare.assert_not_called()
 
     def test_command_uses_verified_commit_and_custom_port(self):
-        prepare = Mock(side_effect=lambda *args: args[-1](1, 2, 3))
+        prepare = Mock(side_effect=lambda *args, **kwargs: args[-1](1, 2, 3))
         with redirect_stdout(io.StringIO()) as output:
             self.invoke([Mock(stdout=SHA.encode() + b'\n'), Mock(stdout=b'')], prepare)
         prepare.assert_called_once()
         self.assertEqual(prepare.call_args.args[:-1], (self.base / 'live', 'jewel', 3300, self.archive, SHA, self.digest))
         self.assertIn('http://127.0.0.1:3300/', output.getvalue())
         self.assertNotIn('JEWEL_MASTER_KEY=', output.getvalue())
+
+    def test_zip_cli_keeps_two_independent_digests(self):
+        package = self.download()
+        prepare = Mock(side_effect=lambda *args, **kwargs: args[-1](1, 2, 3))
+        with redirect_stdout(io.StringIO()):
+            self.invoke([Mock(stdout=SHA.encode()), Mock(stdout=b'')], prepare, package=package)
+        prepare.assert_called_once()
+        self.assertEqual(prepare.call_args.args[3:6], (package[0], SHA, self.digest))
+        self.assertEqual(prepare.call_args.kwargs, {'zip_digest': package[1]})
 
     def test_load_once_then_verify_engine_platform_and_id(self):
         for result in (IMAGE_ID + ' linux/amd64', IMAGE_ID + ' linux/arm64', 'sha256:' + '0' * 64 + ' linux/amd64'):
@@ -123,6 +142,19 @@ class Command(Fixture):
 
 
 class Archive(Fixture):
+    def test_download_requires_both_digests_and_matching_commit(self):
+        path, outer = self.download()
+        for commit, inner, zip_digest in [(SHA, self.digest, None), (SHA, self.digest, ''),
+                                          (SHA, self.digest, self.digest), (SHA, outer, outer),
+                                          ('0' * 40, self.digest, outer)]:
+            with self.subTest(commit=commit, inner=inner, zip_digest=zip_digest), tempfile.TemporaryDirectory() as root:
+                self.reject(install_runtime._stage_archive, path, Path(root), commit, inner, zip_digest)
+        with tempfile.TemporaryDirectory() as root:
+            stage = Path(root)
+            self.assertEqual(install_runtime._stage_archive(path, stage, SHA, self.digest, outer), IMAGE_ID)
+            self.assertEqual((stage / 'image.tar.gz').read_bytes(), self.image.read_bytes())
+        self.assertEqual(sha256(path.read_bytes()).hexdigest(), outer)
+
     def invalid(self):
         self.reject(install_runtime.verify_archive, self.archive, SHA, self.digest)
 
@@ -273,6 +305,39 @@ class Prepare(Fixture):
         self.refused()
         self.pack(MANIFEST, (BLOB, SECRET.encode()))
         self.refused()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_zip_verified_before_docker_and_temporary_files_removed(self):
+        path, outer = self.download()
+        stages = []
+        original = install_runtime._stage_archive
+
+        def observe(source, stage, *args):
+            stages.append(stage)
+            return original(source, stage, *args)
+
+        def run(inner, digest):
+            with patch.object(install_runtime, '_stage_archive', observe):
+                install_runtime.prepare(self.root, PROJECT, PORT, path, SHA, inner, self.report, zip_digest=digest)
+
+        def install(root, project, port, image, image_id, load, report):
+            load()
+            self.assertEqual(self.load.call_args.args, (stages[-1], IMAGE, IMAGE_ID))
+            self.assertEqual(install_runtime.verify_archive(stages[-1], SHA, self.digest), IMAGE_ID)
+            report(101, 102)
+
+        self.reject(run, self.digest, '0' * 64)
+        self.reject(run, '0' * 64, outer)
+        self.install.assert_not_called()
+        self.load.assert_not_called()
+        self.install.side_effect = RuntimeError('offline')
+        self.reject(run, self.digest, outer, error=RuntimeError)
+        self.install.side_effect = install
+        run(self.digest, outer)
+        self.report.assert_called_once_with(100, 101, 102)
+        self.assertEqual(len(stages), 4)
+        self.assertFalse(any(p.exists() for p in stages))
+        self.assertEqual(sha256(path.read_bytes()).hexdigest(), outer)
         self.assertEqual(list(self.root.iterdir()), [])
 
     def test_locked_directory_cannot_start_another_install(self):

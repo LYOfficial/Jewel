@@ -3541,6 +3541,8 @@ def exercise(spec, directory, admin, extra_secrets, password):
                        ended_at=None, state='running')
             sample = dict(empty, attempts=1, state_version=1, items=[row])
             assert validator.is_valid(sample)
+            for region in (True, False, None, 0, 1, 'false'):
+                assert validator.is_valid(dict(sample, items=[dict(row, cross_region=region)])) == (type(region) is bool)
             assert validator.is_valid(dict(sample, items=[dict(row, ended_at=1700000001, state='requeued')]))
             for key in row:
                 assert not validator.is_valid(dict(sample, items=[{k: v for k, v in row.items() if k != key}]))

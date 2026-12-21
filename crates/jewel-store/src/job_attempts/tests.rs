@@ -32,6 +32,16 @@ async fn cleanup(store: Store, path: PathBuf) {
     remove_fixture_files(path);
 }
 
+async fn bind_target(store: &Store) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO servers(id,name,host,port,user,role,region,status,host_key_confirmed)
+         VALUES('target','deployment','private-target',22,'runner','deploy',' East ','ready',1)",
+    )
+    .execute(store.pool())
+    .await?;
+    store.bind_release("run", "target", "digest", "admin").await
+}
+
 async fn history(store: &Store, session: &str) -> Result<JobAttempts, StoreError> {
     with_request_actor("admin".into(), store.job_attempts(session, "j")).await
 }
@@ -41,6 +51,142 @@ async fn reader(session: &str) -> Result<ReplayReader, StoreError> {
         ReplayReader::capture(Some(session))
     })
     .await
+}
+
+#[test]
+fn cross_region_schema_is_optional_and_non_nullable() {
+    use utoipa::PartialSchema;
+
+    let schema = json!(super::JobAttempt::schema());
+    assert_eq!(schema["properties"]["cross_region"]["type"], "boolean");
+    assert!(!schema["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|key| key == "cross_region"));
+}
+
+#[tokio::test]
+async fn claim_regions_survive_changes_manual_retry_and_restart() -> Result<(), StoreError> {
+    let (store, path, session) = fixture().await?;
+    bind_target(&store).await?;
+    sqlx::query("UPDATE servers SET region='  eAsT' WHERE id='b'")
+        .execute(store.pool())
+        .await?;
+    let first = store.claim_job("j").await?;
+    assert_eq!(first.runner_server_id.as_deref(), Some("b"));
+    let original = history(&store, &session).await?;
+    let item = &original.items[0];
+    assert_eq!(
+        json!(item),
+        json!({"attempt":1,"server_id":"b","name":"second","role":"worker","cross_region":false,
+               "claimed_at":item.claimed_at,"ended_at":null,"state":"running"})
+    );
+
+    // SQLite NOCASE folds ASCII only. Both workers now rank equally, so 'a' wins.
+    sqlx::raw_sql(
+        "UPDATE servers SET region='Öst' WHERE id='target';
+         UPDATE servers SET region='öst' WHERE id='a';",
+    )
+    .execute(store.pool())
+    .await?;
+    assert_eq!(history(&store, &session).await?, original);
+    let queued = store.finish_job_attempt("j", 1, false, None).await?;
+    let reader = reader(&session).await?;
+    let second = store
+        .claim_manual_job("j", Some(queued.state_version), &reader)
+        .await?;
+    assert_eq!(second.runner_server_id.as_deref(), Some("a"));
+    let running = history(&store, &session).await?;
+    assert_eq!(running.items[0].cross_region, Some(false));
+    assert_eq!(running.items[1].cross_region, Some(true));
+    assert_eq!(json!(running.items[1])["cross_region"], true);
+    sqlx::query("UPDATE servers SET region='Öst' WHERE id='a'")
+        .execute(store.pool())
+        .await?;
+    store.pool().close().await;
+    let store = Store::connect(&path).await?;
+    assert_eq!(history(&store, &session).await?, running);
+    store.finish_job_attempt("j", 2, true, None).await?;
+    for change in [
+        "UPDATE job_attempt_regions SET cross_region=1 WHERE attempt=1",
+        "DELETE FROM job_attempt_regions WHERE attempt=2",
+        "INSERT OR REPLACE INTO job_attempt_regions VALUES('j',2,0)",
+        "INSERT INTO job_attempt_regions VALUES('j',3,1)",
+    ] {
+        assert!(sqlx::query(change).execute(store.pool()).await.is_err());
+    }
+    let done = history(&store, &session).await?;
+    assert_eq!(done.items[0], running.items[0]);
+    assert_eq!(done.items[1].cross_region, Some(true));
+    cleanup(store, path).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_binding_or_blank_region_stays_unknown_after_configuration(
+) -> Result<(), StoreError> {
+    let (store, path, session) = fixture().await?;
+    store.claim_job("j").await?;
+    store.finish_job_attempt("j", 1, false, None).await?;
+    bind_target(&store).await?;
+    sqlx::query("UPDATE servers SET region='   ' WHERE id='target'")
+        .execute(store.pool())
+        .await?;
+    store.claim_job("j").await?;
+    store.finish_job_attempt("j", 2, false, None).await?;
+    sqlx::raw_sql(
+        "UPDATE servers SET region='East' WHERE id='target';
+         UPDATE servers SET region='' WHERE role='worker';",
+    )
+    .execute(store.pool())
+    .await?;
+    store.claim_job("j").await?;
+    store.finish_job_attempt("j", 3, false, None).await?;
+    // SQLite trim() leaves tabs in place.
+    sqlx::query("UPDATE servers SET region='East' || char(9) WHERE role='worker'")
+        .execute(store.pool())
+        .await?;
+    store.claim_job("j").await?;
+    let attempts = history(&store, &session).await?;
+    for item in &attempts.items[..3] {
+        assert_eq!(item.cross_region, None);
+        assert!(json!(item).get("cross_region").is_none());
+    }
+    assert_eq!(attempts.items[3].cross_region, Some(true));
+    cleanup(store, path).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_never_backfills_region_for_a_running_assignment() -> Result<(), StoreError> {
+    let (store, path, session) = fixture().await?;
+    bind_target(&store).await?;
+    sqlx::raw_sql(
+        "DROP TABLE job_attempt_regions;
+         UPDATE jobs SET attempts=1,runner_server_id='a',state='running',started_at=CURRENT_TIMESTAMP,
+             heartbeat_at=CURRENT_TIMESTAMP,attempt_deadline=unixepoch()+600 WHERE id='j';
+         INSERT INTO job_attempts VALUES('j',1,'a','first','worker',unixepoch(),NULL,'running');",
+    )
+    .execute(store.pool())
+    .await?;
+    store.pool().close().await;
+    let store = Store::connect(&path).await?;
+    assert!(
+        sqlx::query("INSERT INTO job_attempt_regions VALUES('j',1,1)")
+            .execute(store.pool())
+            .await
+            .is_err()
+    );
+    let legacy = history(&store, &session).await?;
+    assert!(json!(legacy.items[0]).get("cross_region").is_none());
+    store.finish_job_attempt("j", 1, false, None).await?;
+    store.claim_job("j").await?;
+    let retried = history(&store, &session).await?;
+    assert_eq!(retried.items[0].cross_region, None);
+    assert_eq!(retried.items[1].cross_region, Some(true));
+    cleanup(store, path).await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -180,9 +326,25 @@ async fn trusted_assignment_survives_grant_revocation_and_server_changes() -> Re
 #[tokio::test]
 async fn failed_history_or_audit_write_rolls_back_the_claim() -> Result<(), StoreError> {
     let (store, path, session) = fixture().await?;
+    bind_target(&store).await?;
     let reader = reader(&session).await?;
     let before = store.job("j").await?;
     let manual = || store.claim_manual_job("j", Some(before.state_version), &reader);
+    sqlx::query(
+        "CREATE TRIGGER ignore_region BEFORE INSERT ON job_attempt_regions BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .execute(store.pool())
+    .await?;
+    assert!(matches!(
+        store.claim_job("j").await,
+        Err(StoreError::Conflict)
+    ));
+    assert!(matches!(manual().await, Err(StoreError::Conflict)));
+    assert_eq!(store.job("j").await?, before);
+    assert!(history(&store, &session).await?.items.is_empty());
+    sqlx::query("DROP TRIGGER ignore_region")
+        .execute(store.pool())
+        .await?;
     sqlx::query(
         "CREATE TRIGGER reject_record BEFORE INSERT ON job_attempts
                  BEGIN SELECT RAISE(ABORT,'interrupted'); END",
@@ -214,7 +376,9 @@ async fn failed_history_or_audit_write_rolls_back_the_claim() -> Result<(), Stor
         .execute(store.pool())
         .await?;
     manual().await?;
-    assert_eq!(history(&store, &session).await?.items.len(), 1);
+    let committed = history(&store, &session).await?;
+    assert_eq!(committed.items.len(), 1);
+    assert_eq!(committed.items[0].cross_region, Some(true));
     let audits: i64 =
         sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE event->>'$.kind'='job.execute'")
             .fetch_one(store.pool())
@@ -276,7 +440,7 @@ async fn orphan_recovery_timeout_and_cancellation_close_only_the_running_attempt
 async fn upgrade_never_attributes_legacy_claims_even_when_the_runner_is_known(
 ) -> Result<(), StoreError> {
     let (store, path, session) = fixture().await?;
-    sqlx::raw_sql("DROP TRIGGER end_job_attempt; DROP TABLE job_attempts;
+    sqlx::raw_sql("DROP TRIGGER end_job_attempt; DROP TABLE job_attempt_regions; DROP TABLE job_attempts;
                    UPDATE jobs SET attempts=2,runner_server_id='a',state='running',
                        started_at=CURRENT_TIMESTAMP,heartbeat_at=CURRENT_TIMESTAMP,attempt_deadline=unixepoch()+600;")
         .execute(store.pool()).await?;

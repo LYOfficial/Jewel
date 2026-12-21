@@ -919,6 +919,12 @@ test "$(printf '%s' "$job" | json_field '["attempts"]')" = 2
 printf '%s' "$job" | python3 -c 'import json,sys
 j=json.load(sys.stdin); assert j["timeout_minutes"]==30 and j["attempt_deadline"]<j["workflow_deadline"],j'
 retry_job=$job_id
+curl -fsS -H "Authorization: Bearer $session" "$job_api/attempts" | python3 -c 'import json,sys
+history=json.load(sys.stdin)
+assert history["job_id"]==sys.argv[1] and history["run_id"]==sys.argv[2] and history["attempts"]==2
+first,last=history["items"]
+assert [(x["attempt"],x["state"]) for x in (first,last)]==[(1,"requeued"),(2,"succeeded")]
+assert all(x["server_id"]==sys.argv[3] and x["cross_region"] is True for x in (first,last))' "$retry_job" "$run_id" "$worker_id"
 api_curl -fsS "$job_api/logs" | python3 -c 'import json,sys
 rows=json.load(sys.stdin)["items"]
 assert all(r["job_id"]==sys.argv[1] and r["sequence"]==i and type(r["attempt"]) is int for i,r in enumerate(rows))
@@ -928,6 +934,7 @@ assert "retrying" in first and "retrying" not in second and "health version OK" 
 assert "[REDACTED]health version OK" in second and "mask-example" not in first+second' "$retry_job"
 docker compose exec -T sshd-worker sh -ec 'test -z "$(ls -A /home/jewel/.jewel/jobs)"'
 echo 'Postsubmit private checkout, clean retry, split log masking and workspace cleanup OK'
+echo 'Worker regions: both cross-region assignments matched the retry logs and bound target OK'
 
 echo "Escalate the parallel Agent's Git conflict for manual resolution"
 source=$(printf '%s' "$parallel_change" | json_field '["source_oid"]')

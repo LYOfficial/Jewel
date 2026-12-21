@@ -11,6 +11,7 @@ type Attempt = {
   server_id: string;
   name: string;
   role: "worker" | "trusted";
+  cross_region?: boolean;
   claimed_at: number;
   ended_at: number | null;
   state: "running" | "succeeded" | "failed" | "cancelled" | "requeued";
@@ -49,7 +50,9 @@ function validHistory(data: History, job: Job) {
     data.items.every(
       (row, index) =>
         row?.attempt === missing + index + 1 &&
-        Object.keys(row).length === 7 &&
+        (Object.hasOwn(row, "cross_region")
+          ? typeof row.cross_region === "boolean" && Object.keys(row).length === 8
+          : Object.keys(row).length === 7) &&
         [row.server_id, row.name].every((value) => text(value) && !!value.trim()) &&
         row.role === (job.trusted ? "trusted" : "worker") &&
         (row.state !== "succeeded" || row.attempt === data.attempts) &&
@@ -93,6 +96,12 @@ export default function JobAttempts({ api, job }: { api: Api; job: Job }) {
     } finally {
       if (active.current === controller) active.current = null;
     }
+  }
+
+  function regionLabel(cross?: boolean) {
+    if (cross === undefined) return <span data-attempt-region="unknown">{tr("attemptRegionUnknown")}</span>;
+    if (cross) return <span data-attempt-region="cross">{tr("attemptRegionCross")}</span>;
+    return <span data-attempt-region="same">{tr("attemptRegionSame")}</span>;
   }
 
   function timestamp(seconds: number) {
@@ -153,6 +162,7 @@ export default function JobAttempts({ api, job }: { api: Api; job: Job }) {
                     {tr("historyGap")} · {panel.length}/{job.attempts}
                   </p>
                 )}
+                {panel.length > 0 && <p className="j-muted">{tr("attemptRegionHint")}</p>}
                 <ol aria-label={tr("workerHistory")} className="space-y-2">
                   {panel.map((row) => (
                     <li key={row.attempt} data-job-attempt={row.attempt} className="j-divider border-t pt-2">
@@ -162,6 +172,7 @@ export default function JobAttempts({ api, job }: { api: Api; job: Job }) {
                         </strong>
                         {term(row.role)}
                         <Chip value={row.state} />
+                        {regionLabel(row.cross_region)}
                       </div>
                       <code className="block">{row.server_id}</code>
                       <p className="j-muted flex flex-wrap gap-x-2 tabular-nums">

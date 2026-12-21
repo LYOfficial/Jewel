@@ -825,36 +825,6 @@ function Layout({
   );
 }
 
-export function RunRow({ run, data }: { run: Run; data: DataState }) {
-  const { tr, time } = useLanguage();
-  const task = data.tasks.find((item) => item.id === run.task_id);
-  const progress = (phaseIndex(run.state) / 8) * 100;
-  return (
-    <a
-      href={`#/run/${encodeURIComponent(run.id)}`}
-      className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 border-b px-[18px] py-3 last:border-0 hover:bg-[var(--bg2)]"
-      style={{ borderColor: "var(--line2)" }}
-    >
-      <b className="truncate text-[13px]">{task?.title ?? `${tr("runLabel")} ${shortId(run.id)}`}</b>
-      <Chip value={run.state} pulse={!["Succeeded", "Cancelled", "RolledBack"].includes(run.state)} />
-      <span className="col-span-full flex flex-wrap gap-x-3 gap-y-1 text-xs text-[var(--muted)] [overflow-wrap:anywhere]">
-        <span className="font-mono">
-          {tr("runIdPrefix")}
-          {shortId(run.id)}
-        </span>
-        <span>{task ? `${task.repository_owner}/${task.repository_name}` : "—"}</span>
-        <span>{time(run.updated_at)}</span>
-      </span>
-      <div className="col-span-full h-1.5 overflow-hidden rounded-full bg-[var(--bg2)]">
-        <i
-          className="block h-full rounded-full"
-          style={{ width: `${progress}%`, background: "linear-gradient(90deg,var(--brand-accent),var(--brand2))" }}
-        />
-      </div>
-    </a>
-  );
-}
-
 export type WorkflowTarget = {
   branch: string;
   revision: string;
@@ -1624,13 +1594,44 @@ function LoginPage({
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
   const offline = useOffline();
+  const form = useRef<HTMLFormElement>(null);
+  const notice = useRef<HTMLParagraphElement>(null);
+  const resume = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    // Keep these listeners ahead of useOffline's subscription across reconnects.
+    function remember() {
+      const active = document.activeElement;
+      if (!notice.current) resume.current = active instanceof HTMLButtonElement && active.form === form.current ? active : null;
+    }
+    function checkFocus() {
+      if (document.activeElement !== notice.current) resume.current = null;
+    }
+    window.addEventListener("offline", remember, true);
+    window.addEventListener("online", checkFocus, true);
+    return () => {
+      window.removeEventListener("offline", remember, true);
+      window.removeEventListener("online", checkFocus, true);
+    };
+  }, []);
+  useLayoutEffect(() => {
+    const button = resume.current;
+    const active = document.activeElement;
+    if (offline && button?.disabled && (active === document.body || active === button)) {
+      notice.current?.focus();
+    } else {
+      if (!offline && active === document.body && button?.isConnected && button.form === form.current && !button.disabled) {
+        button.focus();
+      }
+      resume.current = null;
+    }
+  }, [offline]);
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (offline || navigator.onLine === false) return;
     onLogin(username, password);
   };
   return (
-    <form className="j-card mx-auto mt-[12vh] max-w-[480px] p-8" onSubmit={submit}>
+    <form ref={form} className="j-card mx-auto mt-[12vh] max-w-[480px] p-8" onSubmit={submit}>
       <img src="/logo.svg" alt="Jewel" className="mx-auto mb-3 h-12 w-12 object-contain" />
       <h1 className="text-center text-2xl font-bold">{tr("signInToJewel")}</h1>
       <p className="mt-1 text-center text-sm text-[var(--muted)]">{tr("useYourLocalAdministratorAccountChangeYour")}</p>
@@ -1661,7 +1662,13 @@ function LoginPage({
         </Field>
       </div>
       {offline && (
-        <p role="status" data-login-offline className="mt-4 rounded-lg bg-[var(--bg2)] px-3 py-2 text-sm">
+        <p
+          ref={notice}
+          tabIndex={-1}
+          role="status"
+          data-login-offline
+          className="mt-4 rounded-lg bg-[var(--bg2)] px-3 py-2 text-sm"
+        >
           {tr("loginOffline")}
         </p>
       )}

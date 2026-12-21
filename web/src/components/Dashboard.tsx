@@ -2,7 +2,8 @@
 import { parseDate, useLanguage } from "../i18n";
 import { Icon, type IconName } from "./Icon";
 import { InboxLink, type useInbox } from "./Inbox";
-import { RunRow, type DataState, type Deployment, type Server } from "./JewelApp";
+import type { DataState, Deployment, Server } from "./JewelApp";
+import { RunRow } from "./RunRow";
 import { CardHead, Empty, IconBox, PageHead, shortId, statusKind } from "./RunShared";
 
 export default function Dashboard({

@@ -60,13 +60,26 @@ case $suite in
 esac
 
 vm=
+worker_shutdown=
 phase=archive
+supervise_workers() {
+  local status
+  worker_shutdown='worker shutdown unconfirmed'
+  if "$@"; then
+    worker_shutdown='all worker descendants exited'
+  else
+    status=$?
+    # Only the supervisor's FAILED_DRAINED code proves exit on failure.
+    if (( status == 10 )); then worker_shutdown='all worker descendants exited'; fi
+    return "$status"
+  fi
+}
 vm_is_child() {
   # A failed QEMU may already have been reaped. Avoid signalling a reused PID.
   grep -qx "PPid:[[:space:]]*$$" "/proc/$vm/status" 2>/dev/null
 }
 cleanup() {
-  local status=$?
+  local status=$? reaped qemu_shutdown= directory_cleanup
   trap - EXIT
   trap '' HUP INT TERM
   set +e
@@ -78,18 +91,28 @@ cleanup() {
       done
       if vm_is_child; then kill -KILL "$vm" 2>/dev/null; fi
     fi
-    wait "$vm" 2>/dev/null
+    # A signal exit can be expected here. Check which process wait collected.
+    wait -f -p reaped "$vm" 2>/dev/null
+    if [[ ${reaped:-} == "$vm" ]]; then
+      qemu_shutdown='QEMU exited'
+    else
+      qemu_shutdown='QEMU exit unconfirmed'
+      if (( status == 0 )); then status=1; fi
+    fi
   fi
   cd /
-  if rm -rf -- "$work"; then
-    if [[ ( $suite == workers || $suite == native-* ) && $phase != complete ]]; then
-      echo 'VM cleanup: temporary directory removed; worker shutdown unconfirmed' >&2
-    else
-      echo 'VM cleanup: no guest process or temporary directory remains'
-    fi
+  if rm -rf -- "$work" 2>/dev/null && [[ ! -e $work && ! -L $work ]]; then
+    directory_cleanup='temporary directory removed'
   else
-    echo 'VM temporary directory cleanup failed' >&2
+    directory_cleanup='temporary directory cleanup failed'
     if (( status == 0 )); then status=1; fi
+  fi
+  if (( status == 0 )) && [[ $phase == complete ]]; then
+    echo 'VM cleanup: no guest process or temporary directory remains'
+  else
+    if [[ -n $worker_shutdown ]]; then echo "VM cleanup: $worker_shutdown" >&2; fi
+    if [[ -n $qemu_shutdown ]]; then echo "VM cleanup: $qemu_shutdown" >&2; fi
+    echo "VM cleanup: $directory_cleanup" >&2
   fi
   printf 'VM result: suite=%s commit=%s phase=%s status=%d total=%ds\n' "$suite" "$sha" "$phase" "$status" "$SECONDS"
   exit "$status"
@@ -138,7 +161,7 @@ if [[ $suite == workers ]]; then
   cd source
   phase=workers
   # Keep the subreaper outside timeout's process group so it survives escalation.
-  "$python" -I -B scripts/demo_worker_supervisor.py timeout -k 20s 15m "$python" -B -u \
+  supervise_workers "$python" -I -B scripts/demo_worker_supervisor.py timeout -k 20s 15m "$python" -B -u \
     scripts/demo_worker_cluster.py "$sha" "$verified" "$work/guest.qcow2"
   phase=complete
   exit 0
@@ -181,7 +204,9 @@ cloud-localds seed.img user-data meta-data
 
 phase=boot
 boot=$SECONDS
-qemu-system-x86_64 -accel kvm -cpu host -smp 2 -m 5G -no-reboot -nodefaults -no-user-config \
+cpus=2
+if [[ $suite == native-noble ]]; then cpus=3; fi
+qemu-system-x86_64 -accel kvm -cpu host -smp "$cpus" -m 5G -no-reboot -nodefaults -no-user-config \
   -display none -serial null -monitor none -device virtio-rng-pci \
   -drive file=guest.qcow2,if=virtio,format=qcow2,discard=unmap \
   -drive file=seed.img,if=virtio,format=raw,readonly=on \
@@ -213,13 +238,13 @@ timeout --foreground -k 5s 2m "${guest[@]}" 'cloud-init status --wait >/dev/null
   test "$(id -u)" = 0 && test "$(blockdev --getsize64 /dev/vda)" = 38654705664 &&
   test "$(df -B1 --output=size / | tail -1)" -ge 32212254720 &&
   mkdir -m 700 /var/tmp/jewel /var/tmp/verified' </dev/null >/dev/null 2>&1 || fail 'cloud-init or disk growth failed'
-printf 'VM ready: KVM 2 CPUs 5 GiB RAM 36 GiB disk, cloud-init complete in %ds\n' "$((SECONDS - boot))"
+printf 'VM ready: KVM %d CPUs 5 GiB RAM 36 GiB disk, cloud-init complete in %ds\n' "$cpus" "$((SECONDS - boot))"
 
 if [[ $suite == native-* ]]; then
   # Test the stock Ubuntu guest before any install or guest-side staging.
   phase=native-prepare
   tar -xf source.tar scripts
-  /usr/bin/python3 -I -B scripts/demo_worker_supervisor.py timeout -k 20s 10m \
+  supervise_workers /usr/bin/python3 -I -B scripts/demo_worker_supervisor.py timeout -k 20s 10m \
     /usr/bin/python3 -B -u scripts/demo_worker_prepare.py "$suite" "$sha" "$verified" "$3" "$port"
   phase=complete
   exit 0

@@ -2469,12 +2469,28 @@ including suppressed duplicates, leave the cause unverified.
 Other failures fail the job. No guest security policy is changed.
 These jobs are separate from the three controller installation timers.
 
+The disposable 24.04 guest uses three virtual CPUs. AppArmor can suppress
+repeated capability messages for the same profile on one CPU. The test pins
+the SSH listener to CPU 0 for enrollment, preparation and probes, checks that
+the node reports one available CPU, then restores the listener's affinity.
+If blocked, the verifier waits out one kernel print rate interval before each
+check: the RPC on CPU 1 and the independent reproduction on CPU 2. It
+checks both against new kernel records. These steps never run on a managed
+production host. They do not change AppArmor, sysctls or scheduling eligibility.
+
 If the job fails with `Native worker failed: guest stage=`, `baseline` covers
 the guest image and boot identity, `identity` the installed files and worker
-credentials, and `sandbox` the Bubblewrap checks and job. `rpc-policy` and
-`reproduce-policy` identify which of the two denial checks failed. `cleanup`
-covers worker shutdown and the final workspace and boot checks. These names
-identify the failed check only. Raw guest diagnostics stay inside the VM.
+credentials, and `sandbox` the Bubblewrap checks and job. `rpc-` refers to
+the worker and `reproduce-` to the independent process. `policy` covers kernel
+prerequisites, `affinity` CPU placement, `trace-*` the worker process chain,
+`reply` the expected RPC rejection, and `exit` and `pid` the reproduction's
+status and process IDs. `audit` means no matching evidence was established;
+`capability` means a transition was seen but the required denial was missing.
+`transition`, `stderr` and `mismatch` indicate inconsistent evidence.
+`cleanup` covers worker shutdown and final workspace and boot checks.
+Raw guest diagnostics stay inside the VM. On failure, read the separate
+supervision, QEMU and directory cleanup results. Forced cleanup, an unconfirmed
+exit or a failed command always fails the job.
 
 ## Application domains
 

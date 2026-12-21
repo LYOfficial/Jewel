@@ -2,6 +2,7 @@
 """On a disposable Linux runner, own and reap the worker suite's entire process tree."""
 from contextlib import suppress
 import ctypes
+from enum import Enum
 import os
 from pathlib import Path
 import signal
@@ -12,23 +13,37 @@ import time
 
 PR_SET_CHILD_SUBREAPER = 36
 CHILDREN = Path('/proc/thread-self/children')
+# Reserved for boot-install-vm.sh: the suite failed, but waitpid proved ECHILD.
+FAILED_DRAINED = 10
 
 
-def drain(grace=2, limit=7):
+class Outcome(Enum):
+    SUCCESS = 'command succeeded'
+    FAILURE = 'command failed'
+    INTERRUPTED = 'interrupted'
+    ERROR = 'supervisor error'
+
+
+class Shutdown(Enum):
+    CLEAN = 'all descendants exited'
+    FORCED = 'all descendants exited after forced cleanup'
+    UNKNOWN = 'descendant shutdown unconfirmed'
+
+
+def drain(grace=2, limit=7, *, forced=False):
     # Orphans (including helpers in new sessions) become our direct children.
     # ECHILD, not an empty /proc snapshot, proves the tree has disappeared.
     start = time.monotonic()
-    forced = False
     while True:
         try:
             pid, _ = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
-            return not forced
+            return Shutdown.FORCED if forced else Shutdown.CLEAN
         if pid:
             continue
         elapsed = time.monotonic() - start
         if elapsed >= limit:
-            return False
+            return Shutdown.UNKNOWN
         if elapsed >= grace:
             forced = True
             # Single-threaded, SIGCHLD default. Until the next waitpid even
@@ -57,6 +72,7 @@ def supervise(command):
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, cancel)
     child = subprocess.Popen(command, stdin=subprocess.DEVNULL)
+    forced = False
     try:
         while not interrupted:
             try:
@@ -71,15 +87,26 @@ def supervise(command):
                 child.wait(timeout=4)
             except subprocess.TimeoutExpired:
                 child.kill()
-        clean = drain()
-    return clean and child.returncode == 0 and not interrupted
+                forced = True
+        shutdown = drain(forced=forced)
+    if interrupted:
+        return Outcome.INTERRUPTED, shutdown
+    if child.returncode != 0:
+        return Outcome.FAILURE, shutdown
+    return Outcome.SUCCESS, shutdown
+
+
+def main(command):
+    try:
+        outcome, shutdown = supervise(command)
+    except Exception:
+        outcome, shutdown = Outcome.ERROR, Shutdown.UNKNOWN
+    if outcome is not Outcome.SUCCESS or shutdown is not Shutdown.CLEAN:
+        print(f'Worker supervision failed: {outcome.value}; {shutdown.value}', file=sys.stderr)
+        return 1 if shutdown is Shutdown.UNKNOWN else FAILED_DRAINED
+    print('Worker supervision: all descendants exited without forced cleanup')
+    return 0
 
 
 if __name__ == '__main__':
-    try:
-        success = supervise(sys.argv[1:])
-    except Exception:
-        success = False
-    if not success:
-        sys.exit('Worker supervision failed: command failure, interruption or incomplete shutdown')
-    print('Worker supervision: all descendants exited without forced cleanup')
+    sys.exit(main(sys.argv[1:]))

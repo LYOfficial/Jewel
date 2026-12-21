@@ -11,7 +11,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import traceback
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import demo_worker_native
 import demo_worker_prepare as m
@@ -37,7 +37,7 @@ CASES = (
 
 def receipt(checks, ready, **changes):
     node = dict.fromkeys(FEATURES, int(ready))
-    node.update(os='linux', arch='x86_64', job_deadline=1)
+    node.update(os='linux', arch='x86_64', job_deadline=1, parallelism=1)
     if checks is not None:
         node['worker_checks'] = checks.copy()
     node.update(changes)
@@ -67,6 +67,8 @@ class Probe(unittest.TestCase):
     def test_platform_and_integer_capabilities(self):
         for suite, initial, checks, ready in CASES:
             changes = [dict(os='darwin'), dict(arch='aarch64')]
+            if suite == NOBLE:
+                changes.extend(dict(parallelism=x) for x in (None, True, 1.0, 2, 3))
             for key in (*FEATURES, 'job_deadline'):
                 expected = 1 if key == 'job_deadline' else int(ready)
                 changes.extend({key: value} for value in (1 - expected, bool(expected), float(expected), str(expected)))
@@ -167,7 +169,11 @@ class GuestResponses(unittest.TestCase):
         self.assertTrue(issubclass(native.GuestFailure, RuntimeError))
         # Keep the expected stages independent of the guest's own allowlists.
         common = ('baseline', 'identity', 'sandbox', 'cleanup')
-        all_stages = (*common, 'rpc-policy', 'reproduce-policy')
+        all_stages = (*common, 'rpc-policy', 'rpc-affinity', 'rpc-trace-setup', 'rpc-reply', 'rpc-trace-count',
+                      'rpc-trace-exec', 'rpc-trace-fork', 'rpc-trace-cleanup', 'rpc-audit', 'rpc-transition',
+                      'rpc-capability', 'reproduce-policy', 'reproduce-affinity', 'reproduce-exit', 'reproduce-pid',
+                      'reproduce-audit', 'reproduce-transition', 'reproduce-capability', 'reproduce-stderr',
+                      'reproduce-mismatch')
         for suite, ready, outcome, stages in (
             (JAMMY, None, SERVER, ('baseline',)),
             (NOBLE, None, SERVER, ('baseline',)),
@@ -289,7 +295,8 @@ class AppArmor(unittest.TestCase):
         for invalid in (b'', launch + child, fork + child, trace.replace(b'/usr/bin/bwrap', b'/tmp/bwrap'),
                         trace.replace(b'/usr/bin/prlimit', b'/bin/sh'), trace.replace(b'/bin/sh', b'/bin/other'),
                         trace.replace(b'old_pid=123', b'old_pid=124'), trace.replace(b'child_pid=1234', b'child_pid=123'),
-                        fork + trace, fork + launch + launch + child, trace + child,
+                        fork + trace, fork + launch + launch + child, trace + child, child + fork + launch,
+                        launch + fork + child, fork + child + launch, trace + fork.replace(b'123', b'987'),
                         trace + child.replace(b'child_pid=1234', b'child_pid=5678'),
                         trace + (fork + launch).replace(b'123', b'456')):
             with self.subTest(trace=invalid), self.assertRaises((AssertionError, ValueError)):
@@ -347,6 +354,89 @@ class AppArmor(unittest.TestCase):
                 check(records)
         with self.assertRaises(AssertionError):
             check([create, denied], b'bwrap: unrelated: Operation not permitted\n')
+        self.assertEqual(self.scope['stage'], 'reproduce-stderr')
+        for records, failure in (([], 'audit'), ([create, noise], 'capability'), ([denied], 'transition')):
+            with self.assertRaises((SystemExit, AssertionError)):
+                check(records)
+            self.assertEqual(self.scope['stage'], 'reproduce-' + failure)
+
+    def test_listener_affinity(self):
+        all_cpus = {0, 1, 2}
+        for pid, correct_exe, current, target, accepted in (
+            (47, True, all_cpus, {0}, True), (47, True, {0}, all_cpus, True),
+            (1, True, all_cpus, {0}, False), (47, False, all_cpus, {0}, False),
+            (47, True, {0, 1}, {0}, False), (47, True, all_cpus, {0, 1}, False),
+        ):
+            expected = all_cpus if target != all_cpus else {0}
+            after = {0} if expected == all_cpus else all_cpus
+            os = Mock()
+            os.path.samefile.return_value = correct_exe
+            os.sched_getaffinity.side_effect = [current, target]
+            scope = dict(os=os)
+            source = demo_worker_native._COMMON
+            exec(source[source.index('def listener_affinity'):], scope)
+            with self.subTest(pid=pid, current=current, target=target), patch('subprocess.check_output', return_value=str(pid)):
+                if accepted:
+                    scope['listener_affinity'](expected, after)
+                    os.sched_setaffinity.assert_called_once_with(pid, after)
+                else:
+                    with self.assertRaises(AssertionError):
+                        scope['listener_affinity'](expected, after)
+                    if not correct_exe or pid <= 1 or current != expected:
+                        os.sched_setaffinity.assert_not_called()
+
+    def test_disjoint_probe_cpus_and_matching_reasons(self):
+        for mismatch, affinity in ((False, {1}), (True, {1}), (False, {0, 1})):
+            os, clock, path, child = Mock(), Mock(), Mock(), Mock()
+            child.wait.return_value = 0
+            child.stdout.read.return_value = ''
+            os.sched_getaffinity.return_value = affinity
+            path.return_value.read_text.return_value = '5\n'
+            popen = MagicMock()
+            popen.return_value.__enter__.return_value = child
+            reproduction = MagicMock()
+            bwrap = reproduction.Popen.return_value.__enter__.return_value
+            bwrap.pid, bwrap.returncode = 124, 1
+            bwrap.communicate.return_value = b'{"child-pid":125}', b'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n'
+            self.scope.update(os=os, subprocess=reproduction, home='/home', bwrap='/usr/bin/bwrap', uid=100, gid=101)
+            boot = Mock()
+            boot.read_text.return_value = 'boot\n'
+            seen = []
+
+            def denial(probe, mismatch=mismatch, seen=seen, os=os):
+                if probe is self.scope['rpc_ids']:
+                    os.sched_setaffinity.assert_called_once_with(0, {1})
+                    seen.append('rpc')
+                    return 'net_admin'
+                self.assertIs(probe, self.scope['reproduce'])
+                os.sched_getaffinity.return_value = {2}
+                ids, err = probe()
+                self.assertEqual(ids, (124, 125))
+                self.assertTrue(self.stage_matches('net_admin', err))
+                os.sched_setaffinity.assert_called_with(0, {2})
+                seen.append('reproduce')
+                return 'sys_admin' if mismatch else 'net_admin'
+
+            scope = dict(self.scope, os=os, time=clock, Path=path, subprocess=Mock(Popen=popen), ready=False,
+                         node='node', rpc=Mock(return_value={'unprivileged': True}), denial=denial,
+                         codename='noble', clean=Mock(), boot=boot, expected='boot', print=Mock())
+            with self.subTest(mismatch=mismatch, affinity=affinity):
+                if affinity != {1} or mismatch:
+                    with self.assertRaises(AssertionError):
+                        exec(demo_worker_native._VERIFY, scope)
+                    self.assertEqual(scope['stage'], 'reproduce-mismatch' if mismatch else 'rpc-affinity')
+                    scope['print'].assert_not_called()
+                else:
+                    exec(demo_worker_native._VERIFY, scope)
+                    scope['print'].assert_called_once_with('apparmor-denied')
+                self.assertEqual(seen, ['rpc', 'reproduce'] if affinity == {1} else [])
+                waits = 2 if affinity == {1} else 1
+                self.assertEqual([c.args for c in clock.sleep.call_args_list], [(5.25,)] * waits)
+                if affinity == {1}:
+                    command, = reproduction.Popen.call_args.args
+                    self.assertEqual(command[command.index('--unshare-user'):command.index('--ro-bind')], [
+                        '--unshare-user', '--uid', '65534', '--gid', '65534', '--unshare-pid', '--unshare-net',
+                        '--unshare-ipc', '--unshare-uts', '--cap-drop', 'ALL', '--die-with-parent', '--new-session', '--clearenv'])
 
 
 def capacity(ready):

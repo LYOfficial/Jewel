@@ -8,6 +8,12 @@ from demo_worker_vms import _PREPARED
 
 _RELEASES = {'native-jammy': ('22.04', 'jammy', 10), 'native-noble': ('24.04', 'noble', 12)}
 _BOOT = re.compile('[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}')
+_POLICY_STAGES = (
+    'rpc-policy', 'rpc-affinity', 'rpc-trace-setup', 'rpc-reply', 'rpc-trace-count', 'rpc-trace-exec',
+    'rpc-trace-fork', 'rpc-trace-cleanup', 'rpc-audit', 'rpc-transition', 'rpc-capability',
+    'reproduce-policy', 'reproduce-affinity', 'reproduce-exit', 'reproduce-pid', 'reproduce-audit',
+    'reproduce-transition', 'reproduce-capability', 'reproduce-stderr', 'reproduce-mismatch',
+)
 
 # All child diagnostics, RPCs and kernel records stay on the guest. The only
 # stdout records are the boot ID and fixed outcome, or a single failure stage.
@@ -37,6 +43,16 @@ for parent in ('/root', '/etc', '/var', '/var/lib', '/usr', '/usr/bin'):
 for tool in ('/usr/bin/git', '/usr/bin/prlimit'):
     protected(Path(tool), stat.S_ISREG)
     assert os.access(tool, os.X_OK)
+
+def listener_affinity(before, after):
+    # Only on the disposable Noble guest. New SSH sessions inherit the
+    # listener's affinity. Reserve two CPUs for separate per-CPU audit caches.
+    import subprocess
+    pid = int(subprocess.check_output(['/usr/bin/systemctl', 'show', '-p', 'MainPID', '--value', 'ssh.service'], timeout=3))
+    assert pid > 1 and os.path.samefile(f'/proc/{pid}/exe', '/usr/sbin/sshd')
+    assert os.sched_getaffinity(pid) == before
+    os.sched_setaffinity(pid, after)
+    assert os.sched_getaffinity(pid) == after
 '''
 
 _BASELINE = r'''import grp, pwd, shutil
@@ -49,10 +65,17 @@ for lookup in (pwd.getpwnam, grp.getgrnam):
     raise SystemExit(1)
 assert shutil.which('bwrap') is None
 assert not any(os.path.lexists(p) for p in (bwrap, home, '/etc/jewel-worker-v1', admin))
+if codename == 'noble':
+    listener_affinity({0, 1, 2}, {0})
 print(boot.read_text().strip())
 '''
 
 _BEFORE = r'''assert boot.read_text().strip() == expected
+if codename == 'noble':
+    listener_affinity({0}, {0, 1, 2})
+    assert os.sched_getaffinity(0) == {0}
+    os.sched_setaffinity(0, {0, 1, 2})
+    assert os.sched_getaffinity(0) == {0, 1, 2}
 stage = 'identity'
 protected(admin, stat.S_ISDIR)
 protected(node.parent, stat.S_ISDIR)
@@ -61,7 +84,7 @@ protected(bwrap, stat.S_ISREG)
 assert stat.S_ISDIR(home.lstat().st_mode)
 '''
 
-_CHECKS = r'''import hashlib, re, time
+_CHECKS = r'''import hashlib, re, signal, time
 
 def worker_path(path, mode):
     meta = path.lstat()
@@ -85,12 +108,28 @@ options = {line.split()[0] for line in help_text.splitlines() if line.strip()}
 assert {b'--args', b'--tmpfs'} <= options
 assert (b'--size' in options) == (codename == 'noble')
 
-def rpc(method, reject=False, **params):
+def timeout(*_):
+    raise TimeoutError
+
+signal.signal(signal.SIGALRM, timeout)
+
+def rpc(method, reject=False, *, until=None, **params):
     global sequence
     sequence += 1
-    worker.stdin.write(json.dumps(dict(id=sequence, method=method, params=params)) + '\n')
-    worker.stdin.flush()
-    reply = json.loads(worker.stdout.readline(16384))
+    remaining = 5 if until is None else until - time.monotonic()
+    assert remaining > 0
+    signal.setitimer(signal.ITIMER_REAL, remaining)
+    try:
+        worker.stdin.write(json.dumps(dict(id=sequence, method=method, params=params)) + '\n')
+        worker.stdin.flush()
+        line = worker.stdout.readline(16384)
+        assert line.endswith('\n')
+        reply = json.loads(line)
+    except TimeoutError:
+        worker.kill()
+        raise
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
     assert type(reply['id']) is int and reply['id'] == sequence
     if reject:
         assert type(reply['error']['code']) is int
@@ -120,30 +159,40 @@ _APPARMOR = r'''def probe_ids(parent, info):
     return parent, pid
 
 def trace_ids(trace, threads):
+    global stage
     # The instance counter orders events across CPUs. prlimit and sh exec
     # in place. Use fork records for ancestry, never adjacent PID numbers.
+    stage = 'rpc-trace-count'
     (entries, written), = re.findall(rb'^# entries-in-buffer/entries-written: (\d+)/(\d+) ', trace, re.M)
     assert entries == written and int(entries) == trace.count(b' sched_process_')
+    stage = 'rpc-trace-exec'
     launches = re.findall(rb' sched_process_exec: filename=(\S+) pid=(\d+) old_pid=(\d+)$', trace, re.M)
     pid = launches[0][1] if launches else b'0'
     assert int(pid) > 1 and int(pid) not in threads
     assert launches == [(exe, pid, pid) for exe in (b'/usr/bin/prlimit', b'/bin/sh', b'/usr/bin/bwrap')]
-    forks = re.findall(rb' sched_process_fork: comm=(.*?) pid=(\d+) child_comm=(.*?) child_pid=(\d+)$', trace, re.M)
-    assert len(forks) + len(launches) == int(entries)
-    creator, = [int(src) for _, src, _, dest in forks if dest == pid]
-    assert creator in threads
-    children = [(name, child, int(dest)) for name, src, child, dest in forks if src == pid]
-    if not children:
+    stage = 'rpc-trace-fork'
+    events = re.findall(rb' sched_process_(fork|exec): (.*)$', trace, re.M)
+    assert len(events) == int(entries)
+    assert [kind for kind, _ in events] in ([b'fork'] + [b'exec'] * 3, [b'fork'] + [b'exec'] * 3 + [b'fork'])
+    creator = re.fullmatch(rb'comm=.+? pid=(\d+) child_comm=.+? child_pid=(\d+)', events[0][1])
+    assert creator and int(creator[1]) in threads and creator[2] == pid
+    if len(events) == 4:
         return int(pid), None
-    (name, child, dest), = children
-    assert name == child == b'bwrap' and dest > 1 and dest != int(pid) and dest not in threads
+    child = re.fullmatch(rb'comm=bwrap pid=(\d+) child_comm=bwrap child_pid=(\d+)', events[-1][1])
+    assert child and child[1] == pid
+    dest = int(child[2])
+    assert dest > 1 and dest != int(pid) and dest not in threads
     return int(pid), dest
 
 def rpc_ids():
+    global stage
     # A separate instance scoped to this guest worker's threads and children.
     # No argv, environment, application data or raw trace leaves the VM.
+    stage = 'rpc-affinity'
     threads = {int(t.name) for t in Path(f'/proc/{worker.pid}/task').iterdir()}
     assert worker.pid in threads
+    assert all(os.sched_getaffinity(t) == {1} for t in threads)
+    stage = 'rpc-trace-setup'
     instance = Path('/sys/kernel/tracing/instances') / ('jewel-' + os.urandom(8).hex())
     instance.mkdir()
     try:
@@ -157,12 +206,17 @@ def rpc_ids():
         assert threads == {int(t.name) for t in Path(f'/proc/{worker.pid}/task').iterdir()}
         switch.write_text('1\n')
         try:
+            stage = 'rpc-reply'
             rpc('sandbox.open', reject=True, **params)
         finally:
             switch.write_text('0\n')
         return trace_ids((instance / 'trace').read_bytes(), threads), None
     finally:
-        instance.rmdir()
+        try:
+            instance.rmdir()
+        except OSError:
+            stage = 'rpc-trace-cleanup'
+            raise
 
 def audit_fields(message):
     if not re.match(rb'audit: type=1400 audit\(\d+\.\d+:\d+\): ', message):
@@ -205,6 +259,8 @@ def stage_matches(reason, err):
     return reason in stages and re.fullmatch(b'bwrap: ' + stages[reason] + rb': (?:Permission denied|Operation not permitted)\n', err) is not None
 
 def denial(probe):
+    global stage
+    phase = 'rpc' if probe is rpc_ids else 'reproduce'
     assert os.path.samefile('/proc/self/ns/pid', '/proc/1/ns/pid')
     assert Path('/sys/module/apparmor/parameters/enabled').read_text().strip() == 'Y'
     assert Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns').read_text().strip() == '1'
@@ -212,6 +268,7 @@ def denial(probe):
     try:
         os.lseek(fd, 0, os.SEEK_END)
         ids, err = probe()
+        stage = phase + '-audit'
         transitioned = False
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
@@ -226,19 +283,30 @@ def denial(probe):
             fields = audit_fields(message)
             if fields and fields.get(b'apparmor') == b'"AUDIT"' and namespace_request(fields, ids[0]):
                 transitioned = True
+                stage = phase + '-capability'
             reason = denial_reason(message, ids)
             if reason:
+                stage = phase + '-transition'
                 assert transitioned == (ids[1] is not None)
-                assert err is None or stage_matches(reason, err)
+                if err is not None:
+                    stage = 'reproduce-stderr'
+                    assert stage_matches(reason, err)
                 return reason
         raise SystemExit(1)
     finally:
         os.close(fd)
 
 def reproduce():
+    global stage
+    stage = 'reproduce-affinity'
+    os.sched_setaffinity(0, {2})
+    assert os.sched_getaffinity(0) == {2}
+    stage = 'reproduce-exit'
     # setpriv execs bwrap in place with the same credentials and no-new-privs.
     args = ['/usr/bin/setpriv', '--no-new-privs', '--clear-groups', '--reuid', str(uid), '--regid', str(gid),
-            bwrap, '--info-fd', '1', '--unshare-user', '--unshare-net', '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib',
+            bwrap, '--info-fd', '1', '--unshare-user', '--uid', '65534', '--gid', '65534', '--unshare-pid',
+            '--unshare-net', '--unshare-ipc', '--unshare-uts', '--cap-drop', 'ALL', '--die-with-parent',
+            '--new-session', '--clearenv', '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib',
             '--ro-bind', '/lib64', '/lib64', '--chdir', '/', '--', '/usr/bin/true']
     with subprocess.Popen(args, cwd=home, env={'LC_ALL': 'C'}, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
@@ -248,6 +316,7 @@ def reproduce():
             child.kill()
             raise
         assert child.returncode == 1 and err.startswith(b'bwrap: ')
+        stage = 'reproduce-pid'
         return probe_ids(child.pid, out), err
 '''
 
@@ -333,7 +402,7 @@ def execute(opened):
     inspected = False
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
-        result = rpc('exec.poll', **session)
+        result = rpc('exec.poll', until=deadline, **session)
         assert result['session_id'] == session['session_id'] and result['stderr'] == ''
         if result['status'] is not None:
             assert type(result['status']) is int and result['status'] == 0
@@ -350,6 +419,16 @@ def execute(opened):
 '''
 
 _VERIFY = r'''sequence = 0
+if codename == 'noble' and not ready:
+    stage = 'rpc-policy'
+    # Let the earlier parallel node.info probes leave printk's rate window.
+    # Never change sysctls, replay a failed operation or reuse a past denial.
+    interval = int(Path('/proc/sys/kernel/printk_ratelimit').read_text())
+    assert 0 <= interval <= 10
+    time.sleep(interval + .25)
+    stage = 'rpc-affinity'
+    os.sched_setaffinity(0, {1})
+    assert os.sched_getaffinity(0) == {1}
 stage = 'identity'
 with subprocess.Popen([node, 'worker'], stdin=-1, stdout=-1, text=True) as worker:
     assert rpc('worker.identity')['unprivileged'] is True
@@ -365,7 +444,10 @@ with subprocess.Popen([node, 'worker'], stdin=-1, stdout=-1, text=True) as worke
         stage = 'rpc-policy'
         reason = denial(rpc_ids)
         stage = 'reproduce-policy'
-        assert denial(reproduce) == reason
+        time.sleep(interval + .25)
+        independent = denial(reproduce)
+        stage = 'reproduce-mismatch'
+        assert independent == reason
         outcome = 'apparmor-denied'
     stage = 'cleanup'
     worker.stdin.close()
@@ -432,7 +514,7 @@ def verify(suite, ssh, boot_id, ready) -> str:
         outcome = 'ready'
     elif suite == 'native-noble':
         source += _APPARMOR
-        stages += ('rpc-policy', 'reproduce-policy')
+        stages += _POLICY_STAGES
         outcome = 'apparmor-denied'
     else:
         outcome = 'size-missing'

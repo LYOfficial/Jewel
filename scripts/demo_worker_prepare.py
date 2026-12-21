@@ -26,6 +26,8 @@ def check_probe(suite, receipt, server_id, pin, *, initial=False):
     assert all(same_json(server.get(k), v) for k, v in expected.items())
     assert same_json(server['last_probe']['node'], node)
     assert node['os'] == 'linux' and node['arch'] == 'x86_64' and same_json(node.get('job_deadline'), 1)
+    if suite == 'native-noble':
+        assert same_json(node.get('parallelism'), 1)
     ready = not initial and suite == 'native-noble' and same_json(node.get('job_sandbox'), 1)
     for feature in ('job_sandbox', 'job_env_pipe', 'agent_sandbox'):
         assert same_json(node.get(feature), int(ready))

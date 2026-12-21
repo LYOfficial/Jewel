@@ -310,8 +310,7 @@ function ServerCard({
   const busy = localBusy ?? (preparing ? "prepare" : upload && (upload.updating ? "apply" : "install"));
   const [update, setUpdate] = useState<NodeUpdate>();
   const [error, setError] = useFeedback();
-  const needsUpdate = prepareBlocked === "update" || (update && update.installed_sha256 !== update.bundled_sha256);
-  const canPrepare = eligible && !jobsReady && !needsUpdate && prepareBlocked !== "probe";
+  const canPrepare = eligible && !jobsReady && !prepareBlocked;
   async function probe(action: ProbeAction | "check" = "probe") {
     if (busy) return;
     const host = `${server.user}@${server.host}:${server.port}`;
@@ -340,14 +339,18 @@ function ServerCard({
         )
           throw new ApiError("node_check_invalid", 502);
         setUpdate(next);
-        if (prepareBlocked === "update" && next.installed_sha256 === next.bundled_sha256) setPrepareBlocked("probe");
+        // Discarding the displayed hashes must not clear a known mismatch.
+        // A successful probe alone can be from the old, still-running node.
+        if (next.installed_sha256 !== next.bundled_sha256) setPrepareBlocked("update");
+        else if (prepareBlocked === "update") setPrepareBlocked("probe");
       } else {
         const probe = await onProbe(action);
         setLatest({ probe, previousAt: server.probed_at, prepared: action === "prepare" });
-        setPrepareBlocked(undefined);
+        if (typeof action === "object" || (action === "probe" && prepareBlocked === "probe")) setPrepareBlocked(undefined);
         if (typeof action === "object") setUpdate({ ...action, installed_sha256: action.bundled_sha256 });
       }
     } catch (e) {
+      if (typeof action === "object") setPrepareBlocked("update");
       if (action === "prepare") {
         setLatest(undefined);
         if (e instanceof ApiError && e.code === "worker_prepare_update") setPrepareBlocked("update");
@@ -512,7 +515,9 @@ function ServerCard({
               {(!jobsReady || busy === "prepare") && (
                 <>
                   <p>
-                    {tr(needsUpdate ? "prepareWorkerUpdate" : prepareBlocked ? "prepareWorkerProbe" : "prepareWorkerHint")}
+                    {tr(
+                      prepareBlocked === "update" ? "prepareWorkerUpdate" : prepareBlocked ? "prepareWorkerProbe" : "prepareWorkerHint",
+                    )}
                   </p>
                   <button
                     type="button"

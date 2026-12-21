@@ -10,7 +10,79 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from demo_receipts import NODE_RESUME_OK
 from remote_contract import RemoteContract, SSH
+
+
+def resume_update(compose, post, host, update, apply, current, size, inode, backup):
+    # Only the trailing "demo" differs. Interrupt the actual receiver on the
+    # disposable worker and compare its partial file to the controller bundle.
+    assert host == 'sshd-worker' and size > 3 * 262144
+    prefix, partial = compose('jewel', 'sh', '-ec', '''
+        for n in 262144 262161; do head -c "$n" /usr/local/bin/jewel-node | sha256sum; done
+    ''').splitlines()
+    wrapper = '/usr/local/bin/head'
+    install = 'set -C; cat > "$1"; chmod 755 "$1"'
+    compose(host, 'sh', '-ec', install, 'sh', wrapper, data='''#!/bin/sh
+set -euC
+if [ "$#" = 2 ] && [ "$1" = -c ] && [ "$2" = 262144 ] &&
+   [ ! -f /proc/self/fd/0 ] && [ /proc/self/fd/1 -ef .jewel-upload-v1 ] &&
+   [ "$(stat -c %s .jewel-upload-v1)" = 262144 ]; then
+    /usr/bin/head -c 17
+    # Drain the remainder of the two-block window without acknowledging it.
+    drained=$(timeout 10 /usr/bin/head -c 524271 | wc -c)
+    test "$drained" -eq 524271
+    test "$(stat -c %s .jewel-upload-v1)" = 262161
+    : > "$HOME/.resume-cut"
+    exit 1
+fi
+exec /usr/bin/head "$@"
+''')
+    try:
+        failure = post(update, apply, 502, receipt=True)
+        assert failure == {'error': 'node_upload_incomplete'}
+        compose(host, 'test', '-f', '/home/jewel/.resume-cut')
+    finally:
+        compose(host, 'rm', '-f', wrapper, '/home/jewel/.resume-cut')
+    retained = compose(host, 'sh', '-ec', '''
+        cd /home/jewel/.jewel/bin
+        test ! -e "$1" && test ! -L "$1" || exit 1
+        test ! -e /home/jewel/.resume-first
+        test ! -L .jewel-node.stage-v1/candidate
+        test "$(stat -c '%U:%a' .jewel-node.stage-v1)" = jewel:700
+        test "$(stat -c '%U:%a:%h:%s' .jewel-upload-v1)" = jewel:600:2:262161
+        test .jewel-upload-v1 -ef .jewel-node.stage-v1/candidate
+        stat -c %i jewel-node
+        sha256sum jewel-node .jewel-upload-v1
+    ''', 'sh', backup, user='jewel')
+    assert retained.split() == [inode.strip(), apply['installed_sha256'], 'jewel-node',
+                                partial.split()[0], '.jewel-upload-v1']
+    checked = post(update, dict(action='check'), 200)
+    assert checked == dict(current, installed_sha256=apply['installed_sha256'])
+    confirmed = dict(action='apply', confirm=True, installed_sha256=checked['installed_sha256'],
+                     bundled_sha256=checked['bundled_sha256'])
+    # Ignore head reading a path or a regular file on stdin (hashing or
+    # copying the prefix). Snapshot the pin before the first SSH read.
+    compose(host, 'sh', '-ec', install, 'sh', wrapper, data='''#!/bin/sh
+set -euC
+if [ "$#" = 2 ] && [ "$1" = -c ] && [ ! -f /proc/self/fd/0 ] &&
+   [ /proc/self/fd/1 -ef .jewel-upload-v1 ] && [ ! -e "$HOME/.resume-first" ]; then
+    { stat -c %s .jewel-upload-v1; sha256sum .jewel-upload-v1; } > "$HOME/.resume-first"
+fi
+exec /usr/bin/head "$@"
+''')
+    try:
+        probe = post(update, confirmed, 200, receipt=True)
+        evidence = compose(host, 'sh', '-ec', '''
+            cd /home/jewel/.jewel/bin
+            test ! -e .jewel-node.stage-v1 && test ! -L .jewel-node.stage-v1 || exit 1
+            test ! -e .jewel-upload-v1 && test ! -L .jewel-upload-v1 || exit 1
+            cat /home/jewel/.resume-first
+        ''', user='jewel')
+        assert evidence.split() == ['262144', prefix.split()[0], '.jewel-upload-v1']
+        return probe
+    finally:
+        compose(host, 'rm', '-f', wrapper, '/home/jewel/.resume-first')
 
 
 def main(base, role, name, fingerprint):
@@ -419,7 +491,10 @@ exec /usr/bin/sha256sum "$@"
     assert post(update, apply, 409)['error'] == 'node_update_changed'
     compose(host, 'unlink', backup)
     assert compose(host, 'stat', '-c', '%i', node) == inode
-    probe = post(update, apply, 200, receipt=role == 'worker')
+    if role == 'worker':
+        probe = resume_update(compose, post, host, update, apply, current, size, inode, backup)
+    else:
+        probe = post(update, apply, 200)
     assert probe['server']['status'] == 'ready' and probe['node']['agent_runtime'] is True
     assert 'worker_checks' not in probe['node']
     assert compose(host, 'stat', '-c', '%a %U', node).strip() == '700 jewel'
@@ -427,6 +502,8 @@ exec /usr/bin/sha256sum "$@"
     assert compose(host, 'stat', '-c', '%i', backup) == inode
     assert compose(host, 'sha256sum', backup).split()[0] == previous
     assert compose(host, 'sha256sum', node).split()[0] == expected
+    if role == 'worker':
+        print(NODE_RESUME_OK, file=sys.stderr)
     post(update, apply, 409)
     assert post(update, dict(action='check'), 200) == current
     compose(host, 'unlink', backup)

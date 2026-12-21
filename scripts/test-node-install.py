@@ -45,6 +45,7 @@ printf '%s\\n' '{"id":1,"result":{"pid":1,"status":"ok"}}'
     stat.write_text('''#!/bin/sh
 if test "$1" != -f; then exec /usr/bin/stat "$@"; fi
 if test -e "$HOME/low"; then echo '262144 4096'; exit; fi
+if test -e "$HOME/suffix-only"; then echo '262272 4096'; exit; fi
 if test -e "$HOME/unknown"; then exit 1; fi
 if test -e "$HOME/drop"; then
     for candidate in ./.jewel-node.*/candidate; do
@@ -110,6 +111,113 @@ exec /usr/bin/timeout "$@"
     original = binary.stat().st_ino
     install(old, 73, None, admitted=False)
     assert binary.stat().st_ino == original and not slot.exists() and not pin.exists()
+
+    block = 262144
+    target = old + b'#' * (block - len(old)) + b'a' * block + b'b' * block
+    previous_digest = sha(old)
+
+    def header(expected=previous_digest):
+        return f'{sha(target)}\nresume-v1:{expected}\n{len(target)}\n'.encode()
+
+    def unchanged():
+        assert binary.stat().st_ino == original and binary.read_bytes() == old and not backup.exists()
+
+    def offer(prefix):
+        return f'resume {len(prefix)} {sha(prefix)}\n'.encode()
+
+    def refused(request, code, reply=b''):
+        result = subprocess.run(['sh', '-c', script], env=env, input=request, stdout=subprocess.PIPE, timeout=15)
+        assert result.returncode == code and result.stdout == reply, (result.returncode, result.stdout)
+        unchanged()
+
+    def update(code, *, prefix=b'', wire=None):
+        offset = 0
+        with subprocess.Popen(['sh', '-c', script], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+            p.stdin.write(header())
+            p.stdin.flush()
+            if prefix:
+                assert p.stdout.readline() == offer(prefix)
+                if sha(prefix) == sha(target[:len(prefix)]):
+                    offset = len(prefix)
+                p.stdin.write(f'{offset}\n'.encode())
+                p.stdin.flush()
+            assert p.stdout.readline() == b'ready\n'
+            assert stage.samefile(pin) and stage.read_bytes() == target[:offset]
+            receiving_inode = stage.stat().st_ino
+            unchanged()
+            payload = target[offset:] if wire is None else wire
+            dots = min((len(target) - offset - 1) // block, len(payload) // block)
+            assert p.communicate(payload, timeout=15)[0] == b'.' * dots
+            assert p.returncode == code, (p.returncode, code)
+        if code == 0:
+            assert binary.read_bytes() == target and binary.stat().st_mode & 0o7777 == 0o700
+            assert binary.stat().st_nlink == 1 and backup.stat().st_ino == original and backup.read_bytes() == old
+            backup.replace(binary)  # Restore the same inode for the next independent update.
+        unchanged()
+        if code == 80 and block <= offset + len(payload) < len(target):
+            assert slot.stat().st_mode & 0o7777 == 0o700 and not slot.is_symlink()
+            assert not stage.is_symlink() and not pin.is_symlink() and stage.samefile(pin)
+            assert stage.stat().st_ino == receiving_inode
+            assert stage.stat().st_nlink == 2 and stage.stat().st_mode & 0o7777 == 0o600
+            assert stage.read_bytes() == target[:offset] + payload
+        else:
+            assert not os.path.lexists(slot) and not os.path.lexists(pin)
+
+    # Only interrupted, opted-in updates with at least one block are retained.
+    first = target[:block]
+    install(target, 80, wire=first + b'tail')
+    unchanged()
+    refused(header(''), 74)
+    refused(header(sha(b'stale')), 75)
+    for broken in (first[:-1], target + b'x', target[:-1] + b'x'):
+        update(80, wire=broken)
+    update(80, wire=first + b'wrong tail')
+    # Verify ownership before disclosing a prefix. A wrong choice must never
+    # advance to ready or consume the existing evidence.
+    stage.chmod(0o644)
+    refused(header(), 78)
+    stage.chmod(0o600)
+    extra = folder / 'foreign-link'
+    os.link(pin, extra)
+    refused(header(), 78)
+    assert stage.samefile(extra) and pin.samefile(extra)
+    extra.unlink()
+    stage.unlink()
+    stage.symlink_to(pin)
+    refused(header(), 78)
+    assert stage.is_symlink() and pin.read_bytes() == first + b'wrong tail'
+    stage.unlink()
+    os.link(pin, stage)
+    # Keep an fd open to distinguish the original inode from a recreated
+    # slot, even if the filesystem would immediately recycle its number.
+    with stage.open('rb') as saved:
+        def preserved():
+            assert not stage.is_symlink() and not pin.is_symlink()
+            assert stage.samefile(pin) and os.path.samefile(pin, saved.fileno())
+            assert stage.stat().st_nlink == 2 and stage.stat().st_mode & 0o7777 == 0o600
+            assert stage.read_bytes() == first + b'wrong tail'
+
+        refused(header() + b'524288\n', 80, offer(first))
+        preserved()
+        refused(f'{sha(target)}\n\n{len(target)}\n'.encode(), 73)
+        preserved()
+        # The old inode remains allocated during the copy. Space for only
+        # the two missing blocks above the 1 GiB floor is insufficient.
+        (home / 'suffix-only').touch()
+        try:
+            refused(header() + f'{block}\n'.encode(), 76, offer(first))
+            preserved()
+        finally:
+            (home / 'suffix-only').unlink()
+    # Discard the partial tail twice. Only the newly received intermediate
+    # block earns a dot; the last full block still waits for EOF.
+    update(80, prefix=first, wire=target[block:2 * block] + b'bad tail')
+    update(0, prefix=target[:2 * block])
+    corrupt = b'x' + first[1:]
+    update(80, wire=corrupt)
+    update(0, prefix=corrupt)
+    print('Node resume: interrupted tails, unsafe evidence, 73/76 slot preservation, zero restart and publication OK')
+
     # Kill the installer during a real upload. Its writer inherits the lock
     # until the SSH input closes, even after the shell has been killed.
     data = old + b'#' * 65536

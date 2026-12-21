@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+use sha2::{Digest, Sha256};
 
 const DEADLINE: Duration = Duration::from_secs(15);
 
@@ -148,11 +149,63 @@ impl NodeSession {
     }
 }
 
+const BLOCK: usize = 256 * 1024;
+
 fn valid_sha256(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+// A receiver can offer at most one prefix before ready. Its digest is a hint:
+// only the controller's own bytes determine which part can be skipped.
+fn resume_offset(line: &[u8], binary: &[u8]) -> Option<usize> {
+    let (decimal, hash) = std::str::from_utf8(line)
+        .ok()?
+        .strip_prefix("resume ")?
+        .strip_suffix('\n')?
+        .split_once(' ')?;
+    let offset = decimal.parse::<usize>().ok()?;
+    if offset == 0
+        || offset >= binary.len()
+        || !offset.is_multiple_of(BLOCK)
+        || offset.to_string() != decimal
+        || !valid_sha256(hash)
+    {
+        return None;
+    }
+    Some(if hex::encode(Sha256::digest(&binary[..offset])) == hash {
+        offset
+    } else {
+        0
+    })
+}
+
+async fn admission_line(reader: &mut russh::ChannelReadHalf) -> Result<Vec<u8>, SshClientError> {
+    let mut line = Vec::new();
+    let mut eof = false;
+    while let Some(message) = reader.wait().await {
+        match message {
+            // OpenSSH can send EOF before the command's refusal status.
+            ChannelMsg::Eof => eof = true,
+            ChannelMsg::Data { data } => {
+                if eof || data.len() > 96 - line.len() {
+                    return Err(SshClientError::ResponseMismatch);
+                }
+                line.extend_from_slice(&data);
+                if line.contains(&b'\n') {
+                    return Ok(line);
+                }
+            }
+            ChannelMsg::ExitStatus { exit_status } if exit_status != 0 => {
+                return Err(SshClientError::RemoteExit(exit_status));
+            }
+            ChannelMsg::Failure | ChannelMsg::Close | ChannelMsg::ExitStatus { .. } => break,
+            _ => {}
+        }
+    }
+    Err(SshClientError::ChannelClosed)
 }
 
 impl NodeInstaller {
@@ -232,6 +285,19 @@ sha256sum jewel-node"#;
         expected: Option<&str>,
         mut progress: impl FnMut(usize),
     ) -> Result<(), SshClientError> {
+        self.install_with_receipts(digest, binary, expected, |_, received| progress(received))
+            .await
+    }
+
+    /// Report (verified prefix, cumulative confirmed bytes) only after ready.
+    /// A failed transfer does not guarantee that the worker kept those bytes.
+    pub async fn install_with_receipts(
+        self,
+        digest: &str,
+        binary: Vec<u8>,
+        expected: Option<&str>,
+        mut progress: impl FnMut(usize, usize),
+    ) -> Result<(), SshClientError> {
         if !valid_sha256(digest)
             || expected.is_some_and(|s| !valid_sha256(s) || s == digest)
             || !(1..=64 * 1024 * 1024).contains(&binary.len())
@@ -243,42 +309,42 @@ sha256sum jewel-node"#;
             let channel = self.session.channel_open_session().await?;
             channel.exec(true, INSTALL).await?;
             let (mut reader, writer) = channel.split();
+            let previous = expected
+                .map(|s| format!("resume-v1:{s}"))
+                .unwrap_or_default();
             writer
                 .data_bytes(Bytes::from(format!(
-                    "{digest}\n{}\n{}\n",
-                    expected.unwrap_or_default(),
+                    "{digest}\n{previous}\n{}\n",
                     binary.len()
                 )))
                 .await?;
             // Do not send the binary until the directory lock and capacity check
             // succeed. Otherwise a closed upload channel can hide a remote refusal.
-            let mut ready = b"ready\n".as_slice();
-            let admission = tokio::time::Instant::now() + DEADLINE;
-            while !ready.is_empty() {
-                match tokio::time::timeout_at(admission, reader.wait())
-                    .await
-                    .map_err(|_| SshClientError::Timeout)?
-                {
-                    Some(ChannelMsg::Data { data }) => {
-                        ready = ready
-                            .strip_prefix(data.as_ref())
-                            .ok_or(SshClientError::ResponseMismatch)?;
-                    }
-                    Some(ChannelMsg::ExitStatus { exit_status }) if exit_status != 0 => {
-                        return Err(SshClientError::RemoteExit(exit_status));
-                    }
-                    Some(
-                        ChannelMsg::Failure | ChannelMsg::Close | ChannelMsg::ExitStatus { .. },
-                    )
-                    | None => return Err(SshClientError::ChannelClosed),
-                    _ => {}
+            let offset = tokio::time::timeout(DEADLINE, async {
+                let first = admission_line(&mut reader).await?;
+                if first == b"ready\n" {
+                    return Ok(0);
                 }
+                let offset = expected
+                    .and_then(|_| resume_offset(&first, &binary))
+                    .ok_or(SshClientError::ResponseMismatch)?;
+                writer
+                    .data_bytes(Bytes::from(format!("{offset}\n")))
+                    .await?;
+                if admission_line(&mut reader).await? != b"ready\n" {
+                    return Err(SshClientError::ResponseMismatch);
+                }
+                Ok(offset)
+            })
+            .await
+            .map_err(|_| SshClientError::Timeout)??;
+            if offset > 0 {
+                progress(offset, offset);
             }
             // Keep at most two blocks ahead of the receiver. A slow TCP flush
             // must not strand megabytes ahead of a remote timeout or refusal.
-            const BLOCK: usize = 256 * 1024;
-            let mut remaining = Bytes::from(binary);
-            let total = remaining.len();
+            let total = binary.len();
+            let mut remaining = Bytes::from(binary).slice(offset..);
             let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(2);
             let send = async {
                 let mut sent = 0;
@@ -294,7 +360,7 @@ sha256sum jewel-node"#;
                 Ok::<(), SshClientError>(())
             };
             let receive = async {
-                let mut received = 0;
+                let mut received = offset;
                 let mut complete = Inspection::default();
                 // Allow for the final read, startup checks and possible rollback.
                 let next = || tokio::time::Instant::now() + Duration::from_secs(240);
@@ -310,7 +376,7 @@ sha256sum jewel-node"#;
                                 if byte != b'.' || received >= total {
                                     return Err(SshClientError::ResponseMismatch);
                                 }
-                                progress(received);
+                                progress(offset, received);
                                 deadline = next();
                                 if total - received > BLOCK {
                                     tx.try_send(())
@@ -490,6 +556,38 @@ impl Enrollment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_checks_local_prefix_and_never_skips_the_final_block() {
+        let binary = vec![7; 2 * BLOCK + 1];
+        let hash = hex::encode(Sha256::digest(&binary[..BLOCK]));
+        let check = |line: &str| resume_offset(line.as_bytes(), &binary);
+        assert_eq!(check(&format!("resume {BLOCK} {hash}\n")), Some(BLOCK));
+        let full = hex::encode(Sha256::digest(&binary[..2 * BLOCK]));
+        let offer = format!("resume {} {full}\n", 2 * BLOCK);
+        assert_eq!(check(&offer), Some(2 * BLOCK));
+        assert_eq!(resume_offset(offer.as_bytes(), &binary[..2 * BLOCK]), None);
+        assert_eq!(check(&format!("resume {BLOCK} {full}\n")), Some(0));
+        for offset in [
+            "0",
+            "1",
+            "0262144",
+            "+262144",
+            "262145",
+            "786432",
+            "18446744073709551616",
+        ] {
+            assert_eq!(check(&format!("resume {offset} {hash}\n")), None);
+        }
+        for bad in ["", " ", "\nready", "\r", "\nresume", "\0"] {
+            assert_eq!(check(&format!("resume {BLOCK} {hash}{bad}")), None);
+        }
+        assert_eq!(
+            check(&format!("resume {BLOCK} {}\n", hash.to_uppercase())),
+            None
+        );
+        assert_eq!(check(&format!("ready {BLOCK} {hash}\n")), None);
+    }
 
     #[test]
     fn worker_checks_only_accept_exact_flags() {

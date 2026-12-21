@@ -1702,10 +1702,12 @@ name = "jewel-ssh"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "hex",
  "jewel-node",
  "russh",
  "serde",
  "serde_json",
+ "sha2",
  "ssh-key",
  "thiserror",
  "tokio",

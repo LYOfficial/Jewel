@@ -614,11 +614,14 @@ async fn publish_node(
     };
     let server_id = id.clone();
     let operator = actor.clone();
-    let audit =
+    let audit_event =
         move |outcome: &str, arch: Option<&str>, digest: Option<&str>, previous: Option<&str>| {
             json!({"event":event, "server_id":server_id, "previous_sha256":previous,
-        "actor":actor,"arch":arch,"sha256":digest,"outcome":outcome})
-            .to_string()
+                "actor":actor,"arch":arch,"sha256":digest,"outcome":outcome})
+        };
+    let audit =
+        |outcome: &str, arch: Option<&str>, digest: Option<&str>, previous: Option<&str>| {
+            audit_event(outcome, arch, digest, previous).to_string()
         };
     if let Err(e) = store
         .admit_server_action(
@@ -738,9 +741,12 @@ async fn publish_node(
             let _slot = slot;
             let total = binary.len();
             guard.uploading(previous.is_some(), total);
+            let (mut reused, mut confirmed) = (0, 0);
             let (status, code) = match installer
-                .install_with_progress(&digest, binary, previous.as_deref(), |received| {
-                    guard.received(received)
+                .install_with_receipts(&digest, binary, previous.as_deref(), |prefix, received| {
+                    reused = prefix;
+                    confirmed = received;
+                    guard.received(received);
                 })
                 .await
             {
@@ -752,15 +758,19 @@ async fn publish_node(
                 }
                 Err(e) => install_error(e),
             };
-            if let Err(e) = store
-                .append_audit(&audit(
-                    code,
-                    Some(arch.name()),
-                    Some(&digest),
-                    previous.as_deref(),
-                ))
-                .await
-            {
+            let mut result =
+                audit_event(code, Some(arch.name()), Some(&digest), previous.as_deref());
+            if previous.is_some() {
+                // The last block has no separate acknowledgement. Only successful
+                // publication confirms it; the capability probe comes afterwards.
+                if status == StatusCode::OK {
+                    confirmed = total;
+                }
+                result["reused_bytes"] = reused.into();
+                result["confirmed_bytes"] = confirmed.into();
+                result["total_bytes"] = total.into();
+            }
+            if let Err(e) = store.append_audit(&result.to_string()).await {
                 return Err(store_error(e));
             }
             if status != StatusCode::OK {

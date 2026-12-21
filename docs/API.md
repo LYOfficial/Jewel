@@ -621,7 +621,11 @@ While an admitted upload is active, `GET /api/v1/servers` and the `servers`
 array in `/api/v1/bootstrap` include `node_upload` for the host manager and
 superadmin. Example: `{"updating":false,"received":262144,"total":9666104,"elapsed_seconds":39}`.
 Byte counts refer to the original executable, not compressed traffic. Intermediate
-counts acknowledge complete 256 KiB blocks at the receiver. `received == total`
+counts acknowledge complete 256 KiB blocks at the receiver. A new confirmed
+update can start with a nonzero count after both sides verify a retained prefix
+against the current bundled executable. An interrupted upload never triggers
+another apply. Check capabilities and compare both digests again before retrying.
+There is no client-supplied offset, file or prefix digest. `received == total`
 means publication succeeded and probing is in progress. The field is absent
 after completion or process restart; absence alone does not imply success.
 

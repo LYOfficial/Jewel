@@ -7,10 +7,12 @@ license.workspace = true
 
 [dependencies]
 bytes = "1.10"
+hex.workspace = true
 jewel-node = { path = "../jewel-node" }
 russh.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 ssh-key.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }

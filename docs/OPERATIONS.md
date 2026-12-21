@@ -2137,7 +2137,51 @@ before another update. Avoid simultaneous manual file changes.
 
 If the connection drops or the follow-up capability probe fails, check the
 digests and capabilities again. This separate probe does not undo a completed
-replacement. On the next confirmed install or update the directory lock also
+replacement. A dropped browser connection can leave the transfer running.
+Check progress and the final audit entry before taking any further action.
+If the installed digest already matches, investigate the probe instead of
+uploading again. Otherwise check connectivity and free space, verify the SSH
+fingerprint and both digests, then confirm the update again.
+After a mismatch or a failed update, the open server card keeps **Prepare
+worker** disabled. A successful capability probe alone could still be from
+the old version. Check for updates first. If the digests match, check
+capabilities again. A successful update includes its own probe. Reopening
+the page clears this local state; the controller always verifies the installed
+digest before preparing a worker.
+
+Only updates can resume. An interrupted transfer can leave one private,
+non-executable candidate under the SSH account, smaller than the executable
+(64 MiB maximum). On a newly confirmed update, Jewel checks the installed
+version under lock. It compares the SHA-256 of the complete 256 KiB blocks
+at the start of that candidate with the same bytes of its current bundle.
+A match allows Jewel to copy and verify the prefix locally on the worker
+using Linux `/proc/self/fd`, then send just the remaining bytes. A mismatch
+starts at zero. Allow space for the retained prefix, a full new copy and
+the 1 GiB reserve. Progress includes the verified prefix. Every update still
+requires the full executable digest and health checks. A partial file may
+be unavailable after an interruption, especially with older controllers.
+
+For a completed update attempt, an authorized operator can inspect the
+`server.update_node` result in a read-only audit snapshot. Match the server,
+actor, time and both digests to the `started` event. `reused_bytes` counts
+the verified prefix after the receiver confirms readiness. `confirmed_bytes`
+includes that prefix and subsequent block acknowledgements. It reaches
+`total_bytes` only on publication (`updated`), before the capability probe.
+For example, 262144 reused and 524288 confirmed means one more 256 KiB block
+was acknowledged. These counts cannot tell you how much data survived a
+disconnect. Missing counts (older records or failures before transfer) mean
+unknown. The web audit search exposes metadata only. If the outcome is
+unclear, recheck the installed digest before considering another update.
+
+In step 3 of the disposable Compose demo, the worker deliberately stops
+receiving after one full block plus 17 bytes. The test checks the failed
+receipt and unchanged executable, checks both digests again, then confirms
+another update. `SSH node resume:` records a 262161-byte partial file and a
+262144-byte verified prefix before the next SSH body read. It also requires
+successful installation, backup verification and staging cleanup. Never
+interrupt a production update to test this path.
+
+On the next confirmed install or update the directory lock also
 protects cleanup of an interrupted upload. Before checking free space Jewel
 matches `.jewel-node.stage-v1/candidate` to the external hard link
 `.jewel-upload-v1` in `~/.jewel/bin`. Unknown entries, unexpected candidate

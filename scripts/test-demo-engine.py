@@ -65,7 +65,8 @@ def check_guest():
     image = 'sha256:' + 'c' * 64
     sources = ['Fixture source: mock-llm public.ecr.aws', 'Fixture source: demo-engine mirror.gcr.io',
                'Fixture source: registry docker.io', 'Fixture source: pebble ghcr.io']
-    lines = [steps[0], *sources, *steps[1:3], receipts.SLOT_OK, *steps[3:7], receipts.ARTIFACT_QUOTA_OK, receipts.CHECK_PREVIEW_OK,
+    lines = [steps[0], *sources, *steps[1:3], receipts.NODE_RESUME_OK, receipts.SLOT_OK,
+             *steps[3:7], receipts.ARTIFACT_QUOTA_OK, receipts.CHECK_PREVIEW_OK,
              *steps[7:9], receipts.REGION_OK, steps[9], 'Verified controller image: ' + image,
              *['Deployment target: SSH, Git build and link OK'] * 2,
              'Git bundle resumed at 524288; bytes, estimated ms, observed ms: 1 2 3',
@@ -73,11 +74,16 @@ def check_guest():
              *steps[10:12], receipts.WORKSPACE_OK, steps[12], receipts.RECOVERY_OK, steps[13], receipts.REGISTRY_OK, receipts.DIGEST_OK,
              *steps[14:], receipts.PROXY_OK, receipts.SITES_OK, receipts.WORKERS_OK, 'E2E demo passed (16/16)']
 
-    def check(visible, *, accepted=False):
-        data = '\n'.join([*visible, MISSING + ' secret', MISSING.replace('config_missing', 'secret'),
+    def check(visible, *, accepted=False, obsolete=False):
+        supplied = visible.copy()
+        if obsolete:
+            supplied.insert(supplied.index(receipts.SLOT_OK),
+                            'SSH node resume: verified 262144-byte prefix before first SSH read, publication and cleanup OK')
+        data = '\n'.join([*supplied, MISSING + ' secret', MISSING.replace('config_missing', 'secret'),
                           MISSING.replace('exit=1', 'exit=42'), receipts.ARTIFACT_QUOTA_OK + ' secret',
                           receipts.CHECK_PREVIEW_OK + ' secret', receipts.WORKERS_OK + ' secret',
-                          receipts.SLOT_OK + ' secret', receipts.WORKSPACE_OK + ' secret', receipts.REGION_OK + ' secret',
+                          receipts.NODE_RESUME_OK + ' secret', receipts.SLOT_OK + ' secret',
+                          receipts.WORKSPACE_OK + ' secret', receipts.REGION_OK + ' secret',
                           sources[0] + ' secret', 'Fixture source: pebble docker.io',
                           'Fixture source: registry docker.io.invalid', 'Fixture source: private-name ghcr.io'])
         output = io.StringIO()
@@ -92,6 +98,8 @@ def check_guest():
         assert output.getvalue().splitlines() == visible
 
     check(lines, accepted=True)
+    # A manually seeded prefix does not prove a failed update can resume.
+    check([line for line in lines if line != receipts.NODE_RESUME_OK], obsolete=True)
     for source in sources:
         missing = [line for line in lines if line != source]
         check(missing)
@@ -104,7 +112,7 @@ def check_guest():
     check([*lines[:-1], receipts.PROXY_OK, lines[-1]])
     check([*lines[:-2], receipts.PROXY_OK, *lines[-2:]])
     check([*lines, lines[-1]])
-    for marker in (receipts.SLOT_OK, receipts.ARTIFACT_QUOTA_OK, receipts.CHECK_PREVIEW_OK,
+    for marker in (receipts.NODE_RESUME_OK, receipts.SLOT_OK, receipts.ARTIFACT_QUOTA_OK, receipts.CHECK_PREVIEW_OK,
                    receipts.REGION_OK, receipts.WORKSPACE_OK, receipts.SITES_OK, receipts.WORKERS_OK):
         missing = lines.copy()
         position = missing.index(marker)

@@ -2,7 +2,7 @@
 """Offline Chrome acceptance for preparing a worker from the server card.
 
 Requires JEWEL_TEST_BINARY with the current Web UI, OpenSSL, Playwright and
-Chrome. Only disposable probe data and the streamed installation are simulated.
+Chrome. Only disposable probe data and node/worker operations are simulated.
 JEWEL_UI_SCREENSHOTS optionally saves masked server cards.
 """
 import json
@@ -31,6 +31,7 @@ PIN = 'SHA256:' + 'D' * 42 + 'A'
 NAME = 'local-runner'
 PREPARE = '[data-prepare-worker]'
 PACKAGES = 'worker_prepare_packages'
+INTERRUPTIONS = ('node_transfer_interrupted', 'node_upload_incomplete')
 LANGUAGES = ('zh-CN', 'zh-TW', 'en')
 SIZES = ((1440, 900), (390, 844))
 
@@ -114,7 +115,7 @@ def layout(card, lang, phase):
                         mask=[card.locator('p').filter(has_text=PIN), card.get_by_text('root@127.0.0.1:')])
 
 
-def exercise(page, db, sink, token, lang, *, manager=False):
+def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
     m = json.loads((ROOT / 'web/src/i18n' / f'{lang}.json').read_text(encoding='utf8'))
     base = api.__globals__['base']
     bootstrap, pool = base + '/api/v1/bootstrap', base + '/api/v1/servers'
@@ -170,7 +171,7 @@ def exercise(page, db, sink, token, lang, *, manager=False):
         expect(card.get_by_text(m['noProbes'], exact=True)).to_be_visible()
         expect(button('checkCapabilities')).to_be_enabled()
 
-    def capabilities(stage):
+    def capabilities(stage, *, locked=False):
         node = sample(stage)['node']
         for label, flag in (('Bubblewrap', 'bubblewrap'), (m['nodeSandbox'], 'job_sandbox'),
                             (m['nodeDeadline'], 'job_deadline'), (m['nodeEnvPipe'], 'job_env_pipe')):
@@ -196,8 +197,11 @@ def exercise(page, db, sink, token, lang, *, manager=False):
         if blocked:
             expect(prepare).to_have_attribute('data-prepare-worker', SERVER)
             expect(prepare).to_have_accessible_name(m['prepareWorker'])
-            expect(prepare).to_be_enabled()
-            expect(card.get_by_text(m['prepareWorkerHint'], exact=True)).to_be_visible()
+            if locked:
+                expect(prepare).to_be_disabled()
+            else:
+                expect(prepare).to_be_enabled()
+                expect(card.get_by_text(m['prepareWorkerHint'], exact=True)).to_be_visible()
         else:
             expect(prepare).to_have_count(0)
 
@@ -235,6 +239,132 @@ def exercise(page, db, sink, token, lang, *, manager=False):
     prompt = m['confirmPrepareWorker'].format(host, PIN) + '\n\n' + m['prepareWorkerHint']
     assert all(word in prompt.lower() for word in (host, PIN.lower(), 'bubblewrap', 'util-linux', 'git', 'jewel-worker'))
     capabilities('missing')
+    if interruption:
+        update = f'{pool}/{SERVER}/node-update'
+        probe = f'{pool}/{SERVER}/probe'
+        check, apply, detect = map(button, ('checkNodeUpdate', 'applyNodeUpdate', 'checkCapabilities'))
+        hashes = dict(installed_sha256='a' * 64, bundled_sha256='b' * 64)
+        comparison = dict(arch='x86_64', **hashes)
+        confirmation = ('confirm', m['confirmNodeUpdate'].format(host))
+        calls = []
+
+        def send(control, url, body, result, status=200, *, stream=None):
+            # Each gesture authorizes one exact request. All retries and other writes hit guard().
+            def respond(route):
+                req = route.request
+                if (req.method != 'POST' or req.headers.get('authorization') != 'Bearer ' + token or
+                        req.headers.get('content-type') != 'application/json' or req.post_data_json != body or
+                        req.headers.get('x-jewel-node-receipt') != ('1' if stream else None)):
+                    return route.fallback()
+                calls.append(body.get('action', 'probe'))
+                if stream:
+                    return route.continue_(url=stream, headers={'content-type': 'text/plain'})
+                route.fulfill(status=status, json=result)
+
+            page.route(url, respond, times=1)
+            with page.expect_response(lambda r: r.request.method == 'POST') as response:
+                activate(control)
+            assert response.value.status == status
+            return response.value
+
+        def locked(hint='prepareWorkerUpdate'):
+            expect(check).to_be_enabled()
+            expect(detect).to_be_enabled()
+            expect(apply).to_have_count(0)
+            expect(prepare).to_be_disabled()
+            expect(card.get_by_text(m[hint], exact=True)).to_be_visible()
+            expect(card.get_by_text(m['prepareWorkerHint'], exact=True)).to_have_count(0)
+            if width == 1440:
+                button('editServer').focus()
+                page.keyboard.press('Tab')
+                expect(check).to_be_focused()
+            else:
+                prepare.evaluate("el => el.scrollIntoView({block:'center'})")
+                box = prepare.bounding_box()
+                page.touchscreen.tap(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+            assert dialogs == [confirmation] * 2 and not posts and not errors, errors
+
+        def manual_probe(stage):
+            data = sample(stage)
+            with page.expect_response(bootstrap) as refreshed:
+                send(detect, probe, {}, dict(server=dict(row, last_probe=data), **data))
+            assert refreshed.value.json()['servers'][0]['last_probe'] == sample('missing')
+            expect(detect).to_be_enabled()
+            expect(alert).to_have_count(0)
+
+        send(check, update, dict(action='check'), comparison)
+        for digest in hashes.values():
+            expect(card.get_by_text(digest, exact=True)).to_be_visible()
+        expect(prepare).to_be_disabled()
+        expect(card.get_by_text(m['prepareWorkerUpdate'], exact=True)).to_be_visible()
+        # Catch brief unlocks between the streamed receipt, bootstrap refresh and subsequent actions.
+        lock = card.evaluate_handle('''(card, selector) => {
+            let unlocked = false;
+            const observer = new MutationObserver(() => {
+                if (card.querySelector(selector + ':enabled')) unlocked = true;
+            });
+            observer.observe(card, {subtree: true, childList: true, attributeFilter: ['disabled']});
+            return () => { observer.disconnect(); return !unlocked; };
+        }''', PREPARE)
+        activate(apply)  # Cancel; the comparison remains usable, but consent is never retained.
+        expect(apply).to_be_enabled()
+        if width == 1440:
+            expect(apply).to_be_focused()
+        assert dialogs == [confirmation] and calls == ['check'] and not errors and not posts, errors
+
+        release = threading.Event()
+        path = '/' + str(uuid4())
+        envelope = dict(status=502, body=dict(error=interruption))
+        sink.pending[path] = release, envelope
+        try:
+            accept = True
+            admitted = send(apply, update, dict(action='apply', confirm=True, **hashes), envelope, 202,
+                            stream=f'http://127.0.0.1:{sink.server_port}{path}')
+            accept = False
+            assert admitted.headers['x-accel-buffering'] == 'no' and dialogs == [confirmation] * 2
+            expect(button('nodeUpdating')).to_be_disabled()
+            expect(detect).to_be_disabled()
+            expect(prepare).to_be_disabled()
+            expect(apply).to_have_count(0)
+            assert reads == ['GET'] and calls == ['check', 'apply'] and not errors, errors
+            with page.expect_response(bootstrap) as refreshed:
+                release.set()
+            assert admitted.json() == envelope and refreshed.value.status == 200
+        finally:
+            release.set()
+        expect(alert).to_have_text(m['errors'][interruption])
+        locked()
+        with page.expect_response(pool) as online:
+            page.evaluate("window.dispatchEvent(new Event('online'))")
+        assert online.value.status == 200 and online.value.request.method == 'GET'
+        locked()
+        layout(card, lang, interruption)
+        manual_probe('blocked')
+        capabilities('blocked', locked=True)
+        locked()
+        send(check, update, dict(action='check'), dict(error='node_binary_unavailable'), 503)
+        expect(alert).to_have_text(m['errors']['node_binary_unavailable'])
+        locked()
+        send(check, update, dict(action='check'), dict(comparison, installed_sha256=hashes['bundled_sha256']))
+        expect(card.get_by_text(m['nodeMatches'], exact=True)).to_be_visible()
+        expect(alert).to_have_count(0)
+        locked('prepareWorkerProbe')
+        assert lock.evaluate('finish => finish()'), 'Preparation enabled before the post-comparison probe'
+        lock.dispose()
+        manual_probe('size-supported')
+        capabilities('size-supported')
+        expect(apply).to_have_count(0)
+        if width == 1440:
+            button('editServer').focus()
+            page.keyboard.press('Tab')
+            expect(prepare).to_be_focused()
+        activate(prepare)  # Recovery still requires fresh explicit confirmation; dismiss it.
+        expect(prepare).to_be_enabled()
+        assert dialogs == [confirmation] * 2 + [('confirm', prompt)]
+        assert calls == ['check', 'apply', 'probe', 'check', 'check', 'probe'] and reads == ['GET'] * 4
+        assert not posts and not errors and not sink.pending, errors
+        return
+
     layout(card, lang, 'missing')
     if width == 1440:
         button('editServer').focus()
@@ -342,7 +472,8 @@ def run(browser, db, admin, listener, sink, markers):
         db.execute('''INSERT INTO servers(id,name,host,port,user,role,region,status,host_key_confirmed,host_key_fingerprint)
                       VALUES(?,?,'127.0.0.1',?,'root','trusted','local','ready',1,?)''',
                    (SERVER, NAME, listener.getsockname()[1], PIN))
-    for manager, token in ((False, admin), (True, member)):
+    admin_cases = [(False, admin, code) for code in (None, *INTERRUPTIONS)]
+    for manager, token, interruption in [*admin_cases, (True, member, None)]:
         if manager:
             # Trusted hosts are never visible to members. Use a granted worker with the same failed checks.
             with db:
@@ -357,10 +488,12 @@ def run(browser, db, admin, listener, sink, markers):
                                         storage_state=dict(cookies=[], origins=[dict(origin=base, localStorage=storage)]))
                 page.set_default_timeout(12000)
                 try:
-                    exercise(page, db, sink, token, lang, manager=manager)
+                    exercise(page, db, sink, token, lang, manager=manager, interruption=interruption)
                     assert not select.select([listener], [], [], 0)[0], 'Unexpected SSH connection'
                 finally:
                     page.context.close()
+    print('W29: 3 locales x keyboard/touch; 202 -> 502 node_transfer_interrupted / node_upload_incomplete; '
+          'probe and failed check stay locked; matching digests + manual probe unlock; cancel, 0 retries OK')
 
 
 if __name__ == '__main__':

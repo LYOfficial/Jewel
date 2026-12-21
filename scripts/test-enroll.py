@@ -92,19 +92,49 @@ exec /usr/bin/head "$@"
         compose(host, 'rm', '-f', wrapper, '/home/jewel/.resume-first')
 
 
+def simulate_old_node(compose, host, node, expected, *, offline=False):
+    # The stalled probe can still be executing this inode. Never append to a
+    # live ELF (ETXTBSY); publish a separate executable on the same filesystem.
+    compose(host, 'python3', '-I', '-c', '''
+from hashlib import sha256
+import os
+from pathlib import Path
+import stat
+import sys
+from tempfile import TemporaryDirectory
+
+node = Path(sys.argv[1])
+expected, suffix = sys.argv[2:]
+installed = node.lstat()
+assert stat.S_ISREG(installed.st_mode) and installed.st_nlink == 1
+assert 0 < installed.st_size <= 67108864 - len(suffix)
+data = node.read_bytes()
+assert sha256(data).hexdigest() == expected
+os.umask(0o077)
+with TemporaryDirectory(dir=node.parent) as directory:
+    old = Path(directory) / 'old'
+    with old.open('xb') as stream:
+        stream.write(data)
+        stream.write(suffix.encode('ascii'))
+    old.chmod(0o700)
+    assert os.path.samestat(installed, node.lstat())
+    if suffix == 'offline-test':
+        source = Path(directory) / 'source'
+        with source.open('xb') as stream:
+            stream.write(data)
+        # An existing source, including a dangling symlink, must win.
+        os.link(source, str(node) + '.offline')
+    old.replace(node)
+''', node, expected, 'offline-test' if offline else 'demo', user='jewel')
+
+
 def offline_update(compose, post, received, host, node, update, current, size):
-    # Only on this disposable, sandbox-blocked worker. Simulate host admin
-    # delivery by saving the verified executable *before* changing the old one.
+    # Only on this disposable, sandbox-blocked worker.
     assert host == 'sshd-worker' and size > 1048576
     source = node + '.offline'
-    inode = compose(host, 'stat', '-c', '%i', node).strip()
-    compose(host, 'sh', '-ec', '''
-        umask 077
-        set -C
-        cat "$1" > "$2"
-        printf offline-test >> "$1"
-    ''', 'sh', node, source, user='jewel')
     expected = current['bundled_sha256']
+    simulate_old_node(compose, host, node, expected, offline=True)
+    inode = compose(host, 'stat', '-c', '%i', node).strip()
     old = compose(host, 'sha256sum', node).split()[0]
     assert old != expected and compose(host, 'sha256sum', source).split()[0] == expected
     before = compose(host, 'stat', '-c', '%i %a %U %h', source).split()
@@ -493,7 +523,10 @@ fi
     post(update, apply, 409)
     assert compose(host, 'stat', '-c', '%i', node) == inode
     # Give the disposable node a distinct digest without changing its ELF program.
-    compose(host, 'sh', '-ec', 'printf demo >> "$1"', 'sh', node)
+    simulate_old_node(compose, host, node, expected)
+    replaced = compose(host, 'stat', '-c', '%i', node)
+    assert replaced != inode
+    inode = replaced
     previous = compose(host, 'sha256sum', node).split()[0]
     assert post(update, dict(action='check'), 200) == dict(current, installed_sha256=previous)
     post(update, apply, 409)

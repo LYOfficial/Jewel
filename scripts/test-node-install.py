@@ -2,10 +2,12 @@
 """Exercise the exact SSH install and prefix check commands in a private Linux home."""
 from contextlib import contextmanager
 import ctypes
+import errno
 import fcntl
 import hashlib
 import os
 from pathlib import Path
+import runpy
 import struct
 import subprocess
 import sys
@@ -59,6 +61,50 @@ def expect_publications(binary, count):
             changes.append(event)
         events = events[end:]
     assert changes == [moved_to] * count, changes
+
+
+def exercise_busy_fixture(folder):
+    simulate = runpy.run_path(str(Path(__file__).with_name('test-enroll.py')))['simulate_old_node']
+    node = folder / 'jewel-node'
+    source = folder / 'jewel-node.offline'
+    data = Path('/bin/cat').read_bytes() + bytes(1048576)
+
+    def compose(host, *args, user):
+        assert host == 'sshd-worker' and user == 'jewel' and args[:3] == ('python3', '-I', '-c')
+        subprocess.run(args, check=True, capture_output=True, timeout=10)
+
+    for offline in (False, True):
+        node.write_bytes(data)
+        node.chmod(0o700)
+        original = node.stat().st_ino
+        with subprocess.Popen([node], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            try:
+                with node.open('ab'):
+                    raise AssertionError('Expected a busy executable')
+            except OSError as error:
+                assert error.errno == errno.ETXTBSY
+            if offline:
+                source.symlink_to('missing')
+                try:
+                    simulate(compose, 'sshd-worker', str(node), sha(data), offline=True)
+                except subprocess.CalledProcessError as error:
+                    assert b'FileExistsError' in error.stderr
+                else:
+                    raise AssertionError('Unexpected replacement of existing offline source')
+                assert source.is_symlink() and node.stat().st_ino == original
+                source.unlink()
+            with expect_publications(node, 1):
+                simulate(compose, 'sshd-worker', str(node), sha(data), offline=offline)
+            assert node.stat().st_ino != original and node.stat().st_mode & 0o7777 == 0o700
+            assert node.read_bytes() == data + (b'offline-test' if offline else b'demo')
+            assert child.communicate(b'still running', timeout=5)[0] == b'still running' and child.returncode == 0
+        if offline:
+            assert source.read_bytes() == data and source.stat().st_nlink == 1
+            assert source.stat().st_mode & 0o7777 == 0o600
+            source.unlink()
+        node.unlink()
+        assert not list(folder.iterdir())
+    print('Node demo fixture: busy executable preserved, atomic replacement and offline source protection OK')
 
 
 def exercise(script, home):
@@ -555,4 +601,5 @@ fi
 if __name__ == '__main__':
     command = Path(sys.argv[1]).read_text() if len(sys.argv) > 1 else sys.stdin.read()
     with tempfile.TemporaryDirectory() as root:
+        exercise_busy_fixture(Path(root))
         exercise(command, Path(root))

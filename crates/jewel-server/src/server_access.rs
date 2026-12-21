@@ -541,7 +541,7 @@ pub(super) async fn authorize(
                 .await?
         }
         ["notifications", "read"] => write,
-        ["deployments", _] => !write,
+        ["deployments", _] | ["deployments", _, "sites"] => !write,
         ["status" | "openapi.json" | "bootstrap" | "models" | "servers" | "deployments" | "runs"
         | "notifications"] => !write,
         ["tasks" | "repositories" | "pull-requests"] => true,

@@ -5367,10 +5367,18 @@ async fn get_deployment(
     State(store): State<Store>,
     auth: server_access::Session,
     headers: HeaderMap,
+    axum::Extension(control): axum::Extension<proxy::Control>,
     Path(id): Path<String>,
 ) -> Result<Response, Response> {
     let item = store
-        .visible_deployment(&id, server_access::optional_session(&auth, &headers)?)
+        .visible_deployment_with_readers(
+            &id,
+            server_access::optional_session(&auth, &headers)?,
+            &proxy::reader_routes(&auth),
+            |host, generation, server, port| {
+                proxy::loaded_site(&control, host, generation, server, port).is_some()
+            },
+        )
         .await
         .map_err(store_error)?;
     Ok(private_json(item))

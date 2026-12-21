@@ -130,6 +130,17 @@ pub struct Proxy {
     pub health_root: Option<PathBuf>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub access: Vec<ProxyAccess>,
+    // A portable restore must not implicitly authorize disclosure on a new instance.
+    #[serde(skip_serializing)]
+    site_readers: Vec<SiteReader>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SiteReader {
+    user_id: String,
+    hostname: String,
+    generation: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -143,6 +154,44 @@ pub struct ProxyAccess {
 }
 
 impl Proxy {
+    fn validate_readers(&self, public: Option<&str>) -> Result<()> {
+        ensure!(
+            self.site_readers.len() <= 128,
+            "too many proxy.site_readers"
+        );
+        let canonical =
+            |id: &str| uuid::Uuid::parse_str(id).is_ok_and(|u| !u.is_nil() && u.to_string() == id);
+        let suffixes = self
+            .suffixes
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .collect::<Vec<_>>();
+        let mut grants = std::collections::BTreeSet::new();
+        for entry in &self.site_readers {
+            let host = &entry.hostname;
+            ensure!(
+                canonical(&entry.user_id)
+                    && canonical(&entry.generation)
+                    && jewel_proxy::validate_hostname(host).as_ref() == Ok(host)
+                    && jewel_proxy::is_allowed_suffix(host, &suffixes)
+                    && public
+                        .is_none_or(|name| !host.eq_ignore_ascii_case(name.trim_end_matches('.')))
+                    && grants.insert((&entry.user_id, host)),
+                "invalid or duplicate proxy.site_readers entry"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn reader_routes(&self, user_id: &str) -> Vec<(&str, &str)> {
+        self.site_readers
+            .iter()
+            .filter(|entry| self.enabled && entry.user_id == user_id)
+            .map(|entry| (entry.hostname.as_str(), entry.generation.as_str()))
+            .collect()
+    }
+
     pub fn access_lists(
         &self,
     ) -> Result<std::collections::HashMap<String, jewel_proxy::AccessList>> {
@@ -184,6 +233,7 @@ impl Default for Proxy {
             hsts_seconds: None,
             health_root: None,
             access: Vec::new(),
+            site_readers: Vec::new(),
         }
     }
 }
@@ -399,10 +449,9 @@ impl Settings {
             .map(reqwest::Url::parse)
             .transpose()
             .context("invalid http.public_base_url")?;
-        self.acme.validate_dns(
-            &self.proxy,
-            public.as_ref().and_then(reqwest::Url::host_str),
-        )?;
+        let public_host = public.as_ref().and_then(reqwest::Url::host_str);
+        self.proxy.validate_readers(public_host)?;
+        self.acme.validate_dns(&self.proxy, public_host)?;
         if let Some(url) = public {
             ensure!(
                 !url.host_str()
@@ -705,6 +754,57 @@ mod tests {
         for bad in ["0", "-1", "5", "1.5", "'private-value'"] {
             assert!(check_snapshot(&format!("[import]\nparallelism={bad}")).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn site_readers_are_local_exact_and_bounded() -> Result<()> {
+        let user = "3a33f816-60c7-47b8-a425-7eb39e46d024";
+        let generation = "ae2c9cdf-66cf-422f-8400-bdbd27c3e5f1";
+        let header = "[http]\npublic_base_url='https://forge.example.org'\n[proxy]\nenabled=true\nsuffixes='*.example.org'\n";
+        let entry = format!("[[proxy.site_readers]]\nuser_id='{user}'\nhostname='app.example.org'\ngeneration='{generation}'\n");
+        let text = format!("{header}{entry}");
+        let settings = parse(&text, &BTreeMap::new())?;
+        assert_eq!(
+            settings.proxy.reader_routes(user),
+            [("app.example.org", generation)]
+        );
+        assert!(settings.proxy.reader_routes(generation).is_empty());
+        let snapshot = toml::to_string(&settings)?;
+        for private in ["site_readers", user, generation, "app.example.org"] {
+            assert!(!snapshot.contains(private));
+        }
+        assert!(parse(&snapshot, &BTreeMap::new())?
+            .proxy
+            .reader_routes(user)
+            .is_empty());
+        let disabled = parse(
+            &text.replace("enabled=true", "enabled=false"),
+            &BTreeMap::new(),
+        )?;
+        assert!(disabled.proxy.reader_routes(user).is_empty());
+        for bad in [
+            text.replace(user, "admin"),
+            text.replace(user, &user.to_ascii_uppercase()),
+            text.replace(generation, "*"),
+            text.replace(generation, &uuid::Uuid::nil().to_string()),
+            text.replace("app.example.org", "*.example.org"),
+            text.replace("app.example.org", "APP.example.org"),
+            text.replace("app.example.org", "app.example.org."),
+            text.replace("app.example.org", "forge.example.org"),
+            text.replace("app.example.org", "other.example.net"),
+            format!("{text}admin=true"),
+            format!("{text}{}", entry.replace(generation, user)),
+        ] {
+            let err = check_snapshot(&bad).unwrap_err();
+            assert!(!format!("{err:#}").contains(user));
+        }
+        let grants = (0..128)
+            .map(|n| entry.replace("app.", &format!("app{n}.")))
+            .collect::<String>();
+        check_snapshot(&format!("{header}{grants}"))?;
+        assert!(check_snapshot(&format!("{text}{grants}")).is_err());
+        assert!(parse("", &BTreeMap::from([("proxy.site_readers".into(), entry)])).is_err());
         Ok(())
     }
 

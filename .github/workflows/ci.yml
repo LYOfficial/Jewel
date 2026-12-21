@@ -74,6 +74,8 @@ jobs:
         timeout-minutes: 4
       - run: python scripts/test-proxy-access.py
         timeout-minutes: 3
+      - run: python scripts/test-site-readers.py
+        timeout-minutes: 3
       - run: python scripts/test-web-feedback.py
       - run: python scripts/test-login-entry.py
         timeout-minutes: 3
@@ -132,6 +134,10 @@ jobs:
         timeout-minutes: 4
       - run: python scripts/test-import-parallel-grants.py
         timeout-minutes: 4
+      - run: python scripts/test-import-rate.py
+        timeout-minutes: 3
+      - run: python scripts/test-import-rate-web.py
+        timeout-minutes: 3
       - run: python scripts/test-backup.py
       - run: python scripts/test-git-ssh.py
       - run: cargo test --workspace --locked

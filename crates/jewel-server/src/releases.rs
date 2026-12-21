@@ -103,7 +103,9 @@ pub(super) async fn decide(
         )
         .await
     {
-        Ok(()) => get_deployment(State(store), auth, headers, Path(id)).await,
+        Ok(()) => {
+            get_deployment(State(store), auth, headers, axum::Extension(None), Path(id)).await
+        }
         Err(StoreError::Conflict) => Err(StatusCode::CONFLICT.into_response()),
         Err(e) => Err(store_error(e)),
     }
@@ -140,7 +142,9 @@ pub(super) async fn inspect(
         .close_interrupted_release(&id, session, &body.server_id, &body.revision, &body.reason)
         .await
     {
-        Ok(()) => get_deployment(State(store), auth, headers, Path(id)).await,
+        Ok(()) => {
+            get_deployment(State(store), auth, headers, axum::Extension(None), Path(id)).await
+        }
         Err(StoreError::Conflict) => Err(StatusCode::CONFLICT.into_response()),
         Err(e) => Err(store_error(e)),
     }

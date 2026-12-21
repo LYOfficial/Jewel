@@ -33,6 +33,290 @@ async fn fixture(path: &Path) -> Result<(Store, String), StoreError> {
     Ok((store, session))
 }
 
+async fn reader_fixture(path: &Path) -> Result<(Store, String, String), StoreError> {
+    let (store, admin) = fixture(path).await?;
+    sqlx::raw_sql(
+        "INSERT INTO users(id,username,display_name) VALUES('m','member','Member'),('o','other','Other');
+         INSERT INTO auth_accounts(user_id,password_hash,must_change_password) VALUES('m','test',0),('o','test',0);
+         UPDATE repositories SET owner='member';
+         INSERT INTO server_grants(server_id,user_id,manage,operate,can_use,deploy)
+             VALUES('s','m',0,0,0,1),('s','o',0,1,0,1);
+         UPDATE proxy_hosts SET certificate=x'01',expires=unixepoch()+3600,
+             generation=CASE hostname WHEN 'app.test' THEN 'app-gen' ELSE 'other-gen' END;",
+    )
+    .execute(store.pool())
+    .await?;
+    let member = store.issue_password_session("m", "test").await?;
+    Ok((store, admin, member))
+}
+
+const READERS: &[(&str, &str)] = &[("app.test", "app-gen")];
+
+fn loaded(host: &str, _: &str, server: &str, port: u16) -> bool {
+    host == "app.test" && server == "s" && port == 8080
+}
+
+// For a visible deployment, the detail hint and the explicit read must agree.
+async fn check_reader(
+    store: &Store,
+    session: &str,
+    readers: &[(&str, &str)],
+    allowed: bool,
+) -> Result<(), StoreError> {
+    let detail = store
+        .visible_deployment_with_readers("d", Some(session), readers, loaded)
+        .await?;
+    assert_eq!(detail.site_reader, allowed);
+    let json = serde_json::to_value(detail).unwrap();
+    assert_eq!(
+        json.get("site_reader"),
+        allowed.then_some(&serde_json::Value::Bool(true))
+    );
+    let result = store
+        .deployment_sites_with_readers(session, "d", readers)
+        .await;
+    if allowed {
+        let (target, routes) = result?;
+        assert_eq!(target.id, "d");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].hostname, "app.test");
+        assert_eq!(routes[0].generation, readers[0].1);
+    } else {
+        assert!(matches!(result, Err(StoreError::Forbidden)));
+    }
+    Ok(())
+}
+
+async fn check_invalid_session(store: &Store, token: &str) {
+    assert!(matches!(
+        store
+            .visible_deployment_with_readers("d", Some(token), READERS, loaded)
+            .await,
+        Err(StoreError::Forbidden)
+    ));
+    assert!(matches!(
+        store
+            .deployment_sites_with_readers(token, "d", READERS)
+            .await,
+        Err(StoreError::Forbidden)
+    ));
+}
+
+#[tokio::test]
+async fn deployment_sites_binds_reader_to_actor_and_personal_run() -> Result<(), StoreError> {
+    let path = std::env::temp_dir().join(format!("proxy-{}.db", uuid::Uuid::now_v7()));
+    let (store, admin, member) = reader_fixture(&path).await?;
+    let other = store.issue_password_session("o", "test").await?;
+    with_request_actor("m".into(), async {
+        check_reader(&store, &member, READERS, true).await?;
+        let unavailable = store
+            .visible_deployment_with_readers("d", Some(&member), READERS, |_, _, _, _| false)
+            .await?;
+        assert!(!unavailable.site_reader);
+        assert!(
+            !store
+                .visible_deployment("d", Some(&member))
+                .await?
+                .site_reader
+        );
+        assert!(matches!(
+            store.deployment_sites(&member, "d").await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store.proxy_snapshot(&member).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            store
+                .deployment_sites_with_readers(&member, "missing", READERS)
+                .await,
+            Err(StoreError::Forbidden)
+        ));
+        Ok::<_, StoreError>(())
+    })
+    .await?;
+    // The other operator can see the deployment but does not own its run.
+    with_request_actor("o".into(), check_reader(&store, &other, READERS, false)).await?;
+    for (actor, session) in [("a", Some(admin.as_str())), ("api-token", None)] {
+        let detail = with_request_actor(
+            actor.into(),
+            store.visible_deployment_with_readers("d", session, READERS, loaded),
+        )
+        .await?;
+        assert!(serde_json::to_value(detail)
+            .unwrap()
+            .get("site_reader")
+            .is_none());
+    }
+    let (_, routes) = with_request_actor(
+        "a".into(),
+        store.deployment_sites_with_readers(&admin, "d", READERS),
+    )
+    .await?;
+    assert_eq!(routes.len(), 2);
+    for (actor, token) in [
+        ("o", &member),
+        ("m", &other),
+        ("m", &admin),
+        ("api-token", &member),
+    ] {
+        with_request_actor(actor.into(), check_invalid_session(&store, token)).await;
+    }
+    for change in [
+        "UPDATE auth_accounts SET must_change_password=1 WHERE user_id='m'",
+        "UPDATE auth_accounts SET must_change_password=0; UPDATE auth_sessions SET expires_at=CURRENT_TIMESTAMP WHERE user_id='m'",
+        "DELETE FROM auth_sessions WHERE user_id='m'",
+    ] {
+        sqlx::raw_sql(change).execute(store.pool()).await?;
+        with_request_actor("m".into(), check_invalid_session(&store, &member)).await;
+    }
+    store.pool.close().await;
+    crate::remove_fixture_files(path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deployment_sites_rechecks_reader_grants_and_target() -> Result<(), StoreError> {
+    let path = std::env::temp_dir().join(format!("proxy-{}.db", uuid::Uuid::now_v7()));
+    let (store, _, member) = reader_fixture(&path).await?;
+    let check =
+        |allowed| with_request_actor("m".into(), check_reader(&store, &member, READERS, allowed));
+    check(true).await?;
+    for change in [
+        "UPDATE server_grants SET deploy=0,operate=1 WHERE user_id='m'",
+        "UPDATE server_grants SET operate=0,manage=1 WHERE user_id='m'",
+        "INSERT INTO servers(id,name,host,port,user,role,region,status,host_key_confirmed)
+             VALUES('s2','other','localhost',23,'user','deploy','local','ready',1);
+         INSERT INTO server_grants(server_id,user_id,manage,operate,can_use,deploy) VALUES('s2','m',0,0,0,1)",
+        "UPDATE server_grants SET deploy=1; UPDATE repositories SET owner='other'",
+        "UPDATE repositories SET owner='member'; UPDATE servers SET status='degraded'",
+        "UPDATE servers SET status='ready'; UPDATE run_releases SET server_id='s2'",
+        "UPDATE run_releases SET server_id='s'; UPDATE runs SET state='NeedsHuman'",
+        "UPDATE runs SET state='Succeeded'; INSERT INTO deployments(id,run_id,server_id,revision,state,health)
+             VALUES('new','run','s','b','verifying','pending')",
+        "UPDATE deployments SET state='rolled_back',rollback_revision='wrong' WHERE id='new'",
+    ] {
+        sqlx::raw_sql(change).execute(store.pool()).await?;
+        check(false).await?;
+    }
+    sqlx::query("UPDATE deployments SET rollback_revision='a' WHERE id='new'")
+        .execute(store.pool())
+        .await?;
+    check(true).await?;
+    sqlx::query("DELETE FROM server_grants WHERE user_id='m'")
+        .execute(store.pool())
+        .await?;
+    assert!(matches!(
+        with_request_actor(
+            "m".into(),
+            store.visible_deployment_with_readers("d", Some(&member), READERS, loaded)
+        )
+        .await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        with_request_actor(
+            "m".into(),
+            store.deployment_sites_with_readers(&member, "d", READERS)
+        )
+        .await,
+        Err(StoreError::Forbidden)
+    ));
+    store.pool.close().await;
+    crate::remove_fixture_files(path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deployment_sites_requires_exact_reader_pair_and_live_tls() -> Result<(), StoreError> {
+    let path = std::env::temp_dir().join(format!("proxy-{}.db", uuid::Uuid::now_v7()));
+    let (store, admin, member) = reader_fixture(&path).await?;
+    for readers in [
+        &[][..],
+        &[("APP.test", "app-gen")][..],
+        &[("app.test", "APP-gen")][..],
+        &[("app.test", "other-gen"), ("other.test", "app-gen")][..],
+    ] {
+        with_request_actor("m".into(), check_reader(&store, &member, readers, false)).await?;
+    }
+    for change in [
+        "UPDATE proxy_hosts SET certificate=NULL WHERE hostname='app.test'",
+        "UPDATE proxy_hosts SET certificate=x'' WHERE hostname='app.test'",
+        "UPDATE proxy_hosts SET certificate=x'01',expires=unixepoch() WHERE hostname='app.test'",
+        "UPDATE proxy_hosts SET expires=unixepoch()+3600,source='none' WHERE hostname='app.test'",
+    ] {
+        sqlx::query(change).execute(store.pool()).await?;
+        with_request_actor("m".into(), check_reader(&store, &member, READERS, false)).await?;
+    }
+    sqlx::query("UPDATE proxy_hosts SET source='custom' WHERE hostname='app.test'")
+        .execute(store.pool())
+        .await?;
+    with_request_actor("m".into(), check_reader(&store, &member, READERS, true)).await?;
+    let mut generation = "app-gen".to_string();
+    for action in ["disable", "enable"] {
+        with_request_actor(
+            "a".into(),
+            store.change_proxy(&admin, "app.test", &generation, action),
+        )
+        .await?;
+        with_request_actor("m".into(), check_reader(&store, &member, READERS, false)).await?;
+        generation = store.proxy_routes().await?.remove(0).generation;
+        let updated = [("app.test", generation.as_str())];
+        with_request_actor(
+            "m".into(),
+            check_reader(&store, &member, &updated, action == "enable"),
+        )
+        .await?;
+    }
+    store.pool.close().await;
+    crate::remove_fixture_files(path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deployment_sites_requires_new_approval_after_advance() -> Result<(), StoreError> {
+    let path = std::env::temp_dir().join(format!("proxy-{}.db", uuid::Uuid::now_v7()));
+    let (store, _, member) = reader_fixture(&path).await?;
+    with_request_actor("m".into(), check_reader(&store, &member, READERS, true)).await?;
+    let mut tx = store.pool.begin().await?;
+    sqlx::raw_sql(
+        "INSERT INTO runs(id,task_id,state) VALUES('next','task','Succeeded');
+         INSERT INTO deployments(id,run_id,server_id,revision,state,health)
+             VALUES('new','next','s','b','succeeded','healthy');
+         INSERT INTO run_releases(run_id,server_id,deployment_id,config_digest,phase)
+             VALUES('next','s','new','digest','finished');",
+    )
+    .execute(&mut *tx)
+    .await?;
+    advance(&mut tx, "new", "s").await?;
+    tx.commit().await?;
+    let route = store.proxy_routes().await?.remove(0);
+    let updated = [(route.hostname.as_str(), route.generation.as_str())];
+    with_request_actor("m".into(), async {
+        check_reader(&store, &member, READERS, false).await?;
+        for (readers, allowed) in [(READERS, false), (&updated[..], true)] {
+            let detail = store
+                .visible_deployment_with_readers("new", Some(&member), readers, loaded)
+                .await?;
+            assert_eq!(detail.site_reader, allowed);
+            let result = store
+                .deployment_sites_with_readers(&member, "new", readers)
+                .await;
+            if allowed {
+                assert_eq!(result?.1.len(), 1);
+            } else {
+                assert!(matches!(result, Err(StoreError::Forbidden)));
+            }
+        }
+        Ok::<_, StoreError>(())
+    })
+    .await?;
+    store.pool.close().await;
+    crate::remove_fixture_files(path);
+    Ok(())
+}
+
 #[tokio::test]
 async fn deployment_sites_filters_tls_routes_by_deployment() -> Result<(), StoreError> {
     let path = std::env::temp_dir().join(format!("proxy-{}.db", uuid::Uuid::now_v7()));

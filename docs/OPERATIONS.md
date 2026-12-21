@@ -631,7 +631,7 @@ On the next request the shared balance includes all earlier attempts and pending
 ### Use an OpenAI Responses model
 
 1. In **Models → Add model**, enter a new profile name, model ID, the provider's HTTPS base URL (for example `https://api.openai.com/v1`) and its key. Select **OpenAI Responses**. Check the scope before saving. A profile with this label saved by an older release stays inactive; register a new name after upgrading.
-2. Test a single function call. The probe sends a fixed challenge and never executes the answer. The separate context check reads advertised limits. Both share a 30-second cooldown. Review provider billing and retention terms: `store: false` requests stateless generation, and the provider still receives the supplied conversation and tool history.
+2. As a human superadmin, select a test on the model card. The tool test never executes the returned call. **Image recognition** sends a generated six-color chart and asks for the order of the colors. A pass applies only to this test; Agent runs still accept text and one function call per turn. The context check reads advertised limits. The three tests share a 30-second cooldown per profile. Check the result and usage before retrying manually. Tests may incur charges outside the Run budget. Review provider billing and retention terms: `store: false` requests stateless generation, and the provider still receives the supplied inputs.
 3. Set the per-Run spending limit before using a paid model. In **Repository → Settings → Agent models**, choose the coder, save, reload and check the model in the new task preview. Use a model that supports non-streaming text and one function call per turn without saved response IDs. Verify the committed diff and usage before approving work.
 4. Before downgrading, finish active Runs and rebind to a supported profile. Older versions cannot issue or use gateway credentials for Responses. A change of repository bindings only affects new Runs.
 
@@ -1163,6 +1163,25 @@ selection order; the job cursor describes only the most recent step. A
 cancel stops unfinished work and keeps committed repositories. If actual
 sizes exceed the batch estimate, the first transfer that cannot fit fails
 with `import_size_limit`. Which repository finishes first is unspecified.
+
+If GitHub or Gitee limits requests for issues, pull requests or comments,
+open the import report to see each affected destination and the earliest
+next attempt in local time. A waiting repository keeps its parallel slot.
+Other active repositories can continue. Jewel saves the deadline in SQLite
+and checks it before contacting that source after a restart. Cached history
+pages are reused. A restart rechecks the provider account and source before
+continuing. Keep the server clock synchronized. Older binaries ignore the
+deadline, so finish or cancel active imports before downgrading.
+
+HTTP 429 or 403 with a valid `Retry-After` or zero remaining quota can
+trigger a wait. Jewel reads `Retry-After` in seconds or HTTP date format,
+and `X-RateLimit-Reset` in Unix seconds. With zero quota it honors the later
+deadline. Without a usable time the delays are 2, 4 and 8 seconds. Stored
+deadlines round up to the next second. A delay above one day or exhaustion
+of the four request attempts in a page read fails the item. A restart starts
+a new read, still subject to the original job timeout. A job can time out
+before the indicated retry. Cancelling discards pending retries. Discovery,
+preview, account checks and Git transfers do not create history retry records.
 
 `JEWEL_IMPORT_MAX_MIB` (1024) limits the declared and staged Git size;
 `JEWEL_IMPORT_BATCH_MIB` (4096) limits both the batch estimate and the sum
@@ -2080,6 +2099,19 @@ without a login still need the `JEWEL_SSH_PRIVATE_KEY` file on the forge.
 To check a published application, sign in as a human superadmin, open its successful managed deployment and expand **Published apps**. Compare the revision and full hostname before opening a new tab. Configure public HTTPS on port 443, DNS and a certificate chain trusted by the browser. The listing checks the loaded route without testing public reachability. The application can still require its own sign-in or reject the client's address. Keep application and console cookies host-only.
 
 Refresh the list after a release or certificate change. Links expire within 60 seconds, or sooner at certificate expiry. If the list is empty, check proxy enablement, domain approval, TLS and the loaded generation. If the deployment is unavailable, check the active release and any interrupted execution on that server. Resolve uncertain state through the deployment journal and verify a new managed release before relying on a link.
+
+To let a member see one link, first confirm they own the personal Run and already have `deploy` on the target server. This permission allows deployment: **do not grant it solely to show a link**. `operate` or `manage` alone does not qualify. As a human superadmin, verify the member's ID in `GET /api/v1/servers/{id}/permissions` and the active route's `hostname` and `generation` in `GET /api/v1/proxy`. Put the following entry in the local `jewel.toml`, replacing both placeholders, then restart Jewel and reopen the deployment as that member.
+
+```toml
+[[proxy.site_readers]]
+user_id = "<member UUID>"
+hostname = "api.apps.example.org"
+generation = "<approved route generation UUID>"
+```
+
+The list defaults to empty. Use lowercase hyphenated nonzero UUIDs and a canonical application hostname under `proxy.suffixes`. The console hostname, wildcards, duplicate user/hostname pairs and more than 128 entries are rejected. Each entry discloses one link in **Published apps**. Application sign-in, network rules and proxy administration are unchanged. A new release that moves the route, a disable/enable cycle or a new approval changes the generation. Review the new application before replacing the entry. A certificate renewal on the same generation does not require a new entry.
+
+To withdraw disclosure, remove the entry and restart. Revoking deploy permission also blocks the next lookup. Previously disclosed hostnames cannot be recalled; use the application or network policy to revoke access. Portable configuration snapshots omit the list. Review any existing local configuration before restoring a database or starting an older version; remove the entries before downgrading.
 
 The application proxy is off by default. It has its own listeners, separate from the forge. Set `JEWEL_PUBLIC_BASE_URL` to the forge URL, provide a stable `JEWEL_MASTER_KEY`, and allow SSH forwarding to the intended loopback port on the pinned deployment node. Example Compose override for the Jewel service:
 

@@ -37,6 +37,13 @@ domain_rps = 0
 # allow = ["127.0.0.1/32", "::1/128", "192.0.2.0/24"]
 # deny = ["192.0.2.5/32"]
 
+# Optional: disclose one approved HTTPS link to its personal Run owner with
+# deploy permission. Replace both UUIDs. Reauthorize after a route change.
+# [[proxy.site_readers]]
+# user_id = "<member UUID>"
+# hostname = "api.apps.example.org"
+# generation = "<approved route generation UUID>"
+
 [acme]
 agree_tos = false
 # directory = "https://acme-staging-v02.api.letsencrypt.org/directory"

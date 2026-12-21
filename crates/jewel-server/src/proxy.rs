@@ -524,7 +524,31 @@ struct DeploymentSites {
     items: Vec<DeploymentSite>,
 }
 
-/// List loaded, approved HTTPS domains for the current release as a human superadmin.
+pub(super) fn reader_routes(auth: &server_access::Session) -> Vec<(&'static str, &'static str)> {
+    server_access::member(auth)
+        .map(|member| config::get().proxy.reader_routes(&member.user.id))
+        .unwrap_or_default()
+}
+
+pub(super) fn loaded_site(
+    control: &Control,
+    host: &str,
+    generation: &str,
+    server: &str,
+    port: u16,
+) -> Option<i64> {
+    let manager = control.as_ref()?;
+    if validate_hostname(host).ok()? != host || !manager.allowed(host, port) {
+        return None;
+    }
+    manager
+        .engine
+        .tls_expiry(host, generation, server, port)
+        .filter(|expiry| *expiry > jiff::Timestamp::now().as_second())
+}
+
+/// List loaded, approved HTTPS domains for the current release. A member needs
+/// a personal Run, deploy permission and an exact local grant for each generation.
 /// This snapshot neither probes the application nor grants access to it.
 #[utoipa::path(get, path = "/api/v1/deployments/{id}/sites", tag = "Proxy",
     responses((status = 200, body = DeploymentSites),
@@ -536,29 +560,31 @@ pub(super) async fn deployment_sites(
     Extension(control): Extension<Control>,
     Path(id): Path<String>,
 ) -> Result<Response, Response> {
-    let session = server_access::admin(&auth, &headers)?;
+    let session = server_access::member_session(&auth, &headers)?;
     let (target, routes) = store
-        .deployment_sites(session, &id)
+        .deployment_sites_with_readers(session, &id, &reader_routes(&auth))
         .await
         .map_err(store_error)?;
     let now = jiff::Timestamp::now().as_second();
-    let items = routes
+    let items: Vec<_> = routes
         .into_iter()
         .filter_map(|route| {
-            let manager = control.as_ref()?;
             let port = u16::try_from(route.port).ok()?;
-            let hostname = validate_hostname(&route.hostname).ok()?;
-            if hostname != route.hostname || !manager.allowed(&hostname, port) {
-                return None;
-            }
-            let loaded =
-                manager
-                    .engine
-                    .tls_expiry(&hostname, &route.generation, &target.server_id, port)?;
+            let hostname = route.hostname;
+            let loaded = loaded_site(
+                &control,
+                &hostname,
+                &route.generation,
+                &target.server_id,
+                port,
+            )?;
             let expires = loaded.min(route.expires?);
             (expires > now).then_some(DeploymentSite { hostname, expires })
         })
         .collect();
+    if items.is_empty() && server_access::member(&auth).is_some() {
+        return Err(store_error(StoreError::Forbidden));
+    }
     Ok(private_json(DeploymentSites {
         deployment_id: target.id,
         run_id: target.run_id,

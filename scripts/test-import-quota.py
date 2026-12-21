@@ -44,7 +44,7 @@ def remaining(seconds):
 class Forge(BaseForge):
     sizes = {'writer/one': 640, 'team/two': 384}
     gate = None
-    retry_after = 90
+    retry_after = 4  # Exercise the persisted wait and still see a retry within 20s.
     pause = True
     fetches = []
     limited = threading.Event()
@@ -349,7 +349,7 @@ def check_unknown(directory, admin, seed, used):
 
 def cleanup(directory):
     with closing(sqlite3.connect(directory / 'jewel.db')) as db:
-        for table in ('import_queue', 'import_grants', 'import_pages', 'import_installs'):
+        for table in ('import_queue', 'import_grants', 'import_pages', 'import_installs', 'import_rate_limits'):
             assert not db.execute('SELECT 1 FROM ' + table).fetchall(), table
         assert not db.execute('PRAGMA foreign_key_check').fetchall()
     assert not list((directory / 'imports').glob('*'))

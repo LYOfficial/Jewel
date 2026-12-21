@@ -71,7 +71,8 @@ class Forge(imports['Forge']):
         # neither source is fetched twice, including the out-of-order success.
         if self.path.startswith('/repos/writer/one/pulls?') and self.batch.pause:
             self.send_response(429)
-            self.send_header('Retry-After', '90')
+            # The retry deadline now survives restart. Keep it inside the 20s test budget.
+            self.send_header('Retry-After', '4')
             self.end_headers()
             self.batch.limited.set()
             return

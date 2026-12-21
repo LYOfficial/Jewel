@@ -2,8 +2,10 @@
 """Offline deployment-site acceptance with Chrome, Playwright and a disposable Jewel.
 
 JEWEL_TEST_BINARY should include the current UI. JEWEL_UI_SCREENSHOTS optionally
-saves deployment details. Only the site listings and destination pages are synthetic.
+saves deployment details. Only the optional site_reader field, site listings and
+destination pages are synthetic. The TLS test covers actual grants and domains.
 """
+import json
 import os
 import re
 import runpy
@@ -29,6 +31,7 @@ APP = 'app.delivery.test'
 LONG = 'release-' + 'x' * 55 + '.blue-green.delivery.test'
 OTHER = 'replacement.delivery.test'
 DENIED = dict(code='forbidden', error='forbidden', message='forbidden', details=dict(http_status=403))
+MISSING = object()
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -56,25 +59,30 @@ def seed(db, admin, credentials):
         task = api('tasks', dict(owner=owner, repository='delivery', title='Release service', mode='single'), admin, 201)
         run = api(f"tasks/{task['id']}/runs", {}, admin, 201)['id']
         deployment, revision = str(uuid4()), secrets.token_hex(20)
+        held = state == 'awaiting_approval'
+        phase = 'awaiting_approval' if held else 'finished'
+        run_state = 'Merged' if held else 'Succeeded' if state == 'succeeded' else 'NeedsHuman'
         with db:
-            db.execute('UPDATE runs SET state=? WHERE id=?', ('Succeeded' if state == 'succeeded' else 'NeedsHuman', run))
+            db.execute('UPDATE runs SET state=? WHERE id=?', (run_state, run))
             db.execute('''INSERT INTO deployments(id,run_id,server_id,revision,state,health)
                           VALUES(?,?,?,?,?,?)''', (deployment, run, server, revision, state, health))
             if managed:
-                db.execute('''INSERT INTO run_releases(run_id,server_id,config_digest,deployment_id,phase)
-                              VALUES(?,?,?,?,'finished')''', (run, server, secrets.token_hex(32), deployment))
+                db.execute('''INSERT INTO run_releases(run_id,server_id,config_digest,deployment_id,phase,require_approval)
+                              VALUES(?,?,?,?,?,?)''', (run, server, secrets.token_hex(32), deployment, phase, held))
         detail = api('deployments/' + deployment, token=admin)
         assert (detail['run_id'], detail['server_id'], detail['revision']) == (run, server, revision)
-        assert (detail['state'], detail['health'], detail['release_phase']) == (state, health, 'finished' if managed else None)
+        assert (detail['state'], detail['health'], detail['release_phase']) == (state, health, phase if managed else None)
         return detail
 
     excluded = [add(managed=False), add(state='failed'), add(health='failed'), add(state='failed', health='failed')]
+    member_excluded = [add('operator', managed=False), add('operator', state='failed'), add('operator', health='failed'),
+                       add('operator', state='awaiting_approval', health='pending')]
     second, current = add(), add('operator')
-    # Keep the source Run visible in one member case to isolate the admin check.
+    # This operator can see the personal Run even before receiving deploy permission.
     assert api('deployments/' + current['id'], token=member) == current
     redacted = api('deployments/' + second['id'], token=member)
     assert redacted == dict(second, run_id=None)
-    return current, second, excluded, password, member, redacted
+    return current, second, excluded, password, member, redacted, member_excluded, actor
 
 
 def listing(item, *hosts):
@@ -142,7 +150,7 @@ class Offline:
             return self.block(route, 'unexpected proxy read')
         self.loopback(route)
 
-    def loopback(self, route, reader=None):
+    def loopback(self, route, reader=None, *, detail=None, site_reader=MISSING):
         # Never continue a browser request to the network. Forward only the console
         # path to the fixed loopback origin, without following redirects.
         req = route.request
@@ -154,6 +162,12 @@ class Offline:
                              max_redirects=0, max_retries=0, timeout=12000)
         if 300 <= actual.status < 400:
             return self.block(route, 'unexpected redirect')
+        if site_reader is not MISSING:
+            # Only decorate the actual member's own HTTP response, never a
+            # bootstrap summary or a detail fetched with substituted credentials.
+            assert reader is None and actual.status == 200 and actual.json() == detail
+            assert 'site_reader' not in detail
+            return route.fulfill(json=dict(detail, site_reader=site_reader), headers={'cache-control': 'private, no-store'})
         route.fulfill(response=actual)
 
     def clean(self):
@@ -161,12 +175,12 @@ class Offline:
         assert self.expected is self.destination is None and not self.pending and not self.opened
 
 
-def exercise(context, lang, width, user, password, credentials, current, second, excluded):
+def exercise(context, lang, width, user, password, credentials, current, second, excluded, granted=False):
     offline = Offline(context)
     page = context.new_page()
     page.set_default_timeout(10000)
     thorough = user == 'admin' and lang == 'en' and width == 1440
-    if thorough:
+    if thorough or granted:
         page.clock.install()
     page.goto(CONSOLE)
     page.locator('[autocomplete=username]').fill(user)
@@ -177,6 +191,9 @@ def exercise(context, lang, width, user, password, credentials, current, second,
     assert event.value.status == 200
     offline.token = event.value.json()['token']
     credentials.append(offline.token)
+    if user != 'admin':
+        identity = api('auth/me', token=offline.token)['identity']
+        assert identity['user']['username'] == user and identity['is_superadmin'] is False
     page.locator('aside nav').wait_for(state='attached')
     expect(page.locator('html')).to_have_attribute('lang', lang)
     detail = page.locator('.j-deployment-detail')
@@ -184,7 +201,21 @@ def exercise(context, lang, width, user, password, credentials, current, second,
     links = page.locator('a[data-site-link]')
     endpoint = PREFIX + 'deployments/' + current['id'] + '/sites'
 
-    def visit(item, reload=False, reader=None):
+    flag = True if granted else MISSING
+    labels = json.loads((fixture['ROOT'] / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+
+    def interact(node):
+        if width == 390:
+            node.tap()
+        else:
+            node.press('Enter')
+
+    def member_controls():
+        expect(page.locator('a[href^="#/servers/proxy"]')).to_have_count(0)
+        for key in ('approveDeployment', 'rejectDeployment'):
+            expect(detail.get_by_role('button', name=labels[key], exact=True)).to_have_count(0)
+
+    def visit(item, reload=False, reader=None, *, site_reader=flag, history=False):
         address = CONSOLE + '/#/deploys/' + item['id']
         url = PREFIX + 'deployments/' + item['id']
         # Hold the detail request: a dashboard summary alone must never enable sites.
@@ -193,36 +224,66 @@ def exercise(context, lang, width, user, password, credentials, current, second,
         with page.expect_request(url):
             if reload:
                 page.reload()
+            elif history:
+                row = page.locator(f'#view table a[href="#/deploys/{item["id"]}"]')
+                row.evaluate('el => el.scrollIntoView({block:"center"})')
+                interact(row)
             else:
                 page.goto(address)
         expect(toggle).to_have_count(0)
+        absent()
         offline.clean()
         with page.expect_response(url) as response:
             request = held.pop()
             assert request.request.method == 'GET' and request.request.headers.get('authorization') == 'Bearer ' + offline.token
-            offline.loopback(request, reader)
-        assert response.value.status == 200 and response.value.json() == item
+            offline.loopback(request, reader, detail=item, site_reader=site_reader)
+        expected = item if site_reader is MISSING else dict(item, site_reader=site_reader)
+        assert response.value.status == 200 and response.value.json() == expected
         expect(page).to_have_url(address)
         expect(detail.get_by_text(item['id'], exact=True)).to_be_visible()
+        if granted:
+            member_controls()
+            if item['run_id']:
+                expect(detail.locator(f'a[href="#/run/{item["run_id"]}"]')).to_be_visible()
         offline.clean()
 
     def absent():
         expect(links).to_have_count(0)
         expect(detail.locator('a[href^="https:"]')).to_have_count(0)
 
-    def excluded_view(item, reader=None):
-        visit(item, reader=reader)
+    def excluded_view(item, reader=None, *, site_reader=flag, reload=False):
+        visit(item, reader=reader, site_reader=site_reader, reload=reload)
         expect(toggle).to_have_count(0)
+        expect(refresh).to_have_count(0)
         absent()
         offline.clean()
 
-    if user != 'admin':
+    if user != 'admin' and not granted:
         excluded_view(current)
         excluded_view(second)
+        # A true flag cannot restore a redacted Run or offer links for it.
+        excluded_view(second, site_reader=True, reload=True)
         return
     if thorough:
         for item, reader in excluded:
             excluded_view(item, reader)
+    if granted:
+        if lang == 'en' and width == 1440:
+            for i, value in enumerate((False, None, 1, 'true', {}, [])):
+                excluded_view(current, site_reader=value, reload=i > 0)
+        for item in excluded:
+            excluded_view(item)
+            if item['release_phase'] == 'awaiting_approval':
+                expect(detail.get_by_text(labels['deploymentApprovalHold'], exact=True)).to_be_visible()
+                expect(detail.locator('aside button, aside form')).to_have_count(0)
+        # The server list must not advertise proxy management. Direct navigation
+        # must also refuse access without requesting the proxy table.
+        page.goto(CONSOLE + '/#/servers')
+        expect(page.locator('#view').get_by_role('heading', name=labels['serverPool'], exact=True)).to_be_visible()
+        member_controls()
+        page.goto(CONSOLE + '/#/servers/proxy')
+        expect(page.locator('#view').get_by_text(labels['superAdministratorAccessRequired'], exact=True)).to_be_visible()
+        offline.clean()
 
     def control(node):
         expect(node).to_be_visible()
@@ -231,13 +292,14 @@ def exercise(context, lang, width, user, password, credentials, current, second,
         box = node.bounding_box()
         assert box and min(box['width'], box['height']) >= 44, box
 
-    def activate(node):
+    def prepare(node):
         control(node)
         node.evaluate('el => el.scrollIntoView({block:"center"})')
-        if width == 390:
-            node.tap()
-        else:
-            node.press('Enter')
+        offline.clean()
+
+    def activate(node):
+        prepare(node)
+        interact(node)
 
     def layout(stage):
         assert detail.evaluate('''(el, width) => innerWidth === width && document.documentElement.scrollWidth <= width &&
@@ -247,21 +309,24 @@ def exercise(context, lang, width, user, password, credentials, current, second,
                 return r.left >= -1 && r.right <= width + 1 && node.scrollWidth <= node.clientWidth + 1;
             })''', width), (lang, width, stage)
         if folder := os.getenv('JEWEL_UI_SCREENSHOTS'):
+            if granted:
+                stage = 'reader-' + stage
             detail.screenshot(path=Path(folder) / f'deployment-sites-{lang}-{width}-{stage}.png', animations='disabled')
         offline.clean()
 
     def closed():
         control(toggle)
+        expect(toggle).to_have_attribute('aria-expanded', 'false')
         absent()
         for node in (refresh, empty, error):
             expect(node).to_be_hidden()
         offline.clean()
 
     def begin(node):
-        offline.clean()
+        prepare(node)
         offline.expected = endpoint
         with page.expect_request(endpoint):
-            activate(node)
+            interact(node)
         absent()
         assert offline.expected is None and len(offline.pending) == 1
         return offline.pending.pop()
@@ -289,6 +354,7 @@ def exercise(context, lang, width, user, password, credentials, current, second,
             control(link)
             expect(link).to_have_attribute('href', f'https://{host}/')
             expect(link).to_have_attribute('target', '_blank')
+            expect(link).to_have_attribute('referrerpolicy', 'no-referrer')
             assert {'noopener', 'noreferrer'} <= set((link.get_attribute('rel') or '').split())
             assert link.get_attribute('ping') is None
         expect(page.locator('link[href*=".test"][rel~="preconnect"], link[href*=".test"][rel~="dns-prefetch"], '
@@ -296,13 +362,18 @@ def exercise(context, lang, width, user, password, credentials, current, second,
         expect(empty).to_be_hidden()
         expect(error).to_be_hidden()
         control(refresh)
+        if granted:
+            member_controls()
+            expect(detail.get_by_text(labels['sitesReaderHint'], exact=True)).to_be_visible()
         offline.clean()
 
     def open_site():
         target = f'https://{APP}/'
+        link = links.filter(has_text=APP)
+        prepare(link)
         offline.destination = target
         with context.expect_page() as opened:
-            activate(links.filter(has_text=APP))
+            interact(link)
         tab = opened.value
         try:
             expect(tab).to_have_url(target)
@@ -342,6 +413,19 @@ def exercise(context, lang, width, user, password, credentials, current, second,
     visit(current, reload=True)
     closed()
 
+    if granted:
+        assert (title, empty_text, denied_text) == (labels['sites'], labels['sitesEmpty'], labels['inboxExpired'])
+        read(toggle, listing(current, APP))
+        ready(APP)
+        page.goto(CONSOLE + '/#/deploys')
+        expect(page.locator('#view table')).to_be_visible()
+        absent()
+        offline.clean()
+        visit(current, history=True)
+        closed()
+        read(toggle, listing(current, OTHER))
+        ready(OTHER)
+
     if thorough:
         # A closed request may already have been cancelled by the browser. Even
         # if delivered, its answer must not replace a later successful read.
@@ -359,18 +443,23 @@ def exercise(context, lang, width, user, password, credentials, current, second,
             message(error)
             read(refresh, listing(current, OTHER))
             ready(OTHER)
+    if thorough or granted:
         short = listing(current, APP)
         short['items'][0]['expires'] = page.evaluate('Math.floor(Date.now()/1000) + 20')
         read(refresh, short)
         ready(APP)
         page.clock.fast_forward(21000)
         absent()
+        if granted:
+            expect(detail.get_by_text(labels['expired'], exact=True)).to_be_visible()
         read(refresh, listing(current, APP))
         ready(APP)
         links.first.focus()
         context.set_offline(True)
         try:
-            message(error)
+            offline_text = message(error)
+            if granted:
+                assert offline_text == labels['offline']
             expect(refresh).to_be_focused()
             activate(refresh)
             message(error)
@@ -384,6 +473,11 @@ def exercise(context, lang, width, user, password, credentials, current, second,
         absent()
         read(refresh, listing(current, APP))
         ready(APP)
+    if granted:
+        # A real detail fetched again without the optional field loses the
+        # entire panel, even if a previous authorized read still had time left.
+        excluded_view(current, site_reader=MISSING, reload=True)
+    if thorough:
         # The app reloads on a cross-tab logout. The new document must require login.
         other = context.new_page()
         try:
@@ -404,7 +498,7 @@ def main():
     credentials = []
     with (fixture['instance'](config_text='[probes]\ninterval_seconds=0\n', extra_secrets=credentials) as (directory, admin, password),
           closing(sqlite3.connect(directory / 'jewel.db')) as db, sync_playwright() as pw):
-        current, second, excluded, member_password, member, redacted = seed(db, admin, credentials)
+        current, second, excluded, member_password, member, redacted, member_excluded, actor = seed(db, admin, credentials)
         # Keep admin bootstrap and use the operator's real detail for just one
         # GET: deployments.run_id is NOT NULL, but history can redact that field.
         ineligible = [(item, None) for item in excluded] + [(redacted, member)]
@@ -413,15 +507,16 @@ def main():
             '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
         ])
         try:
-            def run(lang, width, height, user='admin'):
-                print('Deployment sites:', user, lang, width, height, flush=True)
+            def run(lang, width, height, user='admin', *, granted=False):
+                print('Deployment sites:', 'site reader' if granted else user, lang, width, height, flush=True)
                 storage = [dict(name='jewel_locale', value=lang)]
                 context = browser.new_context(viewport=dict(width=width, height=height), is_mobile=width == 390,
                                               has_touch=width == 390, service_workers='block',
                                               storage_state=dict(cookies=[], origins=[dict(origin=CONSOLE, localStorage=storage)]))
                 try:
                     return exercise(context, lang, width, user, password if user == 'admin' else member_password,
-                                    credentials, current, second if user == 'admin' else redacted, ineligible)
+                                    credentials, current, second if user == 'admin' else redacted,
+                                    member_excluded if granted else ineligible, granted)
                 finally:
                     context.close()
 
@@ -429,9 +524,20 @@ def main():
             for width, height in ((1440, 900), (390, 844)):
                 texts = [run(lang, width, height) for lang in ('en', 'zh-CN', 'zh-TW')]
                 assert len(set(texts)) == 3, 'Expected localized site controls and messages'
+            # Switch only after all original operate-only and admin cases, including
+            # the redacted detail that is inaccessible with deploy permission alone.
+            with db:
+                changed = db.execute('UPDATE server_grants SET operate=0,deploy=1 WHERE server_id=? AND user_id=?',
+                                     (current['server_id'], actor))
+                assert changed.rowcount == 1
+            assert api('deployments/' + current['id'], token=member) == current
+            api('deployments/' + second['id'], token=member, status=404)
+            for width, height in ((1440, 900), (390, 844)):
+                texts = [run(lang, width, height, 'operator', granted=True) for lang in ('en', 'zh-CN', 'zh-TW')]
+                assert len(set(texts)) == 3, 'Expected localized member site controls and messages'
         finally:
             browser.close()
-    print('Deployment sites: permissions, on-demand reads, retry, expiry and isolated navigation OK')
+    print('Deployment sites: admin and member permissions, on-demand reads, retry, expiry and isolated navigation OK')
 
 
 if __name__ == '__main__':

@@ -763,6 +763,9 @@ async fn run_item(
     forge: &Forge,
     budget: &budget::Budget,
 ) -> Result<()> {
+    // A restart can interrupt a history-page retry. Respect its persisted
+    // deadline even before the first account or repository lookup.
+    wait_for_history(store, &item).await?;
     store.import_progress(&item, "核对来源").await?;
     if let Err(e) = migrate(store, &item, actor, account, forge, budget).await {
         let message = if let Some(d) = e.downcast_ref::<provider::Diagnostic>() {
@@ -777,6 +780,19 @@ async fn run_item(
     }
     install::finish(store, &item.id).await
 }
+
+async fn wait_for_history(store: &Store, item: &ImportItemRecord) -> Result<()> {
+    // The enclosing job still owns cancellation, expiry and the concurrency
+    // slot. Recheck the absolute deadline after waking (including clock steps).
+    while let Some(at) = store.import_history_retry_at(item).await? {
+        let millis = at
+            .saturating_mul(1000)
+            .saturating_sub(jiff::Timestamp::now().as_millisecond());
+        sleep(Duration::from_millis(millis.clamp(1, 86_400_000) as u64)).await;
+    }
+    Ok(())
+}
+
 async fn verify_source(forge: &Forge, plan: &Plan, account: &str, limit: u64) -> Result<u64> {
     ensure!(
         forge.account().await? == account,

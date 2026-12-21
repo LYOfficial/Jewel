@@ -679,6 +679,10 @@ pub struct ImportJobRecord {
     pub failed: i64,
     pub created_at: String,
     pub updated_at: String,
+    #[sqlx(skip)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(required = false)]
+    pub rate_limits: Vec<imports::ImportRateLimit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, sqlx::FromRow, utoipa::ToSchema)]

@@ -117,6 +117,7 @@ jobs:
         timeout-minutes: 2
       - run: python3 -m pip install playwright==1.65.2 jsonschema==4.26.0
       - name: Run all 16 scenarios, browser handoff and fixture key checks
+        id: e2e
         env:
           JEWEL_E2E_NETEM: '1'
           JEWEL_E2E_OPENAPI: '1'
@@ -132,6 +133,8 @@ jobs:
         run: JEWEL_IMAGE="$JEWEL_E2E_IMAGE" python3 scripts/test-demo-lease.py
       - name: Check disposable resources were removed
         if: always()
+        env:
+          E2E_OUTCOME: ${{ steps.e2e.outcome }}
         run: |
           docker ps -a --format '{{.Names}}' > "$RUNNER_TEMP/containers"
           docker ps -aq --filter label=io.jewel.acceptance.helper > "$RUNNER_TEMP/helpers"
@@ -143,8 +146,24 @@ jobs:
           if grep -E '^(buildx_buildkit_)?jewel-(e2e|install)-|^jewel:(e2e|node)-' "$RUNNER_TEMP"/{containers,networks,volumes,images,builders}; then
             exit 1
           fi
-          ls -A "$HOME/.local/state/jewel/acceptance" > "$RUNNER_TEMP/leases"
-          test ! -s "$RUNNER_TEMP/leases"
+          python3 -I -B - <<'PY'
+          import os
+          from pathlib import Path
+          import stat
+
+          leases = Path.home() / '.local/state/jewel/acceptance'
+          try:
+              mode = leases.lstat().st_mode
+          except FileNotFoundError:
+              # A failed prerequisite can skip the demo before it creates leases.
+              if os.environ['E2E_OUTCOME'] != 'skipped':
+                  raise
+          else:
+              if not stat.S_ISDIR(mode):
+                  raise SystemExit(f'Expected a real lease directory: {leases}')
+              if any(leases.iterdir()):
+                  raise SystemExit(f'Acceptance leases remain in {leases}')
+          PY
       - name: Export the tested runtime image
         id: export
         if: github.ref == 'refs/heads/main'

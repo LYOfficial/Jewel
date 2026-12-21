@@ -7,8 +7,8 @@ umask 077
 ulimit -c 0
 
 if [[ ${2:-} != /* ]] || ! { [[ $# == 2 && $1 == workers ]] ||
-    [[ $# == 3 && $1 =~ ^(jammy|noble|bookworm)$ && $3 =~ ^[0-9a-f]{64}$ ]]; }; then
-  echo 'usage: bash scripts/boot-install-vm.sh jammy|noble|bookworm|workers /absolute/path/to/verified [archive-sha256 except workers]' >&2
+    [[ $# == 3 && $1 =~ ^(jammy|noble|bookworm|native-jammy|native-noble)$ && $3 =~ ^[0-9a-f]{64}$ ]]; }; then
+  echo 'usage: bash scripts/boot-install-vm.sh jammy|noble|bookworm|workers|native-jammy|native-noble /absolute/path/to/verified [archive-sha256 except workers]' >&2
   exit 2
 fi
 
@@ -45,11 +45,11 @@ sha=$(git rev-parse --verify HEAD)
 [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail 'expected a full Git commit ID'
 
 case $suite in
-  jammy)
+  jammy|native-jammy)
     base=https://cloud-images.ubuntu.com/releases/jammy/release-20261213
     image=ubuntu-22.04-server-cloudimg-amd64.img
     digest=3b788f8261b332ecda073aae2d3eed458b54a824479c045a4902bc4861932143 ;;
-  noble)
+  noble|native-noble)
     base=https://cloud-images.ubuntu.com/releases/noble/release-20261213
     image=ubuntu-24.04-server-cloudimg-amd64.img
     digest=ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2 ;;
@@ -82,7 +82,7 @@ cleanup() {
   fi
   cd /
   if rm -rf -- "$work"; then
-    if [[ $suite == workers && $phase != complete ]]; then
+    if [[ ( $suite == workers || $suite == native-* ) && $phase != complete ]]; then
       echo 'VM cleanup: temporary directory removed; worker shutdown unconfirmed' >&2
     else
       echo 'VM cleanup: no guest process or temporary directory remains'
@@ -146,8 +146,8 @@ fi
 qemu-img resize -q -f qcow2 guest.qcow2 36G
 
 phase=seed
-# Pin the guest host key before first contact. Only the client PUBLIC key goes
-# into NoCloud; neither the seed nor the guest console is printed on failure.
+# Pin the guest host key before first contact. Only PUBLIC login keys go into
+# NoCloud; neither the seed nor the guest console is printed on failure.
 ssh-keygen -q -t ed25519 -N '' -C client -f client
 ssh-keygen -q -t ed25519 -N '' -C guest -f host
 printf 'jewel-guest %s\n' "$(<host.pub)" > known_hosts
@@ -161,6 +161,13 @@ ssh_pwauth: false
 allow_public_ssh_keys: false
 ssh_authorized_keys:
   - $(<client.pub)
+EOF
+if [[ $suite == native-* ]]; then
+  # Keep management access independent of the disposable root bootstrap key.
+  ssh-keygen -q -t ed25519 -N '' -C bootstrap -f bootstrap
+  printf '  - restrict %s\n' "$(<bootstrap.pub)" >> user-data
+fi
+cat >> user-data <<EOF
 ssh_keys:
   ed25519_public: $(<host.pub)
   ed25519_private: |
@@ -207,6 +214,16 @@ timeout --foreground -k 5s 2m "${guest[@]}" 'cloud-init status --wait >/dev/null
   test "$(df -B1 --output=size / | tail -1)" -ge 32212254720 &&
   mkdir -m 700 /var/tmp/jewel /var/tmp/verified' </dev/null >/dev/null 2>&1 || fail 'cloud-init or disk growth failed'
 printf 'VM ready: KVM 2 CPUs 5 GiB RAM 36 GiB disk, cloud-init complete in %ds\n' "$((SECONDS - boot))"
+
+if [[ $suite == native-* ]]; then
+  # Test the stock Ubuntu guest before any install or guest-side staging.
+  phase=native-prepare
+  tar -xf source.tar scripts
+  /usr/bin/python3 -I -B scripts/demo_worker_supervisor.py timeout -k 20s 10m \
+    /usr/bin/python3 -B -u scripts/demo_worker_prepare.py "$suite" "$sha" "$verified" "$3" "$port"
+  phase=complete
+  exit 0
+fi
 
 phase=transfer
 timeout --foreground -k 5s 2m "${guest[@]}" 'tar -xf - -C /var/tmp/jewel' < source.tar

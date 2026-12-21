@@ -65,6 +65,8 @@ jobs:
       - run: python3 scripts/test-demo-engine.py
       - run: python3 scripts/test-demo-fixtures.py
       - run: python3 scripts/test-demo-worker-cluster.py
+      - run: python3 scripts/test-worker-prepare.py
+        timeout-minutes: 2
       - run: python3 scripts/test-vm-ready.py
         timeout-minutes: 2
       - run: python3 scripts/test-install-runtime.py
@@ -213,6 +215,39 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+
+  native-worker:
+    needs: demo
+    if: github.ref == 'refs/heads/main' && needs.demo.outputs.clean-install == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        guest: [native-jammy, native-noble]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: jewel-linux-amd64-${{ github.sha }}
+          path: ${{ runner.temp }}/verified
+          digest-mismatch: error
+      - name: Prepare disposable KVM host
+        timeout-minutes: 6
+        run: |
+          test -c /dev/kvm
+          sudo apt-get -o Acquire::Retries=2 update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils genisoimage acl
+          if [[ ! -w /dev/kvm && $(stat -c %g /dev/kvm) == 0 ]]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          fi
+      - name: Prepare a native Ubuntu worker and verify its sandbox decision
+        timeout-minutes: 26
+        env:
+          ARCHIVE_SHA256: ${{ needs.demo.outputs.archive-sha256 }}
+        run: timeout -k 30s 25m bash scripts/boot-install-vm.sh "${{ matrix.guest }}" "$RUNNER_TEMP/verified" "$ARCHIVE_SHA256"
 
   clean-install:
     needs: demo

@@ -643,6 +643,12 @@ interpreter as `unavailable`, `outdated` (before 3.11), `failed` (including
 timeout) or `ready`. This optional SSH check accepts no user arguments. A
 missing result is inconclusive. These flags do not grant scheduling eligibility.
 
+The optional `release` string identifies a recognized `/etc/os-release` pair:
+`ubuntu_22_04`, `ubuntu_24_04` or `debian_12`. It is omitted for older samples,
+unreadable files and unrecognized releases. The diagnostic never returns the
+file contents. Package availability, installed options and actual sandbox
+results are separate checks.
+
 ### Deployment history
 
 `GET /api/v1/deployments?limit=25` returns `{items,counts,older,newer,missing}` ordered by `(created_at,id)` descending. Pass the last ID as `before` for older results or the first ID as `after` for newer ones. Cursors are exclusive and mutually exclusive. `limit` defaults to 25 when a cursor is supplied and accepts 1–100. Empty or oversized cursors (over 128 bytes), invalid limits and unknown parameters return 400. Missing and inaccessible IDs both return the latest page with `missing:true`. Without any query parameters the legacy response is still `{items}` containing all visible deployments.

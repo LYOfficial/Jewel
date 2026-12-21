@@ -26,7 +26,7 @@ import {
 } from "react";
 import { Icon } from "./Icon";
 import type { DiskSample } from "./NodeDisk";
-import { readServers, validProbe } from "./serverRead";
+import { readServers, validProbe, type WorkerRelease } from "./serverRead";
 import { phaseIndex, validDashboard } from "./dashboardRead";
 import type { ReplayState, RunEvent } from "./replay";
 import { finishOAuth, saveSession, sessionToken } from "./session";
@@ -114,6 +114,7 @@ export type Probe = {
     systemd_user?: boolean | null;
     agent_runtime?: boolean | null;
     worker_checks?: {
+      release?: WorkerRelease;
       root: boolean;
       bwrap: boolean;
       bwrap_size?: boolean;

@@ -10,6 +10,7 @@ import type { Api, DataState, NodeUpdate, Probe, ProbeAction, Server } from "./J
 import { NodeDisk } from "./NodeDisk";
 import { PageBoundary } from "./PageBoundary";
 import { Chip, Empty, Field, PageHead, statusKind } from "./RunShared";
+import { workerReleaseName } from "./serverRead";
 
 const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ProbeHistory })));
 const KeyRotation = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.KeyRotation })));
@@ -190,7 +191,9 @@ function WorkerChecks({ server, expanded }: { server: Server; expanded: boolean 
   const sandbox = (agent && node.agent_sandbox === 0) || (jobs && node.job_sandbox === 0);
   const refresh = (agent && node.agent_sandbox !== 0) || (jobs && node.job_sandbox !== 0 && node.job_sandbox !== 1);
   const checks = node.worker_checks;
+  const release = workerReleaseName(checks?.release);
   const missingSize = sandbox && checks?.bwrap === true && checks.bwrap_size === false;
+  const jammyPackage = sandbox && checks?.release === "ubuntu_22_04" && (checks.bwrap === false || missingSize);
   const python = agent && checks?.python;
   return (
     <div className="space-y-1 rounded-lg bg-[var(--warn-soft)] px-3 py-2 text-xs leading-relaxed">
@@ -200,6 +203,7 @@ function WorkerChecks({ server, expanded }: { server: Server; expanded: boolean 
       </p>
       {expanded && (
         <ul className="list-disc space-y-1 pl-4">
+          {release && <li>{tr("nodeWorkerRelease", release)}</li>}
           {refresh && <li>{tr("nodeRefreshHint")}</li>}
           {node.job_deadline !== 1 && <li>{tr("nodeFeatureHint", tr("nodeDeadline"))}</li>}
           {server.role === "trusted" && node.job_env_pipe !== 1 && (
@@ -220,6 +224,8 @@ function WorkerChecks({ server, expanded }: { server: Server; expanded: boolean 
           ) : null}
           {sandbox && !checks && <li>{tr("nodeIsolationHint")}</li>}
           {missingSize && <li>{tr("nodeBwrapSizeHint")}</li>}
+          {jammyPackage && <li>{tr("nodeJammyPackageHint")}</li>}
+          {missingSize && !jammyPackage && <li>{tr("nodeBwrapPackageHint")}</li>}
           {sandbox && !missingSize && checks?.bwrap && checks.prlimit && <li>{tr("nodePolicyHint")}</li>}
         </ul>
       )}

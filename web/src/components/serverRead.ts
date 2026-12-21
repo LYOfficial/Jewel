@@ -32,6 +32,17 @@ export function validDisk(sample: DiskSample) {
   );
 }
 
+const workerReleases = {
+  ubuntu_22_04: "Ubuntu 22.04",
+  ubuntu_24_04: "Ubuntu 24.04",
+  debian_12: "Debian 12",
+};
+export type WorkerRelease = keyof typeof workerReleases;
+
+export function workerReleaseName(release?: WorkerRelease) {
+  return typeof release === "string" && Object.hasOwn(workerReleases, release) ? workerReleases[release] : undefined;
+}
+
 export function validProbe({ node, link }: Probe) {
   if (!validDisk(node)) return false;
   const checks = node.worker_checks;
@@ -54,6 +65,7 @@ export function validProbe({ node, link }: Probe) {
     ].every((flag) => flag == null || typeof flag === "boolean") &&
     (checks == null ||
       ([checks.root, checks.bwrap, checks.prlimit, checks.git].every((flag) => typeof flag === "boolean") &&
+        (!("release" in checks) || workerReleaseName(checks.release) !== undefined) &&
         (!("bwrap_size" in checks) || (checks.bwrap === true && typeof checks.bwrap_size === "boolean")) &&
         ["unavailable", "outdated", "failed", "ready"].includes(checks.python))) &&
     node.reserve_bytes === undefined &&

@@ -73,7 +73,8 @@ def probe(stack, conn, mode):
         channel.sendall(json.dumps(dict(id=request['id'], result=result)).encode() + b'\n')
     assert not stream.readline(4096)
     if mode != 'ready':
-        inspect(stack, conn, CHECKS, b'12113\n' if mode == 'blocked' else b'10113\n')
+        reply = {'blocked': b'121111\n', 'apt': b'101132\n', 'legacy': b'10113\n'}
+        inspect(stack, conn, CHECKS, reply[mode])
         assert len(conn.commands) == 2 and conn.commands[-1] == CHECKS
 
 
@@ -174,6 +175,31 @@ def updates(admin, listener, pool, db, host, key, path):
     print('Controller resume: interrupted window, SSH suffix, five boundaries, reset, progress, refusal, invalid replies and byte audit OK')
 
 
+def check_release_access(admin, extra, path, checks):
+    data = api('admin/members', dict(username='observer'), admin, 201)
+    password = data['initial_password']
+    token = api('auth/login', dict(username='observer', password=password))['token']
+    replacement = secrets.token_hex(24)
+    extra.extend([password, token, replacement])
+    api('auth/change-password', dict(username='observer', password=replacement), token)
+    grant = dict(user_id=data['user']['id'], manage=False, operate=False, can_use=False, deploy=False)
+    for right in ('can_use', 'operate', 'manage', 'can_use', None):
+        api(path + '/permissions', grant | ({right: True} if right else {}), admin)
+        for endpoint, field in [('bootstrap', 'servers'), ('servers', 'items')]:
+            rows = api(endpoint, token=token)[field]
+            if right is None:
+                assert rows == []
+                continue
+            row, = rows
+            assert 'servers/' + row['id'] == path
+            node = row['last_probe']['node']
+            if right == 'can_use':
+                assert 'worker_checks' not in node and 'ubuntu_22_04' not in json.dumps(row)
+            else:
+                assert node['worker_checks'] == checks
+    api('auth/logout', {}, token, 204)
+
+
 def exercise(admin, password, extra, listener, pool, db):
     host = keypair()[1]
     bootstrap = secrets.token_hex(24)
@@ -199,7 +225,7 @@ def exercise(admin, password, extra, listener, pool, db):
     node = result['node']
     assert node['job_sandbox'] == node['job_env_pipe'] == node['agent_sandbox'] == 0
     assert node['worker_checks']['root'] is True and node['worker_checks']['bwrap'] is False
-    assert 'bwrap_size' not in node['worker_checks']
+    assert 'bwrap_size' not in node['worker_checks'] and 'release' not in node['worker_checks']
     route = path + '/prepare-worker'
 
     def prepare(token):
@@ -231,13 +257,25 @@ def exercise(admin, password, extra, listener, pool, db):
                 assert result['body']['error'] == error
             if status == 200:
                 assert result['body']['node']['job_sandbox'] == int(mode == 'ready')
+            if mode in ('apt', 'blocked', 'ready'):
+                saved, = api('servers', token=admin)['items']
+                assert saved['id'] == sid
+                last = saved['last_probe']['node']
+                if mode == 'ready':
+                    assert 'worker_checks' not in last
+                else:
+                    expected = 'ubuntu_24_04' if mode == 'apt' else 'ubuntu_22_04'
+                    assert last['worker_checks']['release'] == expected and last['job_sandbox'] == 0
             if mode == 'blocked':
                 node = result['body']['node']
+                assert node == last
                 assert node['worker_checks']['bwrap'] is True and node['worker_checks']['bwrap_size'] is False
                 assert node['job_env_pipe'] == node['agent_sandbox'] == 0
                 assert result['body']['server']['last_probe']['node'] == node
+                check_release_access(admin, extra, path, node['worker_checks'])
                 print('Worker SSH: installed Bubblewrap without --size, blocked receipt and stored probe OK')
     assert api(route, dict(confirm=True), admin, 409)['error'] == 'worker_prepare_unavailable'
+    print('Worker release: legacy omitted, Noble and Jammy persisted, permission changes and ready cleared OK')
     peer['quiet'](listener)
     rows = db.execute("SELECT event FROM audit_log WHERE json_extract(event,'$.event')='server.prepare_worker' ORDER BY id")
     assert [json.loads(event)['outcome'] for event, in rows] == ['checking_platform', 'check_failed'] * 2 + [

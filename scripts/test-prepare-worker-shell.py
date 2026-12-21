@@ -82,11 +82,14 @@ def diagnostics(root):
     for name in ('bwrap', 'git', 'prlimit', 'python3'):
         script = script.replace(f' /usr/bin/{name}', f' ./{name}')
     script = script.replace('uid=$(id -u)', 'uid=0')
+    assert '/etc/os-release' in script
+    script = script.replace('/etc/os-release', './os-release')
     bwrap = root / 'bwrap'
 
-    def check(flag):
-        result = subprocess.run([SH, '-c', script], cwd=root, capture_output=True, timeout=6)
-        assert (result.returncode, result.stdout, result.stderr) == (0, b'1' + flag + b'000\n', b''), flag
+    def check(flag, release=b'0', prefix=''):
+        result = subprocess.run([SH, '-c', prefix + script], cwd=root, capture_output=True, timeout=6)
+        expected = b'1' + flag + b'000' + release + b'\n'
+        assert (result.returncode, result.stdout, result.stderr) == (0, expected, b''), (expected, result)
 
     check(b'0')
     common = 'usage: /usr/bin/bwrap [OPTIONS...] [--] COMMAND [ARGS...]\n    --args FD\n    --tmpfs DEST\n'
@@ -105,6 +108,35 @@ exit {code}
         bwrap.chmod(0o755)
         check(flag)
     print('Worker checks: missing, inconclusive, unsupported and supported --size; no raw output OK')
+
+    bwrap.unlink()
+    release = root / 'os-release'
+    ubuntu = b'ID=ubuntu\nVERSION_ID="22.04"\n'
+    for data, code in [
+        (ubuntu, b'1'),
+        (b'VERSION_ID=24.04\nID_LIKE=debian\nID="ubuntu"\n', b'2'),
+        (b'ID=debian\nVERSION_ID="12"\n', b'3'),
+        (b'# ID=ubuntu\nNAME="$(touch executed)"\nID=debian\nVERSION_ID=12\n', b'3'),
+    ]:
+        release.write_bytes(data)
+        check(b'0', code)
+    for data in [
+        b'', b'ID=ubuntu\n', b'VERSION_ID=22.04\n',
+        b'ID=ubuntu\nVERSION_ID=12\n', b'ID=debian\nVERSION_ID=24.04\n',
+        b'ID=ubuntu\nVERSION_ID=26.04\n', b'ID=other\nID_LIKE=ubuntu\nVERSION_ID=22.04\n',
+        b'ID=debian\nVERSION_ID=12.0\n', b'ID=ubuntu\nVERSION_ID=22x04\n',
+        b'ID="ubuntu\nVERSION_ID=22.04\n', b'ID=ubuntu\nVERSION_ID="22.04" PRIVATE\n',
+        b'ID=$(touch executed)\nVERSION_ID=22.04\n', b'ID=ubuntu\nVERSION_ID=22.04\r\n',
+        ubuntu + b'ID=ubuntu\n', ubuntu + b'VERSION_ID=24.04\n',
+        ubuntu + b'ID=bad=PRIVATE\n', ubuntu + b' VERSION_ID =22.04\n',
+    ]:
+        release.write_bytes(data)
+        check(b'0')
+    assert not (root / 'executed').exists()
+    release.write_bytes(ubuntu)
+    check(b'0', prefix='timeout() { echo 1; echo PRIVATE >&2; return 124; }\n')
+    check(b'0', prefix='timeout() { echo PRIVATE; }\n')
+    print('Worker checks: exact Ubuntu 22.04/24.04 and Debian 12; unverified releases omitted OK')
 
 
 def exercise(root):

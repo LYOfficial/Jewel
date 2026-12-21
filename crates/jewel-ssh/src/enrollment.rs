@@ -93,6 +93,20 @@ pub struct WorkerChecks {
     prlimit: bool,
     git: bool,
     python: PythonCheck,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(nullable = false))]
+    release: Option<WorkerRelease>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+enum WorkerRelease {
+    #[serde(rename = "ubuntu_22_04")]
+    Ubuntu2204,
+    #[serde(rename = "ubuntu_24_04")]
+    Ubuntu2404,
+    #[serde(rename = "debian_12")]
+    Debian12,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -107,7 +121,7 @@ enum PythonCheck {
 
 impl WorkerChecks {
     fn parse(reply: &[u8]) -> Option<Self> {
-        let [root, bwrap, prlimit, git, python, b'\n'] = *reply else {
+        let [root, bwrap, prlimit, git, python, ref release @ .., b'\n'] = *reply else {
             return None;
         };
         let flag = |byte| match byte {
@@ -115,8 +129,7 @@ impl WorkerChecks {
             b'1' => Some(true),
             _ => None,
         };
-        // Keep the original five-byte reply. 1 means executable but the
-        // option check was unavailable (also the original diagnostic).
+        // 1 means executable but the option check was unavailable.
         let bwrap_size = match bwrap {
             b'0' | b'1' => None,
             b'2' => Some(false),
@@ -134,6 +147,13 @@ impl WorkerChecks {
                 b'1' => PythonCheck::Outdated,
                 b'2' => PythonCheck::Failed,
                 b'3' => PythonCheck::Ready,
+                _ => return None,
+            },
+            release: match release {
+                [] | [b'0'] => None, // Original five flags or unverified release.
+                [b'1'] => Some(WorkerRelease::Ubuntu2204),
+                [b'2'] => Some(WorkerRelease::Ubuntu2404),
+                [b'3'] => Some(WorkerRelease::Debian12),
                 _ => return None,
             },
         })
@@ -606,6 +626,13 @@ mod tests {
             "02x03\n",
             "11113\nextra",
             "11113\r\n",
+            "131134\n",
+            "13113x\n",
+            "1311312\n",
+            "131131",
+            "131131\r\n",
+            "131131\nextra",
+            "131141\n",
         ] {
             assert!(WorkerChecks::parse(invalid.as_bytes()).is_none());
         }
@@ -619,6 +646,28 @@ mod tests {
             assert_eq!(checks.bwrap_size, size);
             let value = serde_json::to_value(checks).unwrap();
             assert_eq!(value.get("bwrap_size").is_some(), size.is_some());
+        }
+    }
+
+    #[test]
+    fn worker_release_is_optional_and_has_only_known_values() {
+        assert_eq!(
+            WorkerChecks::parse(b"131130\n").unwrap(),
+            WorkerChecks::parse(b"13113\n").unwrap()
+        );
+        for (reply, release) in [
+            (b"131131\n", "ubuntu_22_04"),
+            (b"131132\n", "ubuntu_24_04"),
+            (b"131133\n", "debian_12"),
+        ] {
+            let checks = WorkerChecks::parse(reply).unwrap();
+            assert_eq!(
+                serde_json::to_value(checks).unwrap(),
+                serde_json::json!({
+                    "root": true, "bwrap": true, "bwrap_size": true, "prlimit": true,
+                    "git": true, "python": "ready", "release": release
+                })
+            );
         }
     }
 

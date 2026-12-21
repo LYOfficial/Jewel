@@ -2204,7 +2204,9 @@ to a fresh file in the same directory with mode 0700, rename that file over
 2. On a connected worker that cannot accept jobs or agent attempts, choose
    **Install job environment and recheck**. Confirm the host and changes.
    Package installation is available on Ubuntu 22.04, Ubuntu 24.04 and Debian 12.
-   Check the Bubblewrap requirement below before selecting a host. Use root SSH
+   Before confirming, expand **Details** and check the reported system release
+   and [Bubblewrap requirement](#bubblewrap-compatibility). If the system line
+   is absent, verify the release on the host. Use root SSH
    or an existing non-interactive `sudo -n` authorization for the fixed command.
    Do not grant blanket sudo to a worker. Manual and scheduled probes only read
    capabilities; neither installs software.
@@ -2415,6 +2417,13 @@ at `0.6.1-1ubuntu0.3` lacks this option. Upstream [added it in 0.7.0](https://gi
 Installing the controller on Ubuntu 22.04 does not require a native worker
 on the same host. Repeating preparation will not upgrade Bubblewrap.
 
+For a blocked worker, the pinned SSH diagnostic recognizes Ubuntu 22.04,
+Ubuntu 24.04 and Debian 12 from `ID` and `VERSION_ID` in `/etc/os-release`.
+The latest probe stores only a fixed release label. On Ubuntu 22.04, details
+warn about the distribution package when Bubblewrap is missing or its help
+confirms that `--size` is missing. This does not identify the installed package
+version or the configured repositories. Verify both before changing the host.
+
 Use a dedicated worker with a maintained, non-setuid system package that
 supports `--size`, such as Debian 12. Keep the host's security policy in
 place. Recheck capabilities and verify the job sandbox and deadline; a
@@ -2432,6 +2441,40 @@ test is still authoritative.
 
 Keep `JEWEL_MASTER_KEY` stable across restarts and restores. Servers registered
 without a login still need the `JEWEL_SSH_PRIVATE_KEY` file on the forge.
+
+### Verify native Ubuntu workers on disposable runners
+
+The `native-worker` jobs use separate Ubuntu cloud images and the same
+verified controller and node archive as the clean installs. Each starts
+without Bubblewrap. The controller confirms the SSH fingerprint, enrolls a
+trusted host as root, installs the node and prepares the worker. The guest
+independently checks the low-privilege identity, sandbox and cleanup.
+
+Read the `Native worker:` result. Only `ready trusted=1` demonstrates a
+working job with the environment pipe and a 64 MiB private `/tmp`.
+The job fills two temporary files, checks that a further page fails with
+`ENOSPC`, then releases space and writes again. The Compose demo separately
+checks that a concurrent job can still write to its own empty `/tmp`.
+These checks run only in disposable sandboxes after verifying the mount.
+`size-missing trusted=0` on 22.04 and `apparmor-denied trusted=0` on 24.04
+verify that an incompatible host stays out of scheduling. The latter needs
+new kernel denial records and an independent reproduction with the worker's
+credentials. A temporary tracefs instance follows just the guest node's
+threads and descendants during `sandbox.open` to associate the denial with
+the launcher or its child. The independent reproduction uses `--info-fd`
+and checks the error stage. Namespace creation failures must match the
+launcher. A `net_admin` or `sys_admin` denial must follow the launcher's
+transition to `unprivileged_userns` and match its child. Missing records,
+including suppressed duplicates, leave the cause unverified.
+Other failures fail the job. No guest security policy is changed.
+These jobs are separate from the three controller installation timers.
+
+If the job fails with `Native worker failed: guest stage=`, `baseline` covers
+the guest image and boot identity, `identity` the installed files and worker
+credentials, and `sandbox` the Bubblewrap checks and job. `rpc-policy` and
+`reproduce-policy` identify which of the two denial checks failed. `cleanup`
+covers worker shutdown and the final workspace and boot checks. These names
+identify the failed check only. Raw guest diagnostics stay inside the VM.
 
 ## Application domains
 

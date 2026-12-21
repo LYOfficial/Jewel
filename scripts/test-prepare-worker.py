@@ -34,6 +34,7 @@ PACKAGES = 'worker_prepare_packages'
 INTERRUPTIONS = ('node_transfer_interrupted', 'node_upload_incomplete')
 LANGUAGES = ('zh-CN', 'zh-TW', 'en')
 SIZES = ((1440, 900), (390, 844))
+RELEASES = {'ubuntu_22_04': 'Ubuntu 22.04', 'ubuntu_24_04': 'Ubuntu 24.04', 'debian_12': 'Debian 12'}
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -66,24 +67,29 @@ class Receipt(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps(envelope).encode())
 
 
-def sample(stage):
-    installed, ready = stage != 'missing', stage == 'ready'
+def sample(stage, distro=None):
+    installed, ready = stage not in ('missing', 'unknown-sandbox'), stage == 'ready'
     node = dict(version='1.0.0', os='linux', arch='x86_64', hostname=NAME, parallelism=2,
                 git=True, docker=False, podman=False, bubblewrap=installed, agent_sandbox=0,
                 job_deadline=1, job_sandbox=int(ready), job_env_pipe=int(ready))
     if not ready:
         node['worker_checks'] = dict(root=True, bwrap=installed, prlimit=True, git=True, python='ready')
-        if stage in ('blocked', 'size-supported'):
+        if distro is not None:
+            node['worker_checks']['release'] = distro
+        if stage in ('blocked', 'size-supported', 'pipe-only'):
             node['worker_checks']['bwrap_size'] = stage == 'size-supported'
+        if stage == 'pipe-only':
+            node['job_sandbox'] = 1
+        elif stage == 'unknown-sandbox':
+            del node['job_sandbox']
     return dict(node=node, link=None)
 
 
-def publish(db, stage):
+def publish(db, stage, minute=0, distro=None):
     # Keep the sample times distinct even when all reads occur within one second.
-    minute = {'missing': 0, 'size-supported': 1, 'blocked': 2, 'legacy': 3, 'ready': 4}[stage]
     with db:
         db.execute('INSERT OR REPLACE INTO server_probes(server_id,last_probe,probed_at) VALUES(?,?,?)',
-                   (SERVER, json.dumps(sample(stage)), f'2026-01-01 12:0{minute}:00'))
+                   (SERVER, json.dumps(sample(stage, distro)), f'2026-01-01 12:{minute:02d}:00'))
 
 
 def activate(control):
@@ -171,19 +177,53 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
         expect(card.get_by_text(m['noProbes'], exact=True)).to_be_visible()
         expect(button('checkCapabilities')).to_be_enabled()
 
-    def capabilities(stage, *, locked=False):
-        node = sample(stage)['node']
+    def refresh_probe(stage, minute, distro=None):
+        publish(db, stage, minute, distro)
+        with page.expect_response(pool) as current:
+            page.evaluate("window.dispatchEvent(new Event('online'))")
+        assert current.value.status == 200 and current.value.request.method == 'GET'
+        updated, = current.value.json()['items']
+        assert updated['last_probe'] == sample(stage, distro)
+        return updated
+
+    def check_release(stage, distro):
+        jammy = card.get_by_text(m['nodeJammyPackageHint'], exact=True)
+        if distro == 'ubuntu_22_04' and stage in ('missing', 'blocked'):
+            expect(jammy).to_be_visible()
+            expect(jammy).to_contain_text('0.6.1')
+            expect(jammy).to_contain_text('--size')
+        else:
+            expect(jammy).to_have_count(0)
+            expect(card.get_by_text('0.6.1')).to_have_count(0)
+        # The warning also names Ubuntu 22.04. Require the localized host label independently.
+        for code, label in RELEASES.items():
+            name = card.get_by_text(m['nodeWorkerRelease'].format(label), exact=True)
+            if code == distro:
+                expect(name).to_be_visible()
+            else:
+                expect(name).to_have_count(0)
+        if distro is None:
+            expect(card.get_by_text(re.compile('Ubuntu|Debian'))).to_have_count(0)
+        expect(card.get_by_text(re.compile('|'.join(RELEASES)))).to_have_count(0)
+
+    def capabilities(stage, distro=None, *, locked=False):
+        node = sample(stage, distro)['node']
         for label, flag in (('Bubblewrap', 'bubblewrap'), (m['nodeSandbox'], 'job_sandbox'),
                             (m['nodeDeadline'], 'job_deadline'), (m['nodeEnvPipe'], 'job_env_pipe')):
-            badge = m['nodeDetected' if node[flag] else 'nodeNotDetected']
+            badge = m['nodeDetected' if node.get(flag) else 'nodeNotDetected']
             expect(card.get_by_text(f'{label} · {badge}', exact=True)).to_be_visible()
         blocked = stage != 'ready'
-        for key in ('nodeJobsBlocked', 'nodePipeSandboxHint', 'nodeRootHint'):
+        for key in ('nodeJobsBlocked', 'nodeRootHint'):
             expect(card.get_by_text(m[key], exact=True)).to_have_count(int(blocked))
+        pipe_hint = card.get_by_text(m['nodePipeSandboxHint'], exact=True)
+        expect(pipe_hint).to_have_count(int(blocked and stage != 'pipe-only'))
+        expect(card.get_by_text(m['nodeRefreshHint'], exact=True)).to_have_count(int(stage == 'unknown-sandbox'))
         missing = m['nodeProgramHint'].format('/usr/bin/bwrap', 'Bubblewrap')
-        expect(card.get_by_text(missing, exact=True)).to_have_count(int(stage == 'missing'))
+        expect(card.get_by_text(missing, exact=True)).to_have_count(int(stage in ('missing', 'unknown-sandbox')))
         size_hint = card.get_by_text(m['nodeBwrapSizeHint'], exact=True)
         policy_hint = card.get_by_text(m['nodePolicyHint'], exact=True)
+        package_hint = card.get_by_text(m['nodeBwrapPackageHint'], exact=True)
+        expect(package_hint).to_have_count(int(stage == 'blocked' and distro != 'ubuntu_22_04'))
         if stage == 'blocked':
             expect(size_hint).to_be_visible()
             expect(size_hint).to_contain_text('--size')
@@ -194,6 +234,7 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
         else:
             expect(size_hint).to_have_count(0)
             expect(policy_hint).to_have_count(0)
+        check_release(stage, distro)
         if blocked:
             expect(prepare).to_have_attribute('data-prepare-worker', SERVER)
             expect(prepare).to_have_accessible_name(m['prepareWorker'])
@@ -230,6 +271,11 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
         expect(button('checkNodeUpdate')).to_be_enabled()
         expect(page.locator(PREPARE)).to_have_count(0)
         expect(card.get_by_text(m['prepareWorkerHint'], exact=True)).to_have_count(0)
+        refresh_probe('missing', 1, 'ubuntu_22_04')
+        check_release('missing', 'ubuntu_22_04')
+        expect(page.locator(PREPARE)).to_have_count(0)
+        expect(card.get_by_text(m['prepareWorkerHint'], exact=True)).to_have_count(0)
+        layout(card, lang, 'worker-manager-jammy')
         assert not posts and not dialogs and not errors, errors
         print(f'{lang} {width}x{height}: worker manager can edit, preparation hidden, 0 POST')
         return
@@ -410,7 +456,7 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
             assert len(held) == 1 and len(reads) == before + 1
             hold_read = False
             if stage == 'ready':
-                publish(db, stage)
+                publish(db, stage, 4)
             with page.expect_response(bootstrap) as refreshed:
                 held.pop().continue_()
             assert refreshed.value.status == 200
@@ -430,13 +476,8 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
                 # The stale bootstrap forces the UI to use the receipt. Alternate hints so a stale
                 # render cannot pass either policy check when the pool publishes newer probes.
                 layout(card, lang, 'bwrap-size')
-                for probe_stage in ('size-supported', 'blocked', 'legacy'):
-                    publish(db, probe_stage)
-                    with page.expect_response(pool) as current:
-                        page.evaluate("window.dispatchEvent(new Event('online'))")
-                    assert current.value.status == 200 and current.value.request.method == 'GET'
-                    row, = current.value.json()['items']
-                    assert row['last_probe'] == sample(probe_stage)
+                for minute, probe_stage in enumerate(('size-supported', 'blocked', 'legacy'), 1):
+                    row = refresh_probe(probe_stage, minute)
                     capabilities(probe_stage)
                     expect(card.get_by_role('status').filter(has_text=m['workerStillBlocked'])).to_be_visible()
         layout(card, lang, stage)
@@ -451,6 +492,49 @@ def exercise(page, db, sink, token, lang, *, manager=False, interruption=None):
     expect(card.get_by_text(m['workerPrepared'], exact=True)).to_have_count(0)
     expect(alert).to_have_count(0)
     assert len(posts) == 3 and len(reads) == 5 and len(dialogs) == 4 and not errors and not sink.pending, errors
+
+    # Only replace stored diagnostics and read them back. No gesture authorizes another write.
+    cases = (
+        ('missing', 'ubuntu_22_04'), ('size-supported', 'ubuntu_22_04'),
+        ('blocked', 'ubuntu_22_04'), ('legacy', 'ubuntu_22_04'),
+        ('pipe-only', 'ubuntu_22_04'), ('unknown-sandbox', 'ubuntu_22_04'),
+        ('blocked', 'ubuntu_24_04'), ('missing', 'ubuntu_24_04'),
+        ('blocked', 'debian_12'), ('missing', 'debian_12'),
+        ('blocked', None),
+    )
+    for minute, (stage, distro) in enumerate(cases, 5):
+        row = refresh_probe(stage, minute, distro)
+        capabilities(stage, distro)
+        if (stage, distro) == ('blocked', 'ubuntu_22_04'):
+            with page.expect_response(bootstrap) as persisted:
+                page.reload()
+            assert persisted.value.json()['servers'][0]['last_probe'] == sample(stage, distro)
+            expand()
+            capabilities(stage, distro)
+        layout(card, lang, f'{distro or "unreported"}-{stage}')
+        expect(alert).to_have_count(0)
+        assert len(posts) == 3 and len(dialogs) == 4 and not errors and not sink.pending, errors
+    # A malformed release must not replace the last good (legacy) card or expose the raw value.
+    unknown = 'ubuntu_22_04_unlisted'
+    invalid = dict(row, last_probe=sample('missing', unknown))
+
+    def invalid_read(route):
+        if route.request.method != 'GET':
+            return route.fallback()
+        route.fulfill(json=dict(items=[invalid]))
+
+    page.route(pool, invalid_read, times=1)
+    with page.expect_response(pool) as rejected:
+        page.evaluate("window.dispatchEvent(new Event('online'))")
+    assert rejected.value.request.method == 'GET' and rejected.value.status == 200
+    failed = page.get_by_role('alert').filter(has_text=m['serverRefreshFailed'])
+    expect(failed).to_be_visible()
+    expect(page.get_by_text(unknown)).to_have_count(0)
+    capabilities('blocked')
+    refresh_probe('legacy', 5 + len(cases))
+    expect(failed).to_have_count(0)
+    capabilities('legacy')
+    assert len(posts) == 3 and len(dialogs) == 4 and reads == ['GET'] * 6 and not errors and not sink.pending, errors
     print(f'{lang} {width}x{height} {"touch" if width == 390 else "keyboard"}: cancel 0 POST; '
           '3 confirmed POST, 202 -> worker_prepare_packages / blocked / ready; refresh, reload, 0 duplicates OK')
     print(f'{lang} {width}x{height}: blocked, bwrap=true; bwrap_size=false -> nodeBwrapSizeHint (--size) only; '
@@ -494,6 +578,9 @@ def run(browser, db, admin, listener, sink, markers):
                     page.context.close()
     print('W29: 3 locales x keyboard/touch; 202 -> 502 node_transfer_interrupted / node_upload_incomplete; '
           'probe and failed check stay locked; matching digests + manual probe unlock; cancel, 0 retries OK')
+    print('W28: 3 locales x keyboard/touch; Ubuntu 22.04 / Ubuntu 24.04 / Debian 12; no legacy guess; '
+          'Jammy sandbox failure + (missing bwrap or unsupported --size) -> nodeJammyPackageHint (0.6.1); '
+          'refresh, reload, layout, 0 extra POST OK')
 
 
 if __name__ == '__main__':

@@ -48,6 +48,11 @@ def export():
         'type': 'apiKey', 'in': 'header', 'name': 'x-jewel-gateway-token'}
     checks = document['components']['schemas']['WorkerChecks']
     assert 'bwrap_size' not in checks['required'] and checks['properties']['bwrap_size']['type'] == 'boolean'
+    release = checks['properties']['release']
+    assert 'release' not in checks['required']
+    if '$ref' in release:
+        release = document['components']['schemas'][release['$ref'].rsplit('/', 1)[1]]
+    assert release['type'] == 'string' and sorted(release['enum']) == ['debian_12', 'ubuntu_22_04', 'ubuntu_24_04']
     ranges = Draft202012Validator(document['components']['schemas']['RunEditSnapshot']['properties']['ranges'])
     assert ranges.is_valid([]) and ranges.is_valid([[1, 2]] * 1024)
     for invalid in ([[1]], [[1, 2, 3]], [[0, 1]], [[1, 1.5]], [[1, 2]] * 1025):

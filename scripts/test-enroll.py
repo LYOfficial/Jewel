@@ -585,7 +585,8 @@ with subprocess.Popen([__file__ + '.probe-original'], stdin=subprocess.PIPE, std
             assert restricted['server']['status'] == 'ready'
             assert restricted['node']['agent_sandbox'] == restricted['node']['job_sandbox'] == 0
             assert restricted['node']['worker_checks'] == dict(root=False, bwrap=False, prlimit=True,
-                                                               git=True, python='ready')
+                                                               git=True, python='ready', release='debian_12')
+            assert restricted['server']['last_probe']['node'] == restricted['node']
         finally:
             compose(host, 'chmod', mode, program)
         probe = post('/' + result['id'] + '/probe', {}, 200)

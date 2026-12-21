@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import tempfile
@@ -112,6 +113,136 @@ def exercise(shared_budget=False, quota=None):
                 process.stdin.close()
                 assert process.wait(timeout=7) == 0
     assert not Path(root).exists()
+
+
+# The job has no /proc. Check the filesystem itself before creating any files.
+TMPFS_PROBE = r'''
+import errno
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+role, host_dev, peer_dev = sys.argv[1:]
+tmp = Path('/tmp')
+dev = tmp.stat().st_dev
+limit = 67108864
+page = os.sysconf('SC_PAGE_SIZE')
+fs = os.statvfs(tmp)
+if not __debug__ or role not in ('A', 'B'):
+    raise RuntimeError('invalid tmpfs probe')
+assert os.getuid() == os.geteuid() == 65534 and os.getgid() == 65534
+assert os.getcwd() == '/work' and os.environ['JEWEL_JOB_ATTEMPT'] == '1'
+assert not Path('/proc').exists() and tmp.is_mount() and not tmp.is_symlink()
+assert dev not in (int(host_dev), int(peer_dev), os.stat('/work').st_dev)
+assert subprocess.check_output(['/usr/bin/stat', '-f', '-c', '%T', '/tmp'], timeout=2) == b'tmpfs\n'
+assert fs.f_blocks * fs.f_frsize == limit and fs.f_bavail == fs.f_blocks, fs
+assert not any(tmp.iterdir()) and limit % (2 * page) == 0
+
+first, second = tmp / 'first', tmp / 'second'
+block = b'x' * page
+if role == 'B':
+    with first.open('xb', buffering=0) as f:
+        assert f.write(block) == page
+    assert first.read_bytes() == block
+    print(f'isolated {dev}')
+else:
+    chunk = b'a' * 1048576
+    for path in (first, second):
+        with path.open('xb', buffering=0) as f:
+            for _ in range(limit // 2 // len(chunk)):
+                assert f.write(chunk) == len(chunk)
+        assert path.stat().st_size == limit // 2
+    assert os.statvfs(tmp).f_bavail == 0
+    with second.open('ab', buffering=0) as f:
+        try:
+            f.write(block)
+        except OSError as exc:
+            if exc.errno != errno.ENOSPC:
+                raise
+        else:
+            raise AssertionError('extra page did not fail with ENOSPC')
+
+        # Only the controller removes this barrier, after B has exited successfully.
+        hold = Path('/work/hold')
+        hold.touch(exist_ok=False)
+        print(f'full {dev}', flush=True)
+        deadline = time.monotonic() + 10
+        while hold.exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('waiting for job B')
+            time.sleep(.02)
+        assert os.statvfs(tmp).f_bavail == 0 and first.stat().st_size == second.stat().st_size == limit // 2
+        first.unlink()
+        assert f.write(block) == page and second.stat().st_size == limit // 2 + page
+    second.unlink()
+    assert os.statvfs(tmp).f_bavail == fs.f_blocks
+    print('reused')
+'''
+
+
+@contextmanager
+def tmpfs_node(state):
+    with sandbox_node(JEWEL_NODE_STATE_DIR=str(state)) as (process, call, poll):
+        try:
+            yield call, poll
+        finally:
+            process.stdin.close()
+            try:
+                status = process.wait(timeout=7)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
+            assert status == 0, status
+
+
+def job_tmpfs():
+    if not __debug__ or os.getuid() == 0 or Path.home() != Path('/home/jewel'):
+        raise RuntimeError('requires the unprivileged disposable worker with assertions enabled')
+
+    def expired(signum, frame):
+        raise TimeoutError('tmpfs sandbox RPC deadline')
+
+    def start(call, role, peer_dev=-1):
+        opened = call('sandbox.open', job_id='tmpfs-' + role.lower(), attempt=1, budget_ms=15000)
+        root = Path(opened['path'])
+        assert root.parent == state / 'jobs' and root.is_dir() and not root.is_symlink()
+        assert (state / 'job-leases' / root.name).is_file()
+        argv = ['python3', '-I', '-B', '-S', '-c', TMPFS_PROBE, role, str(os.stat('/tmp').st_dev), str(peer_dev)]
+        session = call('sandbox.start', cwd=str(root), argv=argv, timeout_ms=15000)
+        return root, session
+
+    with tempfile.TemporaryDirectory() as directory:
+        state = Path(directory)
+        with tmpfs_node(state) as (call_a, poll_a), tmpfs_node(state) as (call_b, poll_b):
+            # Bound blocking RPC reads as well as the node's own command deadlines.
+            previous = signal.signal(signal.SIGALRM, expired)
+            signal.alarm(20)
+            try:
+                root_a, a = start(call_a, 'A')
+                full = poll_a(a, False)
+                assert full['status'] is None and not full['stderr'], full
+                marker, dev = full['stdout'].split()
+                hold = root_a / 'hold'
+                assert marker == 'full' and dev.isdecimal() and hold.is_file(), full
+                root_b, b = start(call_b, 'B', dev)
+                assert root_a != root_b
+                result = poll_b(b, True)
+                assert result['status'] == 0 and not result['stderr'], result
+                marker, other = result['stdout'].split()
+                assert marker == 'isolated' and other.isdecimal() and other != dev, result
+                assert call_a('exec.poll', **a)['status'] is None
+                hold.unlink()
+                result = poll_a(a, True)
+                assert result['status'] == 0 and not result['stderr'], result
+                assert result['stdout'] == full['stdout'] + 'reused\n', result
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, previous)
+        for root in (root_a, root_b):
+            assert not os.path.lexists(root) and not os.path.lexists(state / 'job-leases' / root.name), root
+    print('Job tmpfs: 64 MiB cumulative ENOSPC, concurrent isolation, reuse and cleanup OK')
 
 
 def slot_budget(limit, quota=None):
@@ -286,6 +417,7 @@ def agent_channel(cancel):
 if __name__ == '__main__':
     crash_cleanup()
     exercise()
+    job_tmpfs()
     exercise(shared_budget=True)
     exercise(quota='running')
     exercise(quota='fast')

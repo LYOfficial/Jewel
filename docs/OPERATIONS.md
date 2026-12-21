@@ -149,7 +149,7 @@ This additional check runs outside the three guest timers.
 
 The `workers` matrix entry uses its own disposable KVM runner. It checks the
 release tag, config digest and layer hashes before reading the static controller
-and node from the scanned archive. The controller listens on loopback. Three
+and node from the scanned archive. The controller listens on loopback. Four
 Debian 12 guests use separate disks, boot IDs, pinned SSH identities and
 unprivileged accounts. Each guest reaches the host checkout endpoint through
 QEMU's `10.0.2.2` alias. No production host or model credential is needed.
@@ -161,12 +161,134 @@ When updating the guest image, verify the C-locale denial text and the exit
 status before changing this check. Keep the seed, SSH keys and raw cloud-init
 logs private.
 
-Check the three `Worker enrollment` receipts, the private repository's merge
-commit and the `Worker cluster` result. The two ordinary jobs must run on
+Check all four `Worker enrollment` receipts and the `Worker merge` line.
+Only two ordinary workers and one trusted worker should contribute capacity.
+The fourth guest has the deployment role. Look for `Worker task` before
+`Worker review`. A fresh 390×844 Chrome session opens the task form, checks
+the private repository and both model bindings, and requests single-agent
+execution with agent and human review and at most one rework. One `task-runs`
+request must create both records. Reload the same undispatched Run, log out
+and compare its creator, request ID, model snapshot, audit and Git tip. If the
+browser loses its receipt, read the task and Run lists and stop without retrying.
+The administrator account is automated and both models are fixtures.
+
+Require `Worker binding` after `Worker task` and before `Worker dispatch`.
+In a fresh mobile administrator session, open the unbound Run and select
+`deploy-b · west`. Check the current `main` revision, configuration digest,
+SSH relay, archive size, deployment and rollback steps and mandatory approval.
+Refresh the preview and compare both responses with the controller's plan.
+Bind once, reload and verify the same target and the undispatched Run. After
+logout, reconcile the release, audit and unchanged Git tip before granting
+workflow access. If the receipt is lost, read the Run and release and stop.
+The separate rollback drill still binds its target through the controller.
+
+Require `Worker dispatch` before `Worker check`. In a
+new mobile administrator session, enable post-merge checks, select
+`.github/workflows/ci.yml` and compare the full `main` revision and the
+repository-scoped `REPORT_KEY` version for `report`. Never enter the secret
+in Chrome. Refresh the preview and confirm the binding again. Submit once,
+reload the Run and sign out. Check the grant, queue event, audit, release
+binding and unchanged Git tip. If the response is lost, read the Run and
+job history and stop. Do not repeat the dispatch.
+
+Require a fixture rejection for the missing response format, a second commit
+on the same pull request and fixture approval. The stale check request must
+return 409 with no jobs. Require `Worker check` after `Worker dispatch` and
+before `Worker review`. In a fresh mobile administrator session, compare both
+revisions and start `.github/workflows/rework.yml` once. Reload the PR and
+follow the same job link in the subsequent review. After logout, verify the
+single check batch and its audit entry, both Git tips and unchanged reviews.
+If the receipt is unclear, read the PR checks and Run jobs and stop without
+resubmitting. Verify the ordinary worker's checkout,
+log and static HTML preview before approving. This ordering belongs to the
+demo. A merge before the administrator review must still return 409 and
+leave `main` unchanged.
+
+Before `Worker merge`, require the `Worker review` receipt. The automated
+administrator opens the two rounds of review on mobile Chrome, follows the
+PR check link and opens the static preview. Reload and reopen it to confirm
+the same job, both Git revisions and the JSON response description. This
+browser session must make no writes beyond signing in and out. After logout,
+compare the two reviews, preview and both branch tips again. Stop on any
+mismatch before allowing the next mobile session to approve. Require the
+`Worker approval` receipt and check that the branch tip stayed unchanged.
+
+Require `Worker team` between `Worker review` and `Worker merge`. After the
+administrator approves the PR, assign `health.md @acme/reviewers` to a team
+with read access to this repository. Verify that the administrator cannot
+sign for the team, its member cannot approve or merge the PR, and the missing
+signature blocks the administrator's merge with HTTP 409 and an unchanged
+`main`. Sign once from a separate mobile session as `signer`, reload and check
+the signature, actor and audit entry. If the reply is uncertain, read back
+the assignment and PR diff and stop. Recheck both branches, all three reviews
+and the preview after logout. Both accounts are automated; production still
+requires independent human review. For `Worker landing`, the administrator
+signs in again and merges the approved revision once. Check both Git parents,
+the merge audit and the absence of a second administrator review.
+
+Check the final merge ID and the `Worker cluster` result. The Run must have
+one pre-merge and three post-merge jobs. Compare the original check, worker
+assignment, logs and preview with the saved receipts. Each post-merge sandbox reads
+both revisions of `health.md` from the merge history, verifies their parent
+chain and checks the final file. The two ordinary post-merge jobs must run on
 different workers. Only the authorized report can use the trusted worker and
-its disposable secret. The test checks job logs, free slots, empty workspaces
-and leases before tearing down all three guests. Require clean VM teardown
-and the same archive and image digests as the three installation tests.
+its disposable secret. All four assignments should report the same configured
+region as the bound target. These labels do not measure network latency.
+
+Before approval, match `Worker artifact` to the same merge ID. The controller
+creates a 33,554,437-byte test file from this ID and publishes it in 33 writes
+to the ordinary `linux` job. Its list must stay empty until the final receipt.
+An ambiguous write ends the test after a readback. A fresh 390×844 Chrome
+session retrieves 129 chunks through the authenticated API and verifies the
+saved file, reloads the job and logs out. The picker uses temporary browser
+storage. Check the digest and completion marker on `worker-a` and absence of
+the copy on `worker-d` and `trusted-c`. VM teardown removes the test file.
+
+After all checks, verify that the target has no active service and the release
+is awaiting approval. Approval for the pre-merge revision must fail with 409.
+Approve the merge ID once. Match the `Worker deployment` receipt to that ID,
+the completed relay, the installed service and `/healthz` on the fourth guest.
+
+Keep this exercise on disposable guests. A second task in the same private
+repository changes the service response from 200 to 503. Review and approve
+the new commit, confirm the original service still responds before release,
+then approve the second merge for the same target in Chrome. The worker runner
+installs Playwright in a temporary Python environment and uses its own Chrome
+with a 390×844 touch viewport. Before booting the four guests it checks a
+temporary loopback page with the same proxy, request and touch settings.
+The automated administrator signs in separately,
+cancels once, then confirms the exact deployment, target and revision. Only
+one approval request may pass. If the browser loses the reply, read the
+deployment and fail the exercise without resubmitting. This run requests no new
+workflow jobs. Require the `Worker rollback` line: its first Git ID must be
+the second merge, and its restored ID must match `Worker deployment`. The
+deployment must report failed health, a successful rollback and a linked
+investigation task with no run. Check that the restored process serves HTTP
+200 while the private repository's `main` still points to the second merge.
+
+Require a `Worker mobile` receipt after `Worker rollback`. The same session
+must show the rollback, reload the detail, list only `health.py` on demand,
+open the previous successful deployment and return. Verify that the investigation
+still has no run and that the browser signed out.
+
+Next, require `Worker investigation`. In a fresh mobile administrator session,
+check the same deployment and task. Cancel the first confirmation, then create
+one investigation run. Reload the deployment and open the same run. It must
+remain in `Created` with no jobs or agent dispatch. On a missing or inconsistent
+reply, read the link again and stop without resubmitting. After logout verify
+the creation audit, original jobs, deployment records, branch tip and restored
+service again. The exercise must neither retry the release nor change `main`.
+
+The test checks job logs, free slots, empty workspaces and leases on the three
+workers before tearing down all four guests. The runner starts a Linux child
+subreaper outside the cluster timeout. The 25-second Chrome startup check runs
+inside this tree before guest boot. If the command dies, it adopts orphaned
+descendants, including helpers in other sessions. It allows two seconds for
+exit, then kills only its remaining children and fails the job. Require
+`Worker supervision: all descendants exited without forced cleanup` after the
+cluster receipt, followed by clean VM teardown and the same archive and image
+digests as the three installation tests. If the runner itself is killed, discard
+the run unless all required receipts and successful job results are present.
 This exercise has its own timer. It uses a scripted model and an automated
 administrator session. Separate physical hosts, an external model and
 independent human review still require their own acceptance evidence.
@@ -486,6 +608,10 @@ scheduler ticks. Committed purges resume even if the setting returns to zero.
 Job status, attempts, Run events and artifacts have separate lifecycles.
 SQLite can reuse freed pages; file size need not shrink. This is not secure
 erasure: pending rows, WAL and prior backups may still contain earlier output.
+
+### Save a large job artifact
+
+Under **Run → Jobs**, expand a job and select **Save large file**. Use HTTPS and a browser that supports the file save picker. Choose a new destination with room for the entire file. The browser may need additional space for temporary writes. Wait for **SHA-256 verified** before using the file. If the connection drops, leave this panel open and select **Resume**. Refreshing the list or leaving the job ends the transfer. After a disk error, check permissions and space before starting again. For browsers without the picker, use the [range download API](API.md) and verify the complete digest locally.
 
 ### Artifact quota per workflow
 
@@ -2963,6 +3089,15 @@ action does not change the running service or promote it to a healthy release.
 The node keeps its interrupted receipt to reject late plan delivery. If the
 target is still unsafe, leave the hold in place. Reading the notification
 does not release it. This procedure applies to managed post-merge releases.
+
+After an automatic rollback, sign in as a human superadmin, open the rolled-back
+deployment and expand **Changed files**. Check the restored and failed commit IDs
+and open **Previous deployment** to verify the successful release. Renames show
+both paths. This view compares repository trees; verify the actual service on
+the host separately. Opening the list leaves the investigation task untouched.
+If the comparison fails, check repository history and release records before
+retrying. The server withholds the entire list if either commit is unavailable
+or the changes exceed the [API limits](API.md).
 
 `sh scripts/e2e-demo.sh` uses a disposable `NET_ADMIN` helper in the demo
 deployment container's network namespace to apply Linux `netem` during both

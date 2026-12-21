@@ -16,7 +16,7 @@ from unittest.mock import Mock, call, patch
 
 import demo_worker_jobs as compose
 import demo_worker_vms as vms
-from demo_worker_cluster import digest, enroll, runtime
+from demo_worker_cluster import digest, enroll, finish_session, runtime
 from demo_worker_merge import workflow
 from demo_worker_verify import MASK_CANARY, check_logs, read_attempts
 
@@ -65,6 +65,25 @@ def archive(path, fault):
 
 
 class Cluster(unittest.TestCase):
+    def test_cleanup_continues_after_failure(self):
+        for failed in (True, False):
+            guests = [Mock() for _ in range(4)]
+            guests[0].check_clean.side_effect = TimeoutError('private error')
+            api = Mock()
+            with patch('demo_worker_cluster.capacity') as capacity, redirect_stderr(io.StringIO()) as errors:
+                if failed:
+                    finish_session(api, guests, None, True)
+                    capacity.assert_not_called()
+                else:
+                    with self.assertRaises(RuntimeError):
+                        finish_session(api, guests, {}, False)
+                    capacity.assert_called_once_with(api, {})
+            self.assertNotIn('private error', errors.getvalue())
+            for guest in guests[:-1]:
+                guest.check_clean.assert_called_once_with()
+            guests[-1].check_clean.assert_not_called()
+            api.assert_called_once_with('auth/logout', {}, 204)
+
     def test_worker_policy(self):
         shell = shutil.which('dash') or '/bin/sh'
         subprocess.run([shell, '-n'], input=vms._PROVISION.encode(), check=True, timeout=5)
@@ -138,7 +157,7 @@ status=$2
         job = dict(id='id', run_id='run', attempts=1, state_version=2, runner_server_id='worker',
                    started_at='2026-01-01 00:00:00', finished_at='2026-01-01 00:00:01')
         assignment = dict(attempt=1, server_id='worker', name='worker-a', role='worker',
-                          claimed_at=1767225600, ended_at=1767225601, state='succeeded')
+                          claimed_at=1767225600, ended_at=1767225601, state='succeeded', cross_region=False)
         request = Mock(return_value=dict(job_id='id', run_id='run', attempts=1, state_version=2, items=[assignment]))
         receipt = read_attempts(request, {'linux': job})
         request.assert_called_once_with('jobs/id/attempts')
@@ -193,7 +212,7 @@ status=$2
         for fault in ('host', 'pin', 'boot_id', 'key', 'identity'):
             with self.subTest(fault=fault):
                 guests = [SimpleNamespace(host='127.0.0.' + str(i), port=2000 + i, boot_id=str(i),
-                                          key='bootstrap-' + str(i), pin='SHA256:' + str(i) * 43) for i in (2, 3, 4)]
+                                          key='bootstrap-' + str(i), pin='SHA256:' + str(i) * 43) for i in (2, 3, 4, 5)]
                 requested = []
 
                 def api(path, body, requested=requested, guests=guests):
@@ -202,7 +221,7 @@ status=$2
                     return dict(fingerprint=guests[1].pin)
 
                 if fault != 'identity':
-                    setattr(guests[2], fault, getattr(guests[0], fault))
+                    setattr(guests[-1], fault, getattr(guests[0], fault))
                 with self.assertRaises(AssertionError):
                     enroll(api, guests, 'b' * 64)
                 self.assertEqual(requested, ['servers/identity'] if fault == 'identity' else [])

@@ -3011,6 +3011,37 @@ def check_release(call, directory, spec, admin, member, model):
     print('Managed release: pinned Git, relay and automatic costs, atomic audit, bounds and automation read OK')
     check_manual_deployment(call, directory, admin, member, run, oid)
     check_digest_release(call, directory, spec, admin, member, config)
+    check_rollback_changes(call, directory, member, task, code, oid)
+
+
+def check_rollback_changes(call, directory, member, task, code, previous):
+    # Two visible Git commits, plus the persisted outcome of a node rollback.
+    revision = call(code+'commit', dict(branch='comparison', create_from='main', expected_head=previous,
+                    message='Change service', changes=[dict(path='health.py', content='pass\n', create_only=True)]),
+                    201)['commit_id']
+    prior, current, original, run, follow = (str(uuid4()) for _ in range(5))
+    pins = dict(deployment_id=current, run_id=run, server_id='target', revision=revision, rollback_revision=previous)
+    description = dict(pins, reason='fixture', result='RolledBack', checkpoint_ref='refs/jewel/runs/'+run)
+    with closing(sqlite3.connect(directory/'jewel.db')) as db, db:
+        db.execute('''INSERT INTO tasks(id,repository_id,title,description,mode,merge_policy,max_rework)
+                      SELECT ?,repository_id,'Investigate failed deployment',?,'single','human_required',max_rework
+                      FROM tasks WHERE id=?''', (follow, json.dumps(description), task))
+        for deployment, ident, state, oid, outcome, health, rollback, linked in (
+                (prior, original, 'Succeeded', previous, 'succeeded', 'healthy', None, None),
+                (current, run, 'RolledBack', revision, 'rolled_back', 'failed', previous, follow)):
+            db.execute('INSERT INTO runs(id,task_id,state) VALUES(?,?,?)', (ident, task, state))
+            db.execute('''INSERT INTO deployments(id,run_id,server_id,revision,state,health,rollback_revision)
+                          VALUES(?,?,'target',?,?,?,?)''', (deployment, ident, oid, outcome, health, rollback))
+            db.execute('''INSERT INTO run_releases(run_id,server_id,config_digest,deployment_id,phase,follow_up_task_id)
+                          VALUES(?,'target','digest',?,'finished',?)''', (ident, deployment, linked))
+    endpoint = 'deployments/'+current+'/rollback-changes'
+    for token, status in ((None, 401), (member, 403), (fixture['STATIC'], 403)):
+        call(endpoint, token=token, status=status)
+    call(endpoint+'?revision='+previous, status=400)
+    call('deployments/'+prior+'/rollback-changes', status=404)
+    assert call(endpoint) == dict(pins, previous_deployment_id=prior, paths=['health.py'])
+    assert call('deployments/'+current+'/follow-up')['investigation_run_id'] is None
+    print('Rollback comparison: exact Git paths, admin only, no investigation dispatched OK')
 
 
 def check_digest_release(call, directory, spec, admin, member, legacy):

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { ApiError, MessageError } from "../i18n";
-import type { Api, PullRequest } from "./JewelApp";
+import type { Api, DataState, PullRequest } from "./JewelApp";
 import type { GroupEventData } from "./GroupHistory";
 import type { DiffSummary, MergeMethod, MergePool, PrDetailState } from "./PullRequestPage";
 import type { InlineReview, Review } from "./ReviewDiff";
@@ -137,9 +137,9 @@ function validPool(pool: MergePool, pr: PullRequest) {
         ["queued", "running", "succeeded", "failed", "cancelled"].includes(c.job_state ?? "");
 }
 
-export async function readPull(api: Api, id: string): Promise<Detail> {
+export async function readPull(api: Api, id: string, signal = AbortSignal.timeout(15000)): Promise<Detail> {
   const url = endpoint(id);
-  const options = { signal: AbortSignal.timeout(15000) };
+  const options = { signal, cache: "no-store", redirect: "error" } as const;
   const [pr, reviews, pool] = await Promise.all([
     api<PullRequest>(url, options, 200),
     api<{ items: Review[] }>(url + "/reviews", options, 200),
@@ -179,6 +179,104 @@ export function samePull(a: PullRequest, b: PullRequest) {
   );
 }
 
+// readPull and validPullDiff validate each response. Also bind the publication
+// to this exact diff, including when checking the detail read after a POST.
+export function manualApproval(detail: Detail, diff: DiffSummary, username: string) {
+  const { pullRequest: pr, pool, reviews } = detail;
+  const publication = pr.publication;
+  if (
+    detail.refreshError || pr.source_provider != null || pr.state !== "open" || pool.run_id !== null ||
+    !publication || !uuid(publication.run_id) || pr.source_branch !== `agent/${publication.run_id}` ||
+    publication.source_oid !== diff.source_oid || publication.checkpoint.length !== diff.source_oid.length ||
+    [diff.source_oid, diff.target_oid].includes(publication.checkpoint) ||
+    [diff.source_oid, diff.target_oid, publication.checkpoint].some((id) => /^0+$/.test(id)) ||
+    diff.pr_id !== pr.id || diff.edit_revision !== pr.edit_revision ||
+    diff.source_branch !== pr.source_branch || diff.target_branch !== pr.target_branch ||
+    diff.source_oid === diff.target_oid || diff.source_branch === diff.target_branch ||
+    !diff.patch ||
+    reviews.some((r) => !text(r.reviewer) || !count(r.edit_revision) ||
+      !["approve", "request_changes", "comment", "escalate"].includes(r.decision) ||
+      (r.decision !== "comment" && r.anchor !== undefined))
+  ) return;
+
+  // Reviews are in insertion order. Comments never supersede a decision.
+  const decisions = new Map<string, Review>();
+  for (const r of reviews) {
+    if (r.edit_revision === pr.edit_revision && r.source_oid === diff.source_oid &&
+      r.target_oid === diff.target_oid && r.decision !== "comment") decisions.set(r.reviewer, r);
+  }
+  const last = decisions.get(username);
+  const gate = diff.path_approvals;
+  const ready = gate?.error === undefined && !gate?.conflict && !gate?.invalid && gate?.items;
+  if (last?.decision !== "approve") return ready ? { approved: undefined, canMerge: false } : undefined;
+  // Keep the existing decision visible even when signatures are pending or
+  // the merge preview reports a conflict. Never fall back to a second review.
+  const canMerge = !!ready && ready.every((item) => item.approved === true) &&
+    uuid(last.id) && last.id !== pr.id && last.id !== publication.run_id &&
+    text(last.submitted_at) && typeof last.body === "string" &&
+    last.confidence === undefined && last.findings === undefined &&
+    !Array.from(decisions.values()).some((r) => r.decision === "request_changes");
+  return { approved: last.id, canMerge };
+}
+
+// Object field order is immaterial; review, file and signature order is not.
+function sameSnapshot(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b))
+    return false;
+  return Object.keys(a).length === Object.keys(b).length && Object.entries(a).every(
+    ([key, value]) => Object.hasOwn(b, key) && sameSnapshot(value, Reflect.get(b, key)),
+  );
+}
+
+function sameDiffContent(a: DiffSummary, b: DiffSummary) {
+  return a.source_oid === b.source_oid && a.target_oid === b.target_oid &&
+    a.patch === b.patch && sameSnapshot(a.files, b.files);
+}
+
+export function matchesApprovedMerge(merged: DiffSummary, shown: DiffSummary, checkpoint?: string) {
+  const id = merged.merge_oid;
+  return merged.merge_method === "merge" && !!id && id.length === shown.source_oid.length &&
+    !/^0+$/.test(id) && id !== checkpoint && id !== shown.source_oid && id !== shown.target_oid &&
+    sameDiffContent(merged, shown);
+}
+
+// Manual PRs do not poll. Recheck the publication, permissions and latest
+// decision before either write. Merging also requires the exact signed preview.
+export async function verifyManualApproval(
+  api: Api, shown: Detail, diff: DiffSummary, username: string, signal: AbortSignal, approved?: string,
+) {
+  const pr = shown.pullRequest;
+  const url = endpoint(pr.id);
+  const options = {
+    cache: "no-store", redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+  } as const;
+  const [detail, fresh, me] = await Promise.all([
+    readPull(api, pr.id, options.signal),
+    api<DiffSummary>(url + "/diff", options, 200),
+    api<Pick<DataState, "identity">>("/api/v1/auth/me", options, 200),
+  ]);
+  options.signal.throwIfAborted();
+  const actor = me?.identity;
+  if (
+    actor?.is_superadmin !== true || actor.must_change_password !== false ||
+    actor.user?.kind !== "human" || !text(actor.user.id) || actor.user.username !== username
+  )
+    throw new MessageError("accessDenied");
+  const latest = detail.pullRequest;
+  if (
+    !samePull(latest, pr) || latest.edit_revision !== pr.edit_revision ||
+    latest.publication?.checkpoint !== pr.publication?.checkpoint ||
+    !validPullDiff(fresh, latest) || !sameDiffContent(fresh, diff)
+  )
+    throw new MessageError("branchesChangedReviewTheDiffAndApprovals");
+  const approval = manualApproval(detail, fresh, username);
+  if (!approval || approval.approved !== approved || (approved &&
+    (!approval.canMerge || !sameSnapshot(detail, shown) || !sameSnapshot(fresh.path_approvals, diff.path_approvals))))
+    throw new MessageError("branchesChangedReviewTheDiffAndApprovals");
+  return detail;
+}
+
 // A lost or malformed receipt can still mean the transaction committed. Only read back.
 export async function writePull<T>(
   api: Api,
@@ -193,7 +291,7 @@ export async function writePull<T>(
   try {
     result = await api<T>(
       endpoint(pr.id) + path,
-      { method: path ? "POST" : "PATCH", body: JSON.stringify(body), signal: AbortSignal.timeout(30000) },
+      { method: path ? "POST" : "PATCH", body: JSON.stringify(body), signal: AbortSignal.timeout(30000), redirect: "error" },
       status,
     );
     if (!valid(result)) throw new MessageError("pullUnconfirmed");
@@ -262,15 +360,15 @@ export async function sendReview(
     { source_oid, target_oid, decision, body, ...inline, expected_revision: pr.edit_revision },
     valid,
   );
-  if (!current || !current.reviews.some((r) => r.id === result.id && valid(r)))
+  if (!current || !current.reviews.some((r) => r.id === result.id && r.submitted_at === result.submitted_at && valid(r)))
     throw new MessageError("pullUnconfirmed");
-  return { current, session };
+  return { current, session, review: result };
 }
 
 export async function mergePull(
   api: Api,
   reload: ReloadPull,
-  { current, session }: Awaited<ReturnType<typeof sendReview>>,
+  { current, session, approved }: { current: Detail; session: string | null; approved?: string },
   pr: PullRequest,
   { source_oid, target_oid }: DiffSummary,
   method: MergeMethod,
@@ -282,15 +380,24 @@ export async function mergePull(
     latest.edit_revision !== pr.edit_revision ||
     latest.state !== "open" ||
     current.pool.run_id !== null ||
+    (approved !== undefined && (method !== "merge" || !current.reviews.some((r) => r.id === approved && r.decision === "approve"))) ||
     window.location.hash.split("?")[0] !== `#/pr/${encodeURIComponent(pr.id)}`
   )
     throw new MessageError("pullUnconfirmed");
-  await writePull<PullRequest>(
+  // POST returns the flat PR record; GET adds the publication back. Only the
+  // state and update timestamp may change when merging an approved version.
+  const { publication, ...record } = pr;
+  const { result, current: after } = await writePull<PullRequest>(
     api,
     reload,
     pr,
     "/merge",
     { expected_revision: pr.edit_revision, source_oid, target_oid, method },
-    (result) => samePull(result, pr) && result.state === "merged" && result.edit_revision === pr.edit_revision,
+    (result) => samePull(result, pr) && result.state === "merged" && result.edit_revision === pr.edit_revision &&
+      (!approved || (text(result.updated_at) && sameSnapshot(result, { ...record, state: "merged", updated_at: result.updated_at }))),
   );
+  if (approved && (
+    !after || after.refreshError || !sameSnapshot(after.pullRequest, { ...result, publication }) ||
+    !sameSnapshot(after.pool, current.pool) || !sameSnapshot(after.reviews, current.reviews)
+  )) throw new MessageError("pullUnconfirmed");
 }

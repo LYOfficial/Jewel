@@ -42,7 +42,7 @@ jobs:
             scripts/{boot-install-vm.sh,guest-install.sh,vm_ready.py,guest_install_receipts.py,test-vm-ready.py} \
             scripts/{install_runtime.py,install_compose.py,test-install-runtime.py,test-install-compose.py} \
             scripts/{install_zip.py,test-install-zip.py,test-install-cli.py} \
-            scripts/{load-runtime.sh,test-compose-install.py,test-deploy-recovery.py,e2e-demo.sh,compose-demo.yml,Dockerfile.demo-node,demo*}; then
+            scripts/{load-runtime.sh,test-compose-install.py,test-deploy-recovery.py,e2e-demo.sh,compose-demo.yml,Dockerfile.demo-node,demo*,test-worker-*.py}; then
             echo 'install=true' >> "$GITHUB_OUTPUT"
           fi
       - name: Check Compose and Linux traffic shaping
@@ -72,6 +72,48 @@ jobs:
       - run: python3 scripts/test-install-compose.py
         timeout-minutes: 2
       - run: python3 scripts/test-install-zip.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-model.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-rework.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-presubmit.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-history.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-artifact.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-deploy-vm.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-supervisor.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-release.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-failure.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-rollback.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-decision.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-task-audit.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-task.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-bind-audit.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-bind.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-dispatch-audit.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-dispatch.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-check-audit.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-approval.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-land.py
+        timeout-minutes: 2
+      - run: python3 scripts/test-worker-investigation.py
         timeout-minutes: 2
       - run: python3 -m pip install playwright==1.65.2 jsonschema==4.26.0
       - name: Run all 16 scenarios, browser handoff and fixture key checks
@@ -180,13 +222,17 @@ jobs:
           if [[ ! -w /dev/kvm && $(stat -c %g /dev/kvm) == 0 ]]; then
             sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           fi
+      - name: Enable a disposable Python environment for the worker browser
+        if: matrix.guest == 'workers'
+        timeout-minutes: 2
+        run: sudo apt-get install -y --no-install-recommends python3-venv
       - name: Check fresh install, private push, cross-volume restore and all 16 scenarios
         if: matrix.guest != 'workers'
         timeout-minutes: 55
         env:
           ARCHIVE_SHA256: ${{ needs.demo.outputs.archive-sha256 }}
         run: bash scripts/boot-install-vm.sh "${{ matrix.guest }}" "$RUNNER_TEMP/verified" "$ARCHIVE_SHA256"
-      - name: Run post-merge jobs on three separate Debian VMs
+      - name: Verify the merge, deployment and 503 rollback on four Debian VMs
         if: matrix.guest == 'workers'
         timeout-minutes: 26
         run: timeout -k 30s 25m bash scripts/boot-install-vm.sh workers "$RUNNER_TEMP/verified"

@@ -50,10 +50,14 @@ function pack(values) {
   return { separator, repeat, keys: keys.join(separator), zh: zh.join(separator), tw: paired.join(separator), en: en.join(separator) };
 }
 if (process.argv.includes("--pack")) {
-  const packed = {
+  const groups = {
     messages: pack(translations.map(({ terms, errors, ...messages }) => messages)),
     terms: pack(translations.map((t) => t.terms)),
     errors: pack(translations.map((t) => t.errors)),
   };
+  // Keep each language's UI strings, terms and errors adjacent in the gzip window.
+  const packed = Object.fromEntries(Object.keys(groups.messages).map((key) => [
+    key, Object.fromEntries(Object.entries(groups).map(([name, fields]) => [name, fields[key]])),
+  ]));
   writeFileSync(new URL("../src/i18n/catalog.generated.json", import.meta.url), JSON.stringify(packed));
 }

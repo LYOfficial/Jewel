@@ -4,6 +4,7 @@ import { ApiError, MessageError, asError, parseDate, useErrorText, useLanguage }
 import type { Api, Deployment } from "./JewelApp";
 import DeploymentFollowUp from "./DeploymentFollowUp";
 import DeploymentSites from "./DeploymentSites";
+import RollbackChanges, { canCompareRollback } from "./RollbackChanges";
 import { validDeployment } from "./dashboardRead";
 import { count } from "./serverRead";
 
@@ -476,6 +477,12 @@ export default function DeploymentDetail({
                   item={item}
                 />
               )}
+            {admin &&
+              !locked &&
+              item.id === id &&
+              item.release_phase === "finished" &&
+              item.transport !== null &&
+              canCompareRollback(item) && <RollbackChanges api={api} item={item} />}
             {(Object.hasOwn(item, "site_reader") ? item.site_reader === true : admin) &&
               !locked &&
               item.id === id &&

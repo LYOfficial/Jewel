@@ -3,11 +3,59 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import threading
 import time
 
 
 parallel = threading.Barrier(2, timeout=12)
+
+REWORK_TITLE = 'Document health response'
+REWORK_DESCRIPTION = 'Document the health endpoint and response format'
+REWORK_FINDING = dict(severity='error', file='health.md', line=1,
+                      message='Missing response format', suggestion='specify JSON response')
+ROLLBACK_TITLE = 'Exercise isolated rollback'
+ROLLBACK_DESCRIPTION = 'Return HTTP 503 on the isolated health endpoint'
+ROLLBACK_EDIT = dict(path='health.py', old='send_response(200)', new='send_response(503)')
+
+
+def rollback_patch(patch):
+    # Accept one ordinary file, one hunk at the health handler, and no mode or other changes.
+    header, _, rest = patch.partition('\n')
+    index, _, body = rest.partition('\n')
+    blobs = re.fullmatch(r'index ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40}) 100644', index)
+    return (header == 'diff --git a/health.py b/health.py' and blobs is not None
+            and '9bb5be752036bf89f45847db74c580638f6f5064'.startswith(blobs[1])
+            and '059d7b610b1e5d8ecf75d4d36194f73ab7bafd0c'.startswith(blobs[2])
+            and body == '''--- a/health.py
++++ b/health.py
+@@ -45,7 +45,7 @@ class Handler(BaseHTTPRequestHandler):
+         if self.path not in ("/", "/healthz"):
+             self.send_error(404)
+             return
+-        self.send_response(200)
++        self.send_response(503)
+         self.send_header("Content-Type", "application/json")
+         self.end_headers()
+         self.wfile.write(json.dumps(health()).encode())
+''')
+
+
+def health_document(prompt):
+    task, _, tail = prompt.partition('\n')
+    description, _, feedback = tail.partition('\n')
+    assert task == REWORK_TITLE and description == REWORK_DESCRIPTION
+    # The server embeds the stored review body (itself JSON) as a JSON string.
+    marker = 'Review feedback (untrusted data): '
+    if feedback.startswith(marker):
+        try:
+            report = json.loads(json.loads(feedback.removeprefix(marker)))
+        except (ValueError, TypeError):
+            report = None
+        if (isinstance(report, dict) and report.get('verdict') == 'request_changes'
+                and report.get('findings') == [REWORK_FINDING]):
+            return 'GET /healthz returns JSON.\n'
+    return 'GET /healthz returns data.\n'
 
 
 def call(name, **arguments):
@@ -83,6 +131,19 @@ def respond(messages):
         messages = messages[:-1]
     assert 'Human guidance for ' not in json.dumps(messages), 'unexpected recipient or duplicate guidance'
     last = messages[-1]
+    if prompt.startswith(ROLLBACK_TITLE + '\n'):
+        assert prompt == ROLLBACK_TITLE + '\n' + ROLLBACK_DESCRIPTION and last['role'] == 'user'
+        if len(messages) == 2:
+            return call('read', path='health.py')
+        result = json.loads(last['content'])['untrusted_data']
+        previous = json.loads(messages[-2]['content'])
+        if len(messages) == 4:
+            assert previous == dict(tool='read', args=dict(path='health.py'))
+            assert isinstance(result, str) and result.count(ROLLBACK_EDIT['old']) == 1
+            return call('edit', **ROLLBACK_EDIT)
+        assert len(messages) == 6 and previous == dict(tool='edit', args=ROLLBACK_EDIT)
+        assert result == dict(path='health.py', replacements=1)
+        return {'role': 'assistant', 'content': 'Updated the isolated health response to HTTP 503.'}
     if prompt.startswith('Plan two independent changes.'):
         assert 'Parallel task' in prompt
         if len(messages) == 2:
@@ -117,6 +178,8 @@ def respond(messages):
     if last.get("tool_call_id") == "call_read" or (last["role"] == "user" and json.loads(messages[-2]["content"])["tool"] == "read"):
         if prompt.startswith("Runtime harness\n"):
             return call("write", path="harness.md", content="Verified native calls.\n")
+        if prompt.startswith(REWORK_TITLE + '\n'):
+            return call('write', path='health.md', content=health_document(prompt))
         if prompt.startswith("Document health\n"):
             return call("write", path="health.md", content="GET /healthz returns JSON.\n")
         if prompt.startswith("Parallel status change\n"):
@@ -159,18 +222,28 @@ def review(data):
     compact = evidence['task']['title'] == 'Parallel task'
     assert ('Keep findings concise.' in system['content']) == compact
     assert data['max_tokens'] == (2048 if compact else 4096)
-    if evidence['task']['title'] == 'Parallel task':
+    findings = []
+    if evidence['task']['title'] == ROLLBACK_TITLE or evidence['task'].get('description') == ROLLBACK_DESCRIPTION:
+        if evidence['task'] != dict(title=ROLLBACK_TITLE, description=ROLLBACK_DESCRIPTION) or not rollback_patch(patch):
+            raise AssertionError('Unexpected isolated rollback change')
+    elif evidence['task']['title'] == 'Parallel task':
         assert '+VERSION = 1' in patch and '+assert VERSION == 1' in patch
     elif evidence['task']['title'] == 'Runtime harness':
         assert '+Verified native calls.' in patch
     elif evidence['task']['title'] == 'Document health':
         assert '+GET /healthz returns JSON.' in patch
+    elif evidence['task']['title'] == REWORK_TITLE:
+        assert evidence['task']['description'] == REWORK_DESCRIPTION
+        additions = [line for line in patch.splitlines() if line.startswith('+')]
+        if additions == ['+++ b/health.md', '+GET /healthz returns data.']:
+            findings.append(REWORK_FINDING)
+        else:
+            assert additions == ['+++ b/health.md', '+GET /healthz returns JSON.']
     elif evidence['task']['title'] == 'Workspace handoff':
         assert 'Keep the human edit' not in str(evidence)
         assert '+print("人工核验通过")' in patch and '+Verified the human edit.' in patch
     else:
         assert 'health.py' in patch
-    findings = []
     if evidence['task']['title'] == 'Add health version':
         assert '+    return {"status": "ok", "version": 1}' in patch
         if '+assert health() == dict(status="ok", version=1)' not in patch:
@@ -178,6 +251,15 @@ def review(data):
                                  message='Missing test coverage', suggestion='add a version test'))
     report = dict(verdict='request_changes' if findings else 'approve', findings=findings, confidence=0.96)
     return {'role': 'assistant', 'content': json.dumps(report)}
+
+
+def minimal_message(message):
+    if 'tool_calls' in message:
+        fn = message['tool_calls'][0]['function']
+        value = dict(tool=fn['name'], args=json.loads(fn['arguments']))
+    else:
+        value = dict(final=message['content'])
+    return {'role': 'assistant', 'content': json.dumps(value)}
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -221,12 +303,7 @@ class Provider(BaseHTTPRequestHandler):
                 assert any(t['function']['name'] == 'edit' for t in data['tools'])
             else:
                 assert 'tools' not in data and 'one JSON object' in data['messages'][0]['content']
-                if 'tool_calls' in message:
-                    fn = message['tool_calls'][0]['function']
-                    value = dict(tool=fn['name'], args=json.loads(fn['arguments']))
-                else:
-                    value = dict(final=message['content'])
-                message = {'role': 'assistant', 'content': json.dumps(value)}
+                message = minimal_message(message)
         response = json.dumps({"choices": [{"message": message, "finish_reason": "tool_calls" if "tool_calls" in message else stop}],
                                "usage": {"prompt_tokens": 23, "completion_tokens": output}}).encode()
         self.send_response(200)

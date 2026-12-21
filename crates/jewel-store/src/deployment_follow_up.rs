@@ -30,6 +30,21 @@ pub struct DeploymentFollowUp {
     pub investigation_run_id: Option<String>,
 }
 
+/// Historical identities to recheck after reading the two Git commits.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RollbackComparison {
+    pub deployment_id: String,
+    pub run_id: String,
+    pub server_id: String,
+    pub revision: String,
+    pub rollback_revision: String,
+    pub previous_deployment_id: String,
+    pub repository_id: String,
+    pub repository_owner: String,
+    pub repository_name: String,
+    pub task_id: String,
+}
+
 #[derive(sqlx::FromRow)]
 struct Failure {
     #[sqlx(flatten)]
@@ -185,7 +200,81 @@ async fn load(
     Ok((follow_up, task))
 }
 
+fn commit_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && value.bytes().any(|b| b != b'0')
+}
+
 impl Store {
+    pub async fn rollback_comparison(
+        &self,
+        id: &str,
+        session: &str,
+    ) -> Result<RollbackComparison, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        super::admin_session(&mut tx, session).await?;
+        let (failure, task) = load(&mut tx, id, None).await?;
+        if failure.result != "RolledBack" {
+            return Err(StoreError::NotFound);
+        }
+        let rollback_revision = failure.rollback_revision.ok_or(StoreError::Conflict)?;
+        if !commit_oid(&failure.revision)
+            || !commit_oid(&rollback_revision)
+            || failure.revision.len() != rollback_revision.len()
+            || failure.revision == rollback_revision
+        {
+            return Err(StoreError::Conflict);
+        }
+
+        // claim_deployment pins the highest deployment rowid already successful
+        // at claim time. Approval can delay execution, so compare the events
+        // inserted by claim and finish, falling back to terminal timestamps and
+        // insertion order for legacy rows. Validate the winner *after* ranking:
+        // a damaged or mismatched release must not expose an older match.
+        let (previous_deployment_id, valid): (String, bool) = sqlx::query_as(
+            "SELECT d.id, d.revision=?2 AND d.health='healthy' AND r.state='Succeeded'
+                    AND b.phase='finished' AND b.run_id=d.run_id AND b.server_id=d.server_id
+                    AND b.follow_up_task_id IS NULL AND trim(d.run_id)<>''
+                    AND NOT EXISTS(SELECT 1 FROM manual_deployment_claims WHERE deployment_id IN (d.id,f.id))
+             FROM deployments f JOIN deployments d ON d.server_id=f.server_id
+             JOIN run_releases b ON b.deployment_id=d.id
+             JOIN runs r ON r.id=d.run_id JOIN tasks t ON t.id=r.task_id
+             WHERE f.id=?1 AND d.state='succeeded' AND t.repository_id=?3
+               AND coalesce(
+                   (SELECT min(rowid) FROM run_events WHERE run_id=d.run_id AND state='Succeeded') <
+                   (SELECT min(rowid) FROM run_events WHERE run_id=f.run_id AND state IN
+                       ('Deploying','Verifying','DeployFailed','VerifyFailed','RollingBack','RolledBack')),
+                   (julianday(d.updated_at),d.rowid) < (julianday(f.updated_at),f.rowid))
+             ORDER BY d.rowid DESC LIMIT 1",
+        )
+        .bind(id)
+        .bind(&rollback_revision)
+        .bind(&task.repository_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(stored_error)?
+        .ok_or(StoreError::Conflict)?;
+        if !valid || previous_deployment_id.trim().is_empty() {
+            return Err(StoreError::Conflict);
+        }
+        tx.commit().await?;
+        Ok(RollbackComparison {
+            deployment_id: failure.deployment_id,
+            run_id: failure.run_id,
+            server_id: failure.server_id,
+            revision: failure.revision,
+            rollback_revision,
+            previous_deployment_id,
+            repository_id: task.repository_id,
+            repository_owner: failure.repository_owner,
+            repository_name: failure.repository_name,
+            task_id: failure.task_id,
+        })
+    }
+
     pub async fn deployment_follow_up(
         &self,
         id: &str,
@@ -219,14 +308,15 @@ impl Store {
 }
 
 #[cfg(test)]
+mod rollback_comparison;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{with_request_actor, ReleaseOutcome};
     use std::path::PathBuf;
 
-    async fn fixture(
-        outcome: ReleaseOutcome,
-    ) -> Result<(Store, PathBuf, String, FollowUpPin), StoreError> {
+    pub(super) async fn setup() -> Result<(Store, PathBuf), StoreError> {
         let path =
             std::env::temp_dir().join(format!("jewel-follow-up-{}.db", uuid::Uuid::now_v7()));
         let store = Store::connect(&path).await?;
@@ -237,8 +327,19 @@ mod tests {
                 ('repo','team','app','main','private'),('other','team','other','main','private');
              INSERT INTO tasks(id,repository_id,title,description,mode,merge_policy,max_rework)
                 VALUES('source','repo','Publish','','group','auto',2);
-             INSERT INTO servers(id,name,host,port,user,role,region) VALUES('s','node','localhost',22,'user','deploy','local');
-             INSERT INTO runs(id,task_id,state) VALUES('run','source','Deploying');
+             INSERT INTO servers(id,name,host,port,user,role,region) VALUES('s','node','localhost',22,'user','deploy','local');",
+        )
+        .execute(store.pool())
+        .await?;
+        Ok((store, path))
+    }
+
+    pub(super) async fn fixture(
+        outcome: ReleaseOutcome,
+    ) -> Result<(Store, PathBuf, String, FollowUpPin), StoreError> {
+        let (store, path) = setup().await?;
+        sqlx::raw_sql(
+            "INSERT INTO runs(id,task_id,state) VALUES('run','source','Deploying');
              INSERT INTO deployments(id,run_id,server_id,revision,state,health)
                 VALUES('d','run','s','new','deploying','pending');
              INSERT INTO run_releases(run_id,server_id,deployment_id,config_digest,phase)

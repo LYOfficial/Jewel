@@ -82,7 +82,11 @@ cleanup() {
   fi
   cd /
   if rm -rf -- "$work"; then
-    echo 'VM cleanup: no guest process or temporary directory remains'
+    if [[ $suite == workers && $phase != complete ]]; then
+      echo 'VM cleanup: temporary directory removed; worker shutdown unconfirmed' >&2
+    else
+      echo 'VM cleanup: no guest process or temporary directory remains'
+    fi
   else
     echo 'VM temporary directory cleanup failed' >&2
     if (( status == 0 )); then status=1; fi
@@ -98,6 +102,7 @@ trap 'exit 143' TERM
 export HOME=$work TMPDIR=$work
 
 # Only committed files, without .git, checkout credentials or local overrides.
+git diff --quiet HEAD -- scripts .github/workflows/demo.yml || fail 'uncommitted acceptance changes'
 git archive HEAD > "$work/source.tar"
 [[ $(git get-tar-commit-id < "$work/source.tar") == "$sha" ]] || fail 'HEAD changed during export'
 cd "$work"
@@ -121,11 +126,20 @@ download 7m "$image" guest.qcow2
 printf '%s  guest.qcow2\n' "$digest" | "$check" --check --status || fail 'cloud image checksum mismatch'
 printf 'VM image verified: %s %s elapsed=%ds\n' "$manifest" "$digest" "$SECONDS"
 if [[ $suite == workers ]]; then
-  phase=workers
+  # Use the runner's Chrome and keep the driver, profile and cache under $work.
+  phase=worker-browser
+  timeout -k 5s 15s /usr/bin/python3 -I -m venv "$work/venv"
+  python="$work/venv/bin/python3"
+  timeout -k 5s 60s "$python" -I -m pip --isolated --disable-pip-version-check install \
+    --index-url https://pypi.org/simple --only-binary=:all: --no-cache-dir --no-input \
+    --retries 2 --timeout 15 playwright==1.65.2
   mkdir source
   tar -xf source.tar -C source scripts
   cd source
-  timeout -k 20s 15m python3 -B -u scripts/demo_worker_cluster.py "$sha" "$verified" "$work/guest.qcow2"
+  phase=workers
+  # Keep the subreaper outside timeout's process group so it survives escalation.
+  "$python" -I -B scripts/demo_worker_supervisor.py timeout -k 20s 15m "$python" -B -u \
+    scripts/demo_worker_cluster.py "$sha" "$verified" "$work/guest.qcow2"
   phase=complete
   exit 0
 fi

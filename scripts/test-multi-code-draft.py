@@ -334,14 +334,6 @@ def exercise(page, directory, admin, password):
     slots = round_trip()
     branch = 'multi-drafts/interrupted'
     title = prepare(branch)
-    receipts = []
-
-    def lose_receipt(route):
-        # Forward the POST once to the fixture and drop the real successful response.
-        result = route.fetch(timeout=15000)
-        assert route.request.method == 'POST' and result.status == 201
-        receipts.append(result.json())
-        route.abort('failed')
 
     def unconfirmed(path):
         expect(panel).to_have_accessible_name(path)
@@ -354,12 +346,8 @@ def exercise(page, directory, admin, password):
         expect(button('createBranchAndCommit')).to_be_disabled()
         layout()
 
-    page.route(commit_url, lose_receipt, times=1)
-    with page.expect_response(lambda r: r.url == branches and r.request.method == 'GET' and bool(receipts)) as readback:
-        activate(button('createBranchAndCommit'))
-    receipt, = receipts
+    receipt = draft['interrupted_commit'](page, commit_url, branches, branch, button('createBranchAndCommit'), activate)
     commit = receipt['commit_id']
-    assert {b['name']: b['object_id'] for b in readback.value.json()['items']}[branch] == commit
     expect(card).to_contain_text(commit[:8])
     unconfirmed(OTHER)
     tab(FILE)

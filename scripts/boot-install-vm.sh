@@ -6,8 +6,9 @@ set -euo pipefail
 umask 077
 ulimit -c 0
 
-if [[ $# != 2 || ! $1 =~ ^(jammy|noble|bookworm|workers)$ || $2 != /* ]]; then
-  echo 'usage: bash scripts/boot-install-vm.sh jammy|noble|bookworm|workers /absolute/path/to/verified' >&2
+if [[ ${2:-} != /* ]] || ! { [[ $# == 2 && $1 == workers ]] ||
+    [[ $# == 3 && $1 =~ ^(jammy|noble|bookworm)$ && $3 =~ ^[0-9a-f]{64}$ ]]; }; then
+  echo 'usage: bash scripts/boot-install-vm.sh jammy|noble|bookworm|workers /absolute/path/to/verified [archive-sha256 except workers]' >&2
   exit 2
 fi
 
@@ -33,6 +34,7 @@ if [[ $0 == "${BASH_SOURCE[0]}" ]]; then
 fi
 
 SECONDS=0
+vm_start_ns=$(/usr/bin/python3 -I -c 'import time; print(time.monotonic_ns())')
 suite=$1
 verified=$2
 [[ $EUID != 0 && -r /dev/kvm && -w /dev/kvm ]] || fail 'KVM unavailable'
@@ -198,6 +200,10 @@ tar -cf - -C "$verified" image.tar.gz image.id |
   timeout --foreground -k 5s 3m "${guest[@]}" 'tar -xf - -C /var/tmp/verified'
 printf 'VM preparation: %ds (archive, download, verification, boot, cloud-init and staging; excluded from guest-install)\n' "$SECONDS"
 phase=guest-install
+# Measure both ends on the runner. Use the same committed filter as the
+# guest sources; keep pipefail so a later SSH or guest failure is fatal.
+tar -xf source.tar scripts/vm_ready.py
 timeout --foreground -k 10s 43m "${guest[@]}" \
-  "cd /var/tmp/jewel && exec bash scripts/guest-install.sh $suite $sha" </dev/null
+  "cd /var/tmp/jewel && exec bash scripts/guest-install.sh $suite $sha $3" </dev/null |
+  /usr/bin/python3 -I -u scripts/vm_ready.py "$vm_start_ns"
 phase=complete

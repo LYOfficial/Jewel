@@ -6,7 +6,8 @@ See the [Chinese README](README.md), [roadmap](docs/ROADMAP.md), and [status](do
 
 Start with the [Compose quick start](docs/OPERATIONS.md#compose-quick-start) or the
 [native Linux packages](docs/OPERATIONS.md#linux-packages). On Linux amd64, you can
-[load a verified archive](docs/OPERATIONS.md#install-from-a-verified-archive) instead of compiling locally. The server accepts
+[install directly from the Actions ZIP](docs/OPERATIONS.md#install-from-a-verified-archive)
+using the ZIP and image archive digests from the same accepted run. The server accepts
 [TOML and environment overrides](docs/OPERATIONS.md#server-configuration).
 [Offline backups](docs/OPERATIONS.md#backup-and-restore) include SQLite, Git and
 the effective server settings. Keep the master key separately.

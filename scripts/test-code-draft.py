@@ -17,6 +17,58 @@ FINAL = editor['FINAL'].replace('170', '170  # ' + MARKER)
 TITLE, DETAILS, TOPIC = 'title-only-5937', 'details-only-2846', 'form/only-3482'
 
 
+def interrupted_commit(page, commit_url, branches, branch, control, activate):
+    # Keep both routes installed until the browser finishes its immediate read-back.
+    # Removing the last one-shot handler during abort can race that GET in Chromium.
+    calls, statuses, receipts = [], [], []
+
+    def posting(request):
+        return request.method == 'POST' and request.url == commit_url
+
+    def intercept(route):
+        request = route.request
+        calls.append(request.method)
+        if request.url == branches and request.method == 'GET':
+            return route.continue_()
+        try:
+            if posting(request) and calls == ['POST']:
+                result = route.fetch(timeout=15000, max_redirects=0, max_retries=0)
+                statuses.append(result.status)
+                if result.status == 201:
+                    receipts.append(result.json())
+        finally:
+            route.abort('failed')
+
+    page.route(commit_url, intercept)
+    page.route(branches, intercept)
+    phase = 'activation'
+    try:
+        control.evaluate('''el => {
+            window.draftClicks = 0;
+            el.addEventListener('click', e => { if (e.isTrusted) window.draftClicks++; }, true);
+        }''')
+        with page.expect_response(lambda r: r.url == branches and r.request.method == 'GET') as readback:
+            with page.expect_event('requestfailed', predicate=posting, timeout=20000) as lost:
+                with page.expect_request(posting, timeout=5000) as sent:
+                    activate(control)
+                    page.wait_for_function('window.draftClicks === 1', timeout=3000)
+                    phase = 'POST'
+                phase = 'interruption'
+            assert sent.value == lost.value and lost.value.failure and statuses == [201]
+            phase = 'readback'
+        assert calls == ['POST', 'GET'] and readback.value.status == 200
+        receipt, = receipts
+        assert receipt['branch'] == branch
+        tips = [b['object_id'] for b in readback.value.json()['items'] if b['name'] == branch]
+        assert tips == [receipt['commit_id']] and page.evaluate('window.draftClicks') == 1
+        phase = 'verified'
+        return receipt
+    finally:
+        print('Interrupted code commit:', phase, calls, 'server statuses:', statuses, flush=True)
+        page.unroute(branches, intercept)
+        page.unroute(commit_url, intercept)
+
+
 def exercise(page, directory, admin, password):
     base = api.__globals__['base']
     assert re.fullmatch(r'http://127\.0\.0\.1:\d+', base)
@@ -407,21 +459,8 @@ def exercise(page, directory, admin, password):
     expect(bar).to_have_count(0)
     branch = 'drafts/interrupted'
     prepare(branch)
-    receipts = []
-
-    def lose_receipt(route):
-        # Forward exactly once to the real server, then cut only the return path.
-        result = route.fetch(timeout=15000)
-        assert route.request.method == 'POST' and result.status == 201
-        receipts.append(result.json())
-        route.abort('failed')
-
-    page.route(commit_url, lose_receipt, times=1)
-    with page.expect_response(lambda r: r.url == branches and r.request.method == 'GET' and bool(receipts)) as readback:
-        activate(button('createBranchAndCommit'))
-    receipt, = receipts
+    receipt = interrupted_commit(page, commit_url, branches, branch, button('createBranchAndCommit'), activate)
     commit = receipt['commit_id']
-    assert {b['name']: b['object_id'] for b in readback.value.json()['items']}[branch] == commit
     expect(bar).to_contain_text(m['codeDraftUnconfirmed'])
     expect(card).to_contain_text(commit[:8])
     expect(button('createBranchAndCommit')).to_be_disabled()

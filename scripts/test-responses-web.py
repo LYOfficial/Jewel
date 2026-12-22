@@ -13,9 +13,13 @@ from playwright.sync_api import expect, sync_playwright
 
 feedback = runpy.run_path(str(Path(__file__).with_name('test-web-feedback.py')))
 image_answer = runpy.run_path(str(Path(__file__).with_name('test-agent-gateway.py')))['image_answer']
+gateway = runpy.run_path(str(Path(__file__).with_name('test-responses-gateway.py')))
+stream_body = gateway['stream_body']
 fixture, messages = feedback['fixture'], feedback['messages']
 api = fixture['api']
 key = secrets.token_hex(24)
+STREAM_PROMPT = 'Reply with only the word ready.'
+STREAM_PRIVATE = (gateway['KEY'], gateway['STREAM_WRONG'], STREAM_PROMPT, 'response.output_text.delta')
 VISION_PROMPT = ('Name the six vertical color bands from left to right. Use black, blue, green, red, white and yellow '
                  'once each. Reply only with the six words separated by spaces.')
 VISION_USAGE = dict(input_tokens=147, output_tokens=9)
@@ -27,9 +31,10 @@ class Provider(BaseHTTPRequestHandler):
 
     def reply(self, value):
         assert self.headers['Authorization'] == 'Bearer ' + key
-        data = json.dumps(value).encode()
+        stream = isinstance(value, bytes)
+        data = value if stream else json.dumps(value).encode()
         self.send_response(200)
-        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Type', gateway['SSE'] if stream else 'application/json')
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -39,8 +44,14 @@ class Provider(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         assert self.path == '/prefix/v1/responses' and request['store'] is False
         assert request['max_output_tokens'] == 256
-        assert request['stream'] is False and request['parallel_tool_calls'] is False
-        if request['model'].startswith('vision-'):
+        assert request['parallel_tool_calls'] is False
+        model = request['model']
+        if model in self.server.stream_cases:
+            assert request['stream'] is True and type(request['max_output_tokens']) is int
+            self.server.stream_requests.append(request)
+            return self.reply(stream_body(model, self.server.stream_cases[model]))
+        assert request['stream'] is False
+        if model.startswith('vision-'):
             return self.vision(request)
         assert request['tools'][0]['name'] == 'jewel_ping'
         call = dict(type='function_call', id='fc_1', status='completed', name='jewel_ping',
@@ -85,7 +96,7 @@ def exercise(page, provider, admin, password):
     api('models', dict(name='older', model='old', base_url='https://example.invalid'), admin, 201)
     errors, probes = [], []
     page.on('pageerror', lambda e: errors.append(str(e)))
-    page.on('request', lambda r: probes.append(r.url) if r.url.endswith('/probe') else None)
+    page.on('request', lambda r: probes.append(r.url) if r.url.partition('?')[0].endswith('/probe') else None)
     page.goto(base)
     login = page.locator('[autocomplete=current-password]')
     login.fill(password)
@@ -118,9 +129,16 @@ def exercise(page, provider, admin, password):
         expect(card).to_contain_text('OpenAI Responses')
         choices = card.get_by_role('combobox', name=m['probeCapability'])
         expect(choices).to_have_value('tools')
-        expect(choices.locator('option')).to_have_text([m['testConnectionAndToolCalls'], m['probeVision'], m['probeContext']])
-        assert choices.locator('option').evaluate_all('els=>els.map(o=>o.value)') == ['tools', 'vision', 'context']
+        options = choices.locator('option')
+        expect(options).to_have_text([m['testConnectionAndToolCalls'], m['probeStream'], m['probeVision'], m['probeContext']])
+        assert options.evaluate_all('els=>els.map(o=>o.value)') == ['tools', 'streaming', 'vision', 'context']
         return card, choices, card.get_by_role('button', name=m['probeStart'], exact=True)
+
+    def touch_targets(choices, start, case):
+        if width == 390:
+            for control in (choices, start):
+                box = control.bounding_box()
+                assert box and min(box['width'], box['height']) >= 44, (locale, case, box)
 
     snapshots = {}
     for i, (locale, width, height) in enumerate([('en', 1440, 900), ('zh-TW', 390, 844), ('zh-CN', 360, 800)]):
@@ -190,7 +208,8 @@ def exercise(page, provider, admin, password):
     print('Responses: three locales, keyboard and touch, tools/metadata, save, reload, task creation and pinned Runs OK')
 
     # Each real challenge has its own profile; no sleeps or changes to Jewel's cooldown clock.
-    cases = [(lang, w, h, f'{lang}-{w}', 'vision') for lang in messages for w, h in [(1440, 900), (390, 844)]]
+    screens = [(lang, w, h) for lang in messages for w, h in [(1440, 900), (390, 844)]]
+    cases = [(lang, w, h, f'{lang}-{w}', 'vision') for lang, w, h in screens]
     cases += [('en', 1440, 900, 'wrong', 'invalid_response'), ('zh-TW', 390, 844, 'truncated', 'truncated'),
               ('zh-CN', 1440, 900, 'refused', 'invalid_response'), ('en', 390, 844, 'malformed', 'invalid_response')]
     profiles = {}
@@ -214,10 +233,7 @@ def exercise(page, provider, admin, password):
         expect(choices).to_have_value('vision')
         expect(card.get_by_text(m['sendsOneFixedRequestWithUpTo'], exact=True)).to_be_visible()
         expect(card.locator('input[type=file], input[type=url]')).to_have_count(0)
-        if width == 390:
-            for control in (choices, start):
-                box = control.bounding_box()
-                assert box and min(box['width'], box['height']) >= 44, (locale, case, box)
+        touch_targets(choices, start, case)
         if verdict == 'vision':
             layout(card, 'vision-ready')
         assert probes == expected_probes and provider.calls == expected_calls
@@ -268,7 +284,7 @@ def exercise(page, provider, admin, password):
         assert not errors, errors
     print('Responses vision: six locale/viewport combinations, PNG order, usage, 44px touch, failures, cooldown and reload OK')
 
-    # Only intercept the browser's final receipt checks. Hold each one to see the pending state and stale result removal.
+    # Only intercept these vision receipt checks. Hold each one to see the pending state and stale result removal.
     locale, width, height = 'en', 390, 844
     m = messages[locale]
     viewport(locale, width, height)
@@ -300,15 +316,87 @@ def exercise(page, provider, admin, password):
     assert not errors, errors
     print('Responses vision: pending lock, malformed and mismatched browser receipts rejected OK')
 
+    # Pair two independent profiles per viewport so one reload checks both results without waiting for cooldown.
+    failures = ('wrong', 'partial', 'truncated')
+    stream_profiles = {}
+    for i, screen in enumerate(screens):
+        pair = []
+        for case in ('valid', failures[i % len(failures)]):
+            model = f'stream-{i}-{len(pair)}'
+            profile = api('models', dict(name=model, model=model, protocol='openai_responses',
+                                         base_url=endpoint, api_key=key), admin, 201)
+            provider.stream_cases[model] = case
+            pair.append((model, base + f"/api/v1/models/{profile['id']}/probe", case))
+        stream_profiles[screen] = pair
+
+    page.reload()
+    expected_streams = []
+    for (locale, width, height), pair in stream_profiles.items():
+        m = messages[locale]
+        viewport(locale, width, height)
+        passed = m['probePassed'].format(m['probeStream'])
+        for model, url, case in pair:
+            card, choices, start = controls(model)
+            status = card.locator('[role=status][aria-live=polite]')
+            expect(status).to_be_empty()
+            if width == 1440:
+                choices.press('ArrowDown')
+            else:
+                choices.select_option(label=m['probeStream'])
+            expect(choices).to_have_value('streaming')
+            expect(card).to_contain_text(m['responsesHint'])
+            expect(card.get_by_text(m['responsesToolHint'], exact=True)).to_be_visible()
+            touch_targets(choices, start, case)
+            assert probes == expected_probes and provider.calls == expected_calls
+            with page.expect_response(url) as probe:
+                press(start)
+            response = probe.value
+            assert response.request.method == 'POST' and response.request.post_data_json == {'capability': 'streaming'}
+            assert response.status == 200, (case, response.status)
+            report = response.json()
+            verdict = {'valid': 'streaming', 'truncated': 'truncated'}.get(case, 'invalid_response')
+            assert type(report['elapsed_ms']) is int and report['elapsed_ms'] >= 0
+            usage = gateway['USAGE'] if case in ('valid', 'truncated') else None
+            assert report == dict(capability='streaming', result=verdict, elapsed_ms=report['elapsed_ms'], usage=usage), case
+            expected_probes.append(url)
+            expected_calls.append(('POST', '/prefix/v1/responses'))
+            expected_streams.append(dict(model=model, input=[dict(role='user', content=STREAM_PROMPT)], store=False,
+                                         stream=True, parallel_tool_calls=False, max_output_tokens=256))
+            assert provider.stream_requests == expected_streams, case
+            feedback_text = passed if case == 'valid' else m['probeUnconfirmed']
+            expect(status.get_by_text(feedback_text, exact=True)).to_be_visible()
+            details = f"{report['elapsed_ms']} {m['ms']}"
+            if usage is not None:
+                details += m['tokenUsage'].format(usage['input_tokens'], usage['output_tokens'])
+            expect(status.locator('p')).to_have_text([feedback_text, details])
+            expect(choices).to_be_enabled()
+            expect(start).to_be_enabled()
+            text = response.text() + '\n' + card.inner_text()
+            for secret in (key, *STREAM_PRIVATE, 'ready', 'response.created', 'response.completed', 'response.incomplete',
+                           'max_output_tokens', 'msg_final'):
+                assert secret not in text, case
+            layout(card, 'streaming-' + case)
+            assert probes == expected_probes and provider.calls == expected_calls, case
+
+        page.reload()
+        for model, _, _ in pair:
+            card, choices, start = controls(model)
+            expect(start).to_be_enabled()
+            expect(card.locator('[role=status][aria-live=polite]')).to_be_empty()
+        assert probes == expected_probes and provider.calls == expected_calls
+        assert not errors, errors
+
 
 if __name__ == '__main__':
     if not __debug__:
         raise RuntimeError('This integration test requires Python assertions')
-    private = [key]
+    private = [key, *STREAM_PRIVATE]
     with fixture['instance'](extra_secrets=private) as (_, admin, password), \
             ThreadingHTTPServer(('127.0.0.1', 0), Provider) as provider, sync_playwright() as playwright:
         provider.calls = []
         provider.answers = {}
+        provider.stream_cases = {}
+        provider.stream_requests = []
         browser = playwright.chromium.launch(channel='chrome')
         thread = threading.Thread(target=provider.serve_forever, daemon=True)
         thread.start()
@@ -320,3 +408,5 @@ if __name__ == '__main__':
             provider.shutdown()
             thread.join()
             browser.close()
+    print('Responses streaming: six locale/viewport pairs, keyboard and touch, exact single requests, '
+          'wrong/partial/truncated SSE, private output and reload without replay OK')

@@ -4,6 +4,7 @@
 use super::*;
 use jewel_gateway::ModelProtocol;
 use serde_json::Value;
+mod responses_stream;
 mod stream;
 
 const LIMIT: u32 = 256;
@@ -348,7 +349,11 @@ async fn check(
         bytes.extend_from_slice(&chunk);
     }
     if streaming {
-        if let Some((result, usage)) = stream::inspect(&bytes, anthropic) {
+        let verdict = match protocol {
+            ModelProtocol::OpenAiResponses => responses_stream::inspect(&bytes),
+            _ => stream::inspect(&bytes, anthropic),
+        };
+        if let Some((result, usage)) = verdict {
             report.result = result;
             report.usage = usage;
         }
@@ -416,7 +421,7 @@ pub(super) async fn probe(
     if protocol == ModelProtocol::OpenAiResponses
         && !matches!(
             capability,
-            Capability::Tools | Capability::Vision | Capability::Context
+            Capability::Tools | Capability::Streaming | Capability::Vision | Capability::Context
         )
     {
         return Err(store_error(StoreError::InvalidValue(
@@ -431,13 +436,13 @@ pub(super) async fn probe(
     } else {
         let (challenge, answer) = challenge(capability, protocol)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
-        // Only this server-generated probe may send pixels. The gateway's
-        // Responses history validator still rejects all caller-supplied images.
+        // Only fixed, server-generated probes may use Responses SSE or image input.
+        // Agent requests still use the non-streaming text/tool validator.
         let body = if protocol == ModelProtocol::OpenAiResponses
-            && matches!(capability, Capability::Vision)
+            && matches!(capability, Capability::Streaming | Capability::Vision)
         {
             json!({"model":profile.model,"input":challenge.messages,"max_output_tokens":LIMIT,
-                "store":false,"stream":false,"parallel_tool_calls":false})
+                "store":false,"stream":challenge.stream,"parallel_tool_calls":false})
         } else {
             model_wire::provider_body(&profile.model, &challenge, LIMIT, protocol)
                 .map_err(|s| store_error(StoreError::InvalidValue(s.into())))?
@@ -497,6 +502,19 @@ pub(super) async fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responses_streaming_challenge_stays_outside_the_agent_gateway() {
+        let protocol = ModelProtocol::OpenAiResponses;
+        let (request, _) = challenge(Capability::Streaming, protocol).unwrap();
+        assert!(request.stream && request.tools.is_empty());
+        assert_eq!(request.max_tokens, Some(256));
+        assert_eq!(
+            request.messages,
+            [json!({"role":"user","content":"Reply with only the word ready."})]
+        );
+        assert!(model_wire::provider_body("m", &request, LIMIT, protocol).is_err());
+    }
 
     #[test]
     fn responses_image_is_exclusive_to_the_generated_probe() {

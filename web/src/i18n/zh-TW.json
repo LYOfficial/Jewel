@@ -1276,7 +1276,7 @@
   "testing": "測試中…",
   "testConnectionAndToolCalls": "連線與工具呼叫",
   "probeCapability": "模型能力",
-  "responsesHint": "智慧體使用 OpenAI Responses 時僅支援無狀態、非串流文字，每次請求最多呼叫一個函式。",
+  "responsesHint": "智慧體透過閘道使用 OpenAI Responses 時僅支援無狀態、非串流文字，每次請求最多呼叫一個函式。僅超級管理員可用固定文字測試串流回應。",
   "responsesLegacyHint": "在 Jewel 支援 OpenAI Responses 之前用此協議名登記的模型可能會被伺服器拒絕。",
   "responsesToolHint": "每次測試傳送 1 個請求，最多輸出 256 詞元，可能產生費用。",
   "probeStream": "串流回應",

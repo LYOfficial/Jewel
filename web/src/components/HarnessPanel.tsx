@@ -169,7 +169,7 @@ type Props = {
 };
 const capabilities = ["tools", "streaming", "vision", "parallel", "reasoning", "context"] as const;
 type Capability = (typeof capabilities)[number];
-const responsesCapabilities: readonly Capability[] = ["tools", "vision", "context"];
+const responsesCapabilities: readonly Capability[] = ["tools", "streaming", "vision", "context"];
 type ModelProbeResult = {
   capability: Capability;
   result: string;
@@ -178,7 +178,7 @@ type ModelProbeResult = {
   usage?: { input_tokens: number; output_tokens: number } | null;
   limits?: { context_tokens?: number; input_tokens?: number };
 };
-function validResponsesVision(report: ModelProbeResult) {
+function validResponsesProbe(report: ModelProbeResult) {
   const { result, elapsed_ms, usage, status } = report;
   const tokens = (n: number) => count(n) && n <= 4294967295;
   if (!count(elapsed_ms)) return false;
@@ -190,7 +190,7 @@ function validResponsesVision(report: ModelProbeResult) {
     return status !== undefined && count(status) && status >= 300 && status <= 599 && Object.keys(report).length === 5;
   return (
     Object.keys(report).length === 4 &&
-    ["vision", "truncated", "invalid_response", "unavailable", "timeout", "oversized"].includes(result)
+    [report.capability, "truncated", "invalid_response", "unavailable", "timeout", "oversized"].includes(result)
   );
 }
 function validLimits(limits: ModelProbeResult["limits"]) {
@@ -213,7 +213,7 @@ function ModelProbe({ api, base, responses }: { api: Api; base: string; response
   const [error, setError] = useFeedback();
   async function probe() {
     if (busy || !choices.includes(capability)) return;
-    const responsesVision = responses && capability === "vision";
+    const strictReceipt = responses && (capability === "vision" || capability === "streaming");
     setBusy(true);
     setResult(undefined);
     setError("");
@@ -225,19 +225,19 @@ function ModelProbe({ api, base, responses }: { api: Api; base: string; response
           body: JSON.stringify({ capability }),
           signal: AbortSignal.timeout(35000),
         },
-        responsesVision ? 200 : undefined,
+        strictReceipt ? 200 : undefined,
       );
       if (
         report?.capability !== capability ||
-        (responsesVision && !validResponsesVision(report)) ||
+        (strictReceipt && !validResponsesProbe(report)) ||
         (report.result === "context" && !validLimits(report.limits))
       )
         setError("probeUnconfirmed");
       else setResult(report);
     } catch (e) {
       if (e instanceof ApiError && e.status === 429) setError("tooManyTestsTryAgainInSeconds");
-      else if (responsesVision && e instanceof ApiError && e.status === 403) setError("superAdministratorAccessRequired");
-      else setError(responsesVision ? "probeUnconfirmed" : asError(e));
+      else if (strictReceipt && e instanceof ApiError && e.status === 403) setError("superAdministratorAccessRequired");
+      else setError(strictReceipt ? "probeUnconfirmed" : asError(e));
     } finally {
       setBusy(false);
     }

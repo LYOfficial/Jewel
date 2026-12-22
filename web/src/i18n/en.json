@@ -1276,7 +1276,7 @@
   "testing": "Testing…",
   "testConnectionAndToolCalls": "Connection and tools",
   "probeCapability": "Model capability",
-  "responsesHint": "Agent requests to OpenAI Responses support only stateless, non-streaming text and at most one function call per request.",
+  "responsesHint": "For OpenAI Responses, the agent gateway allows only stateless, non-streaming text and at most one function call per request. Only superadmins can test streaming with a fixed prompt.",
   "responsesLegacyHint": "The server may reject models registered as OpenAI Responses before support was added.",
   "responsesToolHint": "One request per test, up to 256 output tokens. Charges may apply.",
   "probeStream": "Streaming",

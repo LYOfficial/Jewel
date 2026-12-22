@@ -170,7 +170,8 @@ class GuestResponses(unittest.TestCase):
         # Keep the expected stages independent of the guest's own allowlists.
         common = ('baseline', 'identity', 'sandbox', 'cleanup')
         all_stages = (*common, 'rpc-policy', 'rpc-affinity', 'rpc-trace-setup', 'rpc-reply', 'rpc-trace-count',
-                      'rpc-trace-exec', 'rpc-trace-fork', 'rpc-trace-cleanup', 'rpc-audit', 'rpc-transition',
+                      'rpc-trace-exec', 'rpc-trace-fork', 'rpc-trace-threads', 'rpc-trace-launch', 'rpc-trace-child',
+                      'rpc-trace-cleanup', 'rpc-audit', 'rpc-transition',
                       'rpc-capability', 'reproduce-policy', 'reproduce-affinity', 'reproduce-exit', 'reproduce-pid',
                       'reproduce-audit', 'reproduce-transition', 'reproduce-capability', 'reproduce-stderr',
                       'reproduce-mismatch')
@@ -275,32 +276,72 @@ class AppArmor(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.assertIsNone(self.denial_reason(invalid, pair))
 
-    def test_trace_ids(self):
+    @staticmethod
+    def trace_parts():
         fork = b'  task-42 [001] ...: sched_process_fork: comm=jewel-node pid=42 child_comm=jewel-node child_pid=123\n'
         launch = b''.join(b'  task-123 [000] ...: sched_process_exec: filename=' + exe + b' pid=123 old_pid=123\n'
                           for exe in (b'/usr/bin/prlimit', b'/bin/sh', b'/usr/bin/bwrap'))
         child = b'  bwrap-123 [001] ...: sched_process_fork: comm=bwrap pid=123 child_comm=bwrap child_pid=1234\n'
-        threads = {41, 42}
-        trace = fork + launch + child
-        def report(lines):
-            count = len(lines.splitlines())
-            return f'# entries-in-buffer/entries-written: {count}/{count}   #P:2\n'.encode() + lines
+        return fork, launch, child
 
-        self.assertEqual(self.trace_ids(report(fork + launch), threads), (123, None))
-        self.assertEqual(self.trace_ids(report(trace), threads), (123, 1234))
-        with self.assertRaises((AssertionError, ValueError)):
-            self.trace_ids(report(trace), {41})
-        with self.assertRaises((AssertionError, ValueError)):
-            self.trace_ids(report(trace).replace(b'5/5', b'5/6'), threads)
+    def parse_trace(self, lines, after=None, leader=42):
+        count = len(lines.splitlines())
+        header = f'# entries-in-buffer/entries-written: {count}/{count}   #P:3\n'.encode()
+        return self.trace_ids(header + lines, leader, {41, 42}, {41, 42} if after is None else after)
+
+    def test_trace_ids(self):
+        fork, launch, child = self.trace_parts()
+        trace = fork + launch + child
+        self.assertEqual(self.parse_trace(fork + launch), (123, None))
+        self.assertEqual(self.parse_trace(trace), (123, 1234))
+        self.assertEqual(self.parse_trace(trace.replace(b'1234', b'9')), (123, 9))
+        self.assertEqual(self.parse_trace(trace.replace(b'...:', b'.....          101:')), (123, 1234))
+        with self.assertRaises(AssertionError):
+            self.parse_trace(trace, leader=41)
+        self.assertEqual(self.scope['stage'], 'rpc-trace-launch')
+        header = b'# entries-in-buffer/entries-written: 5/5   #P:3\n'
+        for invalid in (header.replace(b'5/5', b'5/6') + trace, header + fork + launch, header * 2 + trace,
+                        header + trace + b'CPU: 1 [LOST 1 EVENTS]\n', header + trace[:-1]):
+            with self.subTest(trace=invalid), self.assertRaises((AssertionError, ValueError)):
+                self.trace_ids(invalid, 42, {41, 42}, {41, 42})
+            self.assertEqual(self.scope['stage'], 'rpc-trace-count')
         for invalid in (b'', launch + child, fork + child, trace.replace(b'/usr/bin/bwrap', b'/tmp/bwrap'),
                         trace.replace(b'/usr/bin/prlimit', b'/bin/sh'), trace.replace(b'/bin/sh', b'/bin/other'),
                         trace.replace(b'old_pid=123', b'old_pid=124'), trace.replace(b'child_pid=1234', b'child_pid=123'),
                         fork + trace, fork + launch + launch + child, trace + child, child + fork + launch,
                         launch + fork + child, fork + child + launch, trace + fork.replace(b'123', b'987'),
                         trace + child.replace(b'child_pid=1234', b'child_pid=5678'),
-                        trace + (fork + launch).replace(b'123', b'456')):
+                        trace + (fork + launch).replace(b'123', b'456'), trace.replace(b'pid=42', b'pid=99 pid=42'),
+                        trace.replace(b'1234', b'2147483648'), trace.replace(b'123', b'2147483648'),
+                        trace.replace(b'1234', b'42'), trace.replace(b'1234', b'1'), trace.replace(b'1234', b'01234'),
+                        fork + launch + b'  task-123 [001] ...: sched_process_exec: incomplete\n',
+                        trace + b'  task-123 [001] ...: unknown: extra\n', trace.replace(b'123', b'0123')):
             with self.subTest(trace=invalid), self.assertRaises((AssertionError, ValueError)):
-                self.trace_ids(report(invalid), threads)
+                self.parse_trace(invalid)
+
+    def test_worker_threads_require_both_creation_and_membership(self):
+        fork, launch, child = self.trace_parts()
+        trace = fork + launch + child
+        thread = fork.replace(b'123', b'987')
+        after = {41, 42, 987}
+        events = trace.splitlines(keepends=True)
+        for i in range(len(events) + 1):
+            recorded = b''.join(events[:i] + [thread] + events[i:])
+            with self.subTest(position=i):
+                self.assertEqual(self.parse_trace(recorded, after), (123, 1234))
+                with self.assertRaises(AssertionError):
+                    self.parse_trace(recorded)
+        other = thread.replace(b'987', b'678').replace(b'pid=42', b'pid=987')
+        self.assertEqual(self.parse_trace(thread + other + fork + launch, after | {678}), (123, None))
+        for invalid, snapshot in (
+            (trace, after), (trace, {42}), (trace, {41, 42, 123}), (trace, {41, 42, 1234}),
+            (thread + trace, {41, 42, 678}), (thread * 2 + trace, after), (other + thread + trace, after | {678}),
+            (thread + trace.replace(b'pid=42', b'pid=987'), after), (trace + thread.replace(b'pid=42', b'pid=123'), after),
+            (thread + trace + launch.replace(b'123', b'987'), after), (thread + trace + child, after),
+            (thread + trace + fork.replace(b'123', b'678'), after), (thread + fork + child + launch, after),
+        ):
+            with self.subTest(trace=invalid, snapshot=snapshot), self.assertRaises(AssertionError):
+                self.parse_trace(invalid, snapshot)
 
     def test_stage_matches(self):
         errors = {

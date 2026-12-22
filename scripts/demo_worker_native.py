@@ -10,7 +10,8 @@ _RELEASES = {'native-jammy': ('22.04', 'jammy', 10), 'native-noble': ('24.04', '
 _BOOT = re.compile('[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}')
 _POLICY_STAGES = (
     'rpc-policy', 'rpc-affinity', 'rpc-trace-setup', 'rpc-reply', 'rpc-trace-count', 'rpc-trace-exec',
-    'rpc-trace-fork', 'rpc-trace-cleanup', 'rpc-audit', 'rpc-transition', 'rpc-capability',
+    'rpc-trace-fork', 'rpc-trace-threads', 'rpc-trace-launch', 'rpc-trace-child', 'rpc-trace-cleanup',
+    'rpc-audit', 'rpc-transition', 'rpc-capability',
     'reproduce-policy', 'reproduce-affinity', 'reproduce-exit', 'reproduce-pid', 'reproduce-audit',
     'reproduce-transition', 'reproduce-capability', 'reproduce-stderr', 'reproduce-mismatch',
 )
@@ -158,38 +159,77 @@ _APPARMOR = r'''def probe_ids(parent, info):
     assert 1 < pid < 2**31 and pid != parent
     return parent, pid
 
-def trace_ids(trace, threads):
+def trace_ids(trace, leader, threads, after):
     global stage
     # The instance counter orders events across CPUs. prlimit and sh exec
     # in place. Use fork records for ancestry, never adjacent PID numbers.
     stage = 'rpc-trace-count'
     (entries, written), = re.findall(rb'^# entries-in-buffer/entries-written: (\d+)/(\d+) ', trace, re.M)
-    assert entries == written and int(entries) == trace.count(b' sched_process_')
+    assert entries == written
+    assert b'LOST' not in trace and trace.endswith(b'\n')
+    rows = [row for row in trace.splitlines() if row.strip() and not row.startswith(b'#')]
+    assert len(rows) == int(entries)
+    events = []
+    for row in rows:
+        event = re.fullmatch(rb'.+?: sched_process_(fork|exec): (.+)', row)
+        assert event and row.count(b' sched_process_') == 1
+        events.append(event.groups())
+    stage = 'rpc-trace-threads'
+    assert leader in threads and threads <= after
+    assert all(type(t) is int and 1 < t < 2**31 for t in after)
     stage = 'rpc-trace-exec'
-    launches = re.findall(rb' sched_process_exec: filename=(\S+) pid=(\d+) old_pid=(\d+)$', trace, re.M)
-    pid = launches[0][1] if launches else b'0'
-    assert int(pid) > 1 and int(pid) not in threads
-    assert launches == [(exe, pid, pid) for exe in (b'/usr/bin/prlimit', b'/bin/sh', b'/usr/bin/bwrap')]
-    stage = 'rpc-trace-fork'
-    events = re.findall(rb' sched_process_(fork|exec): (.*)$', trace, re.M)
-    assert len(events) == int(entries)
-    assert [kind for kind, _ in events] in ([b'fork'] + [b'exec'] * 3, [b'fork'] + [b'exec'] * 3 + [b'fork'])
-    creator = re.fullmatch(rb'comm=.+? pid=(\d+) child_comm=.+? child_pid=(\d+)', events[0][1])
-    assert creator and int(creator[1]) in threads and creator[2] == pid
-    if len(events) == 4:
-        return int(pid), None
-    child = re.fullmatch(rb'comm=bwrap pid=(\d+) child_comm=bwrap child_pid=(\d+)', events[-1][1])
-    assert child and child[1] == pid
-    dest = int(child[2])
-    assert dest > 1 and dest != int(pid) and dest not in threads
-    return int(pid), dest
+    launches = []
+    for kind, data in events:
+        if kind == b'exec':
+            launch = re.fullmatch(rb'filename=(\S+) pid=([1-9]\d*) old_pid=([1-9]\d*)', data)
+            assert launch and launch[2] == launch[3]
+            launches.append((launch[1], int(launch[2])))
+    assert len(launches) == 3
+    pid = launches[0][1]
+    assert 1 < pid < 2**31 and pid not in after
+    assert launches == [(exe, pid) for exe in (b'/usr/bin/prlimit', b'/bin/sh', b'/usr/bin/bwrap')]
+    # sched_process_fork also reports threads. Tokio can grow its blocking
+    # pool for stdio during this RPC. Require independent evidence from the
+    # live worker's task directory for every such event, in creation order.
+    known = set(threads)
+    launched = False
+    executions = 0
+    child = None
+    for kind, data in events:
+        if kind == b'exec':
+            stage = 'rpc-trace-launch'
+            assert launched and child is None
+            executions += 1
+            continue
+        stage = 'rpc-trace-fork'
+        fork = re.fullmatch(rb'comm=(\S+) pid=([1-9]\d*) child_comm=(\S+) child_pid=([1-9]\d*)', data)
+        assert fork and fork[1] == fork[3]
+        parent, dest = int(fork[2]), int(fork[4])
+        assert 1 < dest < 2**31 and dest not in known
+        if dest in after:
+            stage = 'rpc-trace-threads'
+            assert parent in known
+            known.add(dest)
+        elif dest == pid:
+            # The root future on the main thread spawns prlimit directly.
+            stage = 'rpc-trace-launch'
+            assert parent == leader and not launched
+            launched = True
+        else:
+            stage = 'rpc-trace-child'
+            assert executions == 3 and child is None and parent == pid and fork[1] == b'bwrap'
+            child = dest
+    stage = 'rpc-trace-threads'
+    assert known == after
+    return pid, child
 
 def rpc_ids():
     global stage
     # A separate instance scoped to this guest worker's threads and children.
     # No argv, environment, application data or raw trace leaves the VM.
     stage = 'rpc-affinity'
-    threads = {int(t.name) for t in Path(f'/proc/{worker.pid}/task').iterdir()}
+    tasks = Path(f'/proc/{worker.pid}/task')
+    threads = {int(t.name) for t in tasks.iterdir()}
     assert worker.pid in threads
     assert all(os.sched_getaffinity(t) == {1} for t in threads)
     stage = 'rpc-trace-setup'
@@ -203,14 +243,17 @@ def rpc_ids():
         (instance / 'options/event-fork').write_text('1\n')
         for event in ('sched_process_fork', 'sched_process_exec'):
             (instance / 'events/sched' / event / 'enable').write_text('1\n')
-        assert threads == {int(t.name) for t in Path(f'/proc/{worker.pid}/task').iterdir()}
+        assert threads == {int(t.name) for t in tasks.iterdir()}
         switch.write_text('1\n')
         try:
             stage = 'rpc-reply'
             rpc('sandbox.open', reject=True, **params)
         finally:
             switch.write_text('0\n')
-        return trace_ids((instance / 'trace').read_bytes(), threads), None
+        stage = 'rpc-trace-threads'
+        after = {int(t.name) for t in tasks.iterdir()}
+        assert worker.poll() is None and all(os.sched_getaffinity(t) == {1} for t in after)
+        return trace_ids((instance / 'trace').read_bytes(), worker.pid, threads, after), None
     finally:
         try:
             instance.rmdir()

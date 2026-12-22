@@ -190,6 +190,67 @@ def activate(node):
         page.keyboard.press('Enter')
 
 
+def check_narrow_targets(view, labels, current, names=()):
+    # Exercise both pressed states without switching tabs or opening any drawers.
+    tabs = ('overview', 'containers', 'images', 'volumes', 'networks', 'portAudit', 'projects')
+    buttons = [view.get_by_role('button', name=labels[key], exact=True, pressed=key == current) for key in tabs]
+    buttons.extend(view.get_by_role('button', name=labels['viewNamed'].format(name), exact=True) for name in names)
+    targets = buttons[0]
+    for index, button in enumerate(buttons):
+        try:
+            expect(button).to_be_visible()
+            expect(button).to_be_enabled()
+        except Exception:
+            print(f'Narrow {current}: target {index + 1} unavailable', file=sys.stderr)
+            raise
+        if index:
+            targets = targets.or_(button)
+
+    # At 4px even the five-character CJK label fits in <44px with the normal padding.
+    # Shrink only the text, together, so wrapping and intrinsic widths are real.
+    # Measure and restore synchronously, even on a failed check. Never return DOM text.
+    failure = targets.evaluate_all('''(buttons, count) => {
+        if (buttons.length !== count) return ['count', buttons.length, count];
+        const styles = buttons.map(el => el.getAttribute('style'));
+        const x = scrollX, y = scrollY;
+        try {
+            const fontSize = '4px';
+            for (const el of buttons) el.style.setProperty('font-size', fontSize, 'important');
+            const rects = buttons.map(el => el.getBoundingClientRect());
+            for (const [i, el] of buttons.entries()) {
+                const r = rects[i];
+                if (getComputedStyle(el).fontSize !== fontSize) return ['font', i + 1];
+                if (r.width < 44 || r.height < 44) return ['size', i + 1, r.width, r.height];
+                if (r.left < 0 || r.right > innerWidth) return ['bounds', i + 1, r.left, r.right];
+                for (let node = el; node; node = node.parentElement) {
+                    if (node.scrollWidth > node.clientWidth + 1)
+                        return ['overflow', i + 1, node.scrollWidth, node.clientWidth];
+                }
+                const overlap = rects.findIndex((other, j) => j < i && r.left < other.right &&
+                    r.right > other.left && r.top < other.bottom && r.bottom > other.top);
+                if (overlap >= 0) return ['overlap', i + 1, overlap + 1];
+            }
+            if (document.documentElement.scrollWidth > innerWidth)
+                return ['page', document.documentElement.scrollWidth, innerWidth];
+            for (const [i, el] of buttons.entries()) {
+                el.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+                const r = el.getBoundingClientRect();
+                if (!el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)))
+                    return ['hit', i + 1, r.left, r.top];
+            }
+        } finally {
+            buttons.forEach((el, i) => {
+                if (styles[i] === null) el.removeAttribute('style');
+                else el.setAttribute('style', styles[i]);
+            });
+            window.scrollTo({left: x, top: y, behavior: 'instant'});
+        }
+    }''', 10 if current == 'containers' else 7)
+    if failure:
+        print(f'Narrow {current}:', *failure, file=sys.stderr)
+        raise AssertionError
+
+
 def byte_text(value):
     if value is None:
         return '—'
@@ -364,10 +425,15 @@ def exercise(page, base, password, sensitive, index):
     routes.allow('df', dict(image_bytes=1024, writable_bytes=0, volume_bytes=None, unreferenced_images=0, build_cache=None))
     page.goto(base + '/#/servers/' + SERVER + '/engine')
     expect(view.get_by_text(m['unreferencedImages'].format(0), exact=True)).to_be_visible()
+    if width == 390:
+        check_narrow_targets(view, m, 'overview')
+        routes.clean()
     routes.allow('ps', dict(items=[dict(id=cid, name=name, image='local/api:1', state='running', status='Up',
                                         ports=[], owner=None) for cid, name in names.items()]))
     activate(view.get_by_role('button', name=m['containers'], exact=True))
     expect(view.get_by_text(names[FIRST], exact=True)).to_be_visible()
+    if width == 390:
+        check_narrow_targets(view, m, 'containers', names.values())
     cleared()
     open_drawer(bad_id)
     activate(tab)

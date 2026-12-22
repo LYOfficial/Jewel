@@ -493,7 +493,7 @@ export function EnginePanel({
                 setKeep("5");
               }
             }}
-            className={`j-btn j-btn-sm ${t === tab ? "j-btn-primary" : ""}`}
+            className={`j-btn j-btn-sm max-[820px]:min-w-11 ${t === tab ? "j-btn-primary" : ""}`}
           >
             {tr(t)}
           </button>
@@ -580,7 +580,7 @@ export function EnginePanel({
                       ))}
                   </div>
                   <button
-                    className="j-btn j-btn-sm"
+                    className="j-btn j-btn-sm max-[820px]:min-w-11 max-[820px]:shrink-0"
                     aria-label={tr("viewNamed", c.name)}
                     onClick={() => setSelected(c)}
                   >

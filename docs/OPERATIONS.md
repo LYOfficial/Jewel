@@ -1518,6 +1518,20 @@ include `docker`, `docker_rootless` and `docker_rpc`. Never share this socket
 with Jewel, build workers or Agents. The operator and anyone able to label
 resources on that engine must be trusted.
 
+### Review earlier container measurements
+
+On a ready deployment host, open the container and view its live metrics.
+Each successful read, including a refresh while following live metrics, adds
+one sample. Open the history tab to compare readings, then refresh the list
+to see samples taken by other operators. The history tab reads SQLite only.
+Jewel does not schedule a new sampling task when the panel closes.
+
+Check the UTC timestamps and the full container ID. The latest 24 samples
+per container share a 512-sample limit on the host. Recreating a container
+under the same name gives it a new ID. Restarting the same container keeps
+its history, but network and I/O counters may reset. A gap can mean nobody
+read the metrics during that period or that older samples were evicted.
+
 ### Check deployment ports
 
 Upgrade each deployment node and confirm `port_audit: 1` before starting a

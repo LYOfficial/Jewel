@@ -541,6 +541,8 @@ pub(super) async fn authorize(
                 .await?
         }
         ["notifications", "read"] => write,
+        // The history reader rechecks the original session, operate grant and host pin.
+        ["servers", _, "containers", _, "stats-history"] => !write,
         ["deployments", _] | ["deployments", _, "sites"] => !write,
         ["status" | "openapi.json" | "bootstrap" | "models" | "servers" | "deployments" | "runs"
         | "notifications"] => !write,

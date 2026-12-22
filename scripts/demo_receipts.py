@@ -45,6 +45,7 @@ NODE_OFFLINE_OK = 'SSH node offline: private copy, under 1 MiB received, backup,
 TMPFS_OK = 'Job tmpfs: 64 MiB cumulative ENOSPC, concurrent isolation, reuse and cleanup OK'
 SLOT_OK = 'Workspace slot budget: exact byte receipt, shared steps, live stop, final scan and scoped cleanup OK'
 REGION_OK = 'Worker regions: both cross-region assignments matched the retry logs and bound target OK'
+CONTAINER_HISTORY_OK = 'Container metrics Engine: private sample survived restart, container isolation and read-only history OK'
 WORKSPACE_OK = 'Workflow workspace budget: 193 MiB across three slots, automatic and manual stops, logs and cleanup OK'
 ARTIFACT_QUOTA_OK = 'Workflow artifact quota: full size reserved, HTTP 507 and no worker files OK'
 CHECK_PREVIEW_OK = 'Check preview: successful sandbox page matched the pre-merge job, attempt and both Git revisions OK'
@@ -184,7 +185,7 @@ def guest(image):
     step = probes = 0
     node_resumed = offline = tmpfs = False
     sources = set()
-    slot = artifact_quota = preview = region = workspace = sites = workers = False
+    slot = artifact_quota = preview = region = workspace = history = sites = workers = False
     verified = passed = resumed = recovered = replayed = pulled = switched = proxied = failed = False
     pattern = ' '.join(f'{k}=(?:{v}|unknown)' for k, v in FIELDS.items())
     for raw in sys.stdin.buffer:
@@ -238,7 +239,13 @@ def guest(image):
             recovered = step == 10 and resumed and probes == 2
         elif line == RECOVERY_OK:
             replayed = step == 13 and recovered
+        elif line == CONTAINER_HISTORY_OK:
+            if history or step != 14 or not replayed or pulled:
+                failed = True
+            history = True
         elif line == REGISTRY_OK:
+            if not history:
+                failed = True
             pulled = step == 14 and replayed
         elif line == DIGEST_OK:
             switched = step == 14 and pulled
@@ -271,7 +278,7 @@ def guest(image):
             continue
         print(line, flush=True)
     if failed or len(sources) != 4 or not (step == len(steps) == 16 and verified and slot and preview and region
-                                          and recovered and workspace and passed):
+                                          and recovered and workspace and history and passed):
         raise SystemExit('Incomplete guest demo receipts')
 
 

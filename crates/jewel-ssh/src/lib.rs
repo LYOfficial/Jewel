@@ -762,7 +762,9 @@ impl NodeSession {
             }
             let budgeted = request.method == "sandbox.open"
                 && request.params.get("workspace_limit_bytes").is_some();
-            let reply = self.read_response(strict || budgeted).await?;
+            let reply = self
+                .read_response(strict || budgeted || request.method == "docker.stats")
+                .await?;
             if reply.id != request.id {
                 return Err(SshClientError::ResponseMismatch);
             }
@@ -835,7 +837,7 @@ impl NodeSession {
     }
 }
 
-// Capabilities and pull receipts are authorization or completion evidence.
+// Capabilities, pull receipts and retained measurements must be unambiguous.
 // Reject ambiguous fields before converting the object to serde_json::Value.
 fn object_reply(bytes: &[u8]) -> Result<RpcResponse<Value>, SshClientError> {
     use serde::de::{MapAccess, Visitor};
@@ -920,6 +922,7 @@ mod tests {
         for bad in [
             br#"{"id":0,"result":{"workspace_limit_bytes":1,"workspace_limit_\u0062ytes":2}}"#
                 .as_slice(),
+            br#"{"id":2,"result":{"cpu":0,"\u0063pu":1}}"#,
             br#"{"id":0,"result":{},"error":{"code":-32011,"message":"full"}}"#,
             br#"{"id":0,"result":{},"result":{}}"#,
             br#"{"id":0,"result":null}"#,

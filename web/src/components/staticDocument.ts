@@ -32,7 +32,8 @@ th,td{border:1px solid #ccd3dc;padding:.25em .5em;text-align:start}
 </style></head><body>`;
 
 function withinBudget(source: string) {
-  if (typeof source !== "string" || source.length > maxBytes || source.includes("\0")) return false;
+  // Reject unpaired surrogates before UTF-8 encoding can replace them.
+  if (typeof source !== "string" || source.length > maxBytes || /[\0\uD800-\uDFFF]/u.test(source)) return false;
   if (new TextEncoder().encode(source).length > maxBytes) return false;
 
   // Cheap, conservative work limits before tokenization, including unfinished tags

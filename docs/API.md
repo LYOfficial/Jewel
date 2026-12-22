@@ -599,7 +599,21 @@ check the server list, audit and host before submitting another request.
 
 ### Long-running node installation and updates
 
-For `install-node`, `prepare-worker` and `node-update` with `action:apply`, send `X-Jewel-Node-Receipt: 1`
+`node-update` also accepts `{"action":"offline","confirm":true,"installed_sha256":"…","bundled_sha256":"…"}`.
+This action requires a human superadmin session. Both digests come from `check`.
+The controller checks a pinned, managed, idle worker or registered trusted worker
+twice, including after the SSH digest read. It must be connected and excluded
+from job and agent dispatch. The worker must already hold a [private copy of
+the bundled executable](OPERATIONS.md#update-from-a-staged-file). No path,
+URL, command, executable bytes or resume offset can be supplied. SSH carries
+the fixed command, digests and length. There is no fallback upload.
+Expect 403 for insufficient permissions, 409 `node_offline_unavailable` for
+ineligible workers or `node_offline_source` for a missing or invalid source.
+The usual replacement, rollback and probe outcomes still apply. A successful
+probe can report a blocked sandbox. The audit event is `server.update_node_offline`;
+it has no upload counters. The publication result precedes the probe.
+
+For `install-node`, `prepare-worker` and `node-update` with `action:apply` or `action:offline`, send `X-Jewel-Node-Receipt: 1`
 to receive HTTP 202 after admission. The body is one JSON object with leading
 whitespace heartbeats every ten seconds: `{"status":200,"body":{...}}` or,
 for example, `{"status":409,"body":{"error":"node_already_exists"}}`.

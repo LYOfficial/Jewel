@@ -230,6 +230,14 @@ pub(super) enum UpdateNode {
         #[schema(pattern = "^[0-9a-f]{64}$")]
         bundled_sha256: String,
     },
+    /// Human superadmin only. Use the worker's private, prepositioned copy.
+    Offline {
+        confirm: bool,
+        #[schema(pattern = "^[0-9a-f]{64}$")]
+        installed_sha256: String,
+        #[schema(pattern = "^[0-9a-f]{64}$")]
+        bundled_sha256: String,
+    },
 }
 
 // Only fixed filenames beside the trusted server executable can be selected.
@@ -361,23 +369,34 @@ pub(super) async fn install_node(
     publish_node(store, id, request.confirm, None, headers).await
 }
 
-/// Compare installed and bundled binaries as a manager, or confirm both hashes for replacement.
+/// Managers can check or apply. Only human superadmins can confirm an offline
+/// replacement on an idle, managed worker excluded from dispatch.
 #[utoipa::path(post, path = "/api/v1/servers/{id}/node-update", tag = "Servers", request_body = UpdateNode,
-    params(("X-Jewel-Node-Receipt" = Option<String>, Header, description = "Set to 1 for streamed apply receipts. Check always returns directly.")),
+    params(("X-Jewel-Node-Receipt" = Option<String>, Header, description = "Set to 1 for streamed apply or offline receipts. Check always returns directly.")),
     responses((status = 200, body = NodeUpdateResult),
-        (status = 202, body = NodeReceipt, description = "Apply admitted. Read the final JSON status after any leading whitespace"),
+        (status = 202, body = NodeReceipt, description = "Replacement admitted. Read the final JSON status after any leading whitespace"),
         (status = 400, description = "Confirmation or host pin required"), (status = 404, description = "Unknown server"),
-        (status = 409, description = "Missing node, stale hashes, host changed or inspection required"), (status = 413, description = "Body exceeds 4096 bytes"),
+        (status = 409, description = "Missing node, stale hashes, changed host, inspection required, node_offline_unavailable or node_offline_source"), (status = 413, description = "Body exceeds 4096 bytes"),
         (status = 422, description = "Invalid request or incompatible node"), (status = 429, description = "Host or installer busy"),
         (status = 502, description = "Connection, upload or probe failed, or update rolled back"), (status = 503, description = "No matching binary"),
         (status = 507, description = "Insufficient storage")))]
 pub(super) async fn update_node(
     State(store): State<Store>,
     Path(id): Path<String>,
+    auth: server_access::Session,
     headers: HeaderMap,
     Json(request): Json<UpdateNode>,
 ) -> Response {
-    let confirmed = !matches!(request, UpdateNode::Apply { confirm: false, .. });
+    let confirmed = match request {
+        UpdateNode::Check {} => true,
+        UpdateNode::Apply { confirm, .. } => confirm,
+        UpdateNode::Offline { confirm, .. } => {
+            if let Err(response) = server_access::admin(&auth, &headers) {
+                return response;
+            }
+            confirm
+        }
+    };
     publish_node(store, id, confirmed, Some(request), headers).await
 }
 
@@ -613,19 +632,23 @@ async fn publish_node(
         );
     }
     let Ok(slot) = SLOTS.try_acquire() else {
-        return error(StatusCode::TOO_MANY_REQUESTS, "node_install_busy");
+        return login::limited(Duration::from_secs(10), "node_install_busy");
     };
     let Some(guard) = probes::Guard::acquire(&id) else {
-        return error(StatusCode::TOO_MANY_REQUESTS, "probe_busy");
+        return login::limited(Duration::from_secs(10), "probe_busy");
     };
-    let options = match options(&store, &row).await {
+    let offline = matches!(update, Some(UpdateNode::Offline { .. }));
+    let unavailable = || error(StatusCode::CONFLICT, "node_offline_unavailable");
+    let options = match connection_options(&store, &row, !offline).await {
         Ok(options) => options,
+        Err(StoreError::Conflict) if offline => return unavailable(),
         Err(e) => return store_error(e),
     };
     let event = match update {
         None => "server.install_node",
         Some(UpdateNode::Check {}) => "server.check_node_update",
         Some(UpdateNode::Apply { .. }) => "server.update_node",
+        Some(UpdateNode::Offline { .. }) => "server.update_node_offline",
     };
     let server_id = id.clone();
     let operator = actor.clone();
@@ -638,15 +661,21 @@ async fn publish_node(
         |outcome: &str, arch: Option<&str>, digest: Option<&str>, previous: Option<&str>| {
             audit_event(outcome, arch, digest, previous).to_string()
         };
-    if let Err(e) = store
-        .admit_server_action(
-            token,
-            &row,
-            ServerAccess::Manage,
-            &audit("checking_platform", None, None, None),
-        )
-        .await
-    {
+    // Both admissions must exclude job and agent dispatch. Never use the
+    // legacy key or the more permissive manager-only admission for offline.
+    let admit = async |event: &str| {
+        if offline {
+            store.admit_worker_preparation(token, &row, event).await
+        } else {
+            store
+                .admit_server_action(token, &row, ServerAccess::Manage, event)
+                .await
+        }
+    };
+    if let Err(e) = admit(&audit("checking_platform", None, None, None)).await {
+        if offline && matches!(e, StoreError::Conflict) {
+            return unavailable();
+        }
         return store_error(e);
     }
     let installer = match NodeInstaller::connect(options).await {
@@ -680,7 +709,9 @@ async fn publish_node(
     let previous = if let Some(request) = update {
         let comparison = match request {
             UpdateNode::Check {} => installer.checked_digest(&binary).await,
-            UpdateNode::Apply { .. } => installer.installed_digest().await.map(|hash| (hash, None)),
+            UpdateNode::Apply { .. } | UpdateNode::Offline { .. } => {
+                installer.installed_digest().await.map(|hash| (hash, None))
+            }
         };
         let (installed, prefix) = match comparison {
             Ok(value) => value,
@@ -725,6 +756,11 @@ async fn publish_node(
                 installed_sha256,
                 bundled_sha256,
                 ..
+            }
+            | UpdateNode::Offline {
+                installed_sha256,
+                bundled_sha256,
+                ..
             } if installed_sha256 == installed
                 && bundled_sha256 == digest
                 && installed != digest => {}
@@ -741,7 +777,7 @@ async fn publish_node(
         None
     };
     // Commit admission after the slow SSH reads. There is no await between
-    // this commit and spawning the bounded upload that owns the guard.
+    // this commit and spawning the bounded operation that owns the guard.
     let record = |outcome: &str| {
         audit(
             outcome,
@@ -750,10 +786,16 @@ async fn publish_node(
             previous.as_deref(),
         )
     };
-    if let Err(e) = store
-        .admit_server_action(token, &row, ServerAccess::Manage, &record("started"))
-        .await
-    {
+    if let Err(e) = admit(&record("started")).await {
+        if offline && matches!(e, StoreError::Conflict) {
+            if let Err(e) = store
+                .append_audit(&record("node_offline_unavailable"))
+                .await
+            {
+                return store_error(e);
+            }
+            return unavailable();
+        }
         if matches!(e, StoreError::Forbidden) {
             let _ = store.append_audit(&record("forbidden")).await;
         }
@@ -765,18 +807,33 @@ async fn publish_node(
         jewel_store::with_request_actor(operator.clone(), async move {
             let _slot = slot;
             let total = binary.len();
-            guard.uploading(previous.is_some(), total);
             let (mut reused, mut confirmed) = (0, 0);
-            let (status, code) = match installer
-                .install_with_receipts(&digest, binary, previous.as_deref(), |prefix, received| {
-                    reused = prefix;
-                    confirmed = received;
-                    guard.received(received);
-                })
-                .await
-            {
+            let installed = if offline {
+                let old = previous
+                    .as_deref()
+                    .expect("offline requires a checked digest");
+                installer.install_offline(&digest, total, old).await
+            } else {
+                guard.uploading(previous.is_some(), total);
+                installer
+                    .install_with_receipts(
+                        &digest,
+                        binary,
+                        previous.as_deref(),
+                        |prefix, received| {
+                            reused = prefix;
+                            confirmed = received;
+                            guard.received(received);
+                        },
+                    )
+                    .await
+            };
+            let (status, code) = match installed {
                 Ok(()) if previous.is_some() => (StatusCode::OK, "updated"),
                 Ok(()) => (StatusCode::OK, "installed"),
+                Err(SshClientError::RemoteExit(86)) if offline => {
+                    (StatusCode::CONFLICT, "node_offline_source")
+                }
                 Err(e @ SshClientError::RemoteExit(74)) => {
                     tracing::warn!(server_id=%id, "node startup check failed");
                     install_error(e)
@@ -785,7 +842,7 @@ async fn publish_node(
             };
             let mut result =
                 audit_event(code, Some(arch.name()), Some(&digest), previous.as_deref());
-            if previous.is_some() {
+            if previous.is_some() && !offline {
                 // The last block has no separate acknowledgement. Only successful
                 // publication confirms it; the capability probe comes afterwards.
                 if status == StatusCode::OK {
@@ -799,15 +856,28 @@ async fn publish_node(
                 return Err(store_error(e));
             }
             if status != StatusCode::OK {
+                if offline {
+                    store
+                        .check_admin_session(&token)
+                        .await
+                        .map_err(store_error)?;
+                }
                 return Err(error(status, code));
             }
-            guard.received(total);
+            if !offline {
+                guard.received(total);
+            }
             let result = probes::run(&store, guard, Some(&operator)).await;
-            if let Err(e) = store
-                .check_server_access(&token, &id, ServerAccess::Manage)
-                .await
-            {
-                return Err(store_error(e));
+            if offline {
+                store
+                    .check_admin_session(&token)
+                    .await
+                    .map_err(store_error)?;
+            } else {
+                store
+                    .check_server_access(&token, &id, ServerAccess::Manage)
+                    .await
+                    .map_err(store_error)?;
             }
             result
         }),

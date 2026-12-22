@@ -3,6 +3,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 const DEADLINE: Duration = Duration::from_secs(15);
+const INSTALL: &[u8] = include_bytes!("install-node.sh");
 const INSPECTION_LIMIT: usize = 128;
 const CHECKED_DIGEST_LIMIT: usize = 176;
 
@@ -353,6 +354,52 @@ sha256sum jewel-node"#;
             .await
     }
 
+    /// Update from the worker's fixed, pre-positioned file. The header and
+    /// EOF are the entire request; never negotiate or fall back to an upload.
+    pub async fn install_offline(
+        self,
+        digest: &str,
+        size: usize,
+        expected: &str,
+    ) -> Result<(), SshClientError> {
+        const UPDATED: &[u8] = b"offline-updated\n";
+        if !valid_sha256(digest)
+            || !valid_sha256(expected)
+            || expected == digest
+            || !(1..=64 * 1024 * 1024).contains(&size)
+        {
+            return Err(SshClientError::ResponseMismatch);
+        }
+        tokio::time::timeout(Duration::from_secs(90), async {
+            let mut channel = self.session.channel_open_session().await?;
+            channel.exec(true, INSTALL).await?;
+            channel
+                .data_bytes(Bytes::from(format!(
+                    "{digest}\noffline-v1:{expected}\n{size}\n"
+                )))
+                .await?;
+            channel.eof().await?;
+            let mut reply = BoundedInspection::<{ UPDATED.len() }>::default();
+            while let Some(message) = channel.wait().await {
+                match message {
+                    ChannelMsg::ExitSignal { .. } => return Err(SshClientError::ChannelClosed),
+                    ChannelMsg::ExitStatus { exit_status: 0 } if reply.exited => {
+                        return Err(SshClientError::ResponseMismatch)
+                    }
+                    _ => {}
+                }
+                if reply.accept(message)? {
+                    return (reply.output == UPDATED)
+                        .then_some(())
+                        .ok_or(SshClientError::ResponseMismatch);
+                }
+            }
+            Err(SshClientError::ChannelClosed)
+        })
+        .await
+        .map_err(|_| SshClientError::Timeout)?
+    }
+
     /// Only complete intermediate blocks are acknowledged. The last block
     /// requires a successful digest, health check and publication as well.
     pub async fn install_with_progress(
@@ -381,7 +428,6 @@ sha256sum jewel-node"#;
         {
             return Err(SshClientError::ResponseMismatch);
         }
-        const INSTALL: &[u8] = include_bytes!("install-node.sh");
         tokio::time::timeout(Duration::from_secs(1260), async {
             let channel = self.session.channel_open_session().await?;
             channel.exec(true, INSTALL).await?;

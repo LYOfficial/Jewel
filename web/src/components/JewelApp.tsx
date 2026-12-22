@@ -107,7 +107,7 @@ export type NodeUpdate = {
   bundled_sha256: string;
   resume?: { verified_bytes: number; total_bytes: number };
 };
-export type ProbeAction = "probe" | "install" | "prepare" | NodeUpdate;
+export type ProbeAction = "probe" | "install" | "prepare" | { kind: "apply" | "offline"; update: NodeUpdate };
 export type Probe = {
   node: DiskSample & {
     os: string;
@@ -1795,6 +1795,7 @@ function Application() {
   const [saving, setSaving] = useState(false);
   const [nodeTransfers, setNodeTransfers] = useState(0);
   const [preparing, setPreparing] = useState<string[]>([]);
+  const [offlineUpdates, setOfflineUpdates] = useState<string[]>([]);
   const loadVersion = useRef(0);
   // Bootstrap, the pool and notification deep links share one list. Order
   // successful reads by request start, even when the user changes pages.
@@ -2394,6 +2395,7 @@ function Application() {
   };
   const probeServer = async (id: string, action: ProbeAction = "probe") => {
     if (!sameSession()) throw new MessageError("sessionChanged");
+    const offline = typeof action === "object" && action.kind === "offline";
     const endpoint =
       typeof action === "object"
         ? "node-update"
@@ -2401,16 +2403,17 @@ function Application() {
     const body =
       typeof action === "object"
         ? {
-            action: "apply",
+            action: action.kind,
             confirm: true,
-            installed_sha256: action.installed_sha256,
-            bundled_sha256: action.bundled_sha256,
+            installed_sha256: action.update.installed_sha256,
+            bundled_sha256: action.update.bundled_sha256,
           }
         : action === "probe"
           ? {}
           : { confirm: true };
     // Keep the host busy across navigation until the final receipt and refresh.
     if (action === "prepare") setPreparing((ids) => [...ids, id]);
+    else if (offline) setOfflineUpdates((ids) => [...ids, id]);
     else if (action !== "probe") setNodeTransfers((n) => n + 1);
     try {
       type Checked = Probe & { server: Server };
@@ -2422,8 +2425,9 @@ function Application() {
           headers: action === "probe" ? undefined : { "X-Jewel-Node-Receipt": "1" },
           signal: AbortSignal.timeout(action === "probe" ? 60000 : action === "prepare" ? 480000 : 1440000),
         },
+        offline ? 202 : undefined,
       );
-      if (!result || typeof result !== "object")
+      if (!result || typeof result !== "object" || (offline && !("status" in result)))
         throw new ApiError(action === "probe" ? "node_invalid_capabilities" : "node_receipt_unknown", 502);
       if (
         "status" in result &&
@@ -2444,8 +2448,8 @@ function Application() {
         !validProbe(receipt) ||
         typeof receipt.node?.version !== "string" ||
         !receipt.node.version.trim() ||
-        (action === "prepare" && receipt.node.os !== "linux") ||
-        (typeof action === "object" && receipt.node.arch !== action.arch)
+        ((action === "prepare" || offline) && receipt.node.os !== "linux") ||
+        (typeof action === "object" && receipt.node.arch !== action.update.arch)
       )
         throw new ApiError(action === "probe" ? "node_invalid_capabilities" : "node_receipt_unknown", 502);
       return receipt;
@@ -2456,14 +2460,19 @@ function Application() {
         (!e.status ||
           !e.code ||
           e.status === 408 ||
+          (offline && e.code === "unexpected_status") ||
           ["internal_server_error", "bad_gateway", "gateway_timeout", "request_failed"].includes(e.identifier ?? ""))
       )
         throw new ApiError("node_receipt_unknown", 502);
       throw e;
     } finally {
-      if (action !== "probe" && action !== "prepare") setNodeTransfers((n) => n - 1);
-      if (sameSession()) await load();
-      if (action === "prepare") setPreparing((ids) => ids.filter((serverId) => serverId !== id));
+      if (action !== "probe" && action !== "prepare" && !offline) setNodeTransfers((n) => n - 1);
+      try {
+        if (sameSession()) await load();
+      } finally {
+        if (action === "prepare") setPreparing((ids) => ids.filter((serverId) => serverId !== id));
+        if (offline) setOfflineUpdates((ids) => ids.filter((serverId) => serverId !== id));
+      }
     }
   };
 
@@ -2678,6 +2687,7 @@ function Application() {
         refresh={load}
         transferring={nodeTransfers > 0}
         preparing={preparing}
+        offlineUpdates={offlineUpdates}
         refreshServers={refreshServers}
       />
     );

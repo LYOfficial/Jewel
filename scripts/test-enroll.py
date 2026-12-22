@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from demo_receipts import NODE_RESUME_OK
+from demo_receipts import NODE_OFFLINE_OK, NODE_RESUME_OK
 from remote_contract import RemoteContract, SSH
 
 
@@ -90,6 +90,79 @@ exec /usr/bin/head "$@"
         return probe
     finally:
         compose(host, 'rm', '-f', wrapper, '/home/jewel/.resume-first')
+
+
+def simulate_old_node(compose, host, node, expected, *, offline=False):
+    # The stalled probe can still be executing this inode. Never append to a
+    # live ELF (ETXTBSY); publish a separate executable on the same filesystem.
+    compose(host, 'python3', '-I', '-c', '''
+from hashlib import sha256
+import os
+from pathlib import Path
+import stat
+import sys
+from tempfile import TemporaryDirectory
+
+node = Path(sys.argv[1])
+expected, suffix = sys.argv[2:]
+installed = node.lstat()
+assert stat.S_ISREG(installed.st_mode) and installed.st_nlink == 1
+assert 0 < installed.st_size <= 67108864 - len(suffix)
+data = node.read_bytes()
+assert sha256(data).hexdigest() == expected
+os.umask(0o077)
+with TemporaryDirectory(dir=node.parent) as directory:
+    old = Path(directory) / 'old'
+    with old.open('xb') as stream:
+        stream.write(data)
+        stream.write(suffix.encode('ascii'))
+    old.chmod(0o700)
+    assert os.path.samestat(installed, node.lstat())
+    if suffix == 'offline-test':
+        source = Path(directory) / 'source'
+        with source.open('xb') as stream:
+            stream.write(data)
+        # An existing source, including a dangling symlink, must win.
+        os.link(source, str(node) + '.offline')
+    old.replace(node)
+''', node, expected, 'offline-test' if offline else 'demo', user='jewel')
+
+
+def offline_update(compose, post, received, host, node, update, current, size):
+    # Only on this disposable, sandbox-blocked worker.
+    assert host == 'sshd-worker' and size > 1048576
+    source = node + '.offline'
+    expected = current['bundled_sha256']
+    simulate_old_node(compose, host, node, expected, offline=True)
+    inode = compose(host, 'stat', '-c', '%i', node).strip()
+    old = compose(host, 'sha256sum', node).split()[0]
+    assert old != expected and compose(host, 'sha256sum', source).split()[0] == expected
+    before = compose(host, 'stat', '-c', '%i %a %U %h', source).split()
+    assert before[0] != inode and before[1:] == ['600', 'jewel', '1']
+    backup = node + '.backup-' + old
+    assert post(update, dict(action='check'), 200) == dict(current, installed_sha256=old)
+    request = dict(action='offline', confirm=True, installed_sha256=old, bundled_sha256=expected)
+    post(update, request, 403, os.environ['JEWEL_API_TOKEN'])
+    start = received()
+    result = post(update, request, 200, receipt=True)
+    assert 0 < received() - start < 1048576
+    assert result['server']['status'] == 'ready'
+    assert result['node']['job_sandbox'] == result['node']['agent_sandbox'] == 0
+    assert result['node']['worker_checks']['bwrap'] is False
+    assert compose(host, 'stat', '-c', '%i %a %U %h', source).split() == before
+    assert compose(host, 'stat', '-c', '%i', backup).strip() == inode
+    after = compose(host, 'stat', '-c', '%i %a %U %h', node).split()
+    assert after[0] not in (inode, before[0]) and after[1:] == ['700', 'jewel', '1']
+    assert [line.split()[0] for line in compose(host, 'sha256sum', node, backup, source).splitlines()] == [expected, old, expected]
+    assert post(update, dict(action='check'), 200) == current
+    assert post(update, request, 409)['error'] == 'node_update_changed'
+    compose(host, 'sh', '-ec', '''
+        cd /home/jewel/.jewel/bin
+        rm "$1" "$2"
+        for path in "$1" "$2" .jewel-upload-v1 .jewel-node.stage-v1; do
+            test ! -e "$path" && test ! -L "$path" || exit 1
+        done
+    ''', 'sh', source, backup, user='jewel')
 
 
 def main(base, role, name, fingerprint):
@@ -450,7 +523,10 @@ fi
     post(update, apply, 409)
     assert compose(host, 'stat', '-c', '%i', node) == inode
     # Give the disposable node a distinct digest without changing its ELF program.
-    compose(host, 'sh', '-ec', 'printf demo >> "$1"', 'sh', node)
+    simulate_old_node(compose, host, node, expected)
+    replaced = compose(host, 'stat', '-c', '%i', node)
+    assert replaced != inode
+    inode = replaced
     previous = compose(host, 'sha256sum', node).split()[0]
     assert post(update, dict(action='check'), 200) == dict(current, installed_sha256=previous)
     post(update, apply, 409)
@@ -594,11 +670,14 @@ with subprocess.Popen([__file__ + '.probe-original'], stdin=subprocess.PIPE, std
             assert restricted['node']['worker_checks'] == dict(root=False, bwrap=False, prlimit=True,
                                                                git=True, python='ready', release='debian_12')
             assert restricted['server']['last_probe']['node'] == restricted['node']
+            offline_update(compose, post, received, host, node, update, current, size)
         finally:
             compose(host, 'chmod', mode, program)
         probe = post('/' + result['id'] + '/probe', {}, 200)
         assert 'worker_checks' not in probe['node']
         assert probe['node']['agent_sandbox'] == probe['node']['job_sandbox'] == 1
+        assert post(update, dict(apply, action='offline'), 409)['error'] == 'node_offline_unavailable'
+        print(NODE_OFFLINE_OK, file=sys.stderr)
         print('SSH worker diagnostics: restricted Bubblewrap, system paths and recovery OK', file=sys.stderr)
         # Interrupt the node only in the disposable container; retain the
         # successful snapshot until the manual check in e2e-demo recovers it.

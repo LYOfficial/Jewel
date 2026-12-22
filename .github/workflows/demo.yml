@@ -41,6 +41,7 @@ jobs:
             Cargo.toml Cargo.lock crates/ agent/jewel_agent/ web/ \
             scripts/{boot-install-vm.sh,guest-install.sh,vm_ready.py,guest_install_receipts.py,test-vm-ready.py} \
             scripts/{install_runtime.py,install_compose.py,test-install-runtime.py,test-install-compose.py} \
+            scripts/{test-enroll.py,test-node-install.py} \
             scripts/{install_zip.py,test-install-zip.py,test-install-cli.py} \
             scripts/{load-runtime.sh,test-compose-install.py,test-deploy-recovery.py,e2e-demo.sh,compose-demo.yml,Dockerfile.demo-node,demo*,test-worker-*.py}; then
             echo 'install=true' >> "$GITHUB_OUTPUT"

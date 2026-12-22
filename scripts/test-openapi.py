@@ -1980,11 +1980,18 @@ def check_remote_actions(call, spec, server, admin, alice):
             assert not result.is_valid(dict(phase='disabled_local'))
         if name == 'node-update':
             update = dict(action='apply', confirm=True, installed_sha256='a' * 64, bundled_sha256='b' * 64)
-            assert schema.is_valid(update)
-            for key in ('installed_sha256', 'bundled_sha256'):
-                for bad in ('', 'a' * 63, 'B' * 64, 'c' * 65):
-                    assert not schema.is_valid(dict(update, **{key: bad}))
-            assert not schema.is_valid(dict(update, arch='x86_64'))
+            offline = dict(update, action='offline')
+            for action in (update, offline):
+                assert schema.is_valid(action)
+                for key in ('installed_sha256', 'bundled_sha256'):
+                    for bad in ('', 'a' * 63, 'B' * 64, 'c' * 65):
+                        assert not schema.is_valid(dict(action, **{key: bad}))
+                for field in ('arch', 'file', 'url', 'command', 'resume'):
+                    assert not schema.is_valid(dict(action, **{field: 'invalid'}))
+                for key in action:
+                    assert not schema.is_valid({k: v for k, v in action.items() if k != key})
+            for token, status in [(None, 401), (fixture['STATIC'], 403), (alice, 403), (admin, 400)]:
+                call(path, offline, status, token=token)
         if name == 'prepare-worker':
             call(path, dict(confirm=False), 400, token=admin)
         if name in ('install-node', 'node-update', 'prepare-worker'):

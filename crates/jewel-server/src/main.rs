@@ -57,6 +57,7 @@ mod backup;
 mod checkpoints;
 mod code_search;
 mod config;
+mod container_history;
 mod data_disk;
 mod default_branch;
 mod deployment_follow_up;
@@ -2204,6 +2205,14 @@ async fn server_docker(
         Some(method) => method,
         None => return api_error::response(StatusCode::BAD_REQUEST, "unsupported docker method"),
     };
+    if method == "docker.stats"
+        && !request
+            .resource
+            .as_deref()
+            .is_some_and(container_history::valid_id)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let Some(_access) = server_revocation::access(&id) else {
         return store_error(StoreError::Conflict);
     };
@@ -2235,24 +2244,24 @@ async fn server_docker(
     };
     // Older nodes used caller-provided ownership. Never issue a Docker RPC to one.
     let capable = session
-        .request(RpcRequest {
-            id: 1,
-            method: "node.info".into(),
-            params: json!({}),
-        })
+        .request_object(
+            RpcRequest {
+                id: 1,
+                method: "node.info".into(),
+                params: json!({}),
+            },
+            Duration::from_secs(30),
+        )
         .await
-        .is_ok_and(|r| {
-            r.error.is_none()
-                && r.result.is_some_and(|v| {
-                    if method == "node.listeners" {
-                        return v["port_audit"] == 1;
-                    }
-                    v["docker_rpc"] == 2
-                        && v["docker"] == true
-                        && (method != "docker.df" || v["docker_df"] == 1)
-                        && (!matches!(method, "docker.images.ls" | "docker.images.prune")
-                            || v["image_retention"] == 1)
-                })
+        .is_ok_and(|v| {
+            if method == "node.listeners" {
+                return v["port_audit"] == 1;
+            }
+            v["docker_rpc"] == 2
+                && v["docker"] == true
+                && (method != "docker.df" || v["docker_df"] == 1)
+                && (!matches!(method, "docker.images.ls" | "docker.images.prune")
+                    || v["image_retention"] == 1)
         });
     if !capable {
         let _ = session.close().await;
@@ -2305,9 +2314,19 @@ async fn server_docker(
         })
         .await;
     let _ = session.close().await;
+    let sample = if method == "docker.stats" {
+        reply
+            .as_ref()
+            .ok()
+            .and_then(|r| r.result.as_ref())
+            .and_then(container_history::decode)
+    } else {
+        None
+    };
     let ok = reply
         .as_ref()
-        .is_ok_and(|r| r.error.is_none() && r.result.is_some());
+        .is_ok_and(|r| r.error.is_none() && r.result.is_some())
+        && (method != "docker.stats" || sample.is_some());
     if let Err(e) = store
         .append_audit(&json!({"event":"docker.result","id":action,"success":ok}).to_string())
         .await
@@ -2347,6 +2366,18 @@ async fn server_docker(
             )
         }
     };
+    if let Some(stats) = sample {
+        let Some(container) = params.resource.as_deref() else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if let Err(error) = store
+            .record_container_stats(token, &server, container, &stats)
+            .await
+        {
+            return store_error(error);
+        }
+        return private_json(DockerActionReceipt { docker: result });
+    }
     if method == "node.listeners" {
         let Ok(inventory) = serde_json::from_value::<jewel_node::ListenerInventory>(result) else {
             return StatusCode::BAD_GATEWAY.into_response();

@@ -1118,6 +1118,15 @@ def check_registry_pulls(call, directory, admin, alice, extra):
 
     with registry_peer(directory, Forge, extra) as peer:
         target = dict(server_id=peer.server_id, repository=peer.repository)
+        container = 'a' * 64
+        history = f'servers/{peer.server_id}/containers/{container}/stats-history'
+        for actor, status in [(None, 401), (alice, 403), (fixture['STATIC'], 403)]:
+            call(history, token=actor, status=status)
+        assert call(history) == dict(server_id=peer.server_id, container_id=container, items=[])
+        call(history + '?limit=1', status=400)
+        call(history.replace(container, container.upper()), status=400)
+        call(history.replace(peer.server_id, 'missing'), status=404)
+        assert peer.calls == []
         catalog = peer.save(api, admin)
 
         def form():

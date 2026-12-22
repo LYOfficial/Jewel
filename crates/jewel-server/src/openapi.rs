@@ -76,6 +76,7 @@ fn accounts_and_servers(router: OpenApiRouter<Store>) -> OpenApiRouter<Store> {
         .routes(routes!(enrollment::prepare_worker).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(enrollment::update_node).layer(DefaultBodyLimit::max(4096)))
         .routes(routes!(server_docker).layer(DefaultBodyLimit::max(4096)))
+        .routes(routes!(container_history::list))
         .routes(
             routes!(git_tokens::list, git_tokens::issue).layer(DefaultBodyLimit::max(16 * 1024)),
         )

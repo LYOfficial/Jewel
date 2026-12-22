@@ -10,6 +10,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from demo_receipts import CONTAINER_HISTORY_OK
 from remote_contract import ENGINE, RemoteContract
 
 
@@ -21,7 +22,7 @@ def docker(*args):
     return compose('exec', '-T', 'demo-engine', 'docker', *args)
 
 
-def preview_in_browser(base, deploy, session, old):
+def preview_in_browser(base, deploy, session, old, app, item):
     from playwright.sync_api import expect, sync_playwright
 
     assert urlsplit(base).hostname in ('127.0.0.1', 'localhost', '::1')
@@ -37,6 +38,22 @@ def preview_in_browser(base, deploy, session, old):
             page.locator('aside nav').wait_for(state='attached')
             page.goto(base + '/#/servers/' + deploy + '/engine')
             expect(page.get_by_text(m['engineStorageScope'], exact=True)).to_be_visible(timeout=25000)
+            page.get_by_role('button', name=m['containers'], exact=True).click()
+            page.get_by_role('button', name=m['viewNamed'].format('health'), exact=True).click(timeout=20000)
+            dialog = page.get_by_role('dialog')
+            expect(dialog.locator('pre')).to_contain_text('service started', timeout=20000)
+            path = f'{base}/api/v1/servers/{deploy}/containers/{app}/stats-history'
+            for selector in ('[data-container-history-tab]', '[data-container-history-refresh]'):
+                with page.expect_response(path, timeout=15000) as response:
+                    dialog.locator(selector).click()
+                assert response.value.status == 200 and response.value.json()['items'] == [item]
+                row = dialog.locator('[data-container-sample]')
+                expect(row).to_have_count(1)
+                expect(row.locator('time')).to_have_text(item['sampled_at'] + ' UTC')
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            dialog.get_by_role('button', name=m['close'], exact=True).click()
+            expect(dialog).to_have_count(0)
+            print('Container metrics Chromium: restarted container and refreshed sample matched Engine OK')
             page.get_by_role('button', name=m['portAudit'], exact=True).click()
             expect(page.get_by_text(m['listenerScope'], exact=True)).to_be_visible(timeout=20000)
             expect(page.locator('code').filter(has_text='0.0.0.0:22')).to_be_visible()
@@ -76,6 +93,8 @@ def main(base, deploy, worker, revision):
                 assert response.status == expected, (method, response.status)
                 if method == 'listeners':
                     assert response.headers.get('Cache-Control') == 'no-store'
+                if method == 'stats':
+                    assert response.headers.get('Cache-Control') == 'private, no-store'
                 result = json.load(response)
                 contract.check('docker', body, response.status, result)
                 return result['docker']
@@ -156,11 +175,26 @@ def main(base, deploy, worker, revision):
     assert 'DEMO_KEY' in before['env_names'] and 'private-value' not in str(before)
     log = api('logs', resource=app)['logs']
     assert 'service started' in log and 'hidden' not in log and 'demo-secret' not in log and log.count('[REDACTED]') == 2
+
+    def history(container):
+        url = f'{base}/api/v1/servers/{deploy}/containers/{container}/stats-history'
+        with urlopen(Request(url, headers={'Authorization': f'Bearer {session}'}), timeout=10) as response:
+            assert response.status == 200 and response.headers.get('Cache-Control') == 'private, no-store'
+            body = json.load(response)
+            assert body == dict(server_id=deploy, container_id=container, items=body['items'])
+            return body['items']
+
+    assert history(app) == []
     stats = api('stats', resource=app)
     assert stats['memory'] and stats['memory'] > 0 and stats['cpu'] is not None and stats['rx'] >= 0, stats
     api('restart', resource=app, confirmation='health')
     after = api('inspect', resource=app)
     assert before['started_at'] != after['started_at'] and after['state'] == 'running'
+    item, = history(app)
+    time.strptime(item['sampled_at'], '%Y-%m-%d %H:%M:%S')
+    assert set(item) == {'sampled_at', 'stats'} and item['stats'] == stats
+    assert history(original) == [] and history(app) == [item]
+    print(CONTAINER_HISTORY_OK, flush=True)
     assert 'ok' in docker('exec', app, 'python', '-c', 'from urllib.request import urlopen;print(urlopen("http://127.0.0.1:8080/healthz").read())')
     assert not any(i['reclaimable'] for i in api('images.ls')['items'])
     # Two builds of the latest revision must not evict the preceding one.
@@ -171,7 +205,7 @@ def main(base, deploy, worker, revision):
     api('images.prune', keep=2, confirmation=plan['preview'], expected=409)
     assert docker('image', 'inspect', '--format', '{{.Id}}', old) == old
     if os.getenv('JEWEL_E2E_BROWSER') == '1':
-        preview_in_browser(base, deploy, session, old)
+        preview_in_browser(base, deploy, session, old, app, item)
     else:
         result = api('images.prune', keep=1, confirmation=plan['preview'])
         assert result['removed'] == [old]

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { asError, useFeedback, useLanguage, useNotice, type Message, type Notice } from "../i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ContainerHistory, type Stats } from "./ContainerHistory";
+import type { Api } from "./JewelApp";
 
 type Owner = { repo: string; env: string; deployment: string };
 type Port = { IP?: string; PublicPort?: number; PrivatePort: number; Type: string };
@@ -31,15 +33,6 @@ type Usage = {
   build_cache: { bytes: number; idle_bytes: number } | null;
 };
 type Resource = { name: string; driver: string; scope: string; owner: Owner | null };
-type Stats = {
-  cpu: number | null;
-  memory: number | null;
-  limit: number | null;
-  rx: number;
-  tx: number;
-  read: number;
-  write: number;
-};
 type Inspect = { started_at: string; image: string; env_names: string[]; restarts: number; state: string };
 type Query = <T>(method: string, params?: Record<string, unknown>, signal?: AbortSignal) => Promise<T>;
 const tabs = ["overview", "containers", "images", "volumes", "networks", "portAudit", "projects"] as const;
@@ -121,18 +114,23 @@ function Ownership({ owner }: { owner: Owner | null }) {
 
 function Drawer({
   container: c,
+  serverId,
+  api,
   query,
   close,
   changed,
 }: {
   container: Container;
+  serverId: string;
+  api: Api;
   query: Query;
   close: () => void;
   changed: (message: Notice) => void;
 }) {
   const { tr, term, time } = useLanguage();
   const dialog = useRef<HTMLDialogElement>(null);
-  const [tab, setTab] = useState<"logs" | "metrics" | "details">("logs");
+  const [tab, setTab] = useState<"logs" | "metrics" | "containerHistory" | "details">("logs");
+  const history = tab === "containerHistory";
   const [logs, setLogs] = useState<string>();
   const [stats, setStats] = useState<Stats>();
   const [inspect, setInspect] = useState<Inspect>();
@@ -152,7 +150,7 @@ function Drawer({
     return () => d.close();
   }, []);
   useEffect(() => {
-    if (busy) return;
+    if (busy || tab === "containerHistory") return;
     const controller = new AbortController();
     const signal = controller.signal;
     let timer: number;
@@ -200,6 +198,9 @@ function Drawer({
     <dialog
       ref={dialog}
       aria-label={tr("containerName", c.name)}
+      onClose={(event) => {
+        if (!event.currentTarget.open) close();
+      }}
       onCancel={(e) => {
         e.preventDefault();
         if (!busy) close();
@@ -208,7 +209,7 @@ function Drawer({
     >
       <div className="flex items-center justify-between gap-2">
         <h2 className="text-lg font-bold">{c.name}</h2>
-        <button className="j-btn j-btn-sm" disabled={busy} onClick={close}>
+        <button className="j-btn j-btn-sm min-h-11 min-w-11 shrink-0" disabled={busy} onClick={close}>
           {tr("close")}
         </button>
       </div>
@@ -217,36 +218,45 @@ function Drawer({
         <p className="font-mono text-xs">{c.image}</p>
       </div>
       <div className="flex flex-wrap items-center gap-2 border-y border-[var(--line2)] py-3">
-        {(["logs", "metrics", "details"] as const).map((t) => (
+        {(["logs", "metrics", "containerHistory", "details"] as const).map((t) => (
           <button
             key={t}
-            className={`j-btn j-btn-sm ${t === tab ? "j-btn-primary" : ""}`}
+            type="button"
+            data-container-history-tab={t === "containerHistory" ? "" : undefined}
+            className={`j-btn j-btn-sm min-h-11 min-w-11 ${t === tab ? "j-btn-primary" : ""}`}
+            disabled={busy}
             aria-pressed={t === tab}
             onClick={() => {
+              if (t === tab) return;
               setTab(t);
+              setError("");
               setCopied(false);
             }}
           >
             {tr(t)}
           </button>
         ))}
-        {tab !== "details" && (
+        {(tab === "logs" || tab === "metrics") && (
           <label className="ml-auto flex items-center gap-1 text-xs">
             <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} />
             {tr("autoRefresh")}
           </label>
         )}
-        <button className="j-btn j-btn-sm" onClick={() => setRefresh((n) => n + 1)}>
-          {tr("refresh")}
-        </button>
+        {!history && (
+          <button className="j-btn j-btn-sm" onClick={() => setRefresh((n) => n + 1)}>
+            {tr("refresh")}
+          </button>
+        )}
       </div>
-      {(actionError || error) && (
+      {!history && (actionError || error) && (
         <p role="alert" className="my-2 text-[var(--bad)]">
           {actionError || error}
         </p>
       )}
-      <div className="my-4 grid gap-3">
-        {tab === "logs" ? (
+      <div className="my-4 grid min-w-0 grid-cols-1 gap-3">
+        {history ? (
+          <ContainerHistory api={api} serverId={serverId} containerId={c.id} bytes={bytes} />
+        ) : tab === "logs" ? (
           <>
             <pre className="max-h-[50vh] min-h-28 overflow-auto rounded-lg bg-[var(--bg2)] p-3 font-mono text-xs whitespace-pre-wrap break-all">
               {logs === undefined ? tr("loadingLogs") : logs || tr("noLogsYet")}
@@ -299,23 +309,25 @@ function Drawer({
         ) : (
           tr("loadingDetails")
         )}
-        <button
-          className="j-btn j-btn-sm justify-self-start"
-          onClick={async () => {
-            try {
-              await navigator.clipboard.writeText(
-                JSON.stringify({ name: c.name, status: c.status, stats, logs, inspect }, null, 2),
-              );
-              setCopied(true);
-            } catch {
-              setActionError("yourBrowserCannotAccessTheClipboardCopy");
-            }
-          }}
-        >
-          {copied ? tr("copied") : tr("copyDiagnostics")}
-        </button>
+        {!history && (
+          <button
+            className="j-btn j-btn-sm justify-self-start"
+            onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(
+                  JSON.stringify({ name: c.name, status: c.status, stats, logs, inspect }, null, 2),
+                );
+                setCopied(true);
+              } catch {
+                setActionError("yourBrowserCannotAccessTheClipboardCopy");
+              }
+            }}
+          >
+            {copied ? tr("copied") : tr("copyDiagnostics")}
+          </button>
+        )}
       </div>
-      {c.owner && (
+      {!history && c.owner && (
         <div className="flex flex-wrap gap-2 border-t border-[var(--line2)] pt-4">
           {Object.entries(actions).map(([method, label]) => (
             <button
@@ -353,7 +365,7 @@ export function EnginePanel({
   api,
 }: {
   server: { id: string; name: string };
-  api: <T>(path: string, init?: RequestInit) => Promise<T>;
+  api: Api;
 }) {
   const { tr, term } = useLanguage();
   const [tab, setTab] = useState<Tab>("overview");
@@ -668,7 +680,17 @@ export function EnginePanel({
           ))}
         </div>
       )}
-      {selected && <Drawer container={selected} close={() => setSelected(undefined)} changed={changed} query={query} />}
+      {selected && (
+        <Drawer
+          key={selected.id}
+          container={selected}
+          serverId={server.id}
+          api={api}
+          close={() => setSelected(undefined)}
+          changed={changed}
+          query={query}
+        />
+      )}
     </div>
   );
 }

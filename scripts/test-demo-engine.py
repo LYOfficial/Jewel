@@ -71,7 +71,8 @@ def check_guest():
              *['Deployment target: SSH, Git build and link OK'] * 2,
              'Git bundle resumed at 524288; bytes, estimated ms, observed ms: 1 2 3',
              'HTTP 503 triggered rollback to ' + 'a' * 40 + '; follow-up task 00000000-0000-0000-0000-000000000000',
-             *steps[10:12], receipts.WORKSPACE_OK, steps[12], receipts.RECOVERY_OK, steps[13], receipts.REGISTRY_OK, receipts.DIGEST_OK,
+             *steps[10:12], receipts.WORKSPACE_OK, steps[12], receipts.RECOVERY_OK, steps[13],
+             receipts.CONTAINER_HISTORY_OK, receipts.REGISTRY_OK, receipts.DIGEST_OK,
              *steps[14:], receipts.PROXY_OK, receipts.SITES_OK, receipts.WORKERS_OK, 'E2E demo passed (16/16)']
 
     def check(visible, *, accepted=False, obsolete=None):
@@ -84,7 +85,7 @@ def check_guest():
                           receipts.NODE_RESUME_OK + ' secret', receipts.NODE_OFFLINE_OK + ' secret',
                           receipts.TMPFS_OK + ' secret', receipts.SLOT_OK + ' secret',
                           receipts.WORKSPACE_OK + ' secret', receipts.REGION_OK + ' secret',
-                          sources[0] + ' secret', 'Fixture source: pebble docker.io',
+                          receipts.CONTAINER_HISTORY_OK + ' secret', sources[0] + ' secret', 'Fixture source: pebble docker.io',
                           'Fixture source: registry docker.io.invalid', 'Fixture source: private-name ghcr.io'])
         output = io.StringIO()
         with patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(data.encode()))), \
@@ -117,7 +118,7 @@ def check_guest():
     check([*lines, lines[-1]])
     for marker in (receipts.NODE_RESUME_OK, receipts.NODE_OFFLINE_OK, receipts.TMPFS_OK, receipts.SLOT_OK,
                    receipts.ARTIFACT_QUOTA_OK, receipts.CHECK_PREVIEW_OK,
-                   receipts.REGION_OK, receipts.WORKSPACE_OK, receipts.SITES_OK, receipts.WORKERS_OK):
+                   receipts.REGION_OK, receipts.WORKSPACE_OK, receipts.CONTAINER_HISTORY_OK, receipts.SITES_OK, receipts.WORKERS_OK):
         missing = lines.copy()
         position = missing.index(marker)
         missing.pop(position)

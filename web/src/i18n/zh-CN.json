@@ -1276,7 +1276,7 @@
   "testing": "测试中…",
   "testConnectionAndToolCalls": "连接与工具调用",
   "probeCapability": "模型能力",
-  "responsesHint": "智能体使用 OpenAI Responses 时仅支持无状态、非流式文本，每次请求最多调用一个函数。",
+  "responsesHint": "智能体通过网关使用 OpenAI Responses 时仅支持无状态、非流式文本，每次请求最多调用一个函数。仅超级管理员可用固定文本测试流式响应。",
   "responsesLegacyHint": "在 Jewel 支持 OpenAI Responses 之前用此协议名登记的模型可能会被服务器拒绝。",
   "responsesToolHint": "每次测试发送 1 个请求，最多输出 256 词元，可能产生费用。",
   "probeStream": "流式响应",

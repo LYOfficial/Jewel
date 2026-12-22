@@ -2439,7 +2439,7 @@ struct CreateModelRequest {
     name: String,
     base_url: String,
     model: String,
-    /// openai_compatible (default), anthropic, or openai_responses (non-streaming).
+    /// openai_compatible (default), anthropic, or openai_responses (non-streaming Agent requests).
     #[serde(default = "default_model_protocol")]
     protocol: String,
     #[serde(default = "default_model_scope")]

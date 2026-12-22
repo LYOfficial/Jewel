@@ -11,6 +11,7 @@ from pathlib import Path
 import runpy
 import secrets
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,9 @@ AFTER = 'version=2\nkeep this line\n'
 READ = dict(path='version.txt')
 EDIT = dict(**READ, old='version=1', new='version=2')
 USAGE = dict(input_tokens=11, output_tokens=7)
+STREAM_PROMPT = 'Reply with only the word ready.'
+STREAM_WRONG = 'private-stream-answer'
+SSE = 'text/event-stream; charset=utf-8'
 VISION = ('Name the six vertical color bands from left to right. Use black, blue, green, red, white and yellow '
           'once each. Reply only with the six words separated by spaces.')
 
@@ -61,6 +65,49 @@ def reply(*output, **changes):
     return dict(value, **changes)
 
 
+def stream_events(model, case):
+    if case not in ('valid', 'wrong', 'partial', 'truncated'):
+        raise ValueError(case)
+    events = []
+
+    def add(kind, **fields):
+        events.append(dict(type='response.' + kind, sequence_number=len(events), **fields))
+
+    usage = dict(USAGE, total_tokens=sum(USAGE.values()), input_tokens_details=dict(cached_tokens=0),
+                 output_tokens_details=dict(reasoning_tokens=0))
+    start = reply(model=model, status='in_progress', output=[], usage=None, max_output_tokens=256)
+    add('created', response=start)
+    if case == 'truncated':
+        add('incomplete', response=dict(start, status='incomplete', usage=usage,
+                                        incomplete_details=dict(reason='max_output_tokens')))
+        return events
+
+    text = STREAM_WRONG if case == 'wrong' else 'ready'
+    part = dict(type='output_text', text=text, annotations=[], logprobs=[])
+    item = message(part)
+    position = dict(item_id=item['id'], output_index=0, content_index=0)
+    add('in_progress', response=start.copy())
+    add('output_item.added', output_index=0, item=dict(item, status='in_progress', content=[]))
+    add('content_part.added', **position, part=dict(part, text=''))
+    for delta in (text[:2], text[2:]):
+        add('output_text.delta', **position, delta=delta, logprobs=[])
+    add('output_text.done', **position, text=text, logprobs=[])
+    add('content_part.done', **position, part=part.copy())
+    add('output_item.done', output_index=0, item=item)
+    if case != 'partial':
+        add('completed', response=dict(start, status='completed', output=[message(part.copy())], usage=usage))
+    return events
+
+
+def encode_stream(events):
+    return ''.join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+
+
+def stream_body(model, case='valid') -> bytes:
+    """Shared with the browser fixture via runpy; no server or gateway setup required."""
+    return encode_stream(stream_events(model, case))
+
+
 class Provider(BaseHTTPRequestHandler):
     timeout = 5
 
@@ -79,7 +126,8 @@ class Provider(BaseHTTPRequestHandler):
         status, value = value if isinstance(value, tuple) else (200, value)
         body = value if isinstance(value, bytes) else json.dumps(value).encode()
         self.send_response(status)
-        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Type', self.server.content_type)
+        self.send_header('X-Provider-Private', KEY)
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -96,9 +144,10 @@ class Fixture(HTTPServer):
         self.private = {KEY, VISION, 'data:image/png;base64,', 'iVBORw0KGgo'}
 
     @contextmanager
-    def expect(self, *replies, limit=256, metadata=False):
+    def expect(self, *replies, limit=256, metadata=False, stream=False, content_type='application/json'):
         # Validate on the test thread: a handler assertion must never look like an expected 502.
         assert not self.requests and not self.replies
+        self.content_type = content_type
         self.replies.extend(replies)
         bodies = []
         yield bodies
@@ -116,7 +165,10 @@ class Fixture(HTTPServer):
             body = json.loads(raw)
             assert body.keys() <= {'model', 'input', 'tools', 'store', 'stream', 'parallel_tool_calls', 'max_output_tokens'}
             assert body['model'] == MODEL and body['max_output_tokens'] == limit
-            assert body['store'] is False and body['stream'] is False and body['parallel_tool_calls'] is False
+            assert body['store'] is False and body['stream'] is stream and body['parallel_tool_calls'] is False
+            if stream:
+                assert body == dict(model=MODEL, input=[dict(role='user', content=STREAM_PROMPT)], store=False,
+                                    stream=True, parallel_tool_calls=False, max_output_tokens=256)
             assert isinstance(body['input'], list) and body['input']
             for tool in body.get('tools', []):
                 assert tool['type'] == 'function' and 'function' not in tool and tool['strict'] is False
@@ -128,7 +180,7 @@ class Fixture(HTTPServer):
 def check_probes(api, provider, path, other):
     probe = path + '/probe'
     with provider.expect():
-        for capability in ('streaming', 'parallel', 'reasoning'):
+        for capability in ('parallel', 'reasoning'):
             api(probe, dict(capability=capability), status=400)
     with provider.expect(reply(call('jewel_ping', dict(value='ready')))) as sent:
         report = api(probe, dict(capability='tools'))
@@ -140,6 +192,7 @@ def check_probes(api, provider, path, other):
     with provider.expect():
         api(probe, dict(capability='context'), status=429)
         api(probe, dict(capability='vision'), status=429)
+        api(probe, dict(capability='streaming'), status=429)
     # Separate profile so the shared probe cooldown requires no sleep.
     with provider.expect(dict(id=CONTEXT, object='model', context_length=131072, secret=KEY), metadata=True):
         report = api(other + '/probe', dict(capability='context'))
@@ -207,6 +260,113 @@ def check_vision(api, provider, settings):
     assert all(e['event'] == 'model.probed' and e['username'] == 'admin' for e in events)
     print('Responses: six-color PNG, wrong order, refusal, truncation, errors, cooldown, usage and audit OK')
     return url
+
+
+def stream_cases():
+    valid = stream_body(MODEL)
+    yield 'valid', valid, SSE
+    for case in ('wrong', 'partial', 'truncated'):
+        yield case, stream_body(MODEL, case), SSE
+    filtered = stream_events(MODEL, 'truncated')
+    filtered[-1]['response']['incomplete_details']['reason'] = 'content_filter'
+    yield 'filtered', encode_stream(filtered), SSE
+
+    # Keep the rest of each transcript valid, including a final ready wherever possible.
+    for case, change in (
+        ('sequence', dict(sequence_number=0)), ('item-id', dict(item_id='msg_other')),
+        ('output-index', dict(output_index=1)), ('content-index', dict(content_index=1)),
+        ('delta', dict(delta=STREAM_WRONG)), ('mixed', dict(choices=[dict(delta=dict(content='ready'))])),
+    ):
+        events = stream_events(MODEL, 'valid')
+        delta = next(e for e in events if e['type'] == 'response.output_text.delta')
+        delta.update(change)
+        yield case, encode_stream(events), SSE
+    for case in ('text-done', 'part-done', 'item-done', 'final-text', 'response-id', 'refusal', 'failed'):
+        events = stream_events(MODEL, 'valid')
+        text, part, item, terminal = events[-4:]
+        response = terminal['response']
+        content = response['output'][0]['content']
+        if case == 'text-done':
+            text['text'] = STREAM_WRONG
+        elif case == 'part-done':
+            part['part']['text'] = STREAM_WRONG
+        elif case == 'item-done':
+            item['item']['content'][0]['text'] = STREAM_WRONG
+        elif case == 'final-text':
+            content[0]['text'] = STREAM_WRONG
+        elif case == 'response-id':
+            response['id'] = 'resp_other'
+        elif case == 'refusal':
+            content.append(dict(type='refusal', refusal=KEY))
+        else:
+            terminal['type'] = 'response.failed'
+            response.update(status='failed', error=dict(code='server_error', message=KEY))
+        yield case, encode_stream(events), SSE
+
+    yield 'event', valid.replace(b'event: response.output_text.delta', b'event: response.output_text.done', 1), SSE
+    yield 'late-error', valid + b'event: error\ndata: {"type":"error","sequence_number":10}\n\n', SSE
+    yield 'malformed', b'event: response.created\ndata: {invalid\n\n', SSE
+    fallback = stream_events(MODEL, 'valid')[-1]['response']
+    yield 'json', fallback, 'application/json'
+    yield 'json-as-sse', fallback, SSE
+    yield 'wrong-mime', valid, 'application/json'
+    yield 'rejected', (403, dict(error=dict(message=KEY))), 'application/json'
+    # SSE comments count toward the byte limit even though they do not affect the message.
+    boundary = valid + b':' + b'x' * (128 * 1024 - len(valid) - 2) + b'\n'
+    yield 'boundary', boundary, SSE
+    yield 'oversized', boundary + b'\n', SSE
+
+
+def check_streaming(api, provider, settings, directory):
+    request = dict(capability='streaming')
+    provider.private.update((STREAM_PROMPT, STREAM_WRONG, 'response.output_text.delta'))
+    reports = {}
+    for case, upstream, content_type in stream_cases():
+        profile = api('models', dict(settings, name='stream-' + case, model=MODEL), 201)
+        path = 'models/' + profile['id']
+        probe = path + '/probe'
+        if case == 'valid':
+            with provider.expect():
+                api(probe, request, 401, bearer='invalid-session')
+                api(probe, request, 403, bearer=STATIC)
+                for extra in (dict(input=[]), dict(prompt=KEY), dict(tools=[]), dict(store=True),
+                              dict(stream=False), dict(parallel_tool_calls=True), dict(max_output_tokens=257)):
+                    api(probe, dict(request, **extra), 422)
+                api(probe, dict(request, prompt='x' * 4096), 413)
+        with provider.expect(upstream, stream=True, content_type=content_type):
+            report = api(probe, request)
+        result = {'valid': 'streaming', 'boundary': 'streaming', 'truncated': 'truncated',
+                  'rejected': 'rejected', 'oversized': 'oversized'}.get(case, 'invalid_response')
+        assert type(report['elapsed_ms']) is int and report['elapsed_ms'] >= 0, case
+        usage = USAGE if result in ('streaming', 'truncated') else None
+        expected = dict(request, result=result, usage=usage, elapsed_ms=report['elapsed_ms'])
+        if case == 'rejected':
+            expected['status'] = 403
+        assert report == expected, case
+        reports[profile['id']] = report
+        with provider.expect():
+            api(probe, dict(capability='vision'), 429)
+            assert api(path + '/usage')['items'] == []
+
+    # The HTTP search only exposes metadata. Check the stored reports for leakage and duplicates too.
+    entries = []
+    cursor = None
+    while True:
+        page = api('admin/audit/search', dict(q='model.probed', before=cursor))
+        entries.extend(e for e in page['items'] if e['resource_id'] in reports)
+        cursor = page['next']
+        if not cursor:
+            break
+    assert [e['resource_id'] for e in entries] == list(reversed(reports))
+    assert all(e['username'] == 'admin' and e['event'] == 'model.probed' for e in entries)
+    with closing(sqlite3.connect((directory / 'jewel.db').as_uri() + '?mode=ro', uri=True)) as db:
+        for entry in entries:
+            model_id = entry['resource_id']
+            (raw,), = db.execute("SELECT event FROM audit_log WHERE event->>'$.event'='model.probed' "
+                                "AND event->>'$.model_id'=?", (model_id,)).fetchall()
+            assert not any(s in raw for s in [*provider.private, *provider.credentials])
+            assert json.loads(raw) == dict(event='model.probed', actor=entry['actor'], model_id=model_id,
+                                           report=reports[model_id])
 
 
 def run_agent(directory, env, task, timeout, *, success):
@@ -284,6 +444,7 @@ def exercise(directory, port, provider, env, remaining):
                 raw = response.read()
                 assert response.status == status, (path, response.status, status)
                 assert not any(s.encode() in raw for s in [*provider.private, *provider.credentials])
+                assert 'X-Provider-Private' not in response.headers and KEY not in str(response.headers)
                 if path.endswith('/probe') and status == 429:
                     assert response.headers['Retry-After'] == '30'
                 if path.endswith(('/chat', '/tokens', '/usage')):
@@ -303,6 +464,7 @@ def exercise(directory, port, provider, env, remaining):
     path, other = 'models/' + model['id'], 'models/' + context['id']
     check_probes(api, provider, path, other)
     image_url = check_vision(api, provider, settings)
+    check_streaming(api, provider, settings, directory)
     bindings = 'repositories/admin/demo/models'
     coder = dict(role='coder', model_id=model['id'], model=MODEL, protocol=PROTOCOL, harness='jewel-native@1')
     saved = api(bindings, dict(expected_revision=api(bindings)['revision'], items=[coder]), method='PUT')
@@ -327,6 +489,10 @@ def exercise(directory, port, provider, env, remaining):
     body = dict(run_id=run, messages=[dict(role='user', content='edit')],
                 tools=[dict(type='function', function=schema('edit', EDIT))])
     with provider.expect():
+        # A Run token cannot invoke the admin probe or stream even the identical plain-text challenge.
+        api(path + '/probe', dict(capability='streaming'), 401, gateway=receipt['token'])
+        api(chat, dict(run_id=run, messages=[dict(role='user', content=STREAM_PROMPT)], stream=True,
+                       max_tokens=256), 400, gateway=receipt['token'])
         for field in [dict(stream=True), dict(previous_response_id='resp_x'), dict(conversation='source'),
                       dict(store=True), dict(parallel_tool_calls=True)]:
             api(chat, dict(body, **field), 400, gateway=receipt['token'])
@@ -457,3 +623,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+    print('Responses SSE HTTP: fixed challenge, event consistency, truncation, 128 KiB, redaction, audit and cooldown OK')

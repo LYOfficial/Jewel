@@ -978,6 +978,19 @@ Select **Remove** to end membership. Signed-in users keep baseline read access t
 
 On rollback to a pre-team-approval binary, automatic scheduling pauses for repositories with team rules. New merge reservations and policy replacements are rejected, even on unrelated paths. The older editor cannot display the complete policy. Restore a team-aware version before editing it or merging. Re-upgrading rechecks legacy waits against their existing jobs. Recovery of an already published Git transaction remains available.
 
+## Prepare your first agent run
+
+On `main` after the first beta, a signed-in user with no visible runs sees a guide on the dashboard.
+If a run was omitted because its record is damaged, the guide stays hidden.
+
+1. Create or import a repository. You can [commit a README](#first-commit-in-the-browser) and work with branches and pull requests without a model or worker.
+2. Return to the dashboard. Choose a project and select **Check requirements**. Only projects you can create tasks in are listed. The check reads branch heads, model bindings, your coding options and the most recent worker reports. It never contacts a model or starts a probe.
+3. If needed, make the first commit, have an administrator configure a coding profile and [prepare a standard worker](#prepare-a-worker). The worker must be authorized for the account and have passed its agent sandbox probe. Trusted job workers do not count. Select **Check again** after a change.
+4. Select **Set up task**. The form stays on the checked repository and reads its models again. If the project has no bound coder, explicitly select one of the profiles available to you. Check the model and review policy before submitting.
+5. Creating a task also creates a run. Review the run before dispatching the agent. The check does not reserve capacity or prove provider availability. Dispatch and execution have their own authorization, capacity and budget checks. Group runs have additional worker requirements.
+
+The standard **New task** entry remains available for manual workflows. A run created without a coding model cannot be dispatched later. Select a model when creating a new run.
+
 ## First commit in the browser
 
 Under **Repositories → New repository**, keep `main` or enter another default

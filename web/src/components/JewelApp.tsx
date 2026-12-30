@@ -370,7 +370,7 @@ type Status = { name: string; status: string; version: string; git_ssh?: { port:
 type User = { id: string; username: string; display_name: string; kind: string; created_at: string };
 type AuthResult = { token: string; user: User; is_superadmin: boolean; must_change_password: boolean };
 export type FormModalName = "repo" | "server" | "model";
-type ModalName = FormModalName | "task" | "issue-task" | "token" | "clone" | "notifications";
+type ModalName = FormModalName | "task" | "issue-task" | "token" | "clone" | "notifications" | { firstRun: string };
 
 export type DataState = {
   inbox: Inbox | null;
@@ -1792,6 +1792,7 @@ function Application() {
   const [apiError, setApiError] = useFeedback();
   const [token, setToken] = useState("");
   const [modal, setModal] = useState<ModalName | null>(null);
+  const firstRun = typeof modal === "object" ? modal?.firstRun : undefined;
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const [loaded, setLoaded] = useState(false);
   const [detailError, setDetailError] = useFeedback();
@@ -2587,6 +2588,9 @@ function Application() {
     content = (
       <Dashboard
         data={data}
+        api={api}
+        onNewRepo={() => setModal("repo")}
+        onFirstRun={(id) => setModal({ firstRun: id })}
         notifications={notifications}
         open={() => setModal("notifications")}
         onNewTask={() => setModal("task")}
@@ -2790,12 +2794,13 @@ function Application() {
       )}
       <PageBoundary key={path.startsWith("/r/") ? "/r" : path}>{content}</PageBoundary>
       {tokenDialog}
-      {(modal === "task" || modal === "issue-task") && (
+      {(modal === "task" || modal === "issue-task" || firstRun !== undefined) && (
         <PageBoundary>
           <TaskDialog
             signedIn={!!data.identity}
             api={api}
-            repositories={data.repositories.filter((r) => r.project_access)}
+            repositories={data.repositories.filter((r) => r.project_access && (firstRun === undefined || firstRun === r.id))}
+            guided={firstRun !== undefined}
             admin={!!data.identity?.is_superadmin}
             initialRepo={path.startsWith("/r/") ? decodeURIComponent(path.split("/")[2]).replace("~", "/") : undefined}
             initialIssue={modal === "issue-task" ? path.split("/")[4] : undefined}

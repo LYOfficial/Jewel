@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { type Bindings, validBindings, validProfile } from "./modelBindings";
+import { type Bindings, type CodingOption, validBindings, validCodingOptions } from "./modelBindings";
 import { ApiError, asError, LanguagePicker, MessageError, useFeedback, useLanguage } from "../i18n";
-import type { Api, ModelSelection, Repository } from "./JewelApp";
+import type { Api, Repository } from "./JewelApp";
 import { Icon } from "./Icon";
 import { IssuePicker, type IssueSummary } from "./IssuePicker";
 import { useResource } from "./useResource";
@@ -24,12 +24,12 @@ const roleChoices = {
 };
 type Role = keyof typeof roleChoices;
 const bytes = (text: string) => new TextEncoder().encode(text).length;
-type CodingOption = Omit<ModelSelection, "role"> & { name: string; scope: string };
 type Props = {
   api: Api;
   repositories: Repository[];
   initialRepo?: string;
   initialIssue?: string;
+  guided?: boolean;
   admin: boolean;
   signedIn: boolean;
   close: () => void;
@@ -41,6 +41,7 @@ export default function TaskDialog({
   repositories,
   initialRepo,
   initialIssue,
+  guided,
   admin,
   signedIn,
   close,
@@ -86,10 +87,7 @@ export default function TaskDialog({
     12000,
   );
   const items = options.value?.items;
-  const validOptions =
-    Array.isArray(items) &&
-    items.length <= 100 &&
-    items.every((item) => validProfile(item) && typeof item.name === "string" && typeof item.scope === "string");
+  const validOptions = validCodingOptions(items);
   // Invalid entries invalidate the entire order: never silently promote a lower-priority coder.
   const candidates = validOptions ? items : [];
   const optionError = options.error || (options.value && !validOptions ? tr("couldNotLoadDataTryAgain") : "");
@@ -134,6 +132,7 @@ export default function TaskDialog({
   const invalid =
     (!!issueId && (!issue || full || checkIssue)) ||
     !repo ||
+    (guided && !coder) ||
     !models ||
     !!problem ||
     !titleSize ||
@@ -538,7 +537,11 @@ export default function TaskDialog({
                         )}
                       </dl>
                     ) : (
-                      !choice && !problem && <p className="mt-2">{tr("taskNoCoder")}</p>
+                      !choice && !problem && (
+                        <p className="mt-2">
+                          {tr(!guided ? "taskNoCoder" : candidates.length ? "firstChooseCoder" : admin ? "firstNoCoder" : "firstAskCoder")}
+                        </p>
+                      )
                     )}
                     {group && <p className="j-muted mt-2">{tr("requiresTwoFreeSlotsOnTheSame")}</p>}
                     {active.includes("planner") && <p className="j-muted mt-1">{tr("plannerWorkerHint")}</p>}

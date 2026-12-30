@@ -3,6 +3,7 @@ import type { ModelSelection } from "./JewelApp";
 
 export type Bindings = { repository_id: string; revision: string; items: ModelSelection[] };
 export type RunModels = { run_id: string; items: ModelSelection[] };
+export type CodingOption = Omit<ModelSelection, "role"> & { name: string; scope: string };
 
 export const modelProtocols: readonly string[] = ["openai_compatible", "anthropic", "openai_responses"];
 
@@ -10,6 +11,16 @@ export function validProfile(profile: Omit<ModelSelection, "role">) {
   return (
     [profile?.model_id, profile?.model, profile?.harness].every((v) => typeof v === "string" && !!v.trim()) &&
     modelProtocols.includes(profile.protocol)
+  );
+}
+
+// The order matters even when only the first option is displayed.
+export function validCodingOptions(items: CodingOption[] | undefined): items is CodingOption[] {
+  return (
+    Array.isArray(items) &&
+    items.length <= 100 &&
+    items.every((item) => validProfile(item) && typeof item.name === "string" && typeof item.scope === "string") &&
+    new Set(items.map((item) => item.model_id)).size === items.length
   );
 }
 

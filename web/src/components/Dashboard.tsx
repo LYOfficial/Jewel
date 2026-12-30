@@ -1,19 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { parseDate, useLanguage } from "../i18n";
+import { FirstRun } from "./FirstRun";
 import { Icon, type IconName } from "./Icon";
 import { InboxLink, type useInbox } from "./Inbox";
-import type { DataState, Deployment, Server } from "./JewelApp";
+import type { Api, DataState, Deployment, Server } from "./JewelApp";
 import { RunRow } from "./RunRow";
 import { CardHead, Empty, IconBox, PageHead, shortId, statusKind } from "./RunShared";
 
 export default function Dashboard({
   data,
+  api,
+  onNewRepo,
+  onFirstRun,
   onNewTask,
   username,
   notifications,
   open,
 }: {
   data: DataState;
+  api: Api;
+  onNewRepo: () => void;
+  onFirstRun: (id: string) => void;
   onNewTask: () => void;
   username: string;
   notifications: ReturnType<typeof useInbox>;
@@ -25,10 +32,22 @@ export default function Dashboard({
   const todayRuns = data.runs.filter((run) => parseDate(run.created_at).toDateString() === today).length;
   const mergedPrs = data.pullRequests.filter((pullRequest) => ["merged", "Merged"].includes(pullRequest.state)).length;
   const { finished, succeeded } = data.deploymentCounts;
+  const guide = !data.runs.length && !data.omittedRuns ? data.identity : null;
+  const projects = guide ? data.repositories.filter((repo) => repo.project_access) : [];
   const deploymentRate = finished ? `${Math.round((succeeded / finished) * 100)}%` : "—";
   return (
     <>
       <PageHead title={tr("dashboard")} description={tr("greeting", username)} />
+      {guide && (
+        <FirstRun
+          key={guide.user.id}
+          api={api}
+          identity={guide}
+          projects={projects}
+          create={onNewRepo}
+          start={onFirstRun}
+        />
+      )}
       <div className="mb-4 grid grid-cols-4 gap-3.5 max-[820px]:grid-cols-2">
         <Metric icon="play" value={String(todayRuns)} label={tr("runsToday")} delta="" />
         <Metric icon="pr" value={String(mergedPrs)} label={tr("mergedPullRequests")} delta={tr("allTime")} kind="ok" />
@@ -88,6 +107,8 @@ export default function Dashboard({
           <CardHead icon="play" title={tr("recentRuns")} link={tr("allRuns")} href="#/runs" />
           {data.runs.length ? (
             data.runs.slice(0, 5).map((run) => <RunRow key={run.id} run={run} data={data} />)
+          ) : guide && !projects.length ? (
+            <Empty title={tr("noRunsYet")} detail={tr("createARepositoryFirst")} />
           ) : (
             <Empty
               title={tr("noRunsYet")}

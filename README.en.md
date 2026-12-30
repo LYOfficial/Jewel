@@ -13,6 +13,7 @@ For a [mixed worker pool](docs/OPERATIONS.md#mixed-architecture-worker-pools), u
 Sign in on loopback, change the initial password, then create a private repository and
 [commit a README](docs/OPERATIONS.md#first-commit-in-the-browser). Use a new branch and a pull request
 for the next change. No model or external account is required for this workflow.
+On `main`, return to the dashboard and [check your first agent run](docs/OPERATIONS.md#prepare-your-first-agent-run) before you create a task. Dispatch remains a separate action.
 
 The server accepts
 [TOML and environment overrides](docs/OPERATIONS.md#server-configuration).

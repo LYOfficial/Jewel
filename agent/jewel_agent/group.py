@@ -11,7 +11,7 @@ import time
 from .codec import Codec
 from .events import AgentEvent, EventKind as Kind
 from .harness import pinned_profile
-from .loop import HttpModel, LoopMetrics, run_loop
+from .loop import HttpModel, InvalidReport, LoopMetrics, run_loop
 from .policy import ToolPolicy
 from .tools import WorkspaceTools
 
@@ -63,7 +63,8 @@ def run_group(task, root, planner, schemas, emit):
         try:
             events = run_loop(run, model, ToolPolicy.from_names(mapping), mapping, prompt,
                               codec=Codec(pinned_profile(harness), schemas(list(mapping))), metrics=metrics,
-                              max_seconds=deadline - time.monotonic(), on_event=forward, complete=done)
+                              max_seconds=deadline - time.monotonic(), on_event=forward, complete=done,
+                              require_report=role in ROLES)
         finally:
             if metrics.steps:
                 send(Kind.HARNESS_METRICS, **metrics.telemetry(role, harness))
@@ -111,7 +112,7 @@ def run_group(task, root, planner, schemas, emit):
         def report(summary, risks, tests):
             if not summary.strip() or len(summary) > 2000 or len(risks) + len(tests) > 32 or any(
                     len(item) > 512 for item in risks + tests):
-                raise ValueError('invalid child report')
+                raise InvalidReport('invalid child report')
             result.update(summary=summary, risks=risks, tests=tests)
             return {'accepted': True}
 

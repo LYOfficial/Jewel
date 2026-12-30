@@ -2215,7 +2215,10 @@ def check_group_history(page, directory, admin):
 
     def model(*args, gateway_token, **kwargs):
         role = gateway_token
+        early = (dict(text='private answer', usage=dict(input_tokens=1, output_tokens=2)) if role == 'coder'
+                 else call('report', summary='  ', risks=[], tests=[]))
         return MockModel([call('write', 10 if role == 'coder' else 20, path=paths[role], content=code[role]),
+                          early,
                           call('report', summary=briefs[role], risks=['check dependencies'] if role == 'coder' else [],
                                tests=['test_ready'] if role == 'tester' else [])])
 
@@ -2257,20 +2260,23 @@ def check_group_history(page, directory, admin):
     page.unroute(api.__globals__['base'] + '/api/v1/' + child_path)
     tree.get_by_role('button', name=messages['zh-CN']['retry'], exact=True).click()
     expect(tree.locator('[data-role=coder] summary')).to_contain_text(messages['zh-CN']['terms']['succeeded'])
-    expect(tree).to_contain_text(messages['zh-CN']['groupUsage'].format(34, 12))
+    expect(tree).to_contain_text(messages['zh-CN']['groupUsage'].format(36, 16))
+    expect(tree).not_to_contain_text('private answer')
     expect(tree.locator('[data-role=planner] button')).to_have_count(2)
-    for role, width, tokens in [('coder', 1440, 11), ('tester', 390, 21)]:
+    for role, width, tokens in [('coder', 1440, 12), ('tester', 390, 22)]:
         if width == 390:
             page.set_viewport_size(dict(width=390, height=844))
             page.locator('.j-run-toggle').first.click()
         child = tree.locator(f'details[data-role={role}]')
         child.locator('summary').click()
-        expect(child.locator('button')).to_have_count(3)
+        calls = 2 if role == 'coder' else 3
+        expect(child.locator('button')).to_have_count(calls + 1)
         expect(child).to_contain_text(f"{base[:8]} → {reports[role]['patch_ref'][:8]}")
         expect(child).to_contain_text('check dependencies' if role == 'coder' else 'test_ready')
         for lang, m in messages.items():
             page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
-            expect(child.get_by_text(m['roleUsage'].format(tokens, 4))).to_be_visible()
+            expect(child.get_by_text(m['roleUsage'].format(tokens, 6))).to_be_visible()
+            expect(child.get_by_text(m['reportRetryMissing' if role == 'coder' else 'reportRetryInvalid'])).to_be_visible()
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         child.evaluate('e => e.scrollIntoView({block:"center"})')
         if os.getenv('JEWEL_UI_SCREENSHOTS'):
@@ -2338,7 +2344,7 @@ def check_group_history(page, directory, admin):
         expect(page.locator(f'.j-run-body [data-sequence="{seq}"]')).to_be_in_viewport()
         filters = page.locator('.j-group-filter')
         expect(filters.locator('[aria-pressed=true]')).to_have_text(messages['zh-CN']['terms'][role])
-        expect(page.locator('.j-run-tools option')).to_have_count(2)
+        expect(page.locator('.j-run-tools option')).to_have_count(calls)
         page.locator('.j-run-tabs').get_by_role('button', name=messages['zh-CN']['logs'], exact=True).click()
         log = page.locator('.j-run-panels [role=region]')
         expect(log).to_contain_text(role + ':')
@@ -2349,7 +2355,7 @@ def check_group_history(page, directory, admin):
         expect(page.get_by_role('switch')).to_be_checked()
         filters.locator('button').first.click()
         page.locator('.j-run-tabs').get_by_role('button', name=messages['zh-CN']['live'], exact=True).click()
-        expect(page.locator('.j-run-tools option')).to_have_count(6)
+        expect(page.locator('.j-run-tools option')).to_have_count(7)
         if width == 1440:
             child.locator('summary').click()
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:

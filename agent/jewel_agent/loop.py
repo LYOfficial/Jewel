@@ -26,6 +26,10 @@ class ModelOutputFiltered(ValueError):
     """The provider declined to return this response."""
 
 
+class InvalidReport(ValueError):
+    """The child's report was rejected before accepting any result."""
+
+
 class _WorkerGateway(http.client.HTTPConnection):
     """Only the node can choose the remote end of this per-attempt socket."""
 
@@ -43,10 +47,14 @@ class LoopMetrics:
     loops: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    report_retry: str | None = None
 
     def telemetry(self, role: str, harness: str) -> dict:
-        return dict(role=role, harness=harness, steps=self.steps, tool_parse_failures=self.tool_parse_failures,
+        data = dict(role=role, harness=harness, steps=self.steps, tool_parse_failures=self.tool_parse_failures,
                     edit_failures=self.edit_failures, loops=self.loops)
+        if self.report_retry:
+            data['report_retry'] = self.report_retry
+        return data
 
 
 class MockModel:
@@ -151,7 +159,10 @@ def run_loop(
     codec: Codec | None = None,
     complete: Callable[[], bool] | None = None,
     metrics: LoopMetrics | None = None,
+    require_report: bool = False,
 ) -> list[AgentEvent]:
+    if require_report and (not codec or not complete or 'report' not in tools):
+        raise ValueError('structured report requires a codec, tool and completion check')
     if metrics is None:
         metrics = LoopMetrics()
     events: list[AgentEvent] = []
@@ -180,6 +191,8 @@ def run_loop(
     recent: list[str] = []
     corrections = 0
     retried_truncation = False
+    edited = False
+    report_only = None
     started = time.monotonic()
     totals = {"input_tokens": 0, "output_tokens": 0}
     for count in range(max_steps):
@@ -189,6 +202,11 @@ def run_loop(
         if max_seconds is not None and time.monotonic() - started >= max_seconds:
             raise RuntimeError("agent wall-clock budget exhausted")
         context = history.messages() if history else messages
+        if report_only:
+            # Same conversation, gateway and budgets. Only the report can run
+            # on this one last turn, even if the model asks to repeat an edit.
+            # Responses validates earlier calls against all current schemas.
+            metrics.report_retry = report_only
         metrics.steps += 1
         raw = response = model.next(context, tool_schemas)
         if cancelled is not None and cancelled():
@@ -203,8 +221,10 @@ def run_loop(
         metrics.output_tokens = totals['output_tokens']
         if max_tokens is not None and sum(totals.values()) > max_tokens:
             raise RuntimeError("agent token budget exhausted")
+        can_repair = (require_report and edited and not report_only and count + 1 < max_steps
+                      and (max_tokens is None or sum(totals.values()) < max_tokens))
         if raw.get('truncated'):
-            if retried_truncation or count + 1 == max_steps:
+            if report_only or retried_truncation or count + 1 == max_steps:
                 raise ModelOutputTruncated()
             retried_truncation = True
             correct('The last response was cut off. Nothing from that response was executed. '
@@ -216,6 +236,8 @@ def run_loop(
                 raise ValueError('invalid JSON arguments')
             if codec:
                 response = codec.decode(raw, count)
+                if report_only and response.get('tool') != 'report':
+                    raise ValueError('expected only a corrected report')
                 if response.get('tool') == 'edit' and codec.edit in ('apply_patch', 'unified_diff'):
                     matching = True
                     policy.check('edit', count)
@@ -229,7 +251,7 @@ def run_loop(
                 metrics.edit_failures += 1
             else:
                 metrics.tool_parse_failures += 1
-            if not codec or corrections >= 2:
+            if report_only or not codec or corrections >= 2:
                 raise
             corrections += 1
             correct('Invalid format or patch context. Retry one tool at a time with the declared schema.')
@@ -251,6 +273,13 @@ def run_loop(
             emit(EventKind.TOOL_REQUESTED, name=name, args=args, call_id=call_id)
             try:
                 result = tools[name](**args)
+            except InvalidReport:
+                if name != 'report' or not can_repair:
+                    emit(EventKind.TOOL_RESULT, name=name, result={'error': 'Tool failed.'}, call_id=call_id)
+                    raise
+                report_only = 'invalid'
+                result = {'error': 'Retry only report. Supply a nonempty summary (max 2000 characters), risks and tests '
+                                   '(at most 32 strings combined, each up to 512 characters). Use [] for tests not run.'}
             except (ValueError, FileNotFoundError):
                 if name == 'edit':
                     metrics.edit_failures += 1
@@ -263,18 +292,29 @@ def run_loop(
                 emit(EventKind.TOOL_RESULT, name=name, result={'error': 'Tool failed.'}, call_id=call_id)
                 raise
             emit(EventKind.TOOL_RESULT, name=name, result=result, call_id=call_id)
+            if name in ('write', 'edit') and not (isinstance(result, dict) and 'error' in result):
+                edited = True
             if name == 'edit' and isinstance(result, dict) and 'sha256' in result:
                 # Evidence for playback belongs in the transcript, not the model context.
                 result = {key: value for key, value in result.items() if key != 'sha256'}
             if complete and complete():
                 emit(EventKind.RUN_FINISHED, steps=count + 1, usage=totals)
                 return events
+            if metrics.report_retry:
+                raise InvalidReport('missing structured result')
             if history:
                 history.observe(raw, response, result)
+                if report_only:
+                    correct('Correct only the rejected report. Keep the existing edits and use no other tools.')
                 continue
             if call_id:
                 messages.append({"role": "assistant", "tool_calls": [{"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]})
             messages.append({"role": "tool", "tool_call_id": call_id, "content": json.dumps({"untrusted_data": result}, default=str)})
+            continue
+        if can_repair and response.get('done', True):
+            report_only = 'missing'
+            correct('The changes are already in your worktree. Do not repeat any edits. Call only report with a '
+                    'nonempty summary, risks and tests (use [] for tests not run). A text answer cannot finish this task.')
             continue
         emit(EventKind.MESSAGE, text=str(response.get("text", "")))
         if response.get("done", True):

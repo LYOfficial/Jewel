@@ -627,6 +627,8 @@
   "groupPlan": "群组计划",
   "planAndCombine": "拆分任务与整合变更",
   "roleUsage": "输入 {0} / 输出 {1} 词元",
+  "reportRetryMissing": "修改后只返回了文字。已在原额度内请求补交一次报告。",
+  "reportRetryInvalid": "报告摘要为空或内容超限。已在原额度内请求补交一次报告。",
   "groupUsage": "本轮合计 · 输入 {0} / 输出 {1} 词元",
   "worktreePatch": "工作树基准与补丁",
   "viewChildPatch": "查看子任务差异",

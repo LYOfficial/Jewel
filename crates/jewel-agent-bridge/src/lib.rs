@@ -13,6 +13,13 @@ pub const FILES: [&str; 5] = [
 ];
 pub type Bundle = BTreeMap<String, String>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportRetry {
+    Missing,
+    Invalid,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", deny_unknown_fields)]
 pub enum Event {
@@ -40,6 +47,8 @@ pub enum Event {
         tool_parse_failures: u32,
         edit_failures: u32,
         loops: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report_retry: Option<ReportRetry>,
     },
     #[serde(rename = "group.plan")]
     Plan {
@@ -281,6 +290,7 @@ impl Decoder {
                     tool_parse_failures,
                     edit_failures,
                     loops,
+                    report_retry,
                 } if self.started
                     && self.call.is_none()
                     && (1..=16).contains(steps)
@@ -296,6 +306,16 @@ impl Decoder {
                         None => matches!(role.as_str(), "planner" | "coder"),
                         Some(children) => children.get(role).is_some_and(|c| !c.finished),
                     };
+                    if report_retry.is_some()
+                        && (*steps < 3
+                            || self
+                                .children
+                                .as_ref()
+                                .and_then(|c| c.get(role))
+                                .is_none_or(|c| c.paths.is_empty()))
+                    {
+                        return Err("invalid report retry");
+                    }
                     if !active || self.measured.insert(role.clone(), *steps).is_some() {
                         return Err("invalid metrics role");
                     }
@@ -477,6 +497,49 @@ mod tests {
             assert_eq!(decoder.redactions, 1);
         }
     }
+    #[test]
+    fn report_retry_needs_a_child_edit_and_an_additional_step() {
+        let mut decoder = Decoder::default();
+        let mut push = |kind: &str, data: Value| {
+            decoder.push(
+                "r",
+                &(json!({"kind":kind,"run_id":"r","data":data}).to_string() + "\n"),
+                &[],
+            )
+        };
+        push("run.started", json!({"prompt":"test"})).unwrap();
+        let mut metrics = json!({"role":"coder","harness":"minimal@1","steps":3,
+            "tool_parse_failures":0,"edit_failures":0,"loops":0,"report_retry":"missing"});
+        assert!(push("harness.metrics", metrics.clone()).is_err());
+        let plan = json!({"brief":"task","files_hint":[]});
+        push("group.plan", json!({"coder":plan,"tester":plan})).unwrap();
+        push(
+            "child.started",
+            json!({"role":"coder","harness":"minimal@1","base":"base"}),
+        )
+        .unwrap();
+        assert!(push("harness.metrics", metrics.clone()).is_err());
+        push(
+            "tool.requested",
+            json!({"name":"write","call_id":"coder:0","args":{"path":"file"}}),
+        )
+        .unwrap();
+        push(
+            "tool.result",
+            json!({"name":"write","call_id":"coder:0","result":"done"}),
+        )
+        .unwrap();
+        metrics["steps"] = json!(2);
+        assert!(push("harness.metrics", metrics.clone()).is_err());
+        metrics["steps"] = json!(3);
+        metrics["report_retry"] = json!("unknown");
+        assert!(push("harness.metrics", metrics.clone()).is_err());
+        metrics["report_retry"] = json!("invalid");
+        let events = push("harness.metrics", metrics.clone()).unwrap();
+        assert_eq!(json!(events[0])["data"], metrics);
+        assert!(push("harness.metrics", metrics).is_err());
+    }
+
     #[test]
     fn child_reports_cannot_claim_sibling_edits_or_publish_early() {
         let mut decoder = Decoder::default();

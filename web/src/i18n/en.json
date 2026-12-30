@@ -627,6 +627,8 @@
   "groupPlan": "Group plan",
   "planAndCombine": "Delegate work and combine changes",
   "roleUsage": "Input {0} / Output {1} tokens",
+  "reportRetryMissing": "The role replied with text after editing. One report was requested again within the original budget.",
+  "reportRetryInvalid": "The report had an empty summary or exceeded a limit. One correction was requested within the original budget.",
   "groupUsage": "Attempt total · Input {0} / Output {1} tokens",
   "worktreePatch": "Worktree base and patch",
   "viewChildPatch": "View subtask diff",

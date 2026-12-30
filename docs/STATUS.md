@@ -2,9 +2,11 @@
 
 **阶段总结：[总体进度、重复工作复盘与未来目标](PROGRESS.md)**（最近核实的生产版本 `5f47718`，以下发布与公网证据使用 UTC）。
 
-## 2026-12-30 · 首个自托管公开测试版候选
+## 2026-12-30 · 首个自托管公开测试版
 
-主线 `e0490236` 汇总 11 项 Dependabot 更新，[CI](https://github.com/LYOfficial/Jewel/actions/runs/52706358888) 与 [Compose 验收](https://github.com/LYOfficial/Jewel/actions/runs/52706358744) 通过。候选版新增三套客机直接使用原始 ZIP 的验收，运行时、源码、镜像归档和下载摘要须同版。安装命令随[发布版本](https://github.com/LYOfficial/Jewel/releases)提供。
+发布 [v0.1.0-beta.1](https://github.com/LYOfficial/Jewel/releases/tag/v0.1.0-beta.1)，对应 `c005f62b0e191961d9ba21f03109a69219cc9cf2`。[CI](https://github.com/LYOfficial/Jewel/actions/runs/52718786539) 三项、[Compose 验收](https://github.com/LYOfficial/Jewel/actions/runs/52718786681) 七项和[双架构 Linux 打包](https://github.com/LYOfficial/Jewel/actions/runs/52718833185)两项均通过。原始 ZIP 的 SHA-256 为 `f447754a2d65016d8f82ea2496e4f281f8068e30b61fbc9b96377fc6a8061187`。三台独立客机核对了同一摘要。Ubuntu 22.04、Ubuntu 24.04 和 Debian 12 从准备虚拟机到首次就绪分别耗时 60.40、54.27 和 47.55 秒，计时前已取得源码和 ZIP。另在临时宿主验证了默认项目安装与两类拒绝重复安装。演示使用模型替身，真实生产环境仍待验收。
+
+主线 `e0490236` 汇总 11 项 Dependabot 更新，[CI](https://github.com/LYOfficial/Jewel/actions/runs/52706358888) 与 [Compose 验收](https://github.com/LYOfficial/Jewel/actions/runs/52706358744) 通过。发布后匿名下载全部 9 个附件，逐项核实文件大小和 SHA-256，并核实远端标签与发布提交一致。
 
 本地浏览器复现了登录页加载完成后标题退回 `Jewel`。改为由当前页面声明标题后，简体中文、繁体中文和英语分别在切换与刷新后保留本地化标题。镜像拉取新增重复文件句柄下的终态重放测试，原持锁期间仍返回等待中。上述工作未变更线上环境。
 

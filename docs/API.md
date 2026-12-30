@@ -1428,7 +1428,15 @@ GET `/api/v1/jobs/{id}/artifacts/{digest}?offset=0&length=262144` returns `{dige
 
 Verify SHA-256 over all decoded bytes before using a file. The controller can check the entire hash only when a single response contains the entire file. In a secure browser context, the Job panel reads 256 KiB ranges and suggests `jewel-<digest>.bin`. Up to 32 MiB it buffers the bytes and verifies them with Web Crypto. Above 32 MiB through 4 GiB it requires `showSaveFilePicker`, hashes each range incrementally and commits the temporary write only after verifying the full length and SHA-256. On other browsers use the API for large files.
 
-On a temporary read failure, select **Resume** in the same panel to retry the first unwritten byte range. The browser keeps the transfer in this tab only. Cancelling, leaving the panel, refreshing the list, losing access or changing the job version discards pending data. The browser may leave an empty new file after a cancelled selection or complete an already submitted close. Verify the file if the final outcome is uncertain.
+On a temporary read failure, select **Resume** in the same panel to retry
+the first unwritten byte range. Optional [encrypted progress](OPERATIONS.md#save-a-large-job-artifact)
+also allows a fresh save in the original tab within 24 hours. The cursor
+is scoped to the authenticated session, job ID and state version, digest,
+length and creation timestamp. The browser keeps only full 256 KiB blocks,
+always excluding the last range. It requires a successful authenticated
+read of the next missing range before replaying any prefix into the new
+writer. No server-side download session or new endpoint is required.
+The destination is committed only after verifying the complete file.
 
 ### Event replay
 

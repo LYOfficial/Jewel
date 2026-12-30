@@ -30,6 +30,7 @@ import { readServers, validProbe, type WorkerRelease } from "./serverRead";
 import { phaseIndex, validDashboard } from "./dashboardRead";
 import type { ReplayState, RunEvent } from "./replay";
 import { finishOAuth, saveSession, sessionToken } from "./session";
+import { clearArtifactCheckpoints } from "./artifactCheckpoint";
 import { Chip, Empty, Field, PageHead, shortId, statusKind, StreamNotice } from "./RunShared";
 import { useResource } from "./useResource";
 import { useOffline } from "./useOffline";
@@ -2032,7 +2033,10 @@ function Application() {
     const finish = finishOAuth(api);
     readRoute();
     const changed = (event: StorageEvent) => {
-      if (event.key === "jewel_token" || event.key === null) location.reload();
+      if (event.key === "jewel_token" || event.key === null) {
+        clearArtifactCheckpoints();
+        location.reload();
+      }
     };
     window.addEventListener("storage", changed);
     window.addEventListener("hashchange", readRoute);

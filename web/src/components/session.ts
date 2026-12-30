@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { MessageError } from "../i18n";
 import type { Api } from "./JewelApp";
+import { clearArtifactCheckpoints } from "./artifactCheckpoint";
 
 export const oauthBrowserKey = "jewel_oauth_browser";
 export const oauthSecret = (v: unknown): v is string => typeof v === "string" && /^[\w-]{43}$/.test(v);
@@ -37,7 +38,7 @@ export function sessionToken() {
 }
 
 export function saveSession(token: string | null) {
-  sessionToken();
+  if (sessionToken() !== token) clearArtifactCheckpoints();
   if (token === null) localStorage.removeItem("jewel_token");
   else localStorage.setItem("jewel_token", token);
   bound = token;

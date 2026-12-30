@@ -619,7 +619,35 @@ erasure: pending rows, WAL and prior backups may still contain earlier output.
 
 ### Save a large job artifact
 
-Under **Run → Jobs**, expand a job and select **Save large file**. Use HTTPS and a browser that supports the file save picker. Choose a new destination with room for the entire file. The browser may need additional space for temporary writes. Wait for **SHA-256 verified** before using the file. If the connection drops, leave this panel open and select **Resume**. Refreshing the list or leaving the job ends the transfer. After a disk error, check permissions and space before starting again. For browsers without the picker, use the [range download API](API.md) and verify the complete digest locally.
+Under **Run → Jobs**, expand a job and select **Save large file**. For files over
+32 MiB through 4 GiB, use HTTPS or loopback and a browser with the file save
+picker. Choose a destination with room for the entire file and temporary
+writes. Wait for **SHA-256 verified** before using the file. On other browsers
+use the [range download API](API.md) and verify the complete digest locally.
+
+By default, a temporary network failure can be retried with **Resume** while
+the panel stays open. Closing the panel or refreshing stops the transfer.
+To continue across a reload, opt in to **Keep encrypted progress** before
+starting. Use a private device. The browser needs space for an additional
+encrypted copy of the downloaded prefix. If browser storage fills up, the
+current download continues without a saved cursor. Keep the panel open.
+
+1. Within 24 hours, return to the same job in the original tab and login
+   session. The same job version and artifact must still be available.
+2. Choose **Resume saved download** and select the destination again.
+   Jewel requests the next range with your current credentials before it
+   reopens the cached data. It checks each encrypted block and recalculates
+   the entire file digest, including bytes obtained before the interruption.
+3. Choose **Clear saved progress** to start over. Cancelling the transfer,
+   signing out or completing the save clears the cursor. The file picker
+   can leave an empty new file after cancellation. If a final write was
+   already closing, verify the resulting file before retrying.
+
+Jewel keeps the cursor in tab session storage and encrypted blocks in
+IndexedDB. It stores no destination handle. Browsers may evict cached data.
+Expired blocks and leftovers from closed tabs are cleaned up on a later
+cache open. The 24-hour limit applies to resuming a transfer. Use the
+browser's site-data controls for immediate removal of all local copies.
 
 ### Artifact quota per workflow
 

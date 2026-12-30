@@ -77,6 +77,11 @@ PICKER = r'''(() => {
             await writer.write(original);
             await writer.close();
         },
+        async reopen() {
+            directory = await navigator.storage.getDirectory();
+            handle = await directory.getFileHandle(name);
+            return await this.unchanged() && this.enable(true);
+        },
         enable(value) {
             enabled = value;
             return window.showSaveFilePicker === (value ? pick : undefined);
@@ -299,6 +304,9 @@ def check_locale(page, reads, lang, messages, heavy):
     start = button('artifactSaveLarge')
     retry = button('retry')
     resume = button('resume')
+    restore = button('artifactRestore')
+    forget = button('artifactForget')
+    remember = large.get_by_role('checkbox', name=messages['artifactRemember'], exact=True)
     cancel = button('cancel')
     small = button('artifactDownload', row(TINY))
     bar = large.get_by_role('progressbar', name=messages['artifactSaveLarge'], exact=True)
@@ -355,6 +363,20 @@ def check_locale(page, reads, lang, messages, heavy):
         inspect([BLOCK] * (offset // BLOCK))
         layout()
 
+    def reopen():
+        # The previous native writer must be discarded. A reload gets a new
+        # handle only after a fresh user gesture and must not auto-fetch bytes.
+        reads.clean()
+        page.reload()
+        assert page.evaluate('probe.reopen()')
+        expect(toggle).to_have_attribute('aria-expanded', 'false')
+        activate(toggle)
+        expect(restore).to_be_enabled()
+        expect(forget).to_be_enabled()
+        expect(start).to_have_count(0)
+        assert page.evaluate('probe.unchanged()')
+        layout()
+
     # Open from scratch with and without the capability in every locale and viewport.
     assert page.evaluate('probe.enable(false)')
     activate(toggle)
@@ -370,6 +392,8 @@ def check_locale(page, reads, lang, messages, heavy):
     activate(toggle)
     expect(large.get_by_text(messages['artifactSaveHint'], exact=True)).to_be_visible()
     expect(button('artifactSaveLarge', row(MAXIMUM))).to_be_enabled()
+    expect(remember).not_to_be_checked()
+    expect(row(BOUNDARY).get_by_role('checkbox')).to_have_count(0)
     expect(button('artifactDownload', row(BOUNDARY))).to_be_enabled()
     idle()
     layout()
@@ -393,6 +417,30 @@ def check_locale(page, reads, lang, messages, heavy):
     begin('dismiss', control=retry)
     idle()
     inspect(opens=0)
+
+    if lang == 'zh-CN':
+        # A valid cursor alone grants no permission to copy the old prefix.
+        remember.check()
+        begin('pause', (0, 'ok'), (BLOCK, 'reset'))
+        interrupted(BLOCK)
+        expect(large.get_by_text(messages['artifactCaching'], exact=True)).to_be_visible()
+        reopen()
+        begin('forbidden', (BLOCK, 'forbidden'), control=restore)
+        failed('couldNotLoadDataTryAgain')
+        inspect(aborted=True)
+        expect(restore).to_have_count(0)
+        expect(remember).not_to_be_checked()
+        print('F2 Chrome: fresh authorization denied after reload, no local writes and cursor removed', flush=True)
+
+    if not heavy and lang == 'en':
+        remember.check()
+        begin('pause', (0, 'ok'), (BLOCK, 'reset'))
+        interrupted(BLOCK)
+        reopen()
+        activate(forget)
+        idle()
+        expect(remember).not_to_be_checked()
+        expect(restore).to_have_count(0)
 
     if heavy:
         reads.plan((0, 'small'))
@@ -453,11 +501,19 @@ def check_locale(page, reads, lang, messages, heavy):
         begin('close-error', *prefix, (LIMIT, 'ok'), control=retry)
         failed('artifactSaveFailed', timeout=45000)
         inspect(lengths, closes=1, aborted=True)
-        begin('success', *prefix, (LIMIT, 'reset'), control=retry)
+        remember.check()
+        begin('pause', *prefix, (LIMIT, 'reset'), control=retry)
         interrupted(LIMIT)
+        expect(large.get_by_text(messages['artifactCaching'], exact=True)).to_be_visible()
+        reopen()
+        begin('dismiss', control=restore)
+        expect(restore).to_be_enabled()
+        inspect(opens=0)
+        begin('success', (LIMIT, 'unavailable'), control=restore)
+        interrupted(0)
         reads.plan((LIMIT, 'ok'))
         activate(resume)
-        page.wait_for_function('() => !!probe.release')
+        page.wait_for_function('() => !!probe.release', timeout=45000)
         inspect(lengths, closes=1)  # No success or replacement while close is unresolved.
         page.evaluate('probe.release()')
         expect(verified).to_be_visible()
@@ -467,6 +523,9 @@ def check_locale(page, reads, lang, messages, heavy):
         assert page.evaluate('args => probe.verify(args)', dict(block=BLOCK, limit=LIMIT, tail=list(TAIL),
                                                                  digest=LARGE['digest']))
         inspect(lengths, closes=1, committed=True)
+        expect(remember).not_to_be_checked()
+        expect(restore).to_have_count(0)
+        print('F2 Chrome: 32 MiB encrypted prefix after reload, fresh tail read, full file verified and committed', flush=True)
         layout()
         assert page.evaluate('probe.remove()')
         page.evaluate('probe.init()')

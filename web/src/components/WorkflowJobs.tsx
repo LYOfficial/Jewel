@@ -141,7 +141,13 @@ function JobArtifacts({ api, job, showUsage }: { api: Api; job: Job; showUsage: 
           {tr("loadingDetails")}
         </p>
       ) : value.items.length ? (
-        <ArtifactList api={api} job={job.id} items={value.items} />
+        <ArtifactList
+          key={`${job.id}:${job.state_version}`}
+          api={api}
+          job={job.id}
+          version={job.state_version}
+          items={value.items}
+        />
       ) : (
         <p className="j-muted mt-1">{tr("noLinkedArtifacts")}</p>
       )}

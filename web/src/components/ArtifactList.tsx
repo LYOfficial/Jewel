@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, useLanguage, type Message } from "../i18n";
 import { ArtifactSaveError, canSaveArtifact, createTransfer, interrupted, memoryLimit, type Transfer } from "./artifactTransfer";
 import type { Api } from "./JewelApp";
 import { sessionToken } from "./session";
+import { ArtifactCheckpointError, openArtifactCheckpoint, type Checkpoint } from "./artifactCheckpoint";
 import { Icon } from "./Icon";
 
 export type JobArtifact = {
@@ -15,21 +16,53 @@ export type JobArtifact = {
 };
 type Target = { job: string; digest: string; size: number };
 type Attempt = { target: Target; transfer: Transfer; token: string | null; paused: boolean };
-type Progress = { target: Target; offset: number; message?: Message };
+type Progress = { target: Target; offset: number; message?: Message; phase?: "restoring" | "temporary" | "saved" };
+type Options = { job: string; items: JobArtifact[]; slots: Map<string, Checkpoint> };
 
-export default function ArtifactList({ api, job, items }: { api: Api; job: string; items: JobArtifact[] }) {
-  const { tr, time } = useLanguage();
+export default function ArtifactList({ api, job, version, items }: {
+  api: Api;
+  job: string;
+  version: number;
+  items: JobArtifact[];
+}) {
+  const { tr, time, locale } = useLanguage();
   const current = useRef<Attempt | null>(null);
   const [progress, show] = useState<Progress>();
+  const [options, setOptions] = useState<Options>();
+  const [remember, setRemember] = useState<string>();
+  const slots = options?.job === job && options.items === items ? options.slots : undefined;
   const target = progress?.target;
 
-  function discard() {
+  useEffect(() => {
+    let stale = false;
+    setRemember(undefined);
+    const slots = new Map<string, Checkpoint>();
+    async function load() {
+      if (!canSaveArtifact() || !window.indexedDB || !crypto.subtle) return;
+      const token = sessionToken();
+      if (!token) return;
+      await Promise.all(items.filter((item) => item.size > memoryLimit).map(async (item) => {
+        const checkpoint = await openArtifactCheckpoint(token, job, version, item);
+        slots.set(item.digest, checkpoint);
+      }));
+      if (token !== sessionToken()) slots.clear();
+    }
+    // Private browsing or a deployment token may only permit in-panel saves.
+    void load().then(
+      () => { if (!stale) setOptions({ job, items, slots }); },
+      () => { if (!stale) setOptions({ job, items, slots: new Map() }); },
+    );
+    return () => { stale = true; };
+  }, [job, version, items]);
+
+  function discard(keep = false) {
     const attempt = current.current;
     current.current = null;
-    attempt?.transfer.cancel();
+    attempt?.transfer.cancel(keep);
   }
   function cancel() {
     discard();
+    setRemember(undefined);
     show(undefined);
   }
   useLayoutEffect(() => {
@@ -39,6 +72,10 @@ export default function ArtifactList({ api, job, items }: { api: Api; job: strin
   }, [job, items, target]);
 
   useLayoutEffect(() => {
+    function leave() {
+      discard(true);
+      show(undefined);
+    }
     function changed(event: StorageEvent) {
       if (event.key === null || event.key === "jewel_token") cancel();
     }
@@ -53,15 +90,15 @@ export default function ArtifactList({ api, job, items }: { api: Api; job: strin
       }
     }
     window.addEventListener("storage", changed);
-    window.addEventListener("pagehide", cancel);
+    window.addEventListener("pagehide", leave);
     window.addEventListener("focus", recheck);
     document.addEventListener("visibilitychange", recheck);
     return () => {
       window.removeEventListener("storage", changed);
-      window.removeEventListener("pagehide", cancel);
+      window.removeEventListener("pagehide", leave);
       window.removeEventListener("focus", recheck);
       document.removeEventListener("visibilitychange", recheck);
-      discard();
+      discard(true);
     };
   }, []);
 
@@ -75,35 +112,41 @@ export default function ArtifactList({ api, job, items }: { api: Api; job: strin
       const token = sessionToken();
       if (attempt && attempt.token !== token) return cancel();
       // A resume reuses the transfer, but only callbacks from the latest run may update the panel.
-      const transfer = attempt?.transfer ?? createTransfer(api, job, item);
+      const slot = slots?.get(digest);
+      const checkpoint = slot && (slot.bytes || remember === digest) ? slot : undefined;
+      const transfer = attempt?.transfer ?? createTransfer(api, job, version, item, checkpoint);
       const run = { target: file, transfer, token, paused: false };
       current.current = attempt = run;
       show({ target: file, offset });
-      await transfer.run((next) => {
+      await transfer.run((next, phase) => {
         if (current.current !== run || run.paused) return;
         offset = next;
-        show({ target: file, offset });
+        show({ target: file, offset, phase });
       });
       if (current.current !== attempt) return;
       current.current = null;
+      setRemember(undefined);
       show({ target: file, offset: size, message: "artifactVerified" });
     } catch (error) {
       if (current.current !== attempt) return;
       if (error instanceof DOMException && error.name === "AbortError") return cancel();
       if (attempt && interrupted(error)) {
         attempt.paused = true;
-        show({ target: file, offset, message: "artifactInterrupted" });
+        show((prev) => ({ target: file, offset, message: "artifactInterrupted", phase: prev?.phase }));
       } else {
         discard();
+        setRemember(undefined);
         show({
           target: file,
           offset: 0,
           message:
-            error instanceof ApiError
-              ? "couldNotLoadDataTryAgain"
-              : error instanceof ArtifactSaveError
-                ? "artifactSaveFailed"
-                : "artifactInvalid",
+            error instanceof ArtifactCheckpointError
+              ? "artifactCacheInvalid"
+              : error instanceof ApiError
+                ? "couldNotLoadDataTryAgain"
+                : error instanceof ArtifactSaveError
+                  ? "artifactSaveFailed"
+                  : "artifactInvalid",
         });
       }
     }
@@ -120,6 +163,8 @@ export default function ArtifactList({ api, job, items }: { api: Api; job: strin
         const state = target?.digest === item.digest ? progress : undefined;
         const active = busy && state;
         const ok = state?.message === "artifactVerified";
+        const slot = slots?.get(item.digest);
+        const saved = slot?.bytes ?? 0;
         return (
           <li className="flex flex-wrap items-center gap-2 py-2" key={item.digest}>
             <div className="min-w-0 flex-1 basis-36">
@@ -147,12 +192,26 @@ export default function ArtifactList({ api, job, items }: { api: Api; job: strin
                 {(!active || state.message) && (
                   <button
                     className={button}
-                    disabled={busy && !active}
+                    disabled={(busy && !active) || (large && !slots)}
                     onClick={(event) => {
                       if (event.detail < 2) void download(item);
                     }}
                   >
-                    {tr(active ? "resume" : state?.message && !ok ? "retry" : action)}
+                    {tr(active ? "resume" : saved ? "artifactRestore" : state?.message && !ok ? "retry" : action)}
+                  </button>
+                )}
+                {!active && slot && saved > 0 && (
+                  <button
+                    className={button}
+                    disabled={!!busy}
+                    onClick={() => {
+                      slot.clear();
+                      setRemember(undefined);
+                      setOptions((value) => value && { ...value });
+                      show(undefined);
+                    }}
+                  >
+                    {tr("artifactForget")}
                   </button>
                 )}
                 {active && (
@@ -168,6 +227,27 @@ export default function ArtifactList({ api, job, items }: { api: Api; job: strin
               </div>
             )}
             {large && available && <p className="j-muted basis-full leading-5">{tr("artifactSaveHint")}</p>}
+            {slot && !active && !saved && (
+              <label className="flex min-h-11 basis-full items-center gap-2">
+                <input
+                  type="checkbox"
+                  disabled={!!busy}
+                  checked={remember === item.digest}
+                  onChange={(event) => setRemember(event.target.checked ? item.digest : undefined)}
+                />
+                {tr("artifactRemember")}
+              </label>
+            )}
+            {slot && !active && saved > 0 && (
+              <p className="basis-full leading-5 text-[var(--brand)]">
+                {tr("artifactSaved", tr("handoffBytes", saved.toLocaleString(locale), item.size.toLocaleString(locale)))}
+              </p>
+            )}
+            {active && state.phase && (
+              <p className="j-muted basis-full leading-5">
+                {tr(state.phase === "restoring" ? "artifactRechecking" : state.phase === "saved" ? "artifactCaching" : "artifactTemporary")}
+              </p>
+            )}
             {state?.message && (
               <p
                 role={ok ? "status" : "alert"}

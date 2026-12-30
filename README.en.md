@@ -18,7 +18,7 @@ The server accepts
 [Offline backups](docs/OPERATIONS.md#backup-and-restore) include SQLite, Git and
 the effective server settings. Keep the master key separately.
 
-In [independent Ubuntu 22.04, Ubuntu 24.04 and Debian 12 guests](https://github.com/LYOfficial/Jewel/actions/runs/50643210313), `fe395e1` took 8.08–9.54 seconds from local archive load to readiness, including key generation and startup. VM setup, downloads and Docker installation were timed separately. Each guest passed the private push, cross-volume restore and all 16 demo scenarios.
+[v0.1.0-beta.1](https://github.com/LYOfficial/Jewel/releases/tag/v0.1.0-beta.1) passed the [raw ZIP installation checks](https://github.com/LYOfficial/Jewel/actions/runs/52718786681) in independent Ubuntu 22.04, Ubuntu 24.04 and Debian 12 guests. With the Jewel checkout and ZIP already available, VM preparation through readiness took 60.40, 54.27 and 47.55 seconds respectively. Each guest passed a private push, a cross-volume restore and all 16 demo scenarios. Use the release tag for these packages. The main branch includes subsequent work.
 
 The web interface is built with Next.js, React, TypeScript, and Tailwind CSS. It is statically exported during the Docker build and embedded in the Rust binary. Sign in with the bootstrap administrator account and change its password before managing infrastructure.
 

@@ -1556,9 +1556,21 @@ resources on that engine must be trusted.
 
 On a ready deployment host, open the container and view its live metrics.
 Each successful read, including a refresh while following live metrics, adds
-one sample. Open the history tab to compare readings, then refresh the list
-to see samples taken by other operators. The history tab reads SQLite only.
-Jewel does not schedule a new sampling task when the panel closes.
+one sample. Opening History or using Refresh reads saved measurements from
+SQLite. Choose CPU, Memory, Network or Disk. The arrows select earlier and
+later samples, with an exact UTC time and a peak for the selected chart.
+Network and disk rates use the change in each cumulative byte counter divided
+by the time between neighboring measurements. The first reading, readings
+in the same second and counters that went backwards show a dash. The raw
+measurements below the chart retain all readings, including ties.
+
+For a running container, choose **Start sampling** to contact the deployment
+host up to 12 times. Jewel waits 10 seconds after each completed reading and
+history refresh. Each request uses the current operator session. Stop the
+batch manually or leave the view. Hiding the tab, losing connectivity, an
+access change or a failed read also stops the batch. A read that already
+reached the host may still be recorded. No background task continues on the
+server. To start over, open the history again or refresh it.
 
 Check the UTC timestamps and the full container ID. The latest 24 samples
 per container share a 512-sample limit on the host. Recreating a container

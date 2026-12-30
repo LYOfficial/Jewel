@@ -38,6 +38,7 @@ def sample(at, cpu, memory=113, limit=997, rx=227, tx=331, read=443, write=557):
 
 
 NEW = sample('2024-03-01 00:03:17', 217.25)
+PRIOR = sample('2024-03-01 00:03:07', 5.5, rx=27, tx=431, read=243, write=542)
 TIED = sample(NEW['sampled_at'], None, None, None, 0, 14, 25, 36)
 OLDER = sample('2024-02-29 23:57:43', 0, 0, 1024, 2048, 3 << 20, 4 << 30, 5 << 40)
 OTHER = sample('2025-04-16 17:38:29', 63.75, 321, 654, 12, 34, 56, 78)
@@ -136,10 +137,10 @@ class Routes:
             data['servers'] = [server(sid, identity['user']['id']) for sid in (SERVER, DENIED)]
             return route.fulfill(json=data, headers=PRIVATE)
         if req.url == self.prefix + '/docker' and auth and req.method == 'POST' and self.docker:
-            expected, reply = self.docker.pop(0)
+            expected, reply, status = self.docker.pop(0)
             if req.post_data_json != expected:
                 return self.reject(route)
-            return route.fulfill(json=dict(docker=reply), headers=PRIVATE)
+            return route.fulfill(status=status, json=dict(docker=reply) if status == 200 else reply, headers=PRIVATE)
         if get and auth and req.url == self.expected:
             self.held, self.expected = route, None
             return
@@ -150,8 +151,8 @@ class Routes:
     def clean(self):
         assert not self.errors and not self.docker and self.expected is self.held is None
 
-    def allow(self, method, reply, **params):
-        self.docker.append((dict(method=method, **params), reply))
+    def allow(self, method, reply, *, status=200, **params):
+        self.docker.append((dict(method=method, **params), reply, status))
 
 
 def delay_parsed(page, url):
@@ -298,6 +299,8 @@ def exercise(page, base, password, sensitive, index):
     panel = dialog.locator('[data-container-history]')
     refresh = panel.locator('[data-container-history-refresh]')
     rows = panel.locator('[data-container-sample]')
+    trend = panel.locator('[data-container-trend]')
+    sample_button = panel.locator('[data-container-sampling]')
     status = panel.get_by_role('status')
     alert = panel.get_by_role('alert')
     stamps = [item['sampled_at'] for item in [*FULL, OTHER, LATE]]
@@ -388,6 +391,8 @@ def exercise(page, base, password, sensitive, index):
         expect(refresh).to_have_accessible_name(m['refresh'])
         expect(refresh).to_be_enabled()
         expect(dialog.get_by_role('checkbox')).to_have_count(0)
+        expect(sample_button).to_have_accessible_name(m['startSampling'])
+        expect(trend).to_have_count(int(len(items) >= 2))
         if items:
             check_samples(rows, items, m)
             expect(status).to_have_count(0)
@@ -403,8 +408,37 @@ def exercise(page, base, password, sensitive, index):
         expect(alert).to_have_text(m[key])
         expect(status).to_have_count(0)
         expect(page.locator('[data-container-sample]')).to_have_count(0)
+        expect(page.locator('[data-container-trend], [data-container-sampling]')).to_have_count(0)
         expect(refresh).to_be_enabled()
         inspect(stage, clear=True)
+
+    def value(key, text):
+        expect(trend.locator(f'[data-trend-value="{key}"]')).to_have_text(text)
+
+    def capture(number, *, delay=False):
+        routes.clean()
+        url = f'{routes.prefix}/containers/{FIRST}/stats-history'
+        if delay:
+            delay_parsed(page, url)
+        routes.allow('stats', NEW['stats'], resource=FIRST)
+        routes.expected = url
+        with page.expect_response(url):
+            if number == 1:
+                activate(sample_button)
+            else:
+                page.clock.fast_forward(10500)
+            page.wait_for_function('() => window.historyHeld()')
+            expect(refresh).to_be_disabled()
+            expect(sample_button).to_have_accessible_name(m['stopSampling'])
+            route, routes.held = routes.held, None
+            route.fulfill(json=history([LATE] if delay else [NEW, PRIOR]), headers=PRIVATE)
+        if delay:
+            page.wait_for_function('() => typeof window.releaseHistory === "function"')
+        else:
+            key = 'samplingEnded' if number == 12 else 'samplingProgress'
+            expect(panel.get_by_text(m[key].format(number, 12), exact=True)).to_be_visible()
+            check_samples(rows, [NEW, PRIOR], m)
+            inspect()
 
     page.goto(base + '/#/servers/' + DENIED + '/engine')
     page.locator('[autocomplete=username]').fill('operator')
@@ -451,8 +485,50 @@ def exercise(page, base, password, sensitive, index):
         expect(refresh).to_be_focused()
     page.clock.fast_forward(16000)
     ready([NEW, TIED, OLDER])
+    expect(trend).to_have_accessible_name(m['trendTitle'])
+    value('cpu', '217.25%')
+    activate(trend.locator('[data-metric="memory"]'))
+    value('memory', '113 B')
+    activate(trend.get_by_role('button', name=m['trendEarlier']))
+    value('memory', '—')
+    activate(trend.get_by_role('button', name=m['trendLater']))
+    activate(trend.locator('[data-metric="network"]'))
+    value('rx', '—')
+    value('tx', '—')
+    inspect()
+    read(refresh, history([NEW, PRIOR]))
+    ready([NEW, PRIOR])
+    activate(trend.locator('[data-metric="network"]'))
+    value('rx', '20 B/s')
+    value('tx', '—')
+    activate(trend.locator('[data-metric="disk"]'))
+    value('read', '20 B/s')
+    value('write', '1.5 B/s')
+    expect(trend).to_contain_text(m['trendWindow'].format(10))
+    inspect('rates')
     read(refresh, history([]))
     ready([], 'empty')
+    capture(1)
+    if index == 0:
+        for number in range(2, 13):
+            capture(number)
+    else:
+        capture(2, delay=True)
+        activate(sample_button)
+        expect(panel).to_contain_text(m['samplingEnded'].format(1, 12))
+        release()
+    page.clock.fast_forward(30000)
+    ready([NEW, PRIOR])
+    routes.allow('stats', dict(code='forbidden', error=MARKER), resource=FIRST, status=403)
+    activate(sample_button)
+    failed('inboxExpired')
+    page.clock.fast_forward(16000)
+    routes.clean()
+    read(refresh, history([NEW]))
+    ready([NEW])
+    routes.allow('stats', dict(NEW['stats'], extra=MARKER), resource=FIRST)
+    activate(sample_button)
+    failed()
     read(refresh, history(FULL))
     ready(FULL)
     rows.last.scroll_into_view_if_needed()
@@ -559,4 +635,4 @@ if __name__ == '__main__':
         lines = [frame.lineno for frame in frames if Path(frame.filename).name == Path(__file__).name]
         print(f'Container metrics Chrome failed: {type(error).__name__}, lines {lines}', file=sys.stderr)
         sys.exit(1)
-    print('Container metrics Chrome: six locale/viewport pairs, history, refresh, malformed replies and access loss OK')
+    print('Container metrics Chrome: six locale/viewport pairs, trends, bounded sampling, stop and access loss OK')

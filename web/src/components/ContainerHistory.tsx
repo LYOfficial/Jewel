@@ -1,25 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { ApiError, MessageError, parseDate, useLanguage } from "../i18n";
 import type { Api } from "./JewelApp";
 import { sessionToken } from "./session";
+import { ContainerTrend } from "./ContainerTrend";
+import { sampleInterval, sampleLimit, sampleSeries, validStats, type Sample, type Stats } from "./containerMetrics";
 
-export type Stats = {
-  cpu: number | null;
-  memory: number | null;
-  limit: number | null;
-  rx: number;
-  tx: number;
-  read: number;
-  write: number;
-};
-type Sample = { sampled_at: string; stats: Stats };
+export type { Stats } from "./containerMetrics";
 type History = { server_id: string; container_id: string; items: Sample[] };
 type Failure = "couldNotLoadDataTryAgain" | "inboxExpired" | "offline";
 type Props = {
   api: Api;
   serverId: string;
   containerId: string;
+  running: boolean;
   bytes: (value: number | null) => string;
 };
 
@@ -27,21 +21,6 @@ function validTime(value: string) {
   if (typeof value !== "string" || !/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(value)) return false;
   const date = parseDate(value);
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 19) === value.replace(" ", "T");
-}
-
-function count(value: number) {
-  return Number.isSafeInteger(value) && value >= 0;
-}
-
-function validStats(stats: Stats) {
-  return (
-    stats != null &&
-    Object.keys(stats).length === 7 &&
-    (stats.cpu === null || (Number.isFinite(stats.cpu) && stats.cpu >= 0)) &&
-    (stats.memory === null || count(stats.memory)) &&
-    (stats.limit === null || count(stats.limit)) &&
-    [stats.rx, stats.tx, stats.read, stats.write].every(count)
-  );
 }
 
 function matches(data: History, serverId: string, containerId: string) {
@@ -61,21 +40,40 @@ function matches(data: History, serverId: string, containerId: string) {
   );
 }
 
-export function ContainerHistory({ api, serverId, containerId, bytes }: Props) {
+export function ContainerHistory({ api, serverId, containerId, bytes, running }: Props) {
   const { tr } = useLanguage();
   const [refresh, setRefresh] = useState(0);
   const [result, setResult] = useState<Sample[] | Failure>();
+  const [batch, setBatch] = useState<{ active: boolean; completed: number }>();
+  const toggle = useRef<(() => void) | undefined>(undefined);
 
   useLayoutEffect(() => {
     setResult(undefined);
+    setBatch(undefined);
     if (!serverId || typeof containerId !== "string" || !/^[a-f0-9]{64}$/.test(containerId)) {
       setResult("couldNotLoadDataTryAgain");
       return;
     }
     const controller = new AbortController();
+    const base = `/api/v1/servers/${encodeURIComponent(serverId)}`;
+    let series: AbortController | undefined;
+    function stop() {
+      if (!series) return;
+      series.abort();
+      series = undefined;
+      setBatch((prior) => prior && { ...prior, active: false });
+    }
     function invalidate(reason: Failure) {
+      stop();
       controller.abort();
+      setBatch(undefined);
       setResult(reason);
+    }
+    function failed(error: unknown) {
+      const denied =
+        (error instanceof MessageError && error.key === "sessionChanged") ||
+        (error instanceof ApiError && [401, 403, 404].includes(error.status));
+      invalidate(denied ? "inboxExpired" : "couldNotLoadDataTryAgain");
     }
     const offline = () => invalidate("offline");
     const leave = () => invalidate("couldNotLoadDataTryAgain");
@@ -86,39 +84,66 @@ export function ContainerHistory({ api, serverId, containerId, bytes }: Props) {
       try {
         if (!sessionToken()) invalidate("inboxExpired");
         else if (!navigator.onLine) offline();
+        else if (document.hidden) stop();
       } catch {
         invalidate("inboxExpired");
       }
     }
-    async function read() {
+    async function read(parent: AbortSignal) {
       recheck();
-      if (controller.signal.aborted) return;
+      parent.throwIfAborted();
+      const signal = AbortSignal.any([parent, AbortSignal.timeout(12000)]);
+      const data = await api<History>(
+        `${base}/containers/${containerId}/stats-history`,
+        { method: "GET", signal, cache: "no-store", redirect: "error" },
+        200,
+      );
+      recheck();
+      signal.throwIfAborted();
+      if (!matches(data, serverId, containerId)) throw new Error();
+      setResult(data.items);
+    }
+    async function collect(parent: AbortSignal) {
       try {
-        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
-        const data = await api<History>(
-          `/api/v1/servers/${encodeURIComponent(serverId)}/containers/${containerId}/stats-history`,
-          { method: "GET", signal, cache: "no-store", redirect: "error" },
-          200,
-        );
-        signal.throwIfAborted();
-        recheck();
-        if (controller.signal.aborted) return;
-        setResult(matches(data, serverId, containerId) ? data.items : "couldNotLoadDataTryAgain");
+        await sampleSeries(parent, async (completed) => {
+          recheck();
+          parent.throwIfAborted();
+          const signal = AbortSignal.any([parent, AbortSignal.timeout(20000)]);
+          const receipt = await api<{ docker: Stats }>(`${base}/docker`, {
+            method: "POST",
+            body: JSON.stringify({ method: "stats", resource: containerId }),
+            signal, cache: "no-store", redirect: "error",
+          }, 200);
+          signal.throwIfAborted();
+          if (!validStats(receipt?.docker) || Object.keys(receipt).length !== 1) throw new Error();
+          // Only show the validated history, with timestamps assigned by the server.
+          await read(parent);
+          parent.throwIfAborted();
+          setBatch({ active: true, completed });
+        });
+        if (!parent.aborted) stop();
       } catch (error) {
-        if (controller.signal.aborted) return;
-        const denied =
-          (error instanceof MessageError && error.key === "sessionChanged") ||
-          (error instanceof ApiError && [401, 403, 404].includes(error.status));
-        setResult(denied ? "inboxExpired" : "couldNotLoadDataTryAgain");
+        if (!parent.aborted) failed(error);
       }
     }
+    toggle.current = () => {
+      if (series) return stop();
+      if (!running || controller.signal.aborted || document.hidden) return;
+      series = new AbortController();
+      setBatch({ active: true, completed: 0 });
+      void collect(series.signal);
+    };
     window.addEventListener("storage", changed);
     window.addEventListener("offline", offline);
     window.addEventListener("pagehide", leave);
     window.addEventListener("focus", recheck);
     document.addEventListener("visibilitychange", recheck);
-    void read();
+    void read(controller.signal).catch((error) => {
+      if (!controller.signal.aborted) failed(error);
+    });
     return () => {
+      toggle.current = undefined;
+      series?.abort();
       controller.abort();
       window.removeEventListener("storage", changed);
       window.removeEventListener("offline", offline);
@@ -126,7 +151,7 @@ export function ContainerHistory({ api, serverId, containerId, bytes }: Props) {
       window.removeEventListener("focus", recheck);
       document.removeEventListener("visibilitychange", recheck);
     };
-  }, [api, serverId, containerId, refresh]);
+  }, [api, serverId, containerId, running, refresh]);
 
   function pair(first: number | null, second: number | null) {
     return (
@@ -149,11 +174,30 @@ export function ContainerHistory({ api, serverId, containerId, bytes }: Props) {
           type="button"
           className="j-btn j-btn-sm min-h-11 min-w-11 shrink-0"
           data-container-history-refresh
+          disabled={batch?.active}
           onClick={() => setRefresh((n) => n + 1)}
         >
           {tr("refresh")}
         </button>
       </div>
+      {running && Array.isArray(result) && (
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-container-sampling
+            className="j-btn j-btn-sm min-h-11 min-w-11"
+            onClick={() => toggle.current?.()}
+          >
+            {tr(batch?.active ? "stopSampling" : "startSampling")}
+          </button>
+          <p className="j-muted min-w-0 flex-1 basis-48 text-xs leading-5" aria-live="polite">
+            {batch
+              ? tr(batch.active ? "samplingProgress" : "samplingEnded", batch.completed, sampleLimit)
+              : tr("samplingHint", sampleInterval, sampleLimit)}
+          </p>
+        </div>
+      )}
+      {Array.isArray(result) && result.length >= 2 && <ContainerTrend items={result} bytes={bytes} />}
       {typeof result === "string" ? (
         <p role="alert" className="text-[var(--bad)]">
           {tr(result)}

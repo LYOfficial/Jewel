@@ -255,7 +255,7 @@ function Drawer({
       )}
       <div className="my-4 grid min-w-0 grid-cols-1 gap-3">
         {history ? (
-          <ContainerHistory api={api} serverId={serverId} containerId={c.id} bytes={bytes} />
+          <ContainerHistory api={api} serverId={serverId} containerId={c.id} bytes={bytes} running={c.state === "running"} />
         ) : tab === "logs" ? (
           <>
             <pre className="max-h-[50vh] min-h-28 overflow-auto rounded-lg bg-[var(--bg2)] p-3 font-mono text-xs whitespace-pre-wrap break-all">

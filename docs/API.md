@@ -967,6 +967,8 @@ Use `resource` with the full 64-character lowercase container ID for `inspect`, 
 
 Each history item is `{sampled_at,stats}`. `sampled_at` is the controller's UTC storage time (`YYYY-MM-DD HH:MM:SS`); multiple samples can share one second. `stats` has exactly `cpu` (nonnegative percentage, possibly above 100, or null), `memory` and `limit` (bytes or null), and the unsigned cumulative byte counters `rx`, `tx`, `read`, `write`. The history is shared by authorized operators. It retains up to 512 rows per server across containers. An empty list means no retained sample. A malformed container ID or a query returns 400, an unknown server returns 404 to an administrator, and an unready or unpinned deployment host returns 409.
 
+The browser derives interval rates separately for each byte counter. It leaves a gap when the previous row is absent, the UTC second is tied or that counter decreased. A short sampling session explicitly requested by an operator issues up to 12 serial `stats` calls, each followed by a `stats-history` read. It waits 10 seconds after each completed pair. Each call uses the same access checks as a single read.
+
 `images.ls` and `images.prune` require `image_retention: 1` (otherwise 409). `{"method":"images.prune","keep":5}` returns a dry run with `items`, `reclaimable` flags and `preview`. `keep` counts distinct eligible Git revisions per repository and environment. Repeat with the same `keep` (1–100) and the returned digest as `confirmation`. A stale preview returns 409. Success returns `removed` image IDs. Refresh after any interruption: partial progress is possible. See [ADR 0008](adr/0008-container-and-proxy-boundaries.md) for retention rules.
 
 ### Repository model selection

@@ -507,7 +507,7 @@ export default function FormModal({
         </p>
       )}
       <div
-        className="flex shrink-0 flex-wrap justify-end gap-2 border-t px-4 py-3 max-[620px]:[&_.j-btn]:min-h-11"
+        className="flex shrink-0 flex-wrap justify-end gap-2 border-t px-4 py-3 max-[820px]:[&_.j-btn]:min-h-11 max-[820px]:[&_.j-btn]:min-w-11"
         style={{ borderColor: "var(--line2)" }}
       >
         <button type="button" disabled={saving} className="j-btn" onClick={onClose}>
@@ -520,7 +520,7 @@ export default function FormModal({
             checking ||
             (type === "server" && ((!identify && !window.isSecureContext) || (method === "private_key" && !keyId)))
           }
-          className="j-btn j-btn-primary max-[420px]:h-auto max-[420px]:min-h-9 max-[420px]:whitespace-normal"
+          className="j-btn j-btn-primary max-[420px]:h-auto max-[420px]:whitespace-normal"
           type="submit"
         >
           {checking

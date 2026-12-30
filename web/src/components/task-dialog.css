@@ -81,6 +81,12 @@
 .j-task details[open] summary > svg:last-child {
   transform: rotate(90deg);
 }
+@media (max-width: 820px) {
+  .j-task footer .j-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
 @media (max-width: 580px) {
   .j-task-grid {
     grid-template-columns: minmax(0, 1fr);

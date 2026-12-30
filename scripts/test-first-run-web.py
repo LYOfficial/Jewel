@@ -53,6 +53,8 @@ def activate(control, touch):
     expect(control).to_be_enabled()
     if touch:
         box = control.bounding_box()
+        if min(box['height'], box['width']) < 44:
+            print(f'Touch target {box["width"]:.2f} x {box["height"]:.2f} px', flush=True)
         assert min(box['height'], box['width']) >= 44
         control.tap()
     else:

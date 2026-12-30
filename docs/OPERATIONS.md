@@ -28,7 +28,11 @@ Sign in locally or over HTTPS, then change the initial password.
 
 For a **new Linux amd64 host** with Docker Engine, the Compose plugin, Bash,
 Python 3.10+, Git and a clean checkout of the intended commit, you can skip compiling.
-Use the successful **Compose acceptance** main push for that full SHA and its
+For a published version, follow the pinned commands in [Releases](https://github.com/LYOfficial/Jewel/releases).
+Use the Docker ZIP and the two hashes from that release. Keep the download outside
+the checkout. The source ZIP and native Linux packages have different contents.
+
+For a development build, use the successful **Compose acceptance** main push for that full SHA and its
 `jewel-linux-amd64-<SHA>` ZIP (retained for one day). Check the scan from the
 same run and copy the **ZIP** digest from the artifact listing. For `zip_digest`,
 use the 64 lowercase hex digits after `sha256:`. The installer checks the entire
@@ -102,7 +106,7 @@ this command to upgrade an existing instance.
 ### Clean guest acceptance
 
 When runtime, installation or demo inputs change, the Compose workflow passes its
-scanned archive to separate KVM guests for Ubuntu 22.04 (`jammy`), Ubuntu
+original, unexpanded Actions ZIP to separate KVM guests for Ubuntu 22.04 (`jammy`), Ubuntu
 24.04 (`noble`) and Debian 12 (`bookworm`). Manual main runs also exercise
 these guests. They use independent disks, kernels and Docker daemons. Check
 two 600-second targets for each guest:
@@ -123,8 +127,9 @@ Keep the first readiness measurements even if a later step fails. The final
 `VM result` also includes backup, restore, the demo and teardown. These times
 do not measure a source build or the initial download of the Jewel artifact.
 
-Each guest receives the digest separately from the export job and uses the
-same installation function as the CLI, with a unique test project and port.
+Each guest receives the ZIP digest, image archive digest and expected image ID
+separately from the export job. It verifies the ZIP before passing the original file
+to the same installation function as the CLI, with a unique test project and port.
 The runner verifies the source commit before exporting it without `.git`.
 Look for `Archive setup:` after the guest reopens the configuration and
 checks that a second installation was refused. The initial Compose job
@@ -137,8 +142,8 @@ and interrupted lease recovery. Check each guest's cleanup and the host's VM
 teardown before counting it as passed. Run the VM scripts only on disposable
 KVM runners; the guest setup installs packages as root.
 
-After the worker guests shut down, the disposable `workers` runner
-downloads the same artifact again with automatic extraction disabled. Its own
+After the worker guests shut down, the disposable `workers` runner also tests
+the raw ZIP downloaded with automatic extraction disabled. Its own
 clean checkout exercises the ZIP command on local Docker, checks the homepage
 and `/readyz`, and tries both the same directory and another empty directory.
 Require `ZIP installation:` with the commit, image ID, archive and ZIP digests,
@@ -701,9 +706,10 @@ before removal. Never delete a bare digest on the basis of job expiry alone.
 
 The **Linux packages** workflow runs for `v*` tags, packaging changes on main
 and manual dispatch. Select the trusted commit and native runner for your
-machine (`uname -m`: `x86_64` or `aarch64`). Download the corresponding
-Actions artifact, unzip it into an empty directory and check the archive
-and its build inventory before extracting:
+machine (`uname -m`: `x86_64` or `aarch64`). Download the matching `.tar.gz`,
+`.spdx.json` and `.sha256` files from the same [release](https://github.com/LYOfficial/Jewel/releases)
+into an empty directory, or unzip the corresponding Actions artifact there.
+Verify the archive and build inventory before extracting.
 
 ```sh
 sha256sum -c jewel-*.sha256

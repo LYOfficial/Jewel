@@ -1,13 +1,19 @@
 # Jewel
 
-Jewel is an early-stage GPL-3.0-or-later Rust project for a self-hosted forge that will combine Agent editing, review, merge, and deployment workflows.
+Jewel is a self-hosted Git forge with agent editing, review, merge and deployment workflows.
+The public beta is intended for evaluation on isolated Linux hosts. See [progress and outstanding production checks](docs/PROGRESS.md).
 
 See the [Chinese README](README.md), [roadmap](docs/ROADMAP.md), and [status](docs/STATUS.md).
 
-Start with the [Compose quick start](docs/OPERATIONS.md#compose-quick-start) or the
-[native Linux packages](docs/OPERATIONS.md#linux-packages). On Linux amd64, you can
-[install directly from the Actions ZIP](docs/OPERATIONS.md#install-from-a-verified-archive)
-using the ZIP and image archive digests from the same accepted run. The server accepts
+On a fresh Linux amd64 host, use the version-specific commands and Docker ZIP in
+[Releases](https://github.com/LYOfficial/Jewel/releases). Check the [installation prerequisites](docs/OPERATIONS.md#install-from-a-verified-archive)
+including Docker's classic image store. You can also use the [Compose source build](docs/OPERATIONS.md#compose-quick-start)
+or [native x86_64 and ARM64 packages](docs/OPERATIONS.md#linux-packages).
+Sign in on loopback, change the initial password, then create a private repository and
+[commit a README](docs/OPERATIONS.md#first-commit-in-the-browser). Use a new branch and a pull request
+for the next change. No model or external account is required for this workflow.
+
+The server accepts
 [TOML and environment overrides](docs/OPERATIONS.md#server-configuration).
 [Offline backups](docs/OPERATIONS.md#backup-and-restore) include SQLite, Git and
 the effective server settings. Keep the master key separately.

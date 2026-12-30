@@ -191,6 +191,7 @@ def exercise(page, base, password, lang, touch, catalog):
 
     def loading(state):
         expect(page.locator(LOADING)).to_be_visible()
+        expect(page).to_have_title('Jewel')
         expect(page.locator(LOADING).get_by_role('progressbar')).to_be_visible()
         expect(page.locator('button, form, input, select, a[href]')).to_have_count(0)
         no_shell()
@@ -201,6 +202,7 @@ def exercise(page, base, password, lang, touch, catalog):
         runs = nav.get_by_role('link', name=m['runs'], exact=True)
         expect(runs).to_be_visible()
         expect(runs).to_have_attribute('aria-current', 'page')
+        expect(page).to_have_title(m['runs'] + ' · Jewel')
         expect(page.get_by_role('textbox', name=m['filterRuns'], exact=True)).to_have_attribute(
             'placeholder', m['taskStatusOrRunId'])
         expect(page.locator(LOADING)).to_have_count(0)
@@ -227,11 +229,16 @@ def exercise(page, base, password, lang, touch, catalog):
     expect(page.get_by_role('combobox', name=m['language'], exact=True)).to_have_value(lang)
     no_shell()
     capture(page, lang, 'anonymous')
+    # Late route metadata must not overwrite the hydrated login title.
+    page.wait_for_load_state('load')
+    expect(page.locator('head title')).to_have_count(1)
+    expect(page).to_have_title(m['signInToJewel'] + ' · Jewel')
     for locale in [code for code in messages if code != lang] + [lang]:
         page.get_by_role('combobox').select_option(locale)
         translated = messages[locale]
         expect(page.get_by_role('combobox', name=translated['language'], exact=True)).to_have_value(locale)
         expect(page.get_by_role('heading', name=translated['signInToJewel'], exact=True)).to_be_visible()
+        expect(page).to_have_title(translated['signInToJewel'] + ' · Jewel')
         location(locale)
     sign_in = page.get_by_role('button', name=m['signIn'], exact=True)
     sign_in.click()
@@ -296,6 +303,7 @@ def exercise(page, base, password, lang, touch, catalog):
     panel = page.locator(CATALOG_ERROR)
     expect(panel).to_be_visible(timeout=10000)
     expect(panel.get_by_role('alert')).to_have_text(m['workspaceCatalogFailed'])
+    expect(page).to_have_title('Jewel')
     refresh = panel.get_by_role('button', name=m['refresh'], exact=True)
     expect(refresh).to_be_visible()
     expect(page.locator(LOADING)).to_have_count(0)

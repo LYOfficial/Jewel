@@ -4,7 +4,6 @@ import { BOOTSTRAP_TIMEOUT_MS } from "../bootstrap";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Jewel",
   description: "集智能体编辑、审校、合并与部署于一体的代码托管平台",
   manifest: "/manifest.webmanifest",
   icons: { icon: "/logo.svg", apple: "/assets/jewel-180.png" },

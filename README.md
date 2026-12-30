@@ -8,7 +8,7 @@
 *From one sentence to production, in one browser tab.*
 
 [![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
-![Status](https://img.shields.io/badge/status-early%20development-orange)
+[![Beta](https://img.shields.io/badge/status-beta-orange)](https://github.com/LYOfficial/Jewel/releases)
 ![Rust](https://img.shields.io/badge/core-Rust-dea584)
 
 [中文](README.md) · [English](README.en.md) · [路线图](docs/ROADMAP.md)
@@ -18,8 +18,8 @@
 Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配置、三处排错。
 **Jewel 把它们合成一个**:一台服务器 + 一个浏览器。
 
-> 🚧 **早期开发中**:产品设计与 UI 原型已完成,核心功能正按里程碑实现,
-> 当前进度见 [docs/STATUS.md](docs/STATUS.md)。目前还不适合生产使用。
+> **公开测试版**适合在隔离的 Linux 环境试用。可先完成建仓、提交、审校和合并，再按需配置工作机和模型。
+> [下载与安装命令](https://github.com/LYOfficial/Jewel/releases) · [功能进度与生产验收缺口](docs/PROGRESS.md)
 
 前端使用 Next.js、React、TypeScript 和 Tailwind CSS 构建，并在 Docker 构建阶段静态导出后嵌入 Rust 单二进制。
 
@@ -60,7 +60,11 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 
 ## 本机快速开始
 
-在已安装 Docker 与 Compose 插件的 Linux 上，从仓库根目录运行。Linux amd64 新机可[直接用 Actions ZIP 安装](docs/OPERATIONS.md#install-from-a-verified-archive)，无需手动解压或本机编译。请核对同一提交的三系统验收与扫描结果，从工作流取得 ZIP 和内部镜像归档的两个 SHA-256 摘要。
+1. **新装 Linux amd64** 推荐在 [Releases](https://github.com/LYOfficial/Jewel/releases) 选择一个版本，照该版命令下载并安装 Docker ZIP。安装器会校验提交、ZIP、内部镜像归档和镜像 ID，默认只监听 `127.0.0.1:3000`。需 Docker 经典镜像存储、Compose v2、Git、Bash 和 Python 3.10+，详见[安装条件](docs/OPERATIONS.md#install-from-a-verified-archive)。
+2. **其他环境** 可选 [Linux x86_64 或 ARM64 原生包](docs/OPERATIONS.md#linux-packages)，或在下方从源码构建。已有数据的实例请先[离线备份](docs/OPERATIONS.md#backup-and-restore)，单独保管主密钥。新装命令不能用于升级。
+3. **首次使用** 在本机或通过 SSH 转发访问工作台，登录后立即修改初始密码。在「仓库」创建私有仓库，打开「新建文件」并[首次提交](docs/OPERATIONS.md#first-commit-in-the-browser) `README.md`。后续修改在新分支提交并创建拉取请求。这个流程无需模型或外部账号。
+
+### 安装耗时参考
 
 在 `5f47718` 的[独立虚拟机验收](https://github.com/LYOfficial/Jewel/actions/runs/50955562701)中，三套新系统均通过私有推送、备份跨卷恢复、16 步演示和清理。就绪以首次核实 `/readyz` 为准。
 
@@ -72,7 +76,9 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 
 开始前已取得源码和构建好的归档。准备时间包含导出源码、下载及校验系统镜像、启动、传输和 Docker 安装。三台虚拟机使用已解压的归档；[原始 ZIP 安装](https://github.com/LYOfficial/Jewel/actions/runs/50955562701/job/157314866342)在临时 Linux 宿主另行验证了首次就绪和拒绝重复安装。Actions 产物保留一天，安装时请选择同一提交所有验收均通过且仍有效的产物。
 
-如需从源码构建，在新的检出目录执行：
+### 从源码构建
+
+在已安装 Docker 和 Compose 插件的 Linux 上，从新的检出目录执行
 
 ```sh
 docker compose build jewel

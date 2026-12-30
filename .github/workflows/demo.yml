@@ -20,6 +20,7 @@ jobs:
     outputs:
       clean-install: ${{ steps.scope.outputs.install }}
       archive-sha256: ${{ steps.export.outputs.archive }}
+      image-id: ${{ steps.export.outputs.image }}
       zip-sha256: ${{ steps.runtime.outputs.artifact-digest }}
     env:
       JEWEL_E2E_IMAGE: jewel:verified-${{ github.sha }}
@@ -186,6 +187,7 @@ jobs:
           PY
           echo "$checksum"
           echo "archive=${checksum%% *}" >> "$GITHUB_OUTPUT"
+          echo "image=$(<image.id)" >> "$GITHUB_OUTPUT"
       - name: Scan the exact archive before publishing
         if: github.ref == 'refs/heads/main'
         timeout-minutes: 10
@@ -264,9 +266,16 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v8
+        if: matrix.guest == 'workers'
         with:
           name: jewel-linux-amd64-${{ github.sha }}
           path: ${{ runner.temp }}/verified
+          digest-mismatch: error
+      - uses: actions/download-artifact@v8
+        with:
+          name: jewel-linux-amd64-${{ github.sha }}
+          path: ${{ runner.temp }}/runtime-zip
+          skip-decompress: true
           digest-mismatch: error
       - name: Prepare disposable KVM host
         timeout-minutes: 6
@@ -281,23 +290,24 @@ jobs:
         if: matrix.guest == 'workers'
         timeout-minutes: 2
         run: sudo apt-get install -y --no-install-recommends python3-venv
-      - name: Check fresh install, private push, cross-volume restore and all 16 scenarios
+      - name: Check raw ZIP install, private push, cross-volume restore and all 16 scenarios
         if: matrix.guest != 'workers'
         timeout-minutes: 55
         env:
           ARCHIVE_SHA256: ${{ needs.demo.outputs.archive-sha256 }}
-        run: bash scripts/boot-install-vm.sh "${{ matrix.guest }}" "$RUNNER_TEMP/verified" "$ARCHIVE_SHA256"
+          ZIP_SHA256: ${{ needs.demo.outputs.zip-sha256 }}
+          EXPECTED_IMAGE: ${{ needs.demo.outputs.image-id }}
+        run: |
+          files=("$RUNNER_TEMP/runtime-zip/"*)
+          [[ ${#files[@]} == 1 && -f ${files[0]} && ! -L ${files[0]} && $EXPECTED_IMAGE =~ ^sha256:[0-9a-f]{64}$ ]]
+          mkdir -m 700 "$RUNNER_TEMP/verified"
+          mv -- "${files[0]}" "$RUNNER_TEMP/verified/runtime.zip"
+          printf '%s\n' "$EXPECTED_IMAGE" > "$RUNNER_TEMP/verified/image.id"
+          bash scripts/boot-install-vm.sh "${{ matrix.guest }}" "$RUNNER_TEMP/verified" "$ARCHIVE_SHA256" "${ZIP_SHA256#sha256:}"
       - name: Verify the merge, deployment and 503 rollback on four Debian VMs
         if: matrix.guest == 'workers'
         timeout-minutes: 26
         run: timeout -k 30s 25m bash scripts/boot-install-vm.sh workers "$RUNNER_TEMP/verified"
-      - uses: actions/download-artifact@v8
-        if: matrix.guest == 'workers'
-        with:
-          name: jewel-linux-amd64-${{ github.sha }}
-          path: ${{ runner.temp }}/runtime-zip
-          skip-decompress: true
-          digest-mismatch: error
       - name: Install from the actual Actions ZIP on the disposable runner
         if: matrix.guest == 'workers'
         timeout-minutes: 6

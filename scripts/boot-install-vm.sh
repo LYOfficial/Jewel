@@ -7,8 +7,9 @@ umask 077
 ulimit -c 0
 
 if [[ ${2:-} != /* ]] || ! { [[ $# == 2 && $1 == workers ]] ||
-    [[ $# == 3 && $1 =~ ^(jammy|noble|bookworm|native-jammy|native-noble)$ && $3 =~ ^[0-9a-f]{64}$ ]]; }; then
-  echo 'usage: bash scripts/boot-install-vm.sh jammy|noble|bookworm|workers|native-jammy|native-noble /absolute/path/to/verified [archive-sha256 except workers]' >&2
+    [[ $# == 3 && $1 =~ ^native-(jammy|noble)$ && $3 =~ ^[0-9a-f]{64}$ ]] ||
+    [[ $# == 4 && $1 =~ ^(jammy|noble|bookworm)$ && $3 =~ ^[0-9a-f]{64}$ && $4 =~ ^[0-9a-f]{64}$ ]]; }; then
+  echo 'usage: bash scripts/boot-install-vm.sh SUITE /absolute/path/to/verified [archive-sha256 [zip-sha256]]' >&2
   exit 2
 fi
 
@@ -38,7 +39,9 @@ vm_start_ns=$(/usr/bin/python3 -I -c 'import time; print(time.monotonic_ns())')
 suite=$1
 verified=$2
 [[ $EUID != 0 && -r /dev/kvm && -w /dev/kvm ]] || fail 'KVM unavailable'
-for name in image.tar.gz image.id; do
+payload=image.tar.gz
+if [[ $# == 4 ]]; then payload=runtime.zip; fi
+for name in "$payload" image.id; do
   [[ -f $verified/$name && ! -L $verified/$name && -s $verified/$name ]] || fail "invalid $name"
 done
 sha=$(git rev-parse --verify HEAD)
@@ -252,7 +255,7 @@ fi
 
 phase=transfer
 timeout --foreground -k 5s 2m "${guest[@]}" 'tar -xf - -C /var/tmp/jewel' < source.tar
-tar -cf - -C "$verified" image.tar.gz image.id |
+tar -cf - -C "$verified" runtime.zip image.id |
   timeout --foreground -k 5s 3m "${guest[@]}" 'tar -xf - -C /var/tmp/verified'
 printf 'VM preparation: %ds (archive, download, verification, boot, cloud-init and staging; excluded from guest-install)\n' "$SECONDS"
 phase=guest-install
@@ -260,6 +263,6 @@ phase=guest-install
 # guest sources; keep pipefail so a later SSH or guest failure is fatal.
 tar -xf source.tar scripts/vm_ready.py
 timeout --foreground -k 10s 43m "${guest[@]}" \
-  "cd /var/tmp/jewel && exec bash scripts/guest-install.sh $suite $sha $3" </dev/null |
+  "cd /var/tmp/jewel && exec bash scripts/guest-install.sh $suite $sha $3 $4" </dev/null |
   /usr/bin/python3 -I -u scripts/vm_ready.py "$vm_start_ns"
 phase=complete

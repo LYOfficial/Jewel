@@ -4,8 +4,8 @@
 set +x
 set -euo pipefail
 
-if [[ $# != 3 || ! $1 =~ ^(jammy|noble|bookworm)$ || ! $2 =~ ^[0-9a-f]{40}$ || ! $3 =~ ^[0-9a-f]{64}$ ]]; then
-  echo 'usage: bash scripts/guest-install.sh jammy|noble|bookworm <40-hex-commit> <archive-sha256>' >&2
+if [[ $# != 4 || ! $1 =~ ^(jammy|noble|bookworm)$ || ! $2 =~ ^[0-9a-f]{40}$ || ! $3 =~ ^[0-9a-f]{64}$ || ! $4 =~ ^[0-9a-f]{64}$ ]]; then
+  echo 'usage: bash scripts/guest-install.sh jammy|noble|bookworm <40-hex-commit> <archive-sha256> <zip-sha256>' >&2
   exit 2
 fi
 
@@ -19,10 +19,11 @@ fi
 suite=$1
 sha=$2
 archive_digest=$3
+zip_digest=$4
 ulimit -c 0
 umask 022
 tag=jewel:verified-$sha
-archive=/var/tmp/verified/image.tar.gz
+archive=/var/tmp/verified/runtime.zip
 leases=$HOME/.local/state/jewel/acceptance
 profile=scripts/demo-worker.apparmor
 phase=preflight
@@ -47,7 +48,7 @@ esac
 printf 'Guest: %s %s (%s) amd64 kernel=%s virt=%s commit=%s UTC=%s\n' \
   "$ID" "$VERSION_ID" "$suite" "$(uname -r)" "$virt" "$sha" "$(date -u +%FT%TZ)"
 for file in docker-compose.yml scripts/load-runtime.sh scripts/test-compose-install.py scripts/guest_install_receipts.py \
-            scripts/install_runtime.py scripts/install_compose.py scripts/e2e-demo.sh scripts/demo_receipts.py "$profile" \
+            scripts/install_runtime.py scripts/install_zip.py scripts/install_compose.py scripts/e2e-demo.sh scripts/demo_receipts.py "$profile" \
             scripts/compose-demo.yml scripts/demo_fixtures.py scripts/demo_registry{,_checks,_seed}.py \
             scripts/demo_digest.py scripts/demo_check_preview.py scripts/demo_worker_{enroll,jobs}.py \
             "$archive" /var/tmp/verified/image.id; do
@@ -210,7 +211,7 @@ if [[ $suite == noble ]]; then
   echo "AppArmor: $JEWEL_DEMO_WORKER_PROFILE loaded for demo workers"
 fi
 checksum=$(sha256sum "$archive")
-[[ ${checksum%% *} == "$archive_digest" ]] || fail 'archive differs from exported digest'
+[[ ${checksum%% *} == "$zip_digest" ]] || fail 'ZIP differs from uploaded artifact digest'
 echo "$checksum"
 printf 'Guest preparation: %ds (before local archive load)\n' "$SECONDS"
 
@@ -219,7 +220,7 @@ printf 'Guest preparation: %ds (before local archive load)\n' "$SECONDS"
 phase=install-restore
 load_started=1
 timeout --foreground -k 30s 15m python3 -u scripts/test-compose-install.py \
-  --install-archive /var/tmp/verified "$sha" "$archive_digest" 2>&1 |
+  --install-zip "$archive" "$sha" "$archive_digest" "$zip_digest" 2>&1 |
   python3 -I -u scripts/guest_install_receipts.py
 
 phase=demo

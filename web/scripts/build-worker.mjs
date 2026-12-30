@@ -4,7 +4,8 @@ import { readFileSync, writeFileSync } from "node:fs";
 // The worker contains only the public fallback. No account-specific HTML, app
 // chunks or API responses are needed in Cache Storage, even across upgrades.
 const web = new URL("../", import.meta.url);
-const read = (name) => readFileSync(new URL(name, web), "utf8");
+// Keep both the worker and its JSON-escaped fallback stable on CRLF checkouts.
+const read = (name) => readFileSync(new URL(name, web), "utf8").replaceAll("\r\n", "\n");
 const translations = {};
 for (const locale of ["zh-CN", "zh-TW", "en"]) {
   const { appOffline, appReconnect, language, retry } = JSON.parse(read(`src/i18n/${locale}.json`));

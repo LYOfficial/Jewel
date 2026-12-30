@@ -51,7 +51,7 @@ def installation_files(root):
 def prepare_archive(root, project, bind, source, container):
     import install_runtime
 
-    archive, sha, digest = source
+    archive, sha, digest, zip_digest = source
     port = int(bind.split(':')[1])
     demo_lease.private(root)
     assert stat.S_IMODE(root.lstat().st_mode) == 0o700 and not any(root.iterdir())
@@ -63,7 +63,7 @@ def prepare_archive(root, project, bind, source, container):
         assert reports == 1 and 0 < load_start_ns <= key_start_ns <= ready_ns
         report_ready(load_start_ns, key_start_ns, ready_ns)
 
-    install_runtime.prepare(root, project, port, archive, sha, digest, report)
+    install_runtime.prepare(root, project, port, archive, sha, digest, report, zip_digest=zip_digest)
     assert reports == 1
     files = installation_files(root)
     assert files['docker-compose.yml'][0] == (ROOT / 'docker-compose.yml').read_bytes()
@@ -79,7 +79,7 @@ def prepare_archive(root, project, bind, source, container):
     }
     first = container(project)
     try:
-        install_runtime.prepare(root, project, port, archive, sha, digest, report)
+        install_runtime.prepare(root, project, port, archive, sha, digest, report, zip_digest=zip_digest)
     except (RuntimeError, ValueError):
         pass
     else:
@@ -193,10 +193,10 @@ def exercise(root, project, source=None):
                 config.write(f'JEWEL_MASTER_KEY={key}\n')
             volume = start(project, key_started)
         else:
-            archive, sha, _ = source
+            archive, sha, _, zip_digest = source
             installed = prepare_archive(root, project, bind, source, container)
             image = 'jewel:verified-' + sha
-            expected_id = (archive / 'image.id').read_text().strip()
+            expected_id = ((archive.parent if zip_digest else archive) / 'image.id').read_text().strip()
             assert image_id(image) == expected_id
             assert compose(project, 'config', '--images', 'jewel') == image
             volume = start(project, installed=installed)
@@ -249,9 +249,11 @@ if __name__ == '__main__':
         raise SystemExit('Installation verification requires Python assertions')
     source = None
     if len(sys.argv) == 5 and sys.argv[1] == '--install-archive':
-        source = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+        source = Path(sys.argv[2]), sys.argv[3], sys.argv[4], None
+    elif len(sys.argv) == 6 and sys.argv[1] == '--install-zip':
+        source = Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
     elif len(sys.argv) != 1:
-        raise SystemExit('usage: test-compose-install.py [--install-archive DIR SHA DIGEST]')
+        raise SystemExit('usage: test-compose-install.py [--install-archive DIR SHA DIGEST | --install-zip FILE SHA DIGEST ZIP_DIGEST]')
     for key in ('NO_PROXY', 'no_proxy'):
         os.environ[key] = '127.0.0.1,localhost,' + os.environ.get(key, '')
     demo_endpoint.local_engine()

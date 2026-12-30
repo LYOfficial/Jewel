@@ -116,6 +116,14 @@ struct Claim {
     target: Target,
 }
 
+impl Drop for Claim {
+    fn drop(&mut self) {
+        // A duplicate descriptor (e.g. during fork/exec) can outlive this
+        // owner. End the lock when the receipt is no longer being accessed.
+        let _ = self.owner.unlock();
+    }
+}
+
 enum Decision {
     Reply(Outcome),
     Execute(Claim),
@@ -670,6 +678,23 @@ mod tests {
         assert_eq!(replay(root).await, expected("failed"));
         assert_eq!(lookup(root).await, expected("failed"));
         check_disk(root);
+    }
+
+    #[tokio::test]
+    async fn duplicate_handle_does_not_keep_a_completed_pull_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (target, _) = parse("registry.status", status()).unwrap();
+        let Decision::Execute(claim) = Claim::begin(root, target, true).unwrap() else {
+            panic!()
+        };
+        let duplicate = claim.owner.try_clone().unwrap();
+        claim.write(Outcome::Failed).unwrap();
+        assert_eq!(lookup(root).await, expected("pending"));
+        drop(claim);
+        assert_eq!(lookup(root).await, expected("failed"));
+        assert_eq!(replay(root).await, expected("failed"));
+        drop(duplicate);
     }
 
     #[tokio::test]

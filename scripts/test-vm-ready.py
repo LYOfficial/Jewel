@@ -47,7 +47,7 @@ class Transcript(io.StringIO):
 
 class GuestInstall(unittest.TestCase):
     def test_failure_only_discloses_known_script_locations(self):
-        trace = 'Archive installation failed: test-compose-install.py:50 install_runtime.py:139\n'
+        trace = 'Archive installation failed: test-compose-install.py:50 install_runtime.py:139 install_zip.py:152\n'
         for line in (trace, trace.rstrip() + ' ' + SECRET + '\n', trace.replace('install_runtime', SECRET)):
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
                 self.assertFalse(guest_install_receipts.relay([*INSTALL, line]))

@@ -621,6 +621,7 @@ function Layout({
   const current = (href: string) => (href === path ? "page" : href === active ? "location" : undefined);
   return (
     <div className="grid min-h-screen grid-cols-[88px_minmax(0,1fr)] bg-[var(--bg)] max-[820px]:block">
+      <title>{`${label} · Jewel`}</title>
       <button
         className="j-skip"
         onClick={() => {
@@ -1810,11 +1811,6 @@ function Application() {
     if (token) loadWorkspace();
   }, [token, loadWorkspace]);
   const workspaceReady = workspace === "ready";
-  useEffect(() => {
-    if (!loaded || (token && !workspaceReady)) return;
-    const page = !token ? "signInToJewel" : mustChangePassword ? "personalSettings" : pageLabel(path);
-    document.title = `${tr(page)} · Jewel`;
-  }, [loaded, token, workspaceReady, mustChangePassword, path, tr]);
 
   const readRoute = useCallback((event?: HashChangeEvent) => {
     if (
@@ -2481,6 +2477,7 @@ function Application() {
   if (!loaded || (token && workspace === "pending"))
     return (
       <main data-session-loading className="flex min-h-[60dvh] flex-col items-center justify-center gap-4" role="status">
+        <title>Jewel</title>
         <img src="/logo.svg" alt="Jewel" width={48} height={48} />
         <progress aria-label="Jewel" className="h-1 w-24 accent-[var(--brand)]" />
       </main>
@@ -2493,6 +2490,7 @@ function Application() {
   if (!token)
     return (
       <main className="j-sign-in px-4">
+        <title>{`${tr("signInToJewel")} · Jewel`}</title>
         <div className="flex justify-end pt-4">
           <LanguagePicker />
         </div>
@@ -2503,6 +2501,7 @@ function Application() {
   if (workspace === "failed")
     return (
       <main className="j-sign-in px-4">
+        <title>Jewel</title>
         <div className="flex justify-end pt-4">
           <LanguagePicker />
         </div>
@@ -2556,6 +2555,7 @@ function Application() {
   if (mustChangePassword)
     return (
       <main className="mx-auto max-w-3xl p-5">
+        <title>{`${tr("personalSettings")} · Jewel`}</title>
         <div className="flex justify-end">
           <LanguagePicker />
         </div>

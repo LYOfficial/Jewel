@@ -35,7 +35,7 @@ def relay(lines: Iterable[str]) -> bool:
         # Drain even on failure so the producer can finish its Compose cleanup.
         if raw.startswith('Archive installation failed:'):
             failed = True
-            if re.fullmatch(r'Archive installation failed:(?: (?:test-compose-install|install_runtime|install_compose)'
+            if re.fullmatch(r'Archive installation failed:(?: (?:test-compose-install|install_runtime|install_zip|install_compose)'
                             r'\.py:[1-9][0-9]{0,4}){1,5}\r?\n', raw):
                 print(raw.rstrip(), file=sys.stderr, flush=True)
             continue

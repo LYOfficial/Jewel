@@ -12,6 +12,7 @@ export type GroupEventData = {
   coder?: { brief: string };
   tester?: { brief: string };
   role?: string;
+  previous_steps?: number;
   report_retry?: "missing" | "invalid";
   base?: string;
   harness?: string;
@@ -90,6 +91,7 @@ export function GroupHistory({ events, tools, api, run, revision, statusKind, se
         const start = data("child.started", role);
         const finished = events.find((e) => e.info.kind === "child.finished" && e.info.data?.role === role);
         const report = finished?.info.data;
+        const earlierSteps = data("child.retry", role)?.previous_steps;
         const retryReason = !planner && start && data("harness.metrics", role)?.report_retry;
         const brief = planner ? undefined : plan?.[role]?.brief;
         const calls = tools.filter(
@@ -114,6 +116,12 @@ export function GroupHistory({ events, tools, api, run, revision, statusKind, se
             <div className="space-y-2 px-2 pb-3">
               {brief && <p className="whitespace-pre-wrap">{brief}</p>}
               {start?.harness && <p className="j-muted text-xs">Harness · {start.harness}</p>}
+              {!planner && start && typeof earlierSteps === "number" && Number.isInteger(earlierSteps) &&
+                earlierSteps >= 1 && earlierSteps <= 14 && (
+                  <p className="rounded-md bg-[var(--bg2)] p-2 text-xs leading-5">
+                    {tr("childRetryReadOnly", earlierSteps, 16 - earlierSteps)}
+                  </p>
+                )}
               {(retryReason === "missing" || retryReason === "invalid") && (
                 <p className="rounded-md bg-[var(--bg2)] p-2 text-xs leading-5">
                   {tr(retryReason === "missing" ? "reportRetryMissing" : "reportRetryInvalid")}

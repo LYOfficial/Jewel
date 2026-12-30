@@ -12,6 +12,7 @@ class EventKind(str, Enum):
     HARNESS_METRICS = "harness.metrics"
     GROUP_PLAN = "group.plan"
     CHILD_STARTED = "child.started"
+    CHILD_RETRY = "child.retry"
     CHILD_FINISHED = "child.finished"
     GROUP_CONFLICT = "group.conflict"
     ERROR = "error"

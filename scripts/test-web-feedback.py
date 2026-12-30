@@ -2215,8 +2215,13 @@ def check_group_history(page, directory, admin):
     def call(name, tokens=1, **args):
         return dict(tool=name, args=args, usage=dict(input_tokens=tokens, output_tokens=2))
 
+    attempts = dict(coder=0, tester=0)
+
     def model(*args, gateway_token, **kwargs):
         role = gateway_token
+        attempts[role] += 1
+        if role == 'tester' and attempts[role] == 1:
+            return MockModel([dict(text='private answer', usage=dict(input_tokens=1, output_tokens=2))])
         early = (dict(text='private answer', usage=dict(input_tokens=1, output_tokens=2)) if role == 'coder'
                  else call('report', summary='  ', risks=[], tests=[]))
         return MockModel([call('write', 10 if role == 'coder' else 20, path=paths[role], content=code[role]),
@@ -2230,6 +2235,7 @@ def check_group_history(page, directory, admin):
         run_group(dict(run_id=run, prompt=task['title'], harness='jewel-native@1', tester_harness='jewel-native@1',
                        model_url='local', model='fixture', gateway_token='planner', child_tokens={r: r for r in paths}),
                   root, planner, _schemas, events.append)
+    assert attempts == dict(coder=1, tester=2)
     reports = {e.data['role']: e.data for e in events if e.kind.value == 'child.finished'}
     assert all(git(root, 'show', reports[r]['patch_ref'] + ':' + p) == code[r].strip() for r, p in paths.items())
     # Replay the real parallel transcript and two Git worktrees in the disposable UI fixture.
@@ -2262,10 +2268,10 @@ def check_group_history(page, directory, admin):
     page.unroute(api.__globals__['base'] + '/api/v1/' + child_path)
     tree.get_by_role('button', name=messages['zh-CN']['retry'], exact=True).click()
     expect(tree.locator('[data-role=coder] summary')).to_contain_text(messages['zh-CN']['terms']['succeeded'])
-    expect(tree).to_contain_text(messages['zh-CN']['groupUsage'].format(36, 16))
+    expect(tree).to_contain_text(messages['zh-CN']['groupUsage'].format(37, 18))
     expect(tree).not_to_contain_text('private answer')
     expect(tree.locator('[data-role=planner] button')).to_have_count(2)
-    for role, width, tokens in [('coder', 1440, 12), ('tester', 390, 22)]:
+    for role, width, tokens in [('coder', 1440, 12), ('tester', 390, 23)]:
         if width == 390:
             page.set_viewport_size(dict(width=390, height=844))
             page.locator('.j-run-toggle').first.click()
@@ -2277,7 +2283,8 @@ def check_group_history(page, directory, admin):
         expect(child).to_contain_text('check dependencies' if role == 'coder' else 'test_ready')
         for lang, m in messages.items():
             page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
-            expect(child.get_by_text(m['roleUsage'].format(tokens, 6))).to_be_visible()
+            expect(child.get_by_text(m['roleUsage'].format(tokens, 6 if role == 'coder' else 8))).to_be_visible()
+            expect(child.get_by_text(m['childRetryReadOnly'].format(1, 15))).to_have_count(int(role == 'tester'))
             expect(child.get_by_text(m['reportRetryMissing' if role == 'coder' else 'reportRetryInvalid'])).to_be_visible()
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         child.evaluate('e => e.scrollIntoView({block:"center"})')

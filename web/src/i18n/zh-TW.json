@@ -644,6 +644,7 @@
   "groupPlan": "群組計劃",
   "planAndCombine": "拆分任務與整合變更",
   "roleUsage": "輸入 {0} / 輸出 {1} 詞元",
+  "childRetryReadOnly": "此角色用了 {0} 步，未嘗試變更檔案。同伴已完成，僅此角色重新開始，在原額度內最多還可用 {1} 步。",
   "reportRetryMissing": "修改後只傳回了文字。已在原額度內要求補交一次報告。",
   "reportRetryInvalid": "報告摘要為空或內容超出限制。已在原額度內要求補交一次報告。",
   "groupUsage": "本輪合計 · 輸入 {0} / 輸出 {1} 詞元",

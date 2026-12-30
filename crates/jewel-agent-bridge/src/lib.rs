@@ -61,6 +61,8 @@ pub enum Event {
         harness: String,
         base: String,
     },
+    #[serde(rename = "child.retry")]
+    ChildRetry { role: String, previous_steps: u32 },
     #[serde(rename = "child.finished")]
     ChildFinished {
         role: String,
@@ -201,6 +203,9 @@ pub struct Decoder {
 struct ChildProgress {
     paths: BTreeSet<String>,
     finished: bool,
+    calls: u32,
+    attempted_change: bool,
+    previous_steps: u32,
 }
 
 impl Decoder {
@@ -236,17 +241,18 @@ impl Decoder {
                     call_id,
                     args,
                 } if self.started && self.call.is_none() => {
-                    if let Some(children) = &self.children {
+                    if let Some(children) = &mut self.children {
                         let (role, id) = call_id
                             .as_deref()
                             .and_then(|id| id.split_once(':'))
                             .ok_or("missing child identity")?;
-                        if id.is_empty()
-                            || self.measured.contains_key(role)
-                            || children.get(role).is_none_or(|c| c.finished)
-                        {
+                        let child = children.get_mut(role).ok_or("inactive child")?;
+                        if id.is_empty() || self.measured.contains_key(role) || child.finished {
                             return Err("inactive child");
                         }
+                        child.calls += 1;
+                        child.attempted_change |=
+                            !matches!(name.as_str(), "read" | "glob" | "search" | "git" | "report");
                         if matches!(name.as_str(), "write" | "edit") {
                             let path = args
                                 .get("path")
@@ -306,8 +312,16 @@ impl Decoder {
                         None => matches!(role.as_str(), "planner" | "coder"),
                         Some(children) => children.get(role).is_some_and(|c| !c.finished),
                     };
+                    let previous_steps = self
+                        .children
+                        .as_ref()
+                        .and_then(|c| c.get(role))
+                        .map_or(0, |c| c.previous_steps);
+                    if *steps < previous_steps {
+                        return Err("missing child retry usage");
+                    }
                     if report_retry.is_some()
-                        && (*steps < 3
+                        && (*steps < previous_steps + 3
                             || self
                                 .children
                                 .as_ref()
@@ -346,6 +360,25 @@ impl Decoder {
                         return Err("duplicate child");
                     }
                 }
+                Event::ChildRetry {
+                    role,
+                    previous_steps,
+                } if self.call.is_none() && !self.conflict && (1..=14).contains(previous_steps) => {
+                    let children = self.children.as_mut().ok_or("missing plan")?;
+                    if !children.values().any(|child| child.finished) {
+                        return Err("missing successful peer");
+                    }
+                    let child = children.get_mut(role).ok_or("missing child")?;
+                    if child.finished
+                        || child.previous_steps != 0
+                        || child.attempted_change
+                        || child.calls > *previous_steps
+                        || self.measured.contains_key(role)
+                    {
+                        return Err("invalid child retry");
+                    }
+                    child.previous_steps = *previous_steps;
+                }
                 Event::ChildFinished {
                     role,
                     patch_ref,
@@ -364,6 +397,10 @@ impl Decoder {
                         .and_then(|c| c.get_mut(role))
                         .ok_or("missing child")?;
                     if child.finished
+                        || (child.previous_steps != 0
+                            && self.measured.get(role).is_none_or(|steps| {
+                                *steps < child.previous_steps + 2 || *steps < child.calls
+                            }))
                         || child.paths.len() != changed_files.len()
                         || child.paths != changed_files.iter().cloned().collect()
                     {
@@ -541,6 +578,96 @@ mod tests {
     }
 
     #[test]
+    fn child_retry_requires_one_read_only_child_and_a_finished_peer() {
+        let mut decoder = Decoder::default();
+        let mut push = |kind: &str, data: Value| {
+            decoder.push(
+                "r",
+                &(json!({"kind":kind,"run_id":"r","data":data}).to_string() + "\n"),
+                &[],
+            )
+        };
+        let metrics = |role: &str, steps: u32| {
+            json!({"role":role,"steps":steps,"harness":"minimal@1",
+            "tool_parse_failures":0,"edit_failures":0,"loops":0})
+        };
+        let usage = json!({"input_tokens":1,"output_tokens":2});
+        let finished = |role: &str| {
+            json!({"role":role,"summary":"edited","risks":[],"tests":[],
+            "changed_files":[role],"patch_ref":"a".repeat(40),"usage":usage})
+        };
+        let retry = json!({"role":"tester","previous_steps":2});
+        push("run.started", json!({"prompt":"test"})).unwrap();
+        assert!(push("child.retry", retry.clone()).is_err());
+        push("harness.metrics", metrics("planner", 2)).unwrap();
+        let assignment = json!({"brief":"task","files_hint":[]});
+        push(
+            "group.plan",
+            json!({"coder":assignment,"tester":assignment}),
+        )
+        .unwrap();
+        for role in ["coder", "tester"] {
+            push(
+                "child.started",
+                json!({"role":role,"harness":"minimal@1","base":"base"}),
+            )
+            .unwrap();
+        }
+        for (name, id) in [
+            ("read", "tester:1"),
+            ("report", "tester:2"),
+            ("write", "coder:1"),
+        ] {
+            push(
+                "tool.requested",
+                json!({"name":name,"call_id":id,"args":{"path":"coder"}}),
+            )
+            .unwrap();
+            push(
+                "tool.result",
+                json!({"name":name,"call_id":id,"result":"ok"}),
+            )
+            .unwrap();
+        }
+        assert!(push("child.retry", retry.clone()).is_err());
+        push("harness.metrics", metrics("coder", 2)).unwrap();
+        push("child.finished", finished("coder")).unwrap();
+        for (role, steps) in [
+            ("planner", 2),
+            ("coder", 2),
+            ("tester", 0),
+            ("tester", 1),
+            ("tester", 15),
+        ] {
+            assert!(push("child.retry", json!({"role":role,"previous_steps":steps})).is_err());
+        }
+        let event = push("child.retry", retry.clone()).unwrap();
+        assert_eq!(json!(event[0])["data"], retry);
+        assert!(push("child.retry", retry.clone()).is_err());
+        assert!(push("harness.metrics", metrics("tester", 1)).is_err());
+        push(
+            "tool.requested",
+            json!({"name":"write","call_id":"tester:retry:0","args":{"path":"tester"}}),
+        )
+        .unwrap();
+        push(
+            "tool.result",
+            json!({"name":"write","call_id":"tester:retry:0","result":"tester"}),
+        )
+        .unwrap();
+        assert!(push("child.finished", finished("tester")).is_err());
+        let mut too_short = metrics("tester", 4);
+        too_short["report_retry"] = json!("missing");
+        assert!(push("harness.metrics", too_short).is_err());
+        push("harness.metrics", metrics("tester", 4)).unwrap();
+        push("child.finished", finished("tester")).unwrap();
+        assert!(push("child.retry", retry).is_err());
+        assert!(push("run.finished", json!({"usage":usage,"steps":6})).is_err());
+        push("run.finished", json!({"usage":usage,"steps":8})).unwrap();
+        decoder.finish().unwrap();
+    }
+
+    #[test]
     fn child_reports_cannot_claim_sibling_edits_or_publish_early() {
         let mut decoder = Decoder::default();
         let mut push = |kind: &str, data: Value| {
@@ -580,6 +707,7 @@ mod tests {
         assert!(push("child.finished", report.clone()).is_err());
         report["changed_files"] = json!(["coder"]);
         push("child.finished", report).unwrap();
+        assert!(push("child.retry", json!({"role":"tester","previous_steps":1})).is_err());
         assert!(push("run.finished", json!({"steps":2,"usage":usage})).is_err());
     }
 

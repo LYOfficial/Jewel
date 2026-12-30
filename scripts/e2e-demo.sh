@@ -1080,10 +1080,16 @@ assert "test_contract.py" in f["plan.md"] and "contract.py" in f["plan.md"]
 events=[json.loads(line) for line in f["transcript.ndjson"].splitlines()]
 metrics={e["data"]["role"]:e["data"]["harness"] for e in events if e["kind"]=="harness.metrics"}
 assert metrics==dict(planner="jewel-native@1",coder="text-tools@1",tester="jewel-native@1"), metrics
-assert [e["kind"] for e in events if e["kind"].startswith("child.")]==["child.started"]*2+["child.finished"]*2
+children=[e for e in events if e["kind"].startswith("child.")]
+assert [e["kind"] for e in children]==["child.started"]*2+["child.finished","child.retry","child.finished"]
+assert children[3]["data"]==dict(role="tester",previous_steps=1)
+assert [e["data"]["role"] for e in children[2:]]==["coder","tester","tester"]
+assert {e["data"]["role"]:e["data"]["steps"] for e in events if e["kind"]=="harness.metrics"}==dict(planner=2,coder=2,tester=3)
 results=[e["data"] for e in events if e["kind"]=="child.finished"]
-assert len({r["patch_ref"] for r in results})==2 and all(r["usage"]["input_tokens"]>0 for r in results)
-assert json.loads(f["usage.json"])["input_tokens"]==6*23
+assert len({r["patch_ref"] for r in results})==2 and [r["usage"]["input_tokens"] for r in results]==[2*23,3*23]
+assert json.loads(f["usage.json"])["input_tokens"]==7*23
+assert events[-1]["kind"]=="run.finished" and events[-1]["data"]["steps"]==7
+print("Group retry: only tester restarted, both original budgets and successful coder patch retained")
 print("Parallel child reports:",results)'
 demo_git fetch -q "$git_url" "refs/heads/agent/$group_run_id"
 test "$(git -C "$demo_dir" rev-parse FETCH_HEAD)" = "$(printf '%s' "$group_change" | json_field '["source_oid"]')"
@@ -1207,8 +1213,10 @@ assert not {"agent.published","checkpoint.appended","run.finished"}.intersection
 paths=[e["data"]["paths"] for e in events if e.get("kind")=="group.conflict"]
 if sys.argv[1]=="conflicting changes":
     assert paths==[["contract.py"]] and kinds.count("child.finished")==2,(paths,kinds)
+    assert "child.retry" not in kinds,kinds
 else:
     assert not paths and kinds.count("child.finished")==1,kinds
+    assert [e["data"] for e in events if e.get("kind")=="child.retry"]==[dict(role="tester",previous_steps=1)]
 print("Group",sys.argv[1],"-> NeedsHuman, no publication",paths)' "$scenario"
   api_curl -fsS "$run_api/children" | python3 -c 'import json,sys
 assert {c["role"]:c["state"] for c in json.load(sys.stdin)["items"]}==dict(coder="NeedsHuman",tester="NeedsHuman")'

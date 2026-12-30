@@ -644,6 +644,7 @@
   "groupPlan": "Group plan",
   "planAndCombine": "Delegate work and combine changes",
   "roleUsage": "Input {0} / Output {1} tokens",
+  "childRetryReadOnly": "This role ended after {0} of 16 steps without trying to change any files. Its teammate finished. Only this role restarted, with at most {1} steps left in the original budget.",
   "reportRetryMissing": "The role replied with text after editing. One report was requested again within the original budget.",
   "reportRetryInvalid": "The report had an empty summary or exceeded a limit. One correction was requested within the original budget.",
   "groupUsage": "Attempt total · Input {0} / Output {1} tokens",

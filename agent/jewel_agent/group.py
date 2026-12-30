@@ -17,6 +17,15 @@ from .tools import WorkspaceTools
 
 
 ROLES = ('coder', 'tester')
+ROLE_STEPS = 16
+
+
+def retryable_exit(events, steps, reported):
+    # Every turn must be a known read-only operation or the final answer.
+    # Don't reset a truncation or format-repair allowance in a new context.
+    calls = [e.data['name'] for e in events if e.kind == Kind.TOOL_REQUESTED]
+    return (events[-1].kind == Kind.RUN_FINISHED and steps == len(calls) + int(not reported)
+            and steps <= ROLE_STEPS - 2 and set(calls) <= {'read', 'glob', 'search', 'git', 'report'})
 
 
 def git(root: Path, *args: str) -> str:
@@ -33,6 +42,7 @@ def run_group(task, root, planner, schemas, emit):
     deadline = time.monotonic() + min(task.get('max_seconds', 570), 570)
     lock = threading.Lock()
     plans = {}
+    deferred = {}
     usage = dict(input_tokens=0, output_tokens=0)
     steps = 0
 
@@ -40,15 +50,16 @@ def run_group(task, root, planner, schemas, emit):
         with lock:
             emit(AgentEvent(kind, run, data))
 
-    def drive(role, model, mapping, prompt, done, harness):
+    def drive(role, model, mapping, prompt, done, harness, previous=None):
         nonlocal steps
         pending = None
+        prefix = f'{role}:retry:' if previous else f'{role}:'
 
         def forward(event):
             nonlocal pending
             if event.kind not in (Kind.TOOL_REQUESTED, Kind.TOOL_RESULT):
                 return
-            event.data['call_id'] = f"{role}:{event.data['call_id']}"
+            event.data['call_id'] = prefix + str(event.data['call_id'])
             if event.kind == Kind.TOOL_REQUESTED:
                 pending = event
             else:
@@ -60,26 +71,40 @@ def run_group(task, root, planner, schemas, emit):
                 pending = None
 
         metrics = LoopMetrics()
+        defer = False
         try:
             events = run_loop(run, model, ToolPolicy.from_names(mapping), mapping, prompt,
                               codec=Codec(pinned_profile(harness), schemas(list(mapping))), metrics=metrics,
+                              max_steps=ROLE_STEPS - (previous.steps if previous else 0),
                               max_seconds=deadline - time.monotonic(), on_event=forward, complete=done,
                               require_report=role in ROLES)
+            # Only a normal, read-only conclusion can be retried. Reserve at
+            # least one turn for a change and another for the final report.
+            if (role in ROLES and previous is None and not metrics.edit_failures
+                    and not metrics.tool_parse_failures and retryable_exit(events, metrics.steps, done())):
+                with lock:
+                    deferred[role] = metrics, harness
+                defer = True
+                return None
         finally:
-            if metrics.steps:
+            if previous:
+                metrics.steps += previous.steps
+                metrics.input_tokens += previous.input_tokens
+                metrics.output_tokens += previous.output_tokens
+            if metrics.steps and not defer:
                 send(Kind.HARNESS_METRICS, **metrics.telemetry(role, harness))
         if not done():
             raise ValueError('missing structured result')
-        final = events[-1].data
+        spent = dict(input_tokens=metrics.input_tokens, output_tokens=metrics.output_tokens)
         with lock:
-            steps += final['steps']
+            steps += metrics.steps
             for key in usage:
-                usage[key] += final['usage'][key]
+                usage[key] += spent[key]
         edits = {request.data['args']['path'] for request, result in pairwise(events)
                  if request.kind == Kind.TOOL_REQUESTED and request.data['name'] in ('write', 'edit')
                  and result.kind == Kind.TOOL_RESULT and not (isinstance(result.data['result'], dict)
                                                             and 'error' in result.data['result'])}
-        return final['usage'], edits
+        return spent, edits
 
     def delegate(role, brief, files_hint):
         if role not in ROLES or role in plans or not brief.strip() or len(brief) > 2000 or len(files_hint) > 8:
@@ -103,8 +128,14 @@ def run_group(task, root, planner, schemas, emit):
     base = git(root, 'rev-parse', 'HEAD')
     paths = {}
 
-    def child(role):
+    def child(role, *, retry=False):
         path = paths[role]
+        if retry:
+            if (git(path, 'rev-parse', 'HEAD') != base
+                    or git(path, 'status', '--porcelain', '--untracked-files=all', '--ignored')):
+                raise ValueError('child workspace changed before retry')
+            if time.monotonic() >= deadline:
+                raise RuntimeError('agent wall-clock budget exhausted')
         harness = task['tester_harness'] if role == 'tester' else task['harness']
         model = HttpModel(task['model_url'], task['model'], gateway_token=tokens[role], run_id=run)
         result = {}
@@ -118,10 +149,21 @@ def run_group(task, root, planner, schemas, emit):
 
         mapping = WorkspaceTools(path).as_mapping()
         mapping['report'] = report
-        send(Kind.CHILD_STARTED, role=role, harness=harness, base=base)
         prompt = f'Role: {role}. Implement your assignment only, then call report with summary, risks and tests ' \
                  '(use [] for tests not run). Assignment:\n' + json.dumps(plans[role], ensure_ascii=False)
-        spent, edits = drive(role, model, mapping, prompt, lambda: bool(result), harness)
+        previous = None
+        if retry:
+            previous, _ = deferred.pop(role)
+            send(Kind.CHILD_RETRY, role=role, previous_steps=previous.steps)
+            prompt += ('\nThe previous attempt ended without a file change. Re-evaluate this assignment once '
+                       'from the same base. Stay within the original scope and safety policy. '
+                       'Do not invent unrelated changes to produce a patch.')
+        else:
+            send(Kind.CHILD_STARTED, role=role, harness=harness, base=base)
+        outcome = drive(role, model, mapping, prompt, lambda: bool(result), harness, previous)
+        if outcome is None:
+            return None
+        spent, edits = outcome
         if not 1 <= len(edits) <= 16:
             raise ValueError('expected a bounded nonempty patch')
         git(path, 'add', '--', *sorted(edits))
@@ -138,9 +180,20 @@ def run_group(task, root, planner, schemas, emit):
             path = root.parent / f'child-{role}'
             git(root, 'worktree', 'add', '--detach', str(path), base)
             paths[role] = path
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            jobs = [pool.submit(child, role) for role in ROLES]
-            patches = [job.result() for job in jobs]
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                jobs = [pool.submit(child, role) for role in ROLES]
+                patches = [job.result() for job in jobs]
+            # Both loops have stopped. Never replay an exception, a partial
+            # write, both roles or the successful peer's patch.
+            if len(deferred) == 2:
+                raise ValueError('both children returned without changes')
+            if deferred:
+                role = next(iter(deferred))
+                patches[ROLES.index(role)] = child(role, retry=True)
+        finally:
+            for role, (metrics, harness) in deferred.items():
+                send(Kind.HARNESS_METRICS, **metrics.telemetry(role, harness))
         if len(set().union(*(edits for _, edits in patches))) > 16:
             raise ValueError('combined patch exceeds publication limit')
         for patch, _ in patches:

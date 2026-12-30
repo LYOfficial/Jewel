@@ -159,8 +159,13 @@ def respond(messages):
         assert 'Parallel task' not in prompt
         conflict = not coder and 'Set VERSION to 2' in prompt
         if len(messages) == 2:
-            # Sequential child loops cannot pass this rendezvous.
-            parallel.wait()
+            retry = '\nThe previous attempt ended without a file change.' in prompt
+            if retry:
+                # Only the tester can restart, without replaying the coder.
+                assert not coder and not conflict
+            else:
+                # Sequential initial loops cannot pass this rendezvous.
+                parallel.wait()
             if coder:
                 return call('write', path='contract.py', content='VERSION = 1\n')
             if conflict:
@@ -168,6 +173,8 @@ def respond(messages):
             if 'Report without a patch.' in prompt:
                 return call('report', summary='No edits made', risks=[], tests=[])
             assert 'test_contract.py' in prompt
+            if not retry:
+                return {'role': 'assistant', 'content': 'Stopped before editing.'}
             return call('write', path='test_contract.py', content='from contract import VERSION\nassert VERSION == 1\n')
         path = json.loads(last['content'])['untrusted_data']
         assert path == ('contract.py' if coder or conflict else 'test_contract.py')

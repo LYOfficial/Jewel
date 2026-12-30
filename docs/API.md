@@ -1117,6 +1117,23 @@ Set `mode` to `group` on the Task. The Run reserves two free slots on a single w
 
 Follow `group.plan`, `child.started`, and `child.finished` for the assignments, pinned versions, changed files, risks, reported tests and usage. Tool IDs carry a role prefix. Child `patch_ref` values identify temporary worker commits; the combined `agent.published.source_oid` is the durable business commit. `Completed` means a child reported its patch; only joint publication marks the children `Succeeded`. On conflicting patches `group.conflict` lists the paths and the Run enters `NeedsHuman` without publishing partial results. Child reports are not platform test results.
 
+On updated workers, if one child concludes normally without trying to change
+a file and the other completes its patch, the first can restart once. This
+requires a clean worktree at the original commit and at least two of its 16
+steps remaining. Both initial loops must have exited. Tool errors, formatting
+repairs, truncation, ambiguous provider failures, two missing patches and
+merge conflicts are ineligible. A fresh conversation uses the same role,
+assignment, Harness, gateway token, time limit and remaining allowance. The
+planner and successful peer do not run again.
+
+A `child.retry` event such as `{"role":"tester","previous_steps":2}` marks
+the restart within the existing attempt. There is still only one
+`child.started` and at most one `child.finished` per role. New tool IDs
+start with `tester:retry:` or `coder:retry:`. The role's final
+`harness.metrics`, child usage and successful Run totals include both passes.
+The retry event alone does not imply success or publication. Update the
+controller before the workers so it recognizes the new event.
+
 After a successful edit, a child that returns plain text or submits an empty or oversized report can spend one remaining step on a report alone. This uses the original worktree, role token, deadline and 16-step ceiling. A second unsuccessful report, an attempt to run any other tool on that turn or a gateway failure stops the child. An optional `report_retry` field on that child's `harness.metrics` records `missing` or `invalid` when the extra turn was requested. It does not indicate success. Check `child.finished` and the Run outcome. Older records omit the field.
 
 Use the enclosing Run event's `sequence` (not its position in the checkpoint transcript) to request a read-only child snapshot. It returns `role`, `target_oid` (checkout base), `source_oid` (worker commit), `files` and `patch` with `Cache-Control: private, no-store`. The Run's permissions apply. Snapshots are separate from the combined PR diff, including when the group could not publish. They remain keyed to the original event after rework. The worker limits the complete UTF-8 Git output, including metadata, to 256 KiB. Older workers, binary or sensitive changes, oversized output and mismatched commit, parent or file lists can leave no snapshot (`404`). Never use a snapshot as approval or publication evidence.

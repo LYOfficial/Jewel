@@ -434,7 +434,7 @@ sha256sum jewel-node"#;
             let (mut reader, writer) = channel.split();
             let previous = expected
                 .map(|s| format!("resume-v1:{s}"))
-                .unwrap_or_default();
+                .unwrap_or_else(|| "create-v1".to_owned());
             writer
                 .data_bytes(Bytes::from(format!(
                     "{digest}\n{previous}\n{}\n",
@@ -448,9 +448,8 @@ sha256sum jewel-node"#;
                 if first == b"ready\n" {
                     return Ok(0);
                 }
-                let offset = expected
-                    .and_then(|_| resume_offset(&first, &binary))
-                    .ok_or(SshClientError::ResponseMismatch)?;
+                let offset =
+                    resume_offset(&first, &binary).ok_or(SshClientError::ResponseMismatch)?;
                 writer
                     .data_bytes(Bytes::from(format!("{offset}\n")))
                     .await?;

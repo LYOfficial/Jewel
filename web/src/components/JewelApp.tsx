@@ -299,7 +299,7 @@ function useJobHistory(api: Api, run: Run, initial: string) {
 }
 export type Server = {
   permissions?: Grant;
-  node_upload?: { updating: boolean; received: number; total: number; elapsed_seconds: number };
+  node_upload?: { updating: boolean; reused?: number; received: number; total: number; elapsed_seconds: number };
   id: string;
   name: string;
   host: string;

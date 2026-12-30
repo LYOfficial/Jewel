@@ -59,6 +59,15 @@ flock -n 9 || exit 75
 resume=0
 offset=0
 case "$expected" in
+    create-v1)
+        case "$digest" in *[!0123456789abcdef]*) exit 74 ;; esac
+        case "$size" in 0*|*[!0123456789]*) exit 74 ;; esac
+        test "${#digest}" -eq 64 || exit 74
+        # A resumable first install has no prior executable. Never turn
+        # an existing file (including a dangling link) into an update.
+        expected=
+        resume=1
+        ;;
     resume-v1:*|offline-v1:*)
         expected=${expected#*:}
         case "$digest$expected" in *[!0123456789abcdef]*) exit 74 ;; esac
@@ -68,6 +77,13 @@ case "$expected" in
         if test "$offline" = 0; then resume=1; fi
         ;;
 esac
+target_unchanged() {
+    if test -z "$expected"; then
+        test ! -e jewel-node && test ! -L jewel-node
+    else
+        matches jewel-node "$expected"
+    fi
+}
 # One upload slot per locked bin directory. Pin the candidate outside the
 # slot before accepting any bytes. A later installer can reclaim it even
 # after SIGKILL, without guessing ownership from a name or timestamp.
@@ -142,7 +158,10 @@ negotiate() {
         IFS= read -r choice
         case "$choice" in 0|"$1") printf "%s" "$choice" ;; *) exit 1 ;; esac
     ' sh "$offset") || exit 80
-    matches jewel-node "$expected" || exit 75
+    if ! target_unchanged; then
+        if test -z "$expected"; then exit 73; fi
+        exit 75
+    fi
     if test "$choice" = 0; then
         offset=0
     else
@@ -206,7 +225,7 @@ writing() {
 finish() {
     if test "$resume" = 1 || test "$offline" = 1; then
         writing || return 1
-        if test "$receiving" = 1 && partial "$size" && matches jewel-node "$expected"; then return 0; fi
+        if test "$receiving" = 1 && partial "$size" && target_unchanged; then return 0; fi
     fi
     cleanup
 }

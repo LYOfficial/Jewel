@@ -236,13 +236,58 @@ exec /usr/bin/timeout "$@"
             assert not binary.exists() and not slot.exists() and not pin.exists()
     timer.unlink()
     print('Node install: stalled next block and missing final EOF release the lock and staging slot OK')
+    block = 262144
+    target = old + b'#' * (block - len(old)) + b'a' * block + b'b' * block
+
+    def create(code, payload=b'', *, prefix=b'', choose=None, competing=False):
+        header = f'{sha(target)}\ncreate-v1\n{len(target)}\n'.encode()
+        with subprocess.Popen(['sh', '-c', script], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+            p.stdin.write(header)
+            p.stdin.flush()
+            if prefix:
+                assert p.stdout.readline() == f'resume {len(prefix)} {sha(prefix)}\n'.encode()
+                if competing:
+                    binary.write_bytes(old)
+                p.stdin.write(f'{len(prefix) if choose is None else choose}\n'.encode())
+                p.stdin.flush()
+            if code == 73:
+                assert p.communicate(timeout=15)[0] == b''
+                assert binary.is_symlink() or binary.read_bytes() == old
+            else:
+                assert p.stdout.readline() == b'ready\n'
+                offset = len(prefix) if choose is None else choose
+                assert not binary.exists() and stage.samefile(pin) and stage.read_bytes() == target[:offset]
+                count = min((len(target) - offset - 1) // block, len(payload) // block)
+                assert p.communicate(payload, timeout=15)[0] == b'.' * count
+            assert p.returncode == code, (p.returncode, code)
+        if code == 0:
+            assert binary.read_bytes() == target and binary.stat().st_mode & 0o7777 == 0o700
+            assert binary.stat().st_nlink == 1 and not backup.exists() and not slot.exists() and not pin.exists()
+            binary.unlink()
+
+    create(80, target[:block-1])
+    assert not binary.exists() and not slot.exists() and not pin.exists()
+    create(80, target[:block+17])
+    assert stage.samefile(pin) and stage.stat().st_mode & 0o7777 == 0o600
+    saved = stage.stat().st_ino
+    binary.symlink_to('missing')
+    create(73)
+    assert binary.is_symlink() and stage.stat().st_ino == saved
+    binary.unlink()
+    create(73, prefix=target[:block], competing=True)
+    assert stage.stat().st_ino == saved and stage.read_bytes() == target[:block+17]
+    binary.unlink()
+    create(80, target[block:2*block+9], prefix=target[:block])
+    assert not binary.exists() and stage.read_bytes() == target[:2*block+9]
+    create(0, target[2*block:], prefix=target[:2*block])
+    create(80, b'z' * block)
+    create(0, target, prefix=b'z' * block, choose=0)
+    print('Node install: repeated first-install resume, mismatched prefix reset, concurrent create and symlink refusal OK')
     install(old, 0, None)
     original = binary.stat().st_ino
     install(old, 73, None, admitted=False)
     assert binary.stat().st_ino == original and not slot.exists() and not pin.exists()
 
-    block = 262144
-    target = old + b'#' * (block - len(old)) + b'a' * block + b'b' * block
     previous_digest = sha(old)
 
     def header(expected=previous_digest):

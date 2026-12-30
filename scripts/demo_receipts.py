@@ -40,6 +40,7 @@ FIELDS = {
     **{k: '[0-9]{1,10}' for k in ('manifests', 'confirmed', 'total', 'resumed_at', 'wait_ms')},
 }
 PREFIX = 'Release diagnostic: '
+NODE_CREATE_OK = 'SSH first install: interrupted at 262161, no executable, reused 262144, published and cleaned OK'
 NODE_RESUME_OK = 'SSH node resume: interrupted at 262161, old node intact, read-only check matched 262144, reused 262144, published and cleaned OK'
 NODE_OFFLINE_OK = 'SSH node offline: private copy, under 1 MiB received, backup, reprobe, replay refusal and cleanup OK'
 TMPFS_OK = 'Job tmpfs: 64 MiB cumulative ENOSPC, concurrent isolation, reuse and cleanup OK'
@@ -183,7 +184,7 @@ print(json.dumps(dict(journal=j.get('state'), failure=j.get('failure_phase'),
 def guest(image):
     steps = re.findall(r'^echo "(\[[0-9]+/16\] [^"]+)"$', Path(__file__).with_name('e2e-demo.sh').read_text(), re.M)
     step = probes = 0
-    node_resumed = offline = tmpfs = False
+    node_created = node_resumed = offline = tmpfs = False
     sources = set()
     slot = artifact_quota = preview = region = workspace = history = sites = workers = False
     verified = passed = resumed = recovered = replayed = pulled = switched = proxied = failed = False
@@ -199,8 +200,12 @@ def guest(image):
             sources.add(service)
         elif line == 'Verified controller image: ' + image:
             verified = True
+        elif line == NODE_CREATE_OK:
+            if node_created or step != 3 or slot:
+                failed = True
+            node_created = True
         elif line == NODE_RESUME_OK:
-            if node_resumed or step != 3 or slot:
+            if node_resumed or step != 3 or not node_created or slot:
                 failed = True
             node_resumed = True
         elif line == NODE_OFFLINE_OK:

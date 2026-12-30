@@ -2178,7 +2178,13 @@ or digest mismatch can leave the count unavailable. Do not infer a zero count
 or use an earlier audit event as a substitute. Recheck the connection before
 confirming an update; the actual number reused can change.
 
-Only updates can resume. An interrupted transfer can leave one private,
+**First installations and updates can resume.** After an interrupted first
+installation, check capabilities. If the program is missing, verify the host
+fingerprint and confirm installation again. A file or symlink at the target
+blocks the creation. For an existing installation use the update flow above.
+No retry starts automatically.
+
+An interrupted transfer can leave one private,
 non-executable candidate under the SSH account, smaller than the executable
 (64 MiB maximum). On a newly confirmed update, Jewel checks the installed
 version under lock. It compares the SHA-256 of the complete 256 KiB blocks
@@ -2190,12 +2196,14 @@ the 1 GiB reserve. Progress includes the verified prefix. Every update still
 requires the full executable digest and health checks. A partial file may
 be unavailable after an interruption, especially with older controllers.
 
-For a completed update attempt, an authorized operator can inspect the
-`server.update_node` result in a read-only audit snapshot. Match the server,
+During a transfer, the server card shows the verified bytes reused from the
+previous attempt as part of the confirmed total. After an attempt, an
+authorized operator can inspect the `server.install_node` or `server.update_node`
+result in a read-only audit snapshot. Match the server,
 actor, time and both digests to the `started` event. `reused_bytes` counts
 the verified prefix after the receiver confirms readiness. `confirmed_bytes`
 includes that prefix and subsequent block acknowledgements. It reaches
-`total_bytes` only on publication (`updated`), before the capability probe.
+`total_bytes` only on publication (`installed` or `updated`), before the capability probe.
 For example, 262144 reused and 524288 confirmed means one more 256 KiB block
 was acknowledged. These counts cannot tell you how much data survived a
 disconnect. Missing counts (older records or failures before transfer) mean
@@ -2203,7 +2211,10 @@ unknown. The web audit search exposes metadata only. If the outcome is
 unclear, recheck the installed digest before considering another update.
 
 In step 3 of the disposable Compose demo, the worker deliberately stops
-receiving after one full block plus 17 bytes. The test checks the failed
+receiving after one full block plus 17 bytes during first installation and
+again during an update. `SSH first install:` requires an absent executable,
+a retained private partial file, 262144 bytes reused on reconfirmation,
+successful publication and cleanup. The update test checks the failed
 receipt and unchanged executable, checks both digests and the reported byte
 counts, and compares the file metadata and contents across the check before
 confirming another update. `SSH node resume:` records a 262161-byte partial file and a

@@ -128,13 +128,14 @@ def check_prefix(admin, password, extra, listener, pool, db, host, key, path):
     print('Controller prefix check: matching blocks, omitted hints, invalid replies, logout and audit OK')
 
 
-def updates(admin, listener, pool, db, host, key, path):
+def uploads(admin, listener, pool, db, host, key, path, *, initial):
     # The peer never executes INSTALL. Check the exact SSH payload, progress
     # and audit independently of the Linux receiver tests.
-    old = '1' * 64
+    old = None if initial else '1' * 64
     expected = []
     last_data = None
-    route = path + '/node-update'
+    route = path + ('/install-node' if initial else '/node-update')
+    event = 'server.install_node' if initial else 'server.update_node'
     for mode, tail, status, outcome in [
             ('refuse', 1, 507, 'node_storage_full'), ('oversize', 1, 502, 'node_install_failed'),
             ('repeat', 1, 502, 'node_install_failed'), ('extra', 1, 502, 'node_install_failed'),
@@ -147,14 +148,21 @@ def updates(admin, listener, pool, db, host, key, path):
             (Path(api.__globals__['JEWEL']).parent / 'jewel-node-x86_64').write_bytes(data)
             last_data = data
         digest = sha256(data).hexdigest()
-        request = dict(action='apply', confirm=True, installed_sha256=old, bundled_sha256=digest)
+        request = dict(confirm=True)
+        if initial:
+            if status == 200:
+                outcome = 'installed'
+        else:
+            request.update(action='apply', installed_sha256=old, bundled_sha256=digest)
         with ExitStack() as stack:
             future = pool.submit(api, route, request, admin, status)
             conn = Connection(stack, listener, host, key=key)
             inspect(stack, conn, b'uname -s && uname -m', b'Linux\nx86_64\n')
-            inspect(stack, conn, b'sha256sum jewel-node', old.encode() + b'  jewel-node\n')
+            if not initial:
+                inspect(stack, conn, b'sha256sum jewel-node', old.encode() + b'  jewel-node\n')
             channel, stream = conn.channel(stack)
-            header = f'{digest}\nresume-v1:{old}\n{len(data)}\n'.encode()
+            policy = 'create-v1' if initial else f'resume-v1:{old}'
+            header = f'{digest}\n{policy}\n{len(data)}\n'.encode()
             assert stream.read(len(header)) == header and conn.commands[-1] == INSTALL
             prefix = '0' * 64 if mode == 'mismatch' else sha256(data[:BLOCK]).hexdigest()
             offer = f'resume {BLOCK} {prefix}\n'.encode()
@@ -191,7 +199,8 @@ def updates(admin, listener, pool, db, host, key, path):
                     if at == offset:
                         row, = api('servers', token=admin)['items']
                         progress = row['node_upload']
-                        assert progress['updating'] and progress['received'] == offset and progress['total'] == len(data)
+                        assert progress['updating'] is not initial
+                        assert progress['reused'] == progress['received'] == offset and progress['total'] == len(data)
                     if at + BLOCK < len(data):
                         channel.sendall(b'.')
                 assert not stream.read(1)
@@ -202,27 +211,27 @@ def updates(admin, listener, pool, db, host, key, path):
             else:
                 assert future.result()['error'] == outcome
                 assert not stream.read(1)
-            assert len(conn.commands) == 3
+            assert len(conn.commands) == (2 if initial else 3)
             expected.append((mode, outcome, digest, len(data)))
     peer['quiet'](listener)
-    rows = db.execute("SELECT event FROM audit_log WHERE json_extract(event,'$.event')='server.update_node' ORDER BY id")
+    rows = db.execute("SELECT event FROM audit_log WHERE json_extract(event,'$.event')=? ORDER BY id", (event,))
     events = [json.loads(event) for event, in rows]
     assert len(events) == 3 * len(expected)
-    common = dict(event='server.update_node', server_id=path.split('/')[-1], actor=events[0]['actor'])
+    common = dict(event=event, server_id=path.split('/')[-1], actor=events[0]['actor'])
     for i, (mode, outcome, digest, total) in enumerate(expected):
         checking, started, terminal = events[3*i:3*i + 3]
         assert checking == dict(common, outcome='checking_platform', arch=None, sha256=None, previous_sha256=None), mode
         bundled = dict(common, arch='x86_64', sha256=digest, previous_sha256=old)
         assert started == dict(bundled, outcome='started'), mode
         reused = BLOCK if mode in ('resume', 'resume_cut') else 0
-        confirmed = total if outcome == 'updated' else 0
+        confirmed = total if outcome in ('updated', 'installed') else 0
         if mode in ('cut', 'resume_cut'):
             confirmed = BLOCK
         counts = dict(reused_bytes=reused, confirmed_bytes=confirmed, total_bytes=total)
         assert terminal == dict(bundled, outcome=outcome, **counts), (mode, total)
         assert all(type(terminal[key]) is int for key in counts), (mode, total)
     assert 'node_upload' not in api('servers', token=admin)['items'][0]
-    print('Controller resume: interrupted window, SSH suffix, five boundaries, reset, progress, refusal, invalid replies and byte audit OK')
+    print(event, 'interrupted window, SSH suffix, five boundaries, reset, progress, refusal, invalid replies and byte audit OK')
 
 
 def offline_updates(admin, password, extra, listener, pool, db, host, key, path):
@@ -422,7 +431,8 @@ def exercise(admin, password, extra, listener, pool, db):
         for item in ('checking_platform', 'started', outcome)]
     print('Worker SSH: root, strict identity, legacy, digest, concurrent denial, logout, failure reprobe and audit OK')
     check_prefix(admin, password, extra, listener, pool, db, host, key, path)
-    updates(admin, listener, pool, db, host, key, path)
+    for initial in (True, False):
+        uploads(admin, listener, pool, db, host, key, path, initial=initial)
 
 
 def remove_binary(path):

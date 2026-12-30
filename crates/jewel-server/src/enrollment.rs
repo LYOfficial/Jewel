@@ -823,7 +823,7 @@ async fn publish_node(
                         |prefix, received| {
                             reused = prefix;
                             confirmed = received;
-                            guard.received(received);
+                            guard.received(prefix, received);
                         },
                     )
                     .await
@@ -842,7 +842,7 @@ async fn publish_node(
             };
             let mut result =
                 audit_event(code, Some(arch.name()), Some(&digest), previous.as_deref());
-            if previous.is_some() && !offline {
+            if !offline {
                 // The last block has no separate acknowledgement. Only successful
                 // publication confirms it; the capability probe comes afterwards.
                 if status == StatusCode::OK {
@@ -865,7 +865,7 @@ async fn publish_node(
                 return Err(error(status, code));
             }
             if !offline {
-                guard.received(total);
+                guard.received(reused, total);
             }
             let result = probes::run(&store, guard, Some(&operator)).await;
             if offline {

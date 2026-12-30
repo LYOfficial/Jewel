@@ -10,6 +10,7 @@ use tokio::time::{timeout_at, Instant as Clock};
 struct Upload {
     updating: bool,
     started: Instant,
+    reused: usize,
     received: usize,
     total: usize,
 }
@@ -33,15 +34,17 @@ impl Guard {
             Some(Upload {
                 updating,
                 started: Instant::now(),
+                reused: 0,
                 received: 0,
                 total,
             }),
         );
     }
 
-    pub(super) fn received(&self, bytes: usize) {
+    pub(super) fn received(&self, prefix: usize, bytes: usize) {
         if let Some(Some(upload)) = ACTIVE.lock().unwrap().get_mut(&self.0) {
             upload.received = bytes.min(upload.total);
+            upload.reused = prefix.min(upload.received);
         }
     }
 }
@@ -58,6 +61,8 @@ pub(super) struct ServerView {
 #[derive(Serialize, utoipa::ToSchema)]
 struct NodeUpload {
     updating: bool,
+    /// Verified prefix included in received, after the receiver accepted it.
+    reused: usize,
     /// Confirmed bytes. A full transfer can still be awaiting a probe.
     received: usize,
     total: usize,
@@ -77,6 +82,7 @@ pub(super) fn server_rows(servers: Vec<jewel_store::ServerRecord>, admin: bool) 
                 id.clone(),
                 NodeUpload {
                     updating: u.updating,
+                    reused: u.reused,
                     received: u.received,
                     total: u.total,
                     elapsed_seconds: u.started.elapsed().as_secs(),
@@ -126,13 +132,21 @@ fn upload_visibility_follows_management_and_guard_lifetime() {
     let guard = Guard::acquire(&server.id).unwrap();
     assert!(view(true, false).get("node_upload").is_none());
     guard.uploading(true, 600000);
-    guard.received(262144);
+    guard.received(262144, 524288);
     assert!(Guard::acquire(&server.id).is_none());
     assert!(view(false, false).get("node_upload").is_none());
     for row in [view(true, false), view(false, true)] {
-        assert_eq!(row["node_upload"]["received"], 262144);
+        assert_eq!(row["node_upload"]["reused"], 262144);
+        assert_eq!(row["node_upload"]["received"], 524288);
         assert_eq!(row["node_upload"]["updating"], true);
     }
+    guard.uploading(false, 600000);
+    assert_eq!(view(true, false)["node_upload"]["reused"], 0);
+    guard.received(262144, 262144);
+    let first_install = view(false, true);
+    assert_eq!(first_install["node_upload"]["updating"], false);
+    assert_eq!(first_install["node_upload"]["reused"], 262144);
+    assert!(view(false, false).get("node_upload").is_none());
     drop(guard);
     assert!(view(false, true).get("node_upload").is_none());
 }

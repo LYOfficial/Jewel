@@ -10,17 +10,12 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from demo_receipts import NODE_OFFLINE_OK, NODE_RESUME_OK
+from demo_receipts import NODE_CREATE_OK, NODE_OFFLINE_OK, NODE_RESUME_OK
 from remote_contract import RemoteContract, SSH
 
 
-def resume_update(compose, post, host, update, apply, current, size, inode, backup):
-    # Only the trailing "demo" differs. Interrupt the actual receiver on the
-    # disposable worker and compare its partial file to the controller bundle.
-    assert host == 'sshd-worker' and size > 3 * 262144
-    prefix, partial = compose('jewel', 'sh', '-ec', '''
-        for n in 262144 262161; do head -c "$n" /usr/local/bin/jewel-node | sha256sum; done
-    ''').splitlines()
+def interrupt_upload(compose, post, host, route, request):
+    assert host == 'sshd-worker'
     wrapper = '/usr/local/bin/head'
     install = 'set -C; cat > "$1"; chmod 755 "$1"'
     compose(host, 'sh', '-ec', install, 'sh', wrapper, data='''#!/bin/sh
@@ -39,11 +34,23 @@ fi
 exec /usr/bin/head "$@"
 ''')
     try:
-        failure = post(update, apply, 502, receipt=True)
+        failure = post(route, request, 502, receipt=True)
         assert failure == {'error': 'node_upload_incomplete'}
         compose(host, 'test', '-f', '/home/jewel/.resume-cut')
     finally:
         compose(host, 'rm', '-f', wrapper, '/home/jewel/.resume-cut')
+
+
+def resume_update(compose, post, host, update, apply, current, size, inode, backup):
+    # Only the trailing "demo" differs. Interrupt the actual receiver on the
+    # disposable worker and compare its partial file to the controller bundle.
+    assert host == 'sshd-worker' and size > 3 * 262144
+    prefix, partial = compose('jewel', 'sh', '-ec', '''
+        for n in 262144 262161; do head -c "$n" /usr/local/bin/jewel-node | sha256sum; done
+    ''').splitlines()
+    wrapper = '/usr/local/bin/head'
+    install = 'set -C; cat > "$1"; chmod 755 "$1"'
+    interrupt_upload(compose, post, host, update, apply)
 
     def retained():
         return compose(host, 'sh', '-ec', '''
@@ -202,7 +209,7 @@ def main(base, role, name, fingerprint):
                         (server_id, progress), = uploads
                         assert server_id == path.split('/')[1]
                         assert progress['updating'] is False and progress['elapsed_seconds'] >= 9
-                        assert progress['received'] == 262144 < progress['total']
+                        assert progress['reused'] == progress['received'] == 262144 < progress['total']
                 envelope = json.load(response)
                 contract.check(path.rsplit('/', 1)[-1], body, response.status, envelope)
                 assert envelope['status'] == expected, (role, envelope['status'], envelope['body'].get('error'))
@@ -448,6 +455,14 @@ fi
     def received():
         return int(compose(host, 'cat', '/sys/class/net/eth0/statistics/rx_bytes'))
 
+    if role == 'worker':
+        interrupt_upload(compose, post, host, install, dict(confirm=True))
+        compose(host, 'sh', '-ec', '''
+            cd /home/jewel/.jewel/bin
+            test ! -e jewel-node && test ! -L jewel-node || exit 1
+            test "$(stat -c '%U:%a:%h:%s' .jewel-upload-v1)" = jewel:600:2:262161
+            test .jewel-upload-v1 -ef .jewel-node.stage-v1/candidate
+        ''')
     before_upload = received() if role != 'deploy' else None
     if role == 'worker':
         # Pause after one confirmed block, past the handshake deadline. The
@@ -459,6 +474,11 @@ fi
         try:
             probe = post(install, dict(confirm=True), 200, receipt=True)
             compose(host, 'test', '-e', '/home/jewel/.stalled')
+            compose(host, 'sh', '-ec', '''
+                cd /home/jewel/.jewel/bin
+                test ! -e .jewel-node.stage-v1 && test ! -L .jewel-node.stage-v1 || exit 1
+                test ! -e .jewel-upload-v1 && test ! -L .jewel-upload-v1
+            ''')
             print('SSH node upload survived a 17s reader stall OK', file=sys.stderr)
         finally:
             compose(host, 'unlink', wrapper)
@@ -470,6 +490,8 @@ fi
         assert (0 < wire < size if role == 'worker' else wire >= size), (role, wire, size)
         print(role, 'SSH installation: received', wire, 'bytes for', size, 'byte node', file=sys.stderr)
     assert probe['server']['status'] == 'ready' and probe['node']['version'] and probe['node']['git']
+    if role == 'worker':
+        print(NODE_CREATE_OK, file=sys.stderr)
     info = probe['node']
     assert info['os'] == 'linux' and info['arch'] == compose(host, 'uname', '-m').strip()
     assert info['agent_runtime'] is True

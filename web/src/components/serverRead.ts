@@ -109,6 +109,11 @@ function validRow(row: Server) {
         count(upload.total) &&
         upload.total > 0 &&
         count(upload.received) &&
+        (upload.reused === undefined ||
+          (count(upload.reused) &&
+            upload.reused % 262144 === 0 &&
+            upload.reused < upload.total &&
+            upload.reused <= upload.received)) &&
         upload.received <= upload.total))
   );
 }

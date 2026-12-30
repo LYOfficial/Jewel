@@ -238,7 +238,7 @@ function WorkerChecks({ server, expanded }: { server: Server; expanded: boolean 
 
 function UploadProgress({ upload }: { upload: NonNullable<Server["node_upload"]> }) {
   const { tr, locale } = useLanguage();
-  const { received, total, elapsed_seconds: elapsed } = upload;
+  const { received, reused, total, elapsed_seconds: elapsed } = upload;
   const label = tr(upload.updating ? "nodeUpdating" : "nodeInstalling");
   return (
     <div className="space-y-2 rounded-lg bg-[var(--bg2)] p-3 text-xs tabular-nums">
@@ -255,6 +255,7 @@ function UploadProgress({ upload }: { upload: NonNullable<Server["node_upload"]>
       <p>
         {tr("nodeReceived", tr("handoffBytes", received.toLocaleString(locale), total.toLocaleString(locale)), elapsed)}
       </p>
+      {!!reused && <p className="j-muted">{tr("nodeReused", reused.toLocaleString(locale))}</p>}
     </div>
   );
 }

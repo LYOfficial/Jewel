@@ -644,12 +644,15 @@ and bundled digests bind confirmation. The receiver negotiates again under lock.
 
 While an admitted upload is active, `GET /api/v1/servers` and the `servers`
 array in `/api/v1/bootstrap` include `node_upload` for the host manager and
-superadmin. Example: `{"updating":false,"received":262144,"total":9666104,"elapsed_seconds":39}`.
-Byte counts refer to the original executable, not compressed traffic. Intermediate
-counts acknowledge complete 256 KiB blocks at the receiver. A new confirmed
-update can start with a nonzero count after both sides verify a retained prefix
-against the current bundled executable. An interrupted upload never triggers
-another apply. Check capabilities and compare both digests again before retrying.
+superadmin. A resumed first installation can show
+`{"updating":false,"reused":262144,"received":524288,"total":9666104,"elapsed_seconds":39}`.
+All byte counts use the original executable size. `received` includes `reused`,
+the verified prefix accepted at the start of this transfer. Older controllers
+can omit `reused`. Intermediate counts acknowledge complete 256 KiB blocks.
+After interruption, check capabilities first. For updates, compare both digests
+again. A new confirmation is required for every attempt. A first installation
+always refuses an existing target, including a symlink. The controller and
+receiver verify the retained prefix against the current bundle before reusing it.
 There is no client-supplied offset, file or prefix digest. `received == total`
 means publication succeeded and probing is in progress. The field is absent
 after completion or process restart; absence alone does not imply success.

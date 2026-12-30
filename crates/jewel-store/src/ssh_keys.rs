@@ -2,89 +2,6 @@
 use super::{admin_session, human_session, MasterKey, SqlitePool, Store, StoreError};
 use serde::Serialize;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::with_request_actor;
-
-    #[tokio::test]
-    async fn vault_is_owner_bound_and_rejects_swapped_ciphertext() -> Result<(), StoreError> {
-        let path = std::env::temp_dir().join(format!("jewel-keys-{}.db", uuid::Uuid::now_v7()));
-        let store = Store::connect(&path).await?;
-        let master = MasterKey::generate();
-        for user in ["alice", "bob"] {
-            store
-                .create_user(
-                    user,
-                    &crate::CreateUserInput {
-                        username: user,
-                        display_name: user,
-                        kind: "human",
-                    },
-                )
-                .await?;
-        }
-        sqlx::raw_sql("UPDATE users SET is_superadmin=1;
-            INSERT INTO auth_accounts(user_id,password_hash,must_change_password) SELECT id,'test',0 FROM users;")
-            .execute(store.pool()).await?;
-        let alice = store.issue_password_session("alice", "test").await?;
-        let bob = store.issue_password_session("bob", "test").await?;
-        let save = |session| {
-            store.save_personal_key(session, "first", "fp", "pub", b"private-material", &master)
-        };
-        let a = with_request_actor("alice".into(), save(&alice)).await?;
-        assert!(matches!(
-            with_request_actor("bob".into(), store.personal_key(&alice, &a.id, &master)).await,
-            Err(StoreError::Forbidden)
-        ));
-        assert!(with_request_actor("bob".into(), store.personal_keys(&bob))
-            .await?
-            .is_empty());
-        assert!(matches!(
-            with_request_actor("bob".into(), store.personal_key(&bob, &a.id, &master)).await,
-            Err(StoreError::NotFound)
-        ));
-        assert!(matches!(
-            with_request_actor("bob".into(), store.remove_personal_key(&bob, &a.id)).await,
-            Err(StoreError::NotFound)
-        ));
-        let b = with_request_actor("bob".into(), save(&bob)).await?;
-        store.pool.close().await;
-        let store = Store::connect(&path).await?;
-        assert_eq!(
-            with_request_actor("alice".into(), store.personal_key(&alice, &a.id, &master)).await?,
-            b"private-material"
-        );
-        sqlx::query("UPDATE personal_ssh_keys SET ciphertext=(SELECT ciphertext FROM personal_ssh_keys WHERE id=?) WHERE id=?").bind(&a.id).bind(&b.id).execute(store.pool()).await?;
-        assert!(matches!(
-            with_request_actor("bob".into(), store.personal_key(&bob, &b.id, &master)).await,
-            Err(StoreError::Encryption)
-        ));
-        with_request_actor("alice".into(), store.remove_personal_key(&alice, &a.id)).await?;
-        assert!(matches!(
-            with_request_actor("alice".into(), store.personal_key(&alice, &a.id, &master)).await,
-            Err(StoreError::NotFound)
-        ));
-        for sql in [
-            "UPDATE auth_accounts SET must_change_password=1 WHERE user_id='alice'",
-            "UPDATE auth_accounts SET must_change_password=0; UPDATE auth_sessions SET expires_at=CURRENT_TIMESTAMP WHERE user_id='alice'",
-        ] {
-            sqlx::raw_sql(sql).execute(store.pool()).await?;
-            assert!(matches!(
-                with_request_actor(
-                    "alice".into(),
-                    store.save_personal_key(&alice, "first", "fp", "pub", b"private-material", &master),
-                )
-                .await,
-                Err(StoreError::Forbidden)
-            ));
-        }
-        store.pool.close().await;
-        crate::remove_fixture_files(path);
-        Ok(())
-    }
-}
-
 pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS personal_ssh_keys (
@@ -180,6 +97,89 @@ impl Store {
         sqlx::query("INSERT INTO audit_log(event) VALUES(json_object('kind','ssh.key.remove','actor',?,'key_id',?))")
             .bind(user).bind(id).execute(&mut *tx).await?;
         tx.commit().await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::with_request_actor;
+
+    #[tokio::test]
+    async fn vault_is_owner_bound_and_rejects_swapped_ciphertext() -> Result<(), StoreError> {
+        let path = std::env::temp_dir().join(format!("jewel-keys-{}.db", uuid::Uuid::now_v7()));
+        let store = Store::connect(&path).await?;
+        let master = MasterKey::generate();
+        for user in ["alice", "bob"] {
+            store
+                .create_user(
+                    user,
+                    &crate::CreateUserInput {
+                        username: user,
+                        display_name: user,
+                        kind: "human",
+                    },
+                )
+                .await?;
+        }
+        sqlx::raw_sql("UPDATE users SET is_superadmin=1;
+            INSERT INTO auth_accounts(user_id,password_hash,must_change_password) SELECT id,'test',0 FROM users;")
+            .execute(store.pool()).await?;
+        let alice = store.issue_password_session("alice", "test").await?;
+        let bob = store.issue_password_session("bob", "test").await?;
+        let save = |session| {
+            store.save_personal_key(session, "first", "fp", "pub", b"private-material", &master)
+        };
+        let a = with_request_actor("alice".into(), save(&alice)).await?;
+        assert!(matches!(
+            with_request_actor("bob".into(), store.personal_key(&alice, &a.id, &master)).await,
+            Err(StoreError::Forbidden)
+        ));
+        assert!(with_request_actor("bob".into(), store.personal_keys(&bob))
+            .await?
+            .is_empty());
+        assert!(matches!(
+            with_request_actor("bob".into(), store.personal_key(&bob, &a.id, &master)).await,
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            with_request_actor("bob".into(), store.remove_personal_key(&bob, &a.id)).await,
+            Err(StoreError::NotFound)
+        ));
+        let b = with_request_actor("bob".into(), save(&bob)).await?;
+        store.pool.close().await;
+        let store = Store::connect(&path).await?;
+        assert_eq!(
+            with_request_actor("alice".into(), store.personal_key(&alice, &a.id, &master)).await?,
+            b"private-material"
+        );
+        sqlx::query("UPDATE personal_ssh_keys SET ciphertext=(SELECT ciphertext FROM personal_ssh_keys WHERE id=?) WHERE id=?").bind(&a.id).bind(&b.id).execute(store.pool()).await?;
+        assert!(matches!(
+            with_request_actor("bob".into(), store.personal_key(&bob, &b.id, &master)).await,
+            Err(StoreError::Encryption)
+        ));
+        with_request_actor("alice".into(), store.remove_personal_key(&alice, &a.id)).await?;
+        assert!(matches!(
+            with_request_actor("alice".into(), store.personal_key(&alice, &a.id, &master)).await,
+            Err(StoreError::NotFound)
+        ));
+        for sql in [
+            "UPDATE auth_accounts SET must_change_password=1 WHERE user_id='alice'",
+            "UPDATE auth_accounts SET must_change_password=0; UPDATE auth_sessions SET expires_at=CURRENT_TIMESTAMP WHERE user_id='alice'",
+        ] {
+            sqlx::raw_sql(sql).execute(store.pool()).await?;
+            assert!(matches!(
+                with_request_actor(
+                    "alice".into(),
+                    store.save_personal_key(&alice, "first", "fp", "pub", b"private-material", &master),
+                )
+                .await,
+                Err(StoreError::Forbidden)
+            ));
+        }
+        store.pool.close().await;
+        crate::remove_fixture_files(path);
         Ok(())
     }
 }

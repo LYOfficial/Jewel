@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Use BuildKit's bundled frontend and Docker Official Images on ECR Public.
-FROM public.ecr.aws/docker/library/node:26-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS web-builder
+FROM public.ecr.aws/docker/library/node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS web-builder
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN --mount=type=cache,id=jewel-npm,target=/root/.npm npm ci --no-audit

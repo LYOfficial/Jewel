@@ -2982,6 +2982,55 @@ even if the agent appends a new checkpoint while you are reviewing it.
 Reopen the tab to load the latest history. A link from a pull request still
 opens the checkpoint referenced by that publication.
 
+### Save an encrypted checkpoint
+
+On main, open a Run's **Checkpoints** tab over HTTPS or localhost. Select the
+exact checkpoint, then choose **Save encrypted copy**. Check its full ID and
+enter a long, unique passphrase twice. Use 12–256 characters without control
+characters. Keep it in a separate password manager. Jewel cannot recover it.
+Never use your sign-in password, a model credential or the master key here.
+
+The browser encrypts the validated files locally. Immediately before download
+it reads the same checkpoint again and compares the Run, commit and all five
+files. An expired session, changed response, hidden tab or cancellation stops
+a pending export. Check your browser's download list for
+`jewel-checkpoint.jcp`. Keep the file private. Anyone with it and its passphrase
+can read this snapshot even after access in Jewel is revoked.
+
+Use the [offline reader](../scripts/read_checkpoint.py) with Python 3.11+ and
+the Python `cryptography` package. Prepare the dependency on a trusted machine
+before disconnecting. No Jewel server, API token or network is required to read
+the copy. The prompt takes the exact passphrase, including any spaces.
+
+```sh
+python3 -I scripts/read_checkpoint.py jewel-checkpoint.jcp
+```
+
+The default prints the Run ID, checkpoint commit, business commit and SHA-256
+of each file. Compare them with a trusted Run record. To require known IDs
+and write plaintext, use a **new** directory under a private parent. Protect
+the parent's access permissions, including its inherited ACLs on Windows.
+
+```sh
+python3 -I scripts/read_checkpoint.py jewel-checkpoint.jcp \
+  --run "$RUN_ID" --commit "$CHECKPOINT_COMMIT" --output ./private-checkpoint
+```
+
+The reader verifies the encrypted envelope, identifiers, manifest, transcript,
+tool records and final usage before writing `plan.md`, `manifest.json`,
+`usage.json`, `tools.ndjson` and `transcript.ndjson`. Read these as untrusted
+text. A write error can leave a partial directory. A copy carries no server
+signature and grants no permission to submit, execute or approve a change.
+It covers one replay only. Keep regular [volume backups](#backup-and-restore)
+for repositories, databases and recovery. No server history is pruned.
+
+The v1 file starts with the UTF-8 bytes of `Jewel checkpoint v1` and a line
+feed, a random 16-byte salt and a random 12-byte IV. The entire header is
+authenticated. PBKDF2-HMAC-SHA-256 with 600,000 iterations over the exact
+UTF-8 passphrase derives a 256-bit key. The remaining bytes are AES-GCM
+ciphertext and a 16-byte tag. The payload is a UTF-8 checkpoint replay JSON
+object with a 32 MiB limit and at most 4 MiB per file.
+
 ### Interrupted direct checkpoint appends
 
 Direct API appends reserve `checkpoint_intents` while Git holds the business

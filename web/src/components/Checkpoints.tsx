@@ -2,15 +2,15 @@
 import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ApiError, MessageError, useErrorText, useLanguage } from "../i18n";
 import type { Api, CommitSummary } from "./JewelApp";
+import { filenames as names, type Replay } from "./checkpointArchive";
+import { CheckpointCopy } from "./CheckpointCopy";
 import { Empty, shortId } from "./RunShared";
 import { useResource } from "./useResource";
 import { count, oid, text, unique } from "./workflowTriggers";
 
 type History = { run_id: string; head: string | null; items: CommitSummary[]; next_offset?: number };
 type Page = { head: string; offset: number; previous: Set<string>; newer: boolean };
-type Replay = { run_id: string; commit: string; files: Record<string, string> };
 const pageSize = 50;
-const names = ["plan.md", "manifest.json", "usage.json", "tools.ndjson", "transcript.ndjson"];
 
 function validHistory(value: History, run: string, page?: Page) {
   const offset = page?.offset ?? 0;
@@ -262,6 +262,7 @@ function HistoryView({ api, run, revision, checkpoint, select, filename, open, c
                   <option key={name}>{name}</option>
                 ))}
               </select>
+              <CheckpointCopy key={commit} api={api} url={`${base}/${encodeURIComponent(commit)}`} replay={replay.value} />
               <pre className="max-h-96 overflow-auto whitespace-pre-wrap bg-[var(--code)] p-3 text-xs leading-6">
                 {replay.value.files[filename] || tr("emptyFile")}
               </pre>

@@ -33,6 +33,7 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 - **[事件回调](docs/API.md#repository-webhooks)**：超级管理员可在仓库设置中订阅代码推送、拉取请求、审校、运行和部署事件，发送签名测试通知并查看投递与重试记录
 - **Git 托管**：支持 Smart HTTP 和[可选的 Git SSH](docs/OPERATIONS.md#git-over-ssh)，在个人设置管理[单仓库 Git 令牌](docs/OPERATIONS.md#personal-git-tokens)和 Ed25519 公钥
 - **[群组任务](docs/API.md#native-agent-dispatch)** 规划角色分配编码和测试工作，两个角色在独立工作树并行执行。若一方只读结束且同伴已交付，主线可让前者在原额度内单独重跑一次。双方改动合并成功后才发布
+- **[检查点留存](docs/OPERATIONS.md#save-an-encrypted-checkpoint)** 可选择一次运行的某个检查点，在浏览器中加密保存五个回放文件，用离线工具核对版本和解出文件。口令由使用者保管
 - **仓库访问**：登录后可浏览本人及获授权的组织仓库，搜索公开和内部仓库的代码。网页按 Git 权限提供只读视图或分支编辑
 - **首次提交**：建仓时可指定默认分支，在空仓库[直接新建文件并提交](docs/OPERATIONS.md#first-commit-in-the-browser)，支持一次创建多个文件；首次提交后默认分支受保护
 - **在线编辑**：可在一次提交中[改名、移动和删除文本文件](docs/OPERATIONS.md#moving-and-deleting-files-in-the-browser)。提交前可撤销；分支更新后，删除须重新核对最新内容

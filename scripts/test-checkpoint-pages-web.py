@@ -17,9 +17,11 @@ import traceback
 from contextlib import closing
 from pathlib import Path
 from urllib.request import ProxyHandler, build_opener, install_opener
+from uuid import uuid4
 
 from playwright.sync_api import expect, sync_playwright
 
+from read_checkpoint import open_copy
 
 ROOT = Path(__file__).resolve().parents[1]
 fixture = runpy.run_path(str(ROOT / 'scripts/test-oauth.py'))
@@ -182,6 +184,10 @@ def exercise(page, chain, base, password, secrets, index):
     m = json.loads((ROOT / 'web/src/i18n' / f'{lang}.json').read_text(encoding='utf8'))
     page.set_default_timeout(12000)
     errors, requests = [], []
+    copies = []
+    passphrase = 'Jewel 封存 ' + uuid4().hex
+    secrets.append(passphrase)
+    page.on('download', lambda download: copies.append(download))
     page.on('pageerror', lambda _: errors.append('page error'))
     prefix = base + '/api/v1/' + chain.path
     history = prefix + 'history'
@@ -190,8 +196,12 @@ def exercise(page, chain, base, password, secrets, index):
     second = pinned + '50'
 
     def observe(request):
+        if request.url.startswith('blob:' + base + '/'):
+            return
         if not request.url.startswith(base + '/') or any(secret in request.url for secret in secrets):
             errors.append('unexpected origin or credential in URL')
+        if passphrase.encode() in (request.post_data_buffer or b'') or passphrase in str(request.headers):
+            errors.append('unexpected passphrase')
         if request.url.startswith(prefix):
             requests.append(request.url)
             if request.method != 'GET' or request.headers.get('authorization') != 'Bearer ' + token:
@@ -415,18 +425,74 @@ def exercise(page, chain, base, password, secrets, index):
         page.reload()
         listing(chain.ids, 0, chain.first)
 
+    # Keep the PR's original, redacted checkpoint selected while a newer
+    # private head exists. Never export a changed or unauthorized replay.
+    copy = panel.locator('[data-checkpoint-copy]')
+    opener = copy.get_by_role('button', name=m['checkpointCopy'], exact=True)
+    save = copy.get_by_role('button', name=m['checkpointDownload'], exact=True)
+    first = copy.get_by_label(m['checkpointPassphrase'], exact=True)
+    second_password = copy.get_by_label(m['checkpointRepeat'], exact=True)
+
+    def fill_copy(repeat):
+        first.fill(passphrase)
+        second_password.fill(repeat)
+
+    activate(opener)
+    inspect(panel)
+    start = len(requests)
+    fill_copy(passphrase + 'x')
+    activate(save)
+    expect(alert).to_have_text(m['checkpointPassphraseInvalid'])
+    expect(first).to_have_value('')
+    expect(second_password).to_have_value('')
+    assert len(requests) == start and not copies
+    target = prefix + chain.first
+    changed = dict(run_id=chain.run, commit=chain.first, files={**chain.original, 'plan.md': MARKER})
+    page.route(target, lambda route: route.fulfill(json=changed), times=1)
+    fill_copy(passphrase)
+    with page.expect_response(target):
+        activate(save)
+    expect(alert).to_have_text(m['checkpointCopyFailed'])
+    assert not copies
+    replay(chain.first)
+    inspect(panel)
+    fill_copy(passphrase)
+    with page.expect_download() as saved, page.expect_response(target) as authorized:
+        activate(save)
+    read_files(authorized.value, chain.first)
+    expect(copy.get_by_role('status')).to_have_text(m['checkpointCopyRequested'])
+    assert requests[start:] == [target, target] and len(copies) == 1
+    download = saved.value
+    assert download.suggested_filename == 'jewel-checkpoint.jcp' and download.url.startswith('blob:' + base + '/')
+    encrypted = download.path().read_bytes()
+    assert all(s.encode() not in encrypted for s in [passphrase, chain.first, chain.run, '[REDACTED]'])
+    restored, business = open_copy(encrypted, passphrase)
+    assert business == chain.source and restored == dict(run_id=chain.run, commit=chain.first, files=chain.original)
+    assert page.evaluate('secret => !JSON.stringify([localStorage,sessionStorage,document.body.innerHTML]).includes(secret)',
+                         passphrase)
+    activate(opener)
+    fill_copy(passphrase)
+    activate(copy.get_by_role('button', name=m['cancel'], exact=True))
+    expect(first).to_have_count(0)
+    listing(chain.ids, 0, chain.first)
+
     # Revoke the browser session only after the exact continuation has left the UI.
     def revoke(route):
         api('auth/logout', {}, token, 204)
         route.continue_()
 
-    url = f'{history}?head={chain.ids[0]}&offset=50'
+    exporting = index in (1, 4)
+    if exporting:
+        activate(opener)
+        fill_copy(passphrase)
+    url = target if exporting else f'{history}?head={chain.ids[0]}&offset=50'
     page.route(url, revoke, times=1)
     with page.expect_response(url) as revoked:
-        activate(older)
+        activate(save if exporting else older)
     assert revoked.value.status == 401 and revoked.value.json()['code'] == 'authentication_required'
     expect(page.locator('[autocomplete=current-password]')).to_be_visible()
     expect(panel).to_have_count(0)
+    assert len(copies) == 1
     assert page.evaluate(r'''() => !localStorage.getItem('jewel_token') &&
         !/Private (record|plan)|\[REDACTED\]/.test(JSON.stringify([localStorage, sessionStorage, document.body.innerText]))''')
     assert not errors, errors
@@ -472,4 +538,5 @@ if __name__ == '__main__':
         lines = [f'{Path(f.filename).name}:{f.lineno}' for f in frames if Path(f.filename).resolve().parent == ROOT / 'scripts']
         print(f'C1 Chrome failed: {type(error).__name__}, {lines}', file=sys.stderr)
         sys.exit(1)
-    print(f'C1 Chrome OK in {time.monotonic() - start:.1f}s: pinned Git history, replay, PR links, retries and revocation')
+    print(f'C1 Chrome OK in {time.monotonic() - start:.1f}s: pinned Git history, replay, PR links, retries, '
+          'encrypted download, offline verification and revocation')

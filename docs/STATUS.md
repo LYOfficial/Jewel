@@ -2,6 +2,14 @@
 
 **阶段总结：[总体进度、重复工作复盘与未来目标](PROGRESS.md)**（最近核实的生产版本 `5f47718`，以下发布与公网证据使用 UTC）。
 
+## 2026-12-30 · 公开测试版发布后的核心迭代
+
+以下结果来自主线隔离验收，未包含在 `v0.1.0-beta.1` 中，未更新生产环境。
+
+- `f3a8c9a1` 的 [CI](https://github.com/LYOfficial/Jewel/actions/runs/52727857891) 和 [Compose](https://github.com/LYOfficial/Jewel/actions/runs/52727857884) 全部通过。Linux Chrome 验证了 32 MiB 加 5 字节的产物在同一标签页刷新后重新选择文件、续传和校验，也验证了撤权后停止。
+- `43a5a305` 的 [Compose](https://github.com/LYOfficial/Jewel/actions/runs/52734577829) 七项通过，含三系统新机安装。演示通过真实 OpenSSH 首装和更新节点，各复用了 262144 个已校验字节，逐机复核了身份、摘要和能力。两次旧 CI 分别遇到浏览器采样等待和前端分块定位的测试故障，已在 `013046c1` 修正，[新版 CI](https://github.com/LYOfficial/Jewel/actions/runs/52737381268) 的对应步骤已通过。
+- `013046c1` 的 [Linux 打包](https://github.com/LYOfficial/Jewel/actions/runs/52737381306) 三项通过。x86_64 和 aarch64 的原生构建产物通过离线组装和回环 SSH 逐字节传输，工作机身份及架构响应采用测试替身。真实混合架构工作机更新仍待验证。
+
 ## 2026-12-30 · 首个自托管公开测试版
 
 发布 [v0.1.0-beta.1](https://github.com/LYOfficial/Jewel/releases/tag/v0.1.0-beta.1)，对应 `c005f62b0e191961d9ba21f03109a69219cc9cf2`。[CI](https://github.com/LYOfficial/Jewel/actions/runs/52718786539) 三项、[Compose 验收](https://github.com/LYOfficial/Jewel/actions/runs/52718786681) 七项和[双架构 Linux 打包](https://github.com/LYOfficial/Jewel/actions/runs/52718833185)两项均通过。原始 ZIP 的 SHA-256 为 `f447754a2d65016d8f82ea2496e4f281f8068e30b61fbc9b96377fc6a8061187`。三台独立客机核对了同一摘要。Ubuntu 22.04、Ubuntu 24.04 和 Debian 12 从准备虚拟机到首次就绪分别耗时 60.40、54.27 和 47.55 秒，计时前已取得源码和 ZIP。另在临时宿主验证了默认项目安装与两类拒绝重复安装。演示使用模型替身，真实生产环境仍待验收。

@@ -18,6 +18,7 @@ The server accepts
 [TOML and environment overrides](docs/OPERATIONS.md#server-configuration).
 [Offline backups](docs/OPERATIONS.md#backup-and-restore) include SQLite, Git and
 the effective server settings. Keep the master key separately.
+The current main branch also supports [encrypted copies of individual checkpoints](docs/OPERATIONS.md#save-an-encrypted-checkpoint) with a separate offline reader.
 
 [v0.1.0-beta.1](https://github.com/LYOfficial/Jewel/releases/tag/v0.1.0-beta.1) passed the [raw ZIP installation checks](https://github.com/LYOfficial/Jewel/actions/runs/52718786681) in independent Ubuntu 22.04, Ubuntu 24.04 and Debian 12 guests. With the Jewel checkout and ZIP already available, VM preparation through readiness took 60.40, 54.27 and 47.55 seconds respectively. Each guest passed a private push, a cross-volume restore and all 16 demo scenarios. Use the release tag for these packages. The main branch includes subsequent work.
 

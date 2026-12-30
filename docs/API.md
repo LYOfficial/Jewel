@@ -436,7 +436,7 @@ normal protected-branch policy, including for an empty `expected_head`.
 | GET | `/api/v1/admin/storage` | Human superadmin session only, rechecked after measurement, `no-store`. Three required fields: `{disk_available_bytes,disk_total_bytes,reserve_bytes}`. Unavailable measurements are both `null`; the reserve is a positive whole number of MiB expressed in bytes. When the global import limit is enabled, `import_quota` contains `limit_bytes`, cumulative published Git `used_bytes` and pending estimate `reserved_bytes`. If the history cannot be verified, both counters are `null`. No host path is returned. |
 | POST | `/api/v1/audit` | Human superadmin or automation token. Append a `client.submitted` event after rechecking the caller under the write lock. The supplied JSON (up to 16 KiB) is nested under `payload`; the server sets the actor. Returns 202 `{accepted:true}`. |
 | POST | `/api/v1/admin/audit/search` | Human superadmin session: `{q?,before?}` → `{items,next}`. Metadata only, newest first, at most 25 records. |
-| GET | `/api/v1/admin/usage` | Human superadmin session: `{days,repositories,models}`. Current UTC day and 29 previous days of model gateway usage. |
+| GET | `/api/v1/admin/usage` | Human superadmin session. [Gateway usage and admission prices](#audit-search-and-gateway-usage) for the last 30 UTC dates, or a calendar month with `?month=YYYY-MM`. |
 | GET/POST | `/api/v1/users` | List or create local user records |
 | GET | `/api/v1/oauth/providers` | Enabled login providers, `items` of `github` or `gitee`; optional `registration` subset for invited registration |
 | GET | `/api/v1/admin/oauth` | Human superadmin: `{items:[{provider,callback,client_id,revision}]}`. Disabled providers have `client_id:null`. |
@@ -845,13 +845,33 @@ a positive decimal string without leading zeroes in the signed 64-bit range
 **An empty page can still have a cursor.** Stop only when `next` is null.
 New inserts do not displace older rows during forward paging.
 
-Usage buckets have `label`, `requests`, `input_tokens` and `output_tokens`.
-`days` contains 30 ascending `YYYY-MM-DD` labels including zero-use dates.
-`repositories` (owner/name) and `models` (profile name) each contain up to
-ten entries ordered by combined token count, then label. Sum `days` for
-instance totals. Requests count gateway reservations; settlement adjusts
-the token counts on the reservation date. Outstanding reservations are
-included. Standalone evaluations use separate accounting.
+The usage response contains `as_of` (the UTC date of the server snapshot),
+`days`, `repositories` and `models`. With no query, `days` contains 30 ascending
+`YYYY-MM-DD` labels through `as_of`, including zero-use dates. On the main
+branch, `?month=2024-02` returns all 29 UTC dates for that month. The current
+month stops at `as_of`. Months before 1970-01, future months, invalid values,
+duplicate fields and unknown parameters return 400.
+
+Each bucket has `label`, `requests`, `input_tokens`, `output_tokens` and `cost`.
+The repository and model rankings each show up to ten rows by combined token
+count, then label. Sum the days for the full instance. Each request belongs to
+the date it was admitted, even if settlement arrives later.
+
+The three counts in `cost` sum to `requests`. Monetary amounts are unsigned
+decimal integer strings in millionths of one US cent. Divide by 100,000,000
+for US dollars using exact decimal arithmetic.
+
+| Field | Meaning |
+|---|---|
+| `settled_requests`, `settled_microcents` | Priced calls with a usage receipt or a released reservation. A fully released call contributes zero. |
+| `reserved_requests`, `reserved_microcents` | Priced calls awaiting settlement, including estimates retained when a provider did not return usage. |
+| `unpriced_requests` | Calls without an admission price, including older rows. These contribute to token counts only. |
+
+The server records the shared model rates at admission. If that policy is
+disabled, an applicable credential's pinned rates are used. Later changes do
+not reprice the historical estimate. The [spending limit](#gateway-spending-limits)
+still applies its own current shared rates and pinned credential limit.
+Standalone evaluations and probes are accounted for separately.
 
 ### Organization membership
 

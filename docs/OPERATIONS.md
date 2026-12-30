@@ -937,11 +937,26 @@ inserts into `audit_log`. This protects normal SQL writes, not an attacker
 who can replace the database or drop its triggers. Keep protected offline
 backups and monitor data volume growth. There is no automatic audit expiry.
 
-**Admin → Usage** (`/#/admin/usage`) shows the last 30 UTC calendar days.
-Select a bar or use the arrow keys, Home and End for daily details. The
-rankings show the ten busiest repositories and model profiles by tokens.
-Totals include outstanding gateway reservations. They are not invoices;
-separate model evaluations have their own usage reports.
+### Historical gateway costs
+
+A human superadmin can open **Admin → Usage** (`/#/admin/usage`) to see the last
+30 UTC days. On the main branch, choose a month and select **View month** to
+review that UTC calendar month. Select a bar or use the arrow keys, Home and End
+for one day. The repository and model rankings show the ten busiest entries by
+tokens. The total includes all entries.
+
+- Settled estimates use the rates recorded when each call was admitted.
+- Reserved estimates may change when usage arrives. A missing provider usage
+  report can leave an estimate reserved.
+- Unpriced calls include calls before this feature was installed and calls with
+  no configured rate. Their token counts are included. They are excluded from
+  dollar amounts. Missing prices cannot be recovered from a later policy edit.
+
+The estimates use the shared price at admission, falling back to a credential's
+pinned price if the shared policy is off. A request is counted once even when
+both limits apply. See the [reporting contract](API.md#audit-search-and-gateway-usage)
+for exact units. Standalone evaluations have separate reports. Use the provider
+invoice to reconcile actual charges.
 
 ### Model spending limits
 

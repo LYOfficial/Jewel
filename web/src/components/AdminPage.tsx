@@ -6,6 +6,7 @@ import { ApiError, parseDate, useLanguage } from "../i18n";
 import type { Api, DataState } from "./JewelApp";
 import { PageBoundary } from "./PageBoundary";
 import { CardHead, Empty } from "./RunShared";
+import { type Bucket, type Report, type UsageCost, costTotal, tokens, usd, validMonth, validReport } from "./usageReport";
 import { useResource } from "./useResource";
 
 const OrganizationMembers = lazy(() => import("./OrganizationMembers"));
@@ -207,46 +208,85 @@ function Audit({ api }: { api: Api }) {
   );
 }
 
-type Bucket = { label: string; requests: number; input_tokens: number; output_tokens: number };
-type Report = { days: Bucket[]; repositories: Bucket[]; models: Bucket[] };
-const tokens = (b: Bucket) => b.input_tokens + b.output_tokens;
-const validBucket = (b: Bucket) =>
-  typeof b?.label === "string" &&
-  [b.requests, b.input_tokens, b.output_tokens].every((n) => Number.isSafeInteger(n) && n >= 0);
-
 function Usage({ api }: { api: Api }) {
   const { tr, locale } = useLanguage();
   const [version, setVersion] = useState(0);
   const [date, select] = useState<string>();
+  const [month, setMonth] = useState("");
+  const [draft, edit] = useState("");
+  function changeWindow(next: string) {
+    select(undefined);
+    setMonth(next);
+    edit(next);
+    if (month === next) refresh();
+  }
   const refresh = () => setVersion((v) => v + 1);
-  const { value, error, status } = useResource<Report>(api, "/api/v1/admin/usage", version, 12000);
+  const url = "/api/v1/admin/usage" + (month ? "?month=" + month : "");
+  const { value, error, status } = useResource<Report>(api, url, version, 12000);
+  const recent = month && (
+    <button className="j-btn min-h-11 min-w-11" onClick={() => changeWindow("")}>
+      {tr("usageRecent")}
+    </button>
+  );
   if (value === undefined && !error)
     return (
       <p role="status" className="p-4">
         {tr("loadingMetrics")}
       </p>
     );
-  if (
-    !value ||
-    ![value.days, value.models, value.repositories].every((rows) => Array.isArray(rows) && rows.every(validBucket)) ||
-    value.days.length !== 30 ||
-    !value.days.every((b, i) => /^\d{4}-\d\d-\d\d$/.test(b.label) && (!i || b.label > value.days[i - 1].label))
-  )
-    return <Failure forbidden={status === 403} retry={refresh} />;
-  const selected = value.days.find((b) => b.label === date) ?? value.days[29];
+  if (!value || !validReport(value, month))
+    return (
+      <>
+        <Failure forbidden={status === 403} retry={refresh} />
+        {status !== 403 && month && <div className="px-5 pb-5">{recent}</div>}
+      </>
+    );
+  const last = value.days.length - 1;
+  const selected = value.days.find((b) => b.label === date) ?? value.days[last];
   const empty = !value.days.some((b) => b.requests || tokens(b));
   const number = (n: number) => n.toLocaleString(locale);
   const peak = Math.max(1, ...value.days.map(tokens));
-  const total = (key: keyof Omit<Bucket, "label">) => number(value.days.reduce((sum, b) => sum + b[key], 0));
+  const total = (key: "requests" | "input_tokens" | "output_tokens") =>
+    number(value.days.reduce((sum, b) => sum + b[key], 0));
+  const cost = costTotal(value.days);
+  const summary = (c: UsageCost) => [
+    c.settled_requests && tr("usageSettled", usd(c.settled_microcents), number(c.settled_requests)),
+    c.reserved_requests && tr("usageReserved", usd(c.reserved_microcents), number(c.reserved_requests)),
+    c.unpriced_requests && tr("usageUnpriced", number(c.unpriced_requests)),
+  ].filter(Boolean).join(" · ");
   const detail = (b: Bucket) =>
-    `${b.label} · ${tr("usageCalls", number(b.requests))}${tr("tokenUsage", number(b.input_tokens), number(b.output_tokens))}`;
+    [b.label, tr("usageCalls", number(b.requests)) + tr("tokenUsage", number(b.input_tokens), number(b.output_tokens)),
+      summary(b.cost)].filter(Boolean).join(" · ");
+  const latest = value.as_of.slice(0, 7);
+  const valid = validMonth(draft) && draft <= latest;
   return (
-    <section aria-label={tr("adminUsage")} className="space-y-5 p-4 text-sm">
+    <section aria-label={tr("adminUsage")} className="min-w-0 space-y-5 p-4 text-sm [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="font-semibold">{tr("usageWindow")}</h2>
-        <button className="j-btn j-btn-sm" onClick={refresh}>
+        <h2 className="font-semibold">{month ? tr("usageMonthly", month) : tr("usageWindow")}</h2>
+        <button className="j-btn min-h-11 min-w-11" onClick={refresh}>
           {tr("refresh")}
         </button>
+      </div>
+      <div className="flex flex-wrap items-end gap-2">
+        <form className="flex min-w-0 flex-wrap items-end gap-2" onSubmit={(event) => {
+          event.preventDefault();
+          if (valid) changeWindow(draft);
+        }}>
+          <label className="grid min-w-0 gap-1 text-xs text-[var(--muted)]">
+            {tr("usageMonth")}
+            <input
+              type="month"
+              min="1970-01"
+              max={latest}
+              placeholder="YYYY-MM"
+              className="j-input min-h-11 min-w-0 max-w-full tabular-nums max-[820px]:text-base"
+              value={draft}
+              onChange={(event) => edit(event.target.value)}
+            />
+          </label>
+          <button type="submit" className="j-btn min-h-11 min-w-11" disabled={!valid}>{tr("usageShowMonth")}</button>
+        </form>
+        {recent}
       </div>
       <dl className="grid grid-cols-3 gap-3 [overflow-wrap:anywhere]">
         {(
@@ -264,10 +304,15 @@ function Usage({ api }: { api: Api }) {
       </dl>
       {empty ? (
         <p className="rounded-lg bg-[var(--bg2)] p-4 text-center text-[var(--muted)]" role="status">
-          {tr("usageEmpty")}
+          {tr(month ? "usageEmptyMonth" : "usageEmpty")}
         </p>
       ) : (
         <>
+          <div className="space-y-2 rounded-xl bg-[var(--bg2)] p-4">
+            <h3 className="font-semibold">{tr("usageCost")}</h3>
+            <p data-usage-cost className="leading-6 tabular-nums">{summary(cost)}</p>
+            <p className="text-xs leading-5 text-[var(--muted)]">{tr("usageCostHint")}</p>
+          </div>
           <div>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="font-semibold">{tr("usageDaily")}</h3>
@@ -292,10 +337,10 @@ function Usage({ api }: { api: Api }) {
                   aria-pressed={b === selected}
                   tabIndex={b === selected ? 0 : -1}
                   onKeyDown={(e) => {
-                    const index = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: 29 }[e.key];
+                    const index = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: last }[e.key];
                     if (index === undefined) return;
                     e.preventDefault();
-                    const target = e.currentTarget.parentElement?.children[Math.max(0, Math.min(29, index))];
+                    const target = e.currentTarget.parentElement?.children[Math.max(0, Math.min(last, index))];
                     if (target instanceof HTMLButtonElement) target.focus();
                   }}
                   aria-label={detail(b)}
@@ -312,7 +357,7 @@ function Usage({ api }: { api: Api }) {
             </div>
             <div className="mt-1 flex justify-between text-xs text-[var(--muted)]" aria-hidden="true">
               <span>{value.days[0].label}</span>
-              <span>{value.days[29].label}</span>
+              <span>{value.days[last].label}</span>
             </div>
             <p className="mt-2 text-xs tabular-nums text-[var(--muted)]" role="status">
               {detail(selected)}
@@ -323,12 +368,13 @@ function Usage({ api }: { api: Api }) {
               <div key={key} className="min-w-0">
                 <h3 className="mb-2 font-semibold">{tr(key)}</h3>
                 {!value[key].length && <p className="text-[var(--muted)]">{tr("noData")}</p>}
-                {value[key].map((b) => (
-                  <div key={b.label} className="mb-3">
+                {value[key].map((b, i) => (
+                  <div key={i} className="mb-3">
                     <div className="flex flex-wrap justify-between gap-1 text-xs">
                       <bdi className="break-all">{b.label}</bdi>
                       <span className="font-mono">{number(tokens(b))}</span>
                     </div>
+                    <p className="mt-1 text-xs leading-5 text-[var(--muted)]">{summary(b.cost)}</p>
                     <div className="mt-1 h-1 rounded bg-[var(--line2)]">
                       <div
                         className="h-full rounded bg-[var(--brand)]"

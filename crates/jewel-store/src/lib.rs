@@ -3932,8 +3932,10 @@ impl Store {
         {
             return Err(StoreError::Forbidden);
         }
-        let input_tokens =
-            gateway_budget::admit(&mut transaction, &current, input_bytes, output_tokens).await?;
+        let gateway_budget::Admission {
+            input_tokens,
+            prices,
+        } = gateway_budget::admit(&mut transaction, &current, input_bytes, output_tokens).await?;
         if input_tokens > current.input_budget - current.used_input
             || output_tokens > current.output_budget - current.used_output
         {
@@ -3962,6 +3964,17 @@ impl Store {
             .bind(output_tokens)
             .execute(&mut *transaction)
             .await?;
+        if let Some(prices) = prices {
+            sqlx::query(
+                "INSERT INTO gateway_usage_prices(usage_id,input_cents_per_million,output_cents_per_million)
+                 VALUES(?,?,?)",
+            )
+            .bind(&usage_id)
+            .bind(prices.input_cents_per_million)
+            .bind(prices.output_cents_per_million)
+            .execute(&mut *transaction)
+            .await?;
+        }
         transaction.commit().await?;
         Ok(usage_id)
     }
@@ -3986,6 +3999,10 @@ impl Store {
         sqlx::query("UPDATE gateway_usage SET input_tokens = ?, output_tokens = ? WHERE id = ?")
             .bind(i64::from(input))
             .bind(i64::from(output))
+            .bind(usage_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE gateway_usage_prices SET settled=1 WHERE usage_id=?")
             .bind(usage_id)
             .execute(&mut *tx)
             .await?;
@@ -14019,6 +14036,130 @@ mod tests {
             .reserve_gateway_request("new", "run", "model", 5, 3)
             .await?;
         assert_eq!(store.gateway_token("pin").await?.used_input, 4);
+        let report = with_request_actor("owner".into(), store.admin_usage(&session)).await?;
+        // The pinned credential still prices its reservation after disabling
+        // shared rates and restarting. The unpinned call has no known price.
+        for bucket in [&report.repositories[0], &report.models[0]] {
+            let cost = &bucket.cost;
+            assert_eq!(bucket.requests, 5);
+            assert_eq!(
+                (
+                    cost.settled_requests,
+                    cost.reserved_requests,
+                    cost.unpriced_requests
+                ),
+                (2, 2, 1)
+            );
+            assert_eq!(cost.settled_microcents, 900_000 + 2_200_000);
+            assert_eq!(cost.reserved_microcents, 2_000_000 + 1_000_000);
+        }
+        remove_fixture(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gateway_usage_retains_admission_prices_and_utc_boundaries() -> Result<(), StoreError> {
+        let (store, path) = dispatch_fixture().await?;
+        let session = trigger_admin(&store).await?;
+        store.create_run("run", "task").await?;
+        let change = |revision, input| GatewayBudgetChange {
+            expected_revision: revision,
+            enabled: true,
+            rates: Some(GatewayRates {
+                input_cents_per_million: input,
+                output_cents_per_million: 500,
+                run_max_cents: 100,
+            }),
+        };
+        let first = with_request_actor(
+            "admin".into(),
+            store.set_gateway_budget(&session, "model", change("0".into(), 100)),
+        )
+        .await?;
+        store
+            .issue_gateway_token(
+                "pinned",
+                "pinned",
+                &IssueGatewayTokenInput {
+                    run_id: "run",
+                    model_id: "model",
+                    ttl_seconds: 300,
+                    input_budget: 500,
+                    output_budget: 500,
+                    requests_per_minute: 10,
+                    max_cents: Some(100),
+                },
+            )
+            .await?;
+        let reserve = || store.reserve_gateway_request("pinned", "run", "model", 5, 2);
+        let old = reserve().await?;
+        with_request_actor(
+            "admin".into(),
+            store.set_gateway_budget(&session, "model", change(first.revision, 200)),
+        )
+        .await?;
+        let new = reserve().await?;
+        // On a shared price change the two ceilings are still independent,
+        // but the next request is priced exactly once at the new rate.
+        let released = reserve().await?;
+        let following_month = reserve().await?;
+        for (id, at) in [
+            (&old, "2024-02-01 00:00:00"),
+            (&new, "2024-02-29 23:59:59"),
+            (&released, "2024-02-29 23:59:59"),
+            (&following_month, "2024-03-01 00:00:00"),
+        ] {
+            sqlx::query("UPDATE gateway_usage SET created_at=? WHERE id=?")
+                .bind(at)
+                .bind(id)
+                .execute(store.pool())
+                .await?;
+        }
+        let month = |date| {
+            with_request_actor(
+                "admin".into(),
+                store.admin_usage_window(&session, Some(date)),
+            )
+        };
+        let feb = month("2024-02").await?;
+        assert_eq!(feb.days.len(), 29);
+        assert_eq!(feb.days[0].cost.reserved_microcents, 1500);
+        assert_eq!(feb.days[28].cost.reserved_microcents, 4000);
+        assert_eq!(feb.models[0].requests, 3);
+        assert_eq!(month("2024-03").await?.models[0].requests, 1);
+        store.settle_gateway_usage(&released, 0, 0).await?;
+        for _ in 0..2 {
+            store.settle_gateway_usage(&old, 3, 4).await?;
+        }
+        let feb = month("2024-02").await?;
+        let totals = &feb.repositories[0].cost;
+        assert_eq!(totals.settled_requests, 2);
+        assert_eq!(totals.reserved_requests, 1);
+        assert_eq!(totals.settled_microcents, 2300);
+        assert_eq!(totals.reserved_microcents, 2000);
+        assert_eq!(
+            serde_json::to_value(&feb).unwrap()["days"][0]["cost"]["settled_microcents"],
+            "2300"
+        );
+        assert_eq!(month("2023-02").await?.days.len(), 28);
+        for invalid in [
+            "", "1969-12", "2023-00", "2024-13", "2024-2", "2024-02 ", "9999-12", "呀a-01",
+        ] {
+            assert!(matches!(
+                month(invalid).await,
+                Err(StoreError::InvalidValue(_))
+            ));
+        }
+        // A failed pricing write must roll back both the reservation and balances.
+        sqlx::raw_sql(
+            "CREATE TRIGGER refuse_price BEFORE INSERT ON gateway_usage_prices
+            BEGIN SELECT RAISE(ABORT, 'test'); END;",
+        )
+        .execute(store.pool())
+        .await?;
+        assert!(matches!(reserve().await, Err(StoreError::Database(_))));
+        assert_eq!(store.gateway_token("pinned").await?.request_count, 4);
+        assert_eq!(store.gateway_usage("run").await?[0].requests, 4);
         remove_fixture(store, path).await;
         Ok(())
     }

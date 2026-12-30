@@ -513,6 +513,13 @@ def check_administration(page, directory, admin):
     with closing(sqlite3.connect(directory / 'jewel.db')) as db, db:
         db.execute('''INSERT INTO gateway_usage(id,token_id,model_id,run_id,input_tokens,output_tokens)
                       VALUES('ui-fixture',?,?,?,1500,62)''', (token, model, run))
+        db.executemany('''INSERT INTO gateway_usage(id,token_id,model_id,run_id,created_at,input_tokens,output_tokens)
+                          VALUES(?,?,?,?,?,?,?)''', [
+            ('feb-settled', token, model, run, '2024-02-01 00:00:00', 2000, 5),
+            ('feb-reserved', token, model, run, '2024-02-29 23:59:59', 2, 4),
+        ])
+        db.executemany('''INSERT INTO gateway_usage_prices(usage_id,input_cents_per_million,output_cents_per_million,settled)
+                          VALUES(?,?,?,?)''', [('feb-settled', 200, 400, 1), ('feb-reserved', 100, 500, 0)])
         event = json.dumps(dict(event='test.admin_panel', actor=actor, repository_id=actor, note='private-audit-text'))
         db.executemany('INSERT INTO audit_log(event) VALUES(?)', [(event,)] * 26)
     api('audit', dict(event='forged.event', actor='service'), admin, 202)
@@ -600,9 +607,32 @@ def check_administration(page, directory, admin):
         assert date.input_value() == days.last.get_attribute('aria-label')[:10]
         expect(region.locator('button[tabindex="0"]')).to_have_count(1)
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        cost = region.locator('[data-usage-cost]')
+        expect(cost).to_have_text(t['usageUnpriced'].format('1'))
+        region.get_by_label(t['usageMonth'], exact=True).fill('2024-02')
+        with page.expect_response(base + '/api/v1/admin/usage?month=2024-02') as history:
+            region.get_by_role('button', name=t['usageShowMonth'], exact=True).click()
+        assert history.value.status == 200
+        expect(days).to_have_count(29)
+        expect(date).to_have_value('2024-02-29')
+        expect(region.locator('dd')).to_have_text(['2', '2,002', '9'])
+        expect(cost).to_contain_text(t['usageSettled'].format('USD 0.00402', '1'))
+        expect(cost).to_contain_text(t['usageReserved'].format('USD 0.000022', '1'))
+        days.last.press('Home')
+        expect(date).to_have_value('2024-02-01')
+        expect(region.get_by_role('status')).to_contain_text('USD 0.00402')
+        days.first.press('End')
+        expect(date).to_have_value('2024-02-29')
+        expect(region.get_by_role('status')).to_contain_text('USD 0.000022')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        region.get_by_role('button', name=t['usageRecent'], exact=True).click()
+        expect(days).to_have_count(30)
+        expect(cost).to_have_text(t['usageUnpriced'].format('1'))
     usage_url = base + '/api/v1/admin/usage'
     report = api('admin/usage', token=admin)
-    empty = dict(repositories=[], models=[], days=[dict(d, requests=0, input_tokens=0, output_tokens=0) for d in report['days']])
+    zero = dict(settled_requests=0, reserved_requests=0, unpriced_requests=0, settled_microcents='0', reserved_microcents='0')
+    empty = dict(as_of=report['as_of'], repositories=[], models=[],
+                 days=[dict(d, requests=0, input_tokens=0, output_tokens=0, cost=zero) for d in report['days']])
     page.route(usage_url, lambda r: r.fulfill(json=empty), times=1)
     region.get_by_role('button', name=m['refresh']).click()
     expect(region.get_by_role('status')).to_have_text(m['usageEmpty'])

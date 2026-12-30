@@ -1797,10 +1797,19 @@ def check_chat(call, spec, check, admin, extra_secrets, directory):
             assert not valid.is_valid(invalid)
             api(chat, invalid, admin, 400)
         assert not calls
+        configured = call(path+'/budget', dict(expected_revision='0', enabled=True,
+                          rates=dict(input_cents_per_million=100, output_cents_per_million=500,
+                                     run_max_cents=10000)), method='PUT')
         send(body)
         send(dict(body, stream=True))
         assert call(chat, legacy) == reply
         assert call(path+'/usage')['items'] == [dict(model_id=model, run_id=run, requests=3, input_tokens=36, output_tokens=21)]
+        call(path+'/budget', dict(expected_revision=configured['revision'], enabled=False), method='PUT')
+        usage = call('admin/usage')
+        for section, label in [('models', 'chat'), ('repositories', 'admin/chat')]:
+            charged, = [row for row in usage[section] if row['label'] == label]
+            assert charged['cost'] == dict(settled_requests=3, reserved_requests=0, unpriced_requests=0,
+                                           settled_microcents='14100', reserved_microcents='0')
         for mode in ('html', 'array', 'oversized'):
             send(dict(body, stream=mode == 'html', messages=[dict(role='user', content=mode)]), 502)
         assert send(dict(body, messages=[dict(role='user', content='reject')]), 400) == 'provider_rejected'
@@ -3932,6 +3941,7 @@ def exercise(spec, directory, admin, extra_secrets, password):
     api('admin/audit/search', {}, alice, 403)
     for token, status in ((None, 401), (alice, 403), (fixture['STATIC'], 403)):
         api('admin/usage', token=token, status=status)
+        api('admin/usage?month=2024-02', token=token, status=status)
         call('admin/storage', token=token, status=status)
     volume = call('admin/storage')
     assert volume.keys() == {'reserve_bytes', 'disk_available_bytes', 'disk_total_bytes'}
@@ -3952,6 +3962,15 @@ def exercise(spec, directory, admin, extra_secrets, password):
     empty = call('admin/usage')
     assert len(empty['days']) == 30 and not any(day['requests'] for day in empty['days'])
     assert not empty['models'] and not empty['repositories']
+    assert empty['as_of'] == empty['days'][-1]['label']
+    month = call('admin/usage?month=2024-02')
+    assert [d['label'] for d in month['days']] == [f'2024-02-{n:02}' for n in range(1, 30)]
+    current = call('admin/usage?month=' + empty['as_of'][:7])
+    assert current['days'][0]['label'] == empty['as_of'][:7] + '-01'
+    assert current['days'][-1]['label'] == empty['as_of']
+    for invalid in ['month=2024-00', 'month=2024-13', 'month=2024-2', 'month=9999-12', 'month=',
+                    'month=2024-01&month=2024-02', 'unexpected=1']:
+        call('admin/usage?' + invalid, status=400)
     identity = dict(username='author', display_name='Author')
     call('users', identity, 201)
     call('users', identity)
@@ -4245,7 +4264,9 @@ def exercise(spec, directory, admin, extra_secrets, password):
     assert report['days'][0]['input_tokens'] == 10
     assert sum(day['output_tokens'] for day in report['days']) == 32
     for group, label in [('models', 'local'), ('repositories', 'admin/demo')]:
-        assert report[group] == [dict(label=label, requests=2, input_tokens=30, output_tokens=32)]
+        assert report[group] == [dict(label=label, requests=2, input_tokens=30, output_tokens=32,
+                                      cost=dict(settled_requests=0, reserved_requests=0, unpriced_requests=2,
+                                                settled_microcents='0', reserved_microcents='0'))]
     result, = call(hooks)['items']
     assert result['id'] == hook['id'] and result['host'] == 'hooks.invalid'
     assert set(result['events']) == set(subscription['events']) and not result['paused']

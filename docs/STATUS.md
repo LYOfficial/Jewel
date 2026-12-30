@@ -8,7 +8,10 @@
 
 - `f3a8c9a1` 的 [CI](https://github.com/LYOfficial/Jewel/actions/runs/52727857891) 和 [Compose](https://github.com/LYOfficial/Jewel/actions/runs/52727857884) 全部通过。Linux Chrome 验证了 32 MiB 加 5 字节的产物在同一标签页刷新后重新选择文件、续传和校验，也验证了撤权后停止。
 - `43a5a305` 的 [Compose](https://github.com/LYOfficial/Jewel/actions/runs/52734577829) 七项通过，含三系统新机安装。演示通过真实 OpenSSH 首装和更新节点，各复用了 262144 个已校验字节，逐机复核了身份、摘要和能力。两次旧 CI 分别遇到浏览器采样等待和前端分块定位的测试故障，已在 `013046c1` 修正，[新版 CI](https://github.com/LYOfficial/Jewel/actions/runs/52737381268) 的对应步骤已通过。
-- `013046c1` 的 [Linux 打包](https://github.com/LYOfficial/Jewel/actions/runs/52737381306) 三项通过。x86_64 和 aarch64 的原生构建产物通过离线组装和回环 SSH 逐字节传输，工作机身份及架构响应采用测试替身。真实混合架构工作机更新仍待验证。
+- `013046c1` 的 [CI](https://github.com/LYOfficial/Jewel/actions/runs/52737381268)、[Compose](https://github.com/LYOfficial/Jewel/actions/runs/52737381191) 和[双架构 Linux 打包](https://github.com/LYOfficial/Jewel/actions/runs/52737381306)全部通过。x86_64 和 aarch64 的原生构建产物通过离线组装和回环 SSH 逐字节传输，工作机身份及架构响应采用测试替身。真实混合架构工作机更新仍待验证。
+- `dcd32a37` 的 [Compose](https://github.com/LYOfficial/Jewel/actions/runs/52742256044) 七项通过，主作业完成 16 步演示，镜像扫描无 HIGH 或 CRITICAL 结果。群组只重跑测试角色，保留编码补丁与原有额度，冲突与缺少补丁时未发布。[Linux Chrome](https://github.com/LYOfficial/Jewel/actions/runs/52742255959/job/163238153460) 在简中、繁中和英文桌面与模拟手机上实际下载并离线解出所选检查点，核对内容变化和撤权后拒绝下载。
+- 本地一次性实例从工作台创建私有仓库，在 `release/first` 首次提交 `README.md`，返回工作台后识别出已有提交。两种账号各通过真实接口创建一个运行，均停留在 `Created`。首轮 [Linux Chrome](https://github.com/LYOfficial/Jewel/actions/runs/52745182558/job/163248035400) 在简中模拟手机建仓提交按钮的触控尺寸检查失败，`4c1963b0` 已补齐最小宽高。
+- 网关测试使用回环提供方。三次普通与流式请求在关闭价格策略后仍保留合计 14100 个百万分之一美分的估算（0.000141 美元）。另五次无费率请求只计次数和词元。管理员在本地浏览器切换空月份、当前月和近 30 天后，原估算未带入空月份。未向真实模型提供方发起请求。
 
 ## 2026-12-30 · 首个自托管公开测试版
 

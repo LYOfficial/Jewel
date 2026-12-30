@@ -14,6 +14,7 @@ Sign in on loopback, change the initial password, then create a private reposito
 [commit a README](docs/OPERATIONS.md#first-commit-in-the-browser). Use a new branch and a pull request
 for the next change. No model or external account is required for this workflow.
 On `main`, return to the dashboard and [check your first agent run](docs/OPERATIONS.md#prepare-your-first-agent-run) before you create a task. Dispatch remains a separate action.
+After dispatch, a human superadmin can [review monthly gateway usage and cost estimates](docs/OPERATIONS.md#historical-gateway-costs).
 
 The server accepts
 [TOML and environment overrides](docs/OPERATIONS.md#server-configuration).

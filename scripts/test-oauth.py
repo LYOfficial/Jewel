@@ -166,7 +166,7 @@ def api(path, data=None, token=None, status=200, *, method=None):
                                      re.fullmatch(r'runs/[^/]+/checkpoints(?:/[^/]+)?', path) or
                                      re.fullmatch(r'pull-requests(?:/[^/]+(?:/(?:reviews|merge|merge-pool|diff|history|team-approval))?)?', path)):
             assert response.headers.get('Cache-Control') == 'private, no-store', path
-        if path.startswith('auth/') or path in ('admin/audit/search', 'admin/usage'):
+        if path.startswith('auth/') or path.partition('?')[0] in ('admin/audit/search', 'admin/usage'):
             assert 'no-store' in response.headers['Cache-Control']
             assert response.headers['X-Frame-Options'] == 'DENY'
             assert response.headers['X-Content-Type-Options'] == 'nosniff'

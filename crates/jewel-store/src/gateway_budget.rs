@@ -16,7 +16,13 @@ pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
          CREATE TABLE IF NOT EXISTS gateway_token_limits(
             token_id TEXT PRIMARY KEY REFERENCES gateway_tokens(id) ON DELETE CASCADE,
             input_cents_per_million INTEGER NOT NULL, output_cents_per_million INTEGER NOT NULL,
-            max_cents INTEGER NOT NULL CHECK(max_cents BETWEEN 0 AND 10000000));",
+            max_cents INTEGER NOT NULL CHECK(max_cents BETWEEN 0 AND 10000000));
+         CREATE TABLE IF NOT EXISTS gateway_usage_prices(
+            usage_id TEXT PRIMARY KEY REFERENCES gateway_usage(id) ON DELETE CASCADE,
+            input_cents_per_million INTEGER NOT NULL CHECK(input_cents_per_million BETWEEN 0 AND 10000000),
+            output_cents_per_million INTEGER NOT NULL CHECK(output_cents_per_million BETWEEN 0 AND 10000000),
+            settled INTEGER NOT NULL DEFAULT 0 CHECK(settled IN (0,1)),
+            CHECK(input_cents_per_million+output_cents_per_million>0));",
     ).execute(pool).await?;
     Ok(())
 }
@@ -176,12 +182,17 @@ pub(super) async fn pin(
     Ok(())
 }
 
+pub(super) struct Admission {
+    pub input_tokens: i64,
+    pub prices: Option<GatewayRates>,
+}
+
 pub(super) async fn admit(
     tx: &mut Transaction<'_, Sqlite>,
     token: &GatewayTokenRecord,
     input_bytes: i64,
     output_tokens: i64,
-) -> Result<i64, StoreError> {
+) -> Result<Admission, StoreError> {
     let pin = sqlx::query_as::<_, (i64, i64, i64)>(
         "SELECT input_cents_per_million,output_cents_per_million,max_cents FROM gateway_token_limits WHERE token_id=?",
     ).bind(&token.id).fetch_optional(&mut **tx).await?;
@@ -194,18 +205,23 @@ pub(super) async fn admit(
         input_bytes / 4 + i64::from(input_bytes % 4 != 0)
     };
     let request = (input_tokens, output_tokens);
-    if let Some((input, output, cap)) = pin {
-        GatewayRates {
-            input_cents_per_million: input,
-            output_cents_per_million: output,
-            run_max_cents: cap,
-        }
-        .check((token.used_input, token.used_output), request)?;
+    let pinned = pin.map(|(input, output, cap)| GatewayRates {
+        input_cents_per_million: input,
+        output_cents_per_million: output,
+        run_max_cents: cap,
+    });
+    if let Some(rates) = &pinned {
+        rates.check((token.used_input, token.used_output), request)?;
     }
-    if let Some(rates) = shared {
+    if let Some(rates) = &shared {
         let used = sqlx::query_as("SELECT sum(used_input),sum(used_output) FROM gateway_tokens WHERE run_id=? AND model_id=?")
             .bind(&token.run_id).bind(&token.model_id).fetch_one(&mut **tx).await?;
         rates.check(used, request)?;
     }
-    Ok(input_tokens)
+    // The shared price at admission takes precedence. A credential ceiling
+    // continues to constrain spending but must not count a call twice.
+    Ok(Admission {
+        input_tokens,
+        prices: shared.or(pinned),
+    })
 }

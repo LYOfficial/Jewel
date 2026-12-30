@@ -77,16 +77,28 @@ pub(super) async fn search_audit(
         .map_err(store_error)
 }
 
-/// Last 30 UTC days of gateway usage and top ten repositories and models by token count.
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UsageQuery {
+    /// UTC calendar month, YYYY-MM. Omit for the last 30 UTC days.
+    #[param(pattern = "^[0-9]{4}-(0[1-9]|1[0-2])$")]
+    month: Option<String>,
+}
+
+/// Gateway usage at admission prices and top ten repositories and models by token count.
 #[utoipa::path(get, path = "/api/v1/admin/usage", tag = "Administration",
-    responses((status = 200, body = jewel_store::UsageReport)))]
+    params(UsageQuery),
+    responses((status = 200, body = jewel_store::UsageReport),
+        (status = 400, description = "Invalid or future UTC month")))]
 pub(super) async fn admin_usage(
     State(store): State<Store>,
     auth: Session,
     headers: HeaderMap,
+    Query(query): Query<UsageQuery>,
 ) -> Result<Json<jewel_store::UsageReport>, Response> {
     store
-        .admin_usage(admin(&auth, &headers)?)
+        .admin_usage_window(admin(&auth, &headers)?, query.month.as_deref())
         .await
         .map(Json)
         .map_err(store_error)

@@ -46,6 +46,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
+      - run: python scripts/test-prepare-nodes.py
       - run: python scripts/test-node-install.py crates/jewel-ssh/src/install-node.sh
       - run: python scripts/test-prepare-worker-shell.py
         timeout-minutes: 2
@@ -66,6 +67,8 @@ jobs:
       - run: python scripts/test-openapi.py
       - run: python scripts/test-prepare-worker-ssh.py
         timeout-minutes: 2
+      - run: python scripts/test-container-history-web.py
+        timeout-minutes: 4
       - run: python scripts/test-prepare-worker.py
         timeout-minutes: 4
       - run: python scripts/test-workflow-parallelism.py
@@ -139,8 +142,6 @@ jobs:
         timeout-minutes: 3
       - run: python scripts/test-server-access.py
       - run: python scripts/test-container-history.py
-        timeout-minutes: 4
-      - run: python scripts/test-container-history-web.py
         timeout-minutes: 4
       - run: python scripts/test-server-disable.py
         timeout-minutes: 3

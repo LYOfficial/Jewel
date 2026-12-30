@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise the real controller and SSH transport. Never run a received command."""
+import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
@@ -47,7 +48,7 @@ def inspect(stack, conn, command, output, status=0):
     channel.shutdown_write()
 
 
-def probe(stack, conn, mode):
+def probe(stack, conn, mode, arch='x86_64'):
     channel, stream = conn.channel(stack)
     assert json.loads(stream.readline(4096)) == dict(id=0, method='worker.identity', params={})
     assert conn.commands == [b'~/.jewel/bin/jewel-node worker']
@@ -63,7 +64,7 @@ def probe(stack, conn, mode):
              dict(result=dict(unprivileged=mode == 'ready')))
     channel.sendall(json.dumps(dict(id=0, **reply)).encode() + b'\n')
     # A legacy node's optimistic capability claim must never qualify the host.
-    info = dict(os='linux', arch='x86_64', hostname='fixture', git=True, bubblewrap=True,
+    info = dict(os='linux', arch=arch, hostname='fixture', git=True, bubblewrap=True,
                 job_deadline=1, job_env_pipe=1, agent_sandbox=1, job_sandbox=1, docker=False, podman=False)
     calls = [('node.info', info)]
     if mode == 'ready':
@@ -362,11 +363,11 @@ def check_release_access(admin, extra, path, checks):
     api('auth/logout', {}, token, 204)
 
 
-def exercise(admin, password, extra, listener, pool, db):
+def enroll(admin, extra, listener, pool, name):
     host = keypair()[1]
     bootstrap = secrets.token_hex(24)
     extra.append(bootstrap)
-    target = dict(host='127.0.0.1', port=listener.getsockname()[1], name='prepare', user='root', role='worker',
+    target = dict(host='127.0.0.1', port=listener.getsockname()[1], name=name, user='root', role='worker',
                   region='west', host_key_confirmed=True, host_key_fingerprint=host.fingerprint,
                   login=dict(method='password', password=bootstrap))
     with ExitStack() as stack:
@@ -376,7 +377,66 @@ def exercise(admin, password, extra, listener, pool, db):
         key = paramiko.Ed25519Key(data=base64.b64decode(line.split()[2], validate=True))
         Connection(stack, listener, host, key=key)
         sid = future.result()['id']
-    path = 'servers/' + sid
+    return host, key, 'servers/' + sid
+
+
+def mixed_nodes(admin, extra, pool, db, nodes):
+    # Two synthetic peers, two different host keys and real packaged bytes.
+    # Linux package jobs execute the native nodes separately on each CPU.
+    with ExitStack() as listeners:
+        workers = []
+        for arch in ('x86_64', 'aarch64'):
+            listener = listeners.enter_context(socket.socket())
+            listener.bind(('127.0.0.1', 0))
+            listener.listen(8)
+            listener.settimeout(8)
+            host, key, path = enroll(admin, extra, listener, pool, arch)
+            with ExitStack() as stack:
+                future = pool.submit(api, path + '/probe', {}, admin)
+                probe(stack, Connection(stack, listener, host, key=key), 'ready', arch)
+                assert future.result()['node']['arch'] == arch
+            workers.append((arch, listener, host, key, path))
+        installed = '1' * 64
+        for arch, listener, host, key, path in workers:
+            data = (nodes / f'jewel-node-{arch}').read_bytes()
+            digest = sha256(data).hexdigest()
+            route = path + '/node-update'
+            for action in ['check', 'rollout', 'verify']:
+                with ExitStack() as stack:
+                    body = (dict(action='rollout', name=arch, arch=arch, confirm=True, installed_sha256=installed,
+                                 bundled_sha256=digest, host_key_fingerprint=host.fingerprint)
+                            if action == 'rollout' else dict(action='check'))
+                    future = pool.submit(api, route, body, admin)
+                    conn = Connection(stack, listener, host, key=key)
+                    inspect(stack, conn, b'uname -s && uname -m', f'Linux\n{arch}\n'.encode())
+                    before = digest if action == 'verify' else installed
+                    command = b'sha256sum jewel-node' if action == 'rollout' else PREFIX
+                    inspect(stack, conn, command, f'{before}  jewel-node\n'.encode())
+                    if action != 'rollout':
+                        assert future.result() == dict(arch=arch, installed_sha256=before, bundled_sha256=digest)
+                        continue
+                    channel, stream = conn.channel(stack)
+                    header = f'{digest}\nresume-v1:{installed}\n{len(data)}\n'.encode()
+                    assert stream.read(len(header)) == header and conn.commands[-1] == INSTALL
+                    states = dict(db.execute('SELECT name,status FROM servers'))
+                    assert states.pop(arch) == 'degraded' and list(states.values()) == ['ready']
+                    channel.sendall(b'ready\n')
+                    for at in range(0, len(data), BLOCK):
+                        chunk = data[at:at+BLOCK]
+                        assert stream.read(len(chunk)) == chunk
+                        if at + BLOCK < len(data):
+                            channel.sendall(b'.')
+                    assert not stream.read(1)
+                    channel.send_exit_status(0)
+                    channel.shutdown_write()
+                    probe(stack, Connection(stack, listener, host, key=key), 'ready', arch)
+                    receipt = future.result()
+                    assert receipt['server']['status'] == 'ready' and receipt['node']['arch'] == arch
+            print(f'{arch}: confirmed {len(data)} packaged bytes over loopback SSH, reprobed and rechecked {digest}')
+
+
+def exercise(admin, password, extra, listener, pool, db):
+    host, key, path = enroll(admin, extra, listener, pool, 'prepare')
     for mode in ('missing', 'duplicate', 'legacy'):
         with ExitStack() as stack:
             future = pool.submit(api, path + '/probe', {}, admin, 200 if mode == 'legacy' else 502)
@@ -421,7 +481,7 @@ def exercise(admin, password, extra, listener, pool, db):
                 assert result['body']['node']['job_sandbox'] == int(mode == 'ready')
             if mode in ('apt', 'blocked', 'ready'):
                 saved, = api('servers', token=admin)['items']
-                assert saved['id'] == sid
+                assert 'servers/' + saved['id'] == path
                 last = saved['last_probe']['node']
                 if mode == 'ready':
                     assert 'worker_checks' not in last
@@ -469,6 +529,9 @@ def remove_binary(path):
 if __name__ == '__main__':
     if not __debug__:
         raise SystemExit('Enable assertions')
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--nodes', type=Path, help='exercise the mixed Linux package bundle only')
+    args = parser.parse_args()
     install_opener(build_opener(ProxyHandler({})))
     logging.getLogger('paramiko').addHandler(logging.NullHandler())
     extra = ['-----BEGIN OPENSSH PRIVATE KEY-----']
@@ -476,11 +539,18 @@ if __name__ == '__main__':
         binary = Path(fixture['JEWEL'])
         api.__globals__['JEWEL'] = shutil.copy(binary, temp)
         cleanup.callback(remove_binary, Path(api.__globals__['JEWEL']))
-        (Path(temp) / 'jewel-node-x86_64').write_bytes(ELF)
+        if args.nodes:
+            for cpu in ['x86_64', 'aarch64']:
+                shutil.copyfile(args.nodes / f'jewel-node-{cpu}', Path(temp) / f'jewel-node-{cpu}')
+        else:
+            (Path(temp) / 'jewel-node-x86_64').write_bytes(ELF)
         with (fixture['instance'](config_text='[probes]\ninterval_seconds=0\n', extra_secrets=extra) as (directory, admin, password),
               closing(sqlite3.connect(directory / 'jewel.db', isolation_level=None)) as db,
               socket.socket() as listener, ThreadPoolExecutor(1) as pool):
-            listener.bind(('127.0.0.1', 0))
-            listener.listen(8)
-            listener.settimeout(8)
-            exercise(admin, password, extra, listener, pool, db)
+            if args.nodes:
+                mixed_nodes(admin, extra, pool, db, args.nodes)
+            else:
+                listener.bind(('127.0.0.1', 0))
+                listener.listen(8)
+                listener.settimeout(8)
+                exercise(admin, password, extra, listener, pool, db)

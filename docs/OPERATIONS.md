@@ -755,6 +755,67 @@ operating instructions and service examples. Follow the next section starting
 at `useradd` for a fresh installation. Git 2.38+, CA certificates and the
 OpenSSH client remain host prerequisites.
 
+### Mixed architecture worker pools
+
+A controller can serve Linux workers on both supported CPU architectures.
+Use the current [offline helper](../scripts/prepare_nodes.py) with Python 3.11+
+and the two original native packages **for the exact controller commit**.
+The helper is available on main after beta.1. It makes no network connections
+and does not install or execute anything. Use an administrator-owned directory
+outside the source tree. Obtain the full revision and both package digests
+from the trusted release or accepted build first.
+
+The following example is specific to [beta.1](https://github.com/LYOfficial/Jewel/releases/tag/v0.1.0-beta.1).
+Place the original `jewel-x86_64-unknown-linux-musl-c005f62b0e19.tar.gz` and
+`jewel-aarch64-unknown-linux-musl-c005f62b0e19.tar.gz` in `$HOME/jewel-packages`.
+From a checkout containing the helper, run
+
+```sh
+python3 -I scripts/prepare_nodes.py \
+  --archives "$HOME/jewel-packages" --output "$HOME/nodes-c005f62b0e19" \
+  --revision c005f62b0e191961d9ba21f03109a69219cc9cf2 \
+  --x86-64-sha256 027591aff5011256b0a886589511908b8c67bbe3a6b5b0ab77aaa078e1d9f786 \
+  --aarch64-sha256 c9a8abd2cde42c8125c3c50a87b728828de1beffe6711b9bd8f5f939ce1daa1d
+(cd "$HOME/nodes-c005f62b0e19" && sha256sum --strict -c SHA256SUMS)
+```
+
+Both package hashes, full revisions and ELF architectures must match before
+writing the new directory. Existing destinations are refused. Discard any
+incomplete output after a write error and retry in a new directory. The
+result contains the two fixed node filenames, `REVISION` and `SHA256SUMS`.
+New Linux package builds also produce a `jewel-worker-nodes-<full commit>`
+Actions artifact after checking the packaged payloads over loopback SSH.
+
+Keep the controller's own `jewel-node` in place. Native and Docker builds
+from the same revision can have different byte digests. Install **only the
+other architecture** beside a native controller as a root-owned regular
+file with mode 0644. The controller reads the file for upload. The worker
+installs it with mode 0700.
+
+For a Docker amd64 controller, an override can mount the ARM64 file read-only.
+Use an absolute path to the verified file on the Docker host, for example
+
+```yaml
+services:
+  jewel:
+    volumes:
+      - type: bind
+        source: /srv/jewel/nodes-c005f62b0e19/jewel-node-aarch64
+        target: /usr/local/bin/jewel-node-aarch64
+        read_only: true
+        bind:
+          create_host_path: false
+```
+
+Keep the original Compose project, data volume and approved image. Verify
+the merged configuration and recreate the controller in a maintenance window.
+On each controller upgrade replace the extra file with the new matching
+build or remove the mount. A suffixed file takes precedence over the default.
+Check a worker's architecture and bundled digest against `SHA256SUMS` before
+an update. On main, [rolling updates](#rolling-worker-updates) can include
+both architectures. Loopback checks simulate the SSH peers. Native package
+checks run each executable on its own CPU.
+
 ## Linux service without Compose
 
 Install Git 2.38+ (for `merge-tree --write-tree`), CA certificates and OpenSSH client utilities. Build the
@@ -2167,7 +2228,7 @@ on the server card. The authenticated SSH session checks `uname -s` and
 `uname -m` and selects `jewel-node-x86_64` or `jewel-node-aarch64` next to the
 running forge. For its own architecture only, the forge can use the default
 `jewel-node` (included in the Docker image) when the named file is absent.
-For a mixed pool, verify the second architecture's archive from the same
+For a [mixed pool](#mixed-architecture-worker-pools), verify the second architecture's archive from the same
 commit and install its `jewel-node` under the matching suffixed name in
 `/usr/local/bin/` or mount it there read-only. Keep these files and their
 directory writable only by the administrator. The installer rejects symlinks,

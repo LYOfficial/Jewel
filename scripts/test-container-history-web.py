@@ -105,7 +105,7 @@ class Routes:
         self.sensitive = sensitive
         self.docker = []
         self.errors = []
-        page.expose_function('historyHeld', lambda: self.held is not None)
+        self.page = page
         page.context.route('**/*', self.route)
         page.context.route_web_socket('**/*', lambda ws: (self.errors.append('socket'), ws.close()))
         page.on('pageerror', lambda _: self.errors.append('JavaScript'))
@@ -143,6 +143,7 @@ class Routes:
             return route.fulfill(status=status, json=dict(docker=reply) if status == 200 else reply, headers=PRIVATE)
         if get and auth and req.url == self.expected:
             self.held, self.expected = route, None
+            self.page.evaluate('window.historyHeld = true')
             return
         if not get or req.url.startswith(self.base + '/api/v1/servers') or 'stats-history' in req.url:
             return self.reject(route)
@@ -150,6 +151,16 @@ class Routes:
 
     def clean(self):
         assert not self.errors and not self.docker and self.expected is self.held is None
+
+    def take_history(self):
+        # Poll a synchronous flag set by the route handler. An exposed
+        # function returns a Promise, which can be truthy before the GET
+        # arrives when sampling has to wait for a Docker POST first.
+        self.page.wait_for_function('() => window.historyHeld === true')
+        self.page.evaluate('delete window.historyHeld')
+        route, self.held = self.held, None
+        assert route is not None and self.expected is None
+        return route
 
     def allow(self, method, reply, *, status=200, **params):
         self.docker.append((dict(method=method, **params), reply, status))
@@ -359,12 +370,11 @@ def exercise(page, base, password, sensitive, index):
             activate(button)
             # Request events can precede the route callback. Hold every reply until the
             # previous success, empty notice or error has actually been withdrawn.
-            page.wait_for_function('() => window.historyHeld()')
+            route = routes.take_history()
             expect(tab).to_have_attribute('aria-pressed', 'true')
             expect(status).to_have_text(m['loadingHistory'])
             expect(alert).to_have_count(0)
             expect(rows).to_have_count(0)
-            route, routes.held = routes.held, None
             inspect(clear=True)
             if code == 401:
                 api('auth/logout', {}, routes.token, 204)
@@ -427,10 +437,9 @@ def exercise(page, base, password, sensitive, index):
                 activate(sample_button)
             else:
                 page.clock.fast_forward(10500)
-            page.wait_for_function('() => window.historyHeld()')
+            route = routes.take_history()
             expect(refresh).to_be_disabled()
             expect(sample_button).to_have_accessible_name(m['stopSampling'])
-            route, routes.held = routes.held, None
             route.fulfill(json=history([LATE] if delay else [NEW, PRIOR]), headers=PRIVATE)
         if delay:
             page.wait_for_function('() => typeof window.releaseHistory === "function"')

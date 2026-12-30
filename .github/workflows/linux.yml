@@ -9,6 +9,9 @@ on:
       - '.github/workflows/linux.yml'
       - 'scripts/package-linux.sh'
       - 'scripts/test-package.py'
+      - 'scripts/prepare_nodes.py'
+      - 'scripts/test-prepare-nodes.py'
+      - 'scripts/test-prepare-worker-ssh.py'
 
 permissions:
   contents: read
@@ -72,3 +75,47 @@ jobs:
           path: target/packages/*
           if-no-files-found: error
           compression-level: 0
+
+  mixed-workers:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: jewel-*-unknown-linux-musl-${{ github.sha }}
+          path: target/native
+          merge-multiple: true
+      - name: Verify both native packages and assemble the worker files
+        run: |
+          python scripts/test-prepare-nodes.py
+          cd target/native
+          suffix=unknown-linux-musl-${GITHUB_SHA:0:12}
+          x86="jewel-x86_64-$suffix"
+          arm="jewel-aarch64-$suffix"
+          sha256sum --strict --check "$x86.sha256" "$arm.sha256"
+          python -I ../../scripts/prepare_nodes.py --revision "$GITHUB_SHA" --archives . --output ../nodes \
+            --x86-64-sha256 "$(awk -v f="$x86.tar.gz" '$2 == f {print $1}' "$x86.sha256")" \
+            --aarch64-sha256 "$(awk -v f="$arm.tar.gz" '$2 == f {print $1}' "$arm.sha256")"
+          tar -xOzf "$x86.tar.gz" "$x86/jewel-node" | cmp - ../nodes/jewel-node-x86_64
+          tar -xOzf "$arm.tar.gz" "$arm/jewel-node" | cmp - ../nodes/jewel-node-aarch64
+          tar -xOzf "$x86.tar.gz" "$x86/jewel" > ../controller
+          chmod 700 ../controller
+          cd ../nodes
+          sha256sum --strict --check SHA256SUMS
+          test "$(cat REVISION)" = "$GITHUB_SHA"
+      - name: Check both payloads over SSH using the packaged x86_64 controller
+        run: |
+          python -m pip install paramiko==5.1.0
+          JEWEL_TEST_BINARY="$PWD/target/controller" python scripts/test-prepare-worker-ssh.py --nodes target/nodes
+      - uses: actions/upload-artifact@v7
+        with:
+          name: jewel-worker-nodes-${{ github.sha }}
+          path: target/nodes/*
+          if-no-files-found: error

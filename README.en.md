@@ -9,6 +9,7 @@ On a fresh Linux amd64 host, use the version-specific commands and Docker ZIP in
 [Releases](https://github.com/LYOfficial/Jewel/releases). Check the [installation prerequisites](docs/OPERATIONS.md#install-from-a-verified-archive)
 including Docker's classic image store. You can also use the [Compose source build](docs/OPERATIONS.md#compose-quick-start)
 or [native x86_64 and ARM64 packages](docs/OPERATIONS.md#linux-packages).
+For a [mixed worker pool](docs/OPERATIONS.md#mixed-architecture-worker-pools), use the offline tool on main to verify the two packages and prepare the extra node binary. The main branch also supports [rolling worker updates](docs/OPERATIONS.md#rolling-worker-updates).
 Sign in on loopback, change the initial password, then create a private repository and
 [commit a README](docs/OPERATIONS.md#first-commit-in-the-browser). Use a new branch and a pull request
 for the next change. No model or external account is required for this workflow.

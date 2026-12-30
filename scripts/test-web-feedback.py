@@ -1131,7 +1131,9 @@ def check_lazy_routes(page):
     expect(page.get_by_role('heading', name=m['recentRuns'], exact=True)).to_be_visible()
     print('Deferred dashboard: missing script and explicit refresh recovery OK')
 
-    pool = chunk(b'/node-update')
+    # The separately loaded rollout dialog also checks node versions.
+    pool = chunk(b'/node-update', b'("checkNodeUpdate")')
+    chunk(b'/node-update', b'data-rollout-worker')
     form = chunk(b'/api/v1/servers/identity')
     # Turbopack may emit separate copies for registration and personal settings.
     keys = [base + '/_next/static/chunks/' + p.name + '*' for p in files.glob('*.js')

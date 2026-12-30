@@ -614,7 +614,28 @@ The usual replacement, rollback and probe outcomes still apply. A successful
 probe can report a blocked sandbox. The audit event is `server.update_node_offline`;
 it has no upload counters. The publication result precedes the probe.
 
-For `install-node`, `prepare-worker` and `node-update` with `action:apply` or `action:offline`, send `X-Jewel-Node-Receipt: 1`
+A human superadmin can confirm one [rolling worker update](OPERATIONS.md#rolling-worker-updates)
+with `POST /api/v1/servers/{id}/node-update`. Send `{"action":"rollout","confirm":true,"name":"build-1","host_key_fingerprint":"…","arch":"x86_64","installed_sha256":"…","bundled_sha256":"…"}`.
+Use the current server name and pinned fingerprint, and the architecture
+(`x86_64` or `aarch64`) and full lowercase digests from `check`. The browser
+orders the requests. The server does not queue the rest of the selection.
+
+Admission requires a ready, probed, idle worker with a dedicated SSH key
+and unique active fingerprint. A trusted worker also needs a matching trust
+registration. Key rotation, running jobs, agent or evaluation slots and
+retained workspaces block admission. Jewel rechecks host and operator after
+the SSH reads. Expect 403 for insufficient rights, 409 `node_rollout_unavailable`
+for ineligible workers and 409 `node_update_changed` for stale architecture,
+changed digests or an already current version.
+
+The final admission transaction records `server.rollout_node` with outcome
+`started` and sets the worker to `degraded` to block new claims. Publication
+uses the normal upload, backup and rollback paths. The result audit precedes
+the capability probe. A successful probe restores `ready`. If interrupted,
+reconcile the host before another attempt. A subsequent manual or scheduled
+probe can restore scheduling even if the browser lost the receipt.
+
+For `install-node`, `prepare-worker` and `node-update` with `action:apply`, `action:rollout` or `action:offline`, send `X-Jewel-Node-Receipt: 1`
 to receive HTTP 202 after admission. The body is one JSON object with leading
 whitespace heartbeats every ten seconds: `{"status":200,"body":{...}}` or,
 for example, `{"status":409,"body":{"error":"node_already_exists"}}`.

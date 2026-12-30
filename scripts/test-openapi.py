@@ -1990,7 +1990,8 @@ def check_remote_actions(call, spec, server, admin, alice):
         if name == 'node-update':
             update = dict(action='apply', confirm=True, installed_sha256='a' * 64, bundled_sha256='b' * 64)
             offline = dict(update, action='offline')
-            for action in (update, offline):
+            rollout = dict(update, action='rollout', name='worker-a', host_key_fingerprint='SHA256:' + 'A' * 43, arch='x86_64')
+            for action in (update, offline, rollout):
                 assert schema.is_valid(action)
                 for key in ('installed_sha256', 'bundled_sha256'):
                     for bad in ('', 'a' * 63, 'B' * 64, 'c' * 65):
@@ -2001,6 +2002,7 @@ def check_remote_actions(call, spec, server, admin, alice):
                     assert not schema.is_valid({k: v for k, v in action.items() if k != key})
             for token, status in [(None, 401), (fixture['STATIC'], 403), (alice, 403), (admin, 400)]:
                 call(path, offline, status, token=token)
+                call(path, rollout, status, token=token)
         if name == 'prepare-worker':
             call(path, dict(confirm=False), 400, token=admin)
         if name in ('install-node', 'node-update', 'prepare-worker'):

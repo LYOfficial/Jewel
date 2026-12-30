@@ -2276,6 +2276,40 @@ To recover manually, verify the backup against the previous digest, copy it
 to a fresh file in the same directory with mode 0700, rename that file over
 `jewel-node`, and check capabilities. Backups are retained until manually removed.
 
+### Rolling worker updates
+
+Use **Servers → Update workers** as a human superadmin. Leave enough spare
+capacity for jobs and agents while one worker is unavailable. The controller
+needs a bundled executable for each selected architecture.
+
+1. Select up to eight ready Linux workers in the order you want to update
+   them. Check the SSH account, host and pinned fingerprint. Include only
+   idle workers with a dedicated managed SSH key and a unique host key.
+   Finish key rotation and release retained workspaces first. Trusted workers
+   need a matching trust registration. Deployment targets are excluded.
+2. Choose **Compare versions**. Review the order, architecture and both
+   SHA-256 digests for each host. This step does not upload or pause dispatch.
+   Already current hosts will be skipped. Start with a single worker when
+   introducing a new build.
+3. Choose **Update in order** and confirm the names. Keep the tab visible
+   and online. Jewel rechecks eligibility and pauses dispatch on just the
+   admitted worker. A successful probe allows scheduling again. The browser
+   checks the probe for lost capabilities and reads both digests again
+   before starting the next update. This includes job isolation and
+   deadlines, the environment pipe on trusted workers and agent isolation
+   on ordinary workers.
+4. **Stop remaining updates**, leaving the view, a hidden tab, session change
+   or the first error stops further requests. An admitted upload may still
+   finish. There is no automatic retry or rollback of earlier workers.
+
+For an interruption or uncertain outcome, wait for any active upload to
+finish. Check the affected worker's fingerprint, installed and bundled
+digests, probe history and `server.rollout_node` audit results. Run a new
+capability probe when safe. Until a manual or scheduled probe succeeds,
+a worker paused by admission can remain `degraded`. A successful probe
+can still show missing capabilities. Resolve those before continuing.
+Make a new selection and comparison for the remaining workers.
+
 ### Update from a staged file
 
 Use this option when SSH can run short commands but cannot deliver the whole

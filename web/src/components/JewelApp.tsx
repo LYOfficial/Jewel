@@ -108,7 +108,10 @@ export type NodeUpdate = {
   bundled_sha256: string;
   resume?: { verified_bytes: number; total_bytes: number };
 };
-export type ProbeAction = "probe" | "install" | "prepare" | { kind: "apply" | "offline"; update: NodeUpdate };
+export type ProbeAction =
+  | "probe" | "install" | "prepare"
+  | { kind: "apply" | "offline"; update: NodeUpdate }
+  | { kind: "rollout"; update: NodeUpdate; worker: Server };
 export type Probe = {
   node: DiskSample & {
     os: string;
@@ -2396,6 +2399,7 @@ function Application() {
   const probeServer = async (id: string, action: ProbeAction = "probe") => {
     if (!sameSession()) throw new MessageError("sessionChanged");
     const offline = typeof action === "object" && action.kind === "offline";
+    const rolling = typeof action === "object" && action.kind === "rollout";
     const endpoint =
       typeof action === "object"
         ? "node-update"
@@ -2407,6 +2411,11 @@ function Application() {
             confirm: true,
             installed_sha256: action.update.installed_sha256,
             bundled_sha256: action.update.bundled_sha256,
+            ...(rolling && {
+              name: action.worker.name,
+              host_key_fingerprint: action.worker.host_key_fingerprint,
+              arch: action.update.arch,
+            }),
           }
         : action === "probe"
           ? {}
@@ -2425,9 +2434,9 @@ function Application() {
           headers: action === "probe" ? undefined : { "X-Jewel-Node-Receipt": "1" },
           signal: AbortSignal.timeout(action === "probe" ? 60000 : action === "prepare" ? 480000 : 1440000),
         },
-        offline ? 202 : undefined,
+        offline || rolling ? 202 : undefined,
       );
-      if (!result || typeof result !== "object" || (offline && !("status" in result)))
+      if (!result || typeof result !== "object" || ((offline || rolling) && !("status" in result)))
         throw new ApiError(action === "probe" ? "node_invalid_capabilities" : "node_receipt_unknown", 502);
       if (
         "status" in result &&
@@ -2448,7 +2457,11 @@ function Application() {
         !validProbe(receipt) ||
         typeof receipt.node?.version !== "string" ||
         !receipt.node.version.trim() ||
-        ((action === "prepare" || offline) && receipt.node.os !== "linux") ||
+        ((action === "prepare" || offline || rolling) && receipt.node.os !== "linux") ||
+        (rolling && (receipt.server.host_key_fingerprint !== action.worker.host_key_fingerprint ||
+          receipt.server.name !== action.worker.name || receipt.server.role !== action.worker.role ||
+          receipt.server.host !== action.worker.host || receipt.server.port !== action.worker.port ||
+          receipt.server.user !== action.worker.user || receipt.server.host_key_confirmed !== 1)) ||
         (typeof action === "object" && receipt.node.arch !== action.update.arch)
       )
         throw new ApiError(action === "probe" ? "node_invalid_capabilities" : "node_receipt_unknown", 502);
@@ -2460,7 +2473,7 @@ function Application() {
         (!e.status ||
           !e.code ||
           e.status === 408 ||
-          (offline && e.code === "unexpected_status") ||
+          ((offline || rolling) && e.code === "unexpected_status") ||
           ["internal_server_error", "bad_gateway", "gateway_timeout", "request_failed"].includes(e.identifier ?? ""))
       )
         throw new ApiError("node_receipt_unknown", 502);

@@ -10,13 +10,15 @@ import type { Api, DataState, NodeUpdate, Probe, ProbeAction, Server } from "./J
 import { NodeDisk } from "./NodeDisk";
 import { PageBoundary } from "./PageBoundary";
 import { Chip, Empty, Field, PageHead, statusKind } from "./RunShared";
-import { count, workerReleaseName } from "./serverRead";
+import { workerReleaseName } from "./serverRead";
+import { eligibleWorker, validNodeUpdate } from "./rolloutPlan";
 
 const ProbeHistory = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.ProbeHistory })));
 const KeyRotation = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.KeyRotation })));
 const OffboardServer = lazy(() => import("./ProbeHistory").then((m) => ({ default: m.OffboardServer })));
 const ServerAccess = lazy(() => import("./ServerAccess").then((m) => ({ default: m.ServerAccess })));
 const WorkerReadiness = lazy(() => import("./WorkerReadiness"));
+const WorkerRollout = lazy(() => import("./WorkerRollout"));
 
 export default function ServersPage({
   api,
@@ -41,6 +43,7 @@ export default function ServersPage({
 }) {
   const { tr } = useLanguage();
   const [removed, setRemoved] = useState("");
+  const [rolling, setRolling] = useState(false);
   const [failed, setFailed] = useState(false);
   const retry = useRef<() => void>(() => {});
   const servers = data.servers;
@@ -81,6 +84,11 @@ export default function ServersPage({
         action={
           data.identity?.is_superadmin === true && (
             <div className="flex flex-wrap gap-2">
+              {humanAdmin && servers.some(eligibleWorker) && (
+                <button className="j-btn min-h-11" disabled={transferring || failed} onClick={() => setRolling(true)}>
+                  {tr("workerRollout")}
+                </button>
+              )}
               {data.identity.user.kind === "human" && (
                 <a className="j-btn" href="#/servers/registries">
                   {tr("registryCredentials")}
@@ -98,6 +106,21 @@ export default function ServersPage({
         }
       />
       {humanAdmin && <WorkerCapacity key={data.identity?.user.id} api={api} preparing={[...preparing, ...offlineUpdates]} />}
+      {rolling && humanAdmin && (
+        <PageBoundary inline>
+          <Suspense fallback={<p role="status">{tr("checking")}</p>}>
+            <WorkerRollout
+              key={data.identity?.user.id}
+              api={api}
+              servers={servers}
+              blocked={[...preparing, ...offlineUpdates]}
+              onProbe={onProbe}
+              close={() => setRolling(false)}
+              progress={(upload) => <UploadProgress upload={upload} />}
+            />
+          </Suspense>
+        </PageBoundary>
+      )}
       {failed && (
         <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-sm text-[var(--bad)]">
           {tr("serverRefreshFailed")}
@@ -260,28 +283,6 @@ function UploadProgress({ upload }: { upload: NonNullable<Server["node_upload"]>
   );
 }
 
-function validNodeUpdate(next: NodeUpdate) {
-  if (
-    !next || typeof next !== "object" || Array.isArray(next) ||
-    (next.arch !== "x86_64" && next.arch !== "aarch64") ||
-    ![next.installed_sha256, next.bundled_sha256].every(
-      (hash) => typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash),
-    )
-  )
-    return false;
-  if (!("resume" in next)) return Object.keys(next).length === 3;
-  const { resume } = next;
-  if (!resume || typeof resume !== "object" || Array.isArray(resume)) return false;
-  const { verified_bytes: verified, total_bytes: total } = resume;
-  return (
-    Object.keys(next).length === 4 &&
-    next.installed_sha256 !== next.bundled_sha256 &&
-    Object.keys(resume).length === 2 &&
-    count(verified) && verified > 0 && verified % 262144 === 0 &&
-    count(total) && verified < total && total <= 67108864
-  );
-}
-
 function ServerCard({
   api,
   refresh,
@@ -346,7 +347,7 @@ function ServerCard({
   const [update, setUpdate] = useState<NodeUpdate>();
   const [error, setError] = useFeedback();
   const canPrepare = eligible && !jobsReady && !prepareBlocked;
-  async function probe(action: ProbeAction | "check" = "probe") {
+  async function probe(action: Exclude<ProbeAction, { kind: "rollout" }> | "check" = "probe") {
     if (busy) return;
     const host = `${server.user}@${server.host}:${server.port}`;
     if (action === "prepare") {

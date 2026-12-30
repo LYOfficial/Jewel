@@ -128,21 +128,25 @@ def check_prefix(admin, password, extra, listener, pool, db, host, key, path):
     print('Controller prefix check: matching blocks, omitted hints, invalid replies, logout and audit OK')
 
 
-def uploads(admin, listener, pool, db, host, key, path, *, initial):
+def uploads(admin, listener, pool, db, host, key, path, *, initial, rolling=False):
     # The peer never executes INSTALL. Check the exact SSH payload, progress
     # and audit independently of the Linux receiver tests.
     old = None if initial else '1' * 64
     expected = []
     last_data = None
     route = path + ('/install-node' if initial else '/node-update')
-    event = 'server.install_node' if initial else 'server.update_node'
-    for mode, tail, status, outcome in [
+    event = 'server.rollout_node' if rolling else 'server.install_node' if initial else 'server.update_node'
+    cases = [
             ('refuse', 1, 507, 'node_storage_full'), ('oversize', 1, 502, 'node_install_failed'),
             ('repeat', 1, 502, 'node_install_failed'), ('extra', 1, 502, 'node_install_failed'),
             ('cut', 2*BLOCK+1, 502, 'node_upload_incomplete'),
             ('resume_cut', 2*BLOCK+1, 502, 'node_upload_incomplete'),
             ('mismatch', 1, 200, 'updated'), ('new', BLOCK, 200, 'updated'),
-            *(('resume', n, 200, 'updated') for n in (1, BLOCK, BLOCK+1, 2*BLOCK, 2*BLOCK+1))]:
+            *(('resume', n, 200, 'updated') for n in (1, BLOCK, BLOCK+1, 2*BLOCK, 2*BLOCK+1))]
+    if rolling:
+        cases = [('new', BLOCK, 200, 'updated'), ('resume', BLOCK + 1, 200, 'updated'),
+                 ('resume_cut', 2 * BLOCK + 1, 502, 'node_upload_incomplete')]
+    for mode, tail, status, outcome in cases:
         data = ELF.ljust(BLOCK, b'A') + (b'B' * BLOCK + b'C' * BLOCK + b'D')[:tail]
         if data != last_data:
             (Path(api.__globals__['JEWEL']).parent / 'jewel-node-x86_64').write_bytes(data)
@@ -154,6 +158,10 @@ def uploads(admin, listener, pool, db, host, key, path, *, initial):
                 outcome = 'installed'
         else:
             request.update(action='apply', installed_sha256=old, bundled_sha256=digest)
+        if rolling:
+            row, = api('servers', token=admin)['items']
+            assert row['status'] == 'ready'
+            request.update(action='rollout', arch='x86_64', name=row['name'], host_key_fingerprint=host.fingerprint)
         with ExitStack() as stack:
             future = pool.submit(api, route, request, admin, status)
             conn = Connection(stack, listener, host, key=key)
@@ -199,6 +207,8 @@ def uploads(admin, listener, pool, db, host, key, path, *, initial):
                     if at == offset:
                         row, = api('servers', token=admin)['items']
                         progress = row['node_upload']
+                        if rolling:
+                            assert row['status'] == 'degraded'
                         assert progress['updating'] is not initial
                         assert progress['reused'] == progress['received'] == offset and progress['total'] == len(data)
                     if at + BLOCK < len(data):
@@ -230,7 +240,14 @@ def uploads(admin, listener, pool, db, host, key, path, *, initial):
         counts = dict(reused_bytes=reused, confirmed_bytes=confirmed, total_bytes=total)
         assert terminal == dict(bundled, outcome=outcome, **counts), (mode, total)
         assert all(type(terminal[key]) is int for key in counts), (mode, total)
-    assert 'node_upload' not in api('servers', token=admin)['items'][0]
+    row, = api('servers', token=admin)['items']
+    assert 'node_upload' not in row
+    if rolling:
+        assert row['status'] == 'degraded'
+        assert api(route, request, admin, 409)['error'] == 'node_rollout_unavailable'
+        peer['quiet'](listener)
+        print(event, 'drain, fresh probe, interrupted upload, no blind retries and byte audit OK')
+        return
     print(event, 'interrupted window, SSH suffix, five boundaries, reset, progress, refusal, invalid replies and byte audit OK')
 
 
@@ -433,6 +450,7 @@ def exercise(admin, password, extra, listener, pool, db):
     check_prefix(admin, password, extra, listener, pool, db, host, key, path)
     for initial in (True, False):
         uploads(admin, listener, pool, db, host, key, path, initial=initial)
+    uploads(admin, listener, pool, db, host, key, path, initial=False, rolling=True)
 
 
 def remove_binary(path):

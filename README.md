@@ -51,6 +51,7 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 - **SSH 纳管服务器**:分别注册工作机与部署目标，核验主机指纹后再执行任务
 - **工作机准备**：可保留 root SSH 纳管。人类超级管理员在服务器详情确认[安装作业环境并复测](docs/OPERATIONS.md#prepare-a-worker)，由平台补装 Bubblewrap 等缺失依赖，使用低权限账号验证沙箱和环境管道。Ubuntu 22.04 官方 Bubblewrap 0.6.1 缺少 [工作机必需的 `--size` 选项](docs/OPERATIONS.md#bubblewrap-compatibility)，可将控制端装在该系统，另用 Debian 12 工作机
 - **节点续传**：通过 SSH 首次安装或更新节点时，若传输中断，先检查能力和主机指纹。再次确认后，平台会核对本次程序并复用匹配的完整分块。服务器卡片会显示实际复用字节数。首次安装不会覆盖已有文件
+- **[批量更新](docs/OPERATIONS.md#rolling-worker-updates)** 人类超级管理员可选最多 8 台工作机，核对指纹、架构和版本，确认后逐台更新空闲节点。每台复测并核对摘要后才继续。遇到异常或离开页面会停止后续更新
 - **工作流并发**：管理员可[限制每批工作流同时运行的作业数](docs/OPERATIONS.md#parallel-jobs-per-workflow)，为其他批次留出工作机容量。默认关闭
 - **产物容量**：管理员可[限制每批工作流上传的产物总量](docs/OPERATIONS.md#artifact-quota-per-workflow)。首个分块按文件总长度预留，同批同机的相同内容只计一次。默认关闭
 - **大文件下载**：超过 32 MiB 至 4 GiB 的产物可分块保存。支持文件保存选择器的安全浏览器可选[加密暂存下载进度](docs/OPERATIONS.md#save-a-large-job-artifact)，在同一登录会话和标签页内刷新后继续，最长 24 小时。恢复时重新检查权限，完整摘要匹配才会提交文件

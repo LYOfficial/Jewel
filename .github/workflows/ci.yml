@@ -28,6 +28,7 @@ jobs:
       - run: node --test scripts/test-artifact-file.mjs
       - run: node --test scripts/test-artifact-checkpoint.mjs
       - run: node --test scripts/test-container-metrics.mjs
+      - run: node --test scripts/test-rollout-plan.mjs
       - run: node --test scripts/test-editor-commands.mjs
       - run: npm run build
       - run: node scripts/test-catalog.mjs

@@ -230,6 +230,18 @@ pub(super) enum UpdateNode {
         #[schema(pattern = "^[0-9a-f]{64}$")]
         bundled_sha256: String,
     },
+    /// Human superadmin only. Drain one pinned worker for a rolling update.
+    Rollout {
+        confirm: bool,
+        name: String,
+        host_key_fingerprint: String,
+        #[schema(pattern = "^(x86_64|aarch64)$")]
+        arch: String,
+        #[schema(pattern = "^[0-9a-f]{64}$")]
+        installed_sha256: String,
+        #[schema(pattern = "^[0-9a-f]{64}$")]
+        bundled_sha256: String,
+    },
     /// Human superadmin only. Use the worker's private, prepositioned copy.
     Offline {
         confirm: bool,
@@ -370,9 +382,9 @@ pub(super) async fn install_node(
 }
 
 /// Managers can check or apply. Only human superadmins can confirm an offline
-/// replacement on an idle, managed worker excluded from dispatch.
+/// replacement or a rolling update on an idle, managed worker.
 #[utoipa::path(post, path = "/api/v1/servers/{id}/node-update", tag = "Servers", request_body = UpdateNode,
-    params(("X-Jewel-Node-Receipt" = Option<String>, Header, description = "Set to 1 for streamed apply or offline receipts. Check always returns directly.")),
+    params(("X-Jewel-Node-Receipt" = Option<String>, Header, description = "Set to 1 for streamed apply, rollout or offline receipts. Check always returns directly.")),
     responses((status = 200, body = NodeUpdateResult),
         (status = 202, body = NodeReceipt, description = "Replacement admitted. Read the final JSON status after any leading whitespace"),
         (status = 400, description = "Confirmation or host pin required"), (status = 404, description = "Unknown server"),
@@ -390,7 +402,7 @@ pub(super) async fn update_node(
     let confirmed = match request {
         UpdateNode::Check {} => true,
         UpdateNode::Apply { confirm, .. } => confirm,
-        UpdateNode::Offline { confirm, .. } => {
+        UpdateNode::Offline { confirm, .. } | UpdateNode::Rollout { confirm, .. } => {
             if let Err(response) = server_access::admin(&auth, &headers) {
                 return response;
             }
@@ -638,16 +650,38 @@ async fn publish_node(
         return login::limited(Duration::from_secs(10), "probe_busy");
     };
     let offline = matches!(update, Some(UpdateNode::Offline { .. }));
-    let unavailable = || error(StatusCode::CONFLICT, "node_offline_unavailable");
-    let options = match connection_options(&store, &row, !offline).await {
+    let rolling = matches!(update, Some(UpdateNode::Rollout { .. }));
+    let managed = offline || rolling;
+    let unavailable = || {
+        error(
+            StatusCode::CONFLICT,
+            if rolling {
+                "node_rollout_unavailable"
+            } else {
+                "node_offline_unavailable"
+            },
+        )
+    };
+    if let Some(UpdateNode::Rollout {
+        name,
+        host_key_fingerprint,
+        ..
+    }) = &update
+    {
+        if row.name != *name || row.host_key_fingerprint != *host_key_fingerprint {
+            return unavailable();
+        }
+    }
+    let options = match connection_options(&store, &row, !managed).await {
         Ok(options) => options,
-        Err(StoreError::Conflict) if offline => return unavailable(),
+        Err(StoreError::Conflict) if managed => return unavailable(),
         Err(e) => return store_error(e),
     };
     let event = match update {
         None => "server.install_node",
         Some(UpdateNode::Check {}) => "server.check_node_update",
         Some(UpdateNode::Apply { .. }) => "server.update_node",
+        Some(UpdateNode::Rollout { .. }) => "server.rollout_node",
         Some(UpdateNode::Offline { .. }) => "server.update_node_offline",
     };
     let server_id = id.clone();
@@ -661,10 +695,12 @@ async fn publish_node(
         |outcome: &str, arch: Option<&str>, digest: Option<&str>, previous: Option<&str>| {
             audit_event(outcome, arch, digest, previous).to_string()
         };
-    // Both admissions must exclude job and agent dispatch. Never use the
-    // legacy key or the more permissive manager-only admission for offline.
-    let admit = async |event: &str| {
-        if offline {
+    // Recheck the original operator after the slow SSH reads. A rollout
+    // pauses dispatch only at final admission, never for a stale comparison.
+    let admit = async |event: &str, start: bool| {
+        if rolling {
+            store.admit_worker_rollout(token, &row, start, event).await
+        } else if offline {
             store.admit_worker_preparation(token, &row, event).await
         } else {
             store
@@ -672,8 +708,8 @@ async fn publish_node(
                 .await
         }
     };
-    if let Err(e) = admit(&audit("checking_platform", None, None, None)).await {
-        if offline && matches!(e, StoreError::Conflict) {
+    if let Err(e) = admit(&audit("checking_platform", None, None, None), false).await {
+        if managed && matches!(e, StoreError::Conflict) {
             return unavailable();
         }
         return store_error(e);
@@ -709,7 +745,7 @@ async fn publish_node(
     let previous = if let Some(request) = update {
         let comparison = match request {
             UpdateNode::Check {} => installer.checked_digest(&binary).await,
-            UpdateNode::Apply { .. } | UpdateNode::Offline { .. } => {
+            UpdateNode::Apply { .. } | UpdateNode::Offline { .. } | UpdateNode::Rollout { .. } => {
                 installer.installed_digest().await.map(|hash| (hash, None))
             }
         };
@@ -728,6 +764,14 @@ async fn publish_node(
             }
         };
         let checked = |code| audit(code, Some(arch.name()), Some(&digest), Some(&installed));
+        if let UpdateNode::Rollout { arch: target, .. } = &request {
+            if target != arch.name() {
+                if let Err(e) = store.append_audit(&checked("node_update_changed")).await {
+                    return store_error(e);
+                }
+                return error(StatusCode::CONFLICT, "node_update_changed");
+            }
+        }
         match request {
             UpdateNode::Check {} => {
                 if let Err(e) = store
@@ -753,6 +797,11 @@ async fn publish_node(
                 .into_response();
             }
             UpdateNode::Apply {
+                installed_sha256,
+                bundled_sha256,
+                ..
+            }
+            | UpdateNode::Rollout {
                 installed_sha256,
                 bundled_sha256,
                 ..
@@ -786,12 +835,14 @@ async fn publish_node(
             previous.as_deref(),
         )
     };
-    if let Err(e) = admit(&record("started")).await {
-        if offline && matches!(e, StoreError::Conflict) {
-            if let Err(e) = store
-                .append_audit(&record("node_offline_unavailable"))
-                .await
-            {
+    if let Err(e) = admit(&record("started"), true).await {
+        if managed && matches!(e, StoreError::Conflict) {
+            let code = if rolling {
+                "node_rollout_unavailable"
+            } else {
+                "node_offline_unavailable"
+            };
+            if let Err(e) = store.append_audit(&record(code)).await {
                 return store_error(e);
             }
             return unavailable();
@@ -856,7 +907,7 @@ async fn publish_node(
                 return Err(store_error(e));
             }
             if status != StatusCode::OK {
-                if offline {
+                if managed {
                     store
                         .check_admin_session(&token)
                         .await
@@ -868,7 +919,7 @@ async fn publish_node(
                 guard.received(reused, total);
             }
             let result = probes::run(&store, guard, Some(&operator)).await;
-            if offline {
+            if managed {
                 store
                     .check_admin_session(&token)
                     .await

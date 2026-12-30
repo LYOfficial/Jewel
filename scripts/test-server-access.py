@@ -4954,6 +4954,94 @@ def check_git_tokens(member, base, repository, user, manager):
     print('Personal Git tokens: mobile, three locales, one-time display, owner isolation, cancel and revoke OK')
 
 
+def check_worker_rollout(source, base, snapshot, machine):
+    # No real SSH here. Intercept every request to the synthetic workers and
+    # exercise the real admin login, confirmation, reload and UI state machine.
+    page = source.context.new_page()
+    page.set_default_timeout(10000)
+    errors, calls = [], []
+    page.on('pageerror', lambda error: errors.append(type(error).__name__))
+    nodes = []
+    for i, arch in enumerate(['x86_64', 'aarch64', 'x86_64']):
+        node = dict(os='linux', version='1', arch=arch, job_sandbox=1, job_deadline=1, agent_sandbox=1, job_env_pipe=1)
+        nodes.append(dict(machine, id=f'worker-{i}', name=f'worker-{i}', role='trusted' if i == 1 else 'worker',
+                          host=f'host-{i}.invalid', status='ready', host_key_fingerprint='SHA256:' + str(i) * 43,
+                          last_probe=dict(node=node)))
+    servers = base + '/api/v1/servers'
+    page.route(base + '/api/v1/bootstrap', lambda route: route.fulfill(json=dict(snapshot, servers=nodes)))
+    page.route(servers, lambda route: route.fulfill(json=dict(items=nodes)))
+    digests = ['a' * 64, 'b' * 64, 'c' * 64]
+    target = ['c' * 64, 'd' * 64, 'c' * 64]
+    mode = 'success'
+
+    def respond(route):
+        request = route.request
+        assert request.method == 'POST'
+        name = request.url.split('/')[-2]
+        i = next(i for i, n in enumerate(nodes) if n['id'] == name)
+        arch = nodes[i]['last_probe']['node']['arch']
+        body = request.post_data_json
+        calls.append((i, body['action']))
+        if body == dict(action='check'):
+            return route.fulfill(json=dict(arch=arch, installed_sha256=digests[i], bundled_sha256=target[i]))
+        assert request.headers['x-jewel-node-receipt'] == '1'
+        assert body == dict(action='rollout', confirm=True, name=name, arch=arch, installed_sha256=digests[i],
+                            bundled_sha256=target[i], host_key_fingerprint=nodes[i]['host_key_fingerprint'])
+        if mode == 'lost':
+            return route.fulfill(status=202, body='\n{"status":200,')
+        if mode == 'busy':
+            return route.fulfill(status=409, json=dict(error='node_rollout_unavailable'))
+        if mode != 'mismatch':
+            digests[i] = target[i]
+        node = nodes[i]['last_probe']['node']
+        receipt = dict(node=dict(node, job_env_pipe=0) if mode == 'regressed' else node, server=nodes[i])
+        return route.fulfill(status=202, json=dict(status=200, body=receipt))
+
+    page.route(servers + '/worker-*/node-update', respond)
+    page.goto(base + '/#/servers')
+    for lang, mode in [('en', 'lost'), ('zh-TW', 'busy'), ('zh-CN', 'mismatch'), ('zh-CN', 'regressed'), ('zh-CN', 'success')]:
+        calls.clear()
+        digests[:] = ['a' * 64, 'b' * 64, 'c' * 64]
+        m = json.loads((ROOT / f'web/src/i18n/{lang}.json').read_text(encoding='utf8'))
+        page.locator('select:has(option[value="zh-TW"])').first.select_option(lang)
+        page.get_by_role('button', name=m['workerRollout'], exact=True).click()
+        dialog = page.get_by_role('dialog', name=m['workerRollout'])
+        checks = dialog.get_by_role('checkbox')
+        expect(checks).to_have_count(3)
+        for i in [1, 2, 0]:
+            expect(checks.nth(i)).not_to_be_checked()
+            checks.nth(i).check()
+        dialog.get_by_role('button', name=m['rolloutPreview']).click()
+        apply = dialog.get_by_role('button', name=m['rolloutApply'])
+        expect(apply).to_be_enabled()
+        expect(dialog).to_contain_text(m['rolloutCount'].format(2, 3))
+        expect(dialog.locator('[data-rollout-worker="worker-1"]')).to_contain_text(target[1])
+        assert dialog.evaluate('el => el.scrollWidth <= el.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth')
+        preview = [(i, 'check') for i in (1, 2, 0)]
+        assert calls == preview
+        page.once('dialog', lambda d: d.dismiss())
+        apply.click()
+        assert calls == preview
+        page.once('dialog', lambda d: d.accept())
+        apply.click()
+        if mode == 'success':
+            expect(dialog).to_contain_text(m['rolloutDone'].format(2))
+            assert calls == preview + [(1, 'rollout'), (1, 'check'), (0, 'rollout'), (0, 'check')]
+        else:
+            alert = dialog.get_by_role('alert')
+            expect(alert).to_contain_text(m['rolloutStopped'])
+            reasons = {'lost': m['errors']['node_receipt_unknown'], 'busy': m['errors']['node_rollout_unavailable'],
+                       'mismatch': m['rolloutVersion'], 'regressed': m['rolloutCapabilities']}
+            expect(alert).to_contain_text(reasons[mode])
+            assert calls == preview + [(1, 'rollout')] + ([(1, 'check')] if mode == 'mismatch' else [])
+        expect(apply).to_have_count(0)
+        dialog.get_by_role('button', name=m['close'], exact=True).click()
+        expect(dialog).to_have_count(0)
+    assert not errors
+    page.close()
+    print('Rolling updates: mobile tri-lingual preview, exact order, stop on unknown, busy, mismatch and missing capability OK')
+
+
 def check_server_reads(page, base, admin, host, card):
     endpoint = base + '/api/v1/servers'
     data = api('servers', token=admin)['items']
@@ -5798,6 +5886,7 @@ def exercise(directory, admin, password, browser, extra_secrets):
     expect(card.get_by_role('button', name=m['installNode'])).to_be_enabled()
     snapshot = api('bootstrap', token=admin)
     machine = next(s for s in snapshot['servers'] if s['id'] == host)
+    check_worker_rollout(page, base, snapshot, machine)
     alert = page.get_by_role('alert').filter(has_text=m['couldNotLoadDataTryAgain'])
     for code, broken in [(200, dict(snapshot, servers=[dict(machine, labels='{}')])),
                          (200, dict(snapshot, identity=dict(snapshot['identity'], is_superadmin='false'))),

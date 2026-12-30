@@ -613,7 +613,28 @@ exec /usr/bin/sha256sum "$@"
     assert post(update, dict(action='check'), 200) == current
     compose(host, 'unlink', backup)
     print(role, 'node update: digest checks, backup conflict, atomic replacement and replay refusal OK', file=sys.stderr)
+    rollout = dict(apply, action='rollout', arch=current['arch'], name=name, host_key_fingerprint=fingerprint)
+    post(update, rollout, 403, os.environ['JEWEL_API_TOKEN'])
+    if role == 'worker':
+        simulate_old_node(compose, host, node, expected)
+        assert compose(host, 'sha256sum', node).split()[0] == previous
+        post(update, dict(rollout, confirm=False), 400)
+        for stale in (dict(name=name + '-other'), dict(host_key_fingerprint='SHA256:mismatch')):
+            assert post(update, dict(rollout, **stale), 409)['error'] == 'node_rollout_unavailable'
+        wrong_arch = 'aarch64' if rollout['arch'] == 'x86_64' else 'x86_64'
+        for stale in (dict(arch=wrong_arch), dict(bundled_sha256='0' * 64), dict(installed_sha256=expected)):
+            assert post(update, dict(rollout, **stale), 409)['error'] == 'node_update_changed'
+        assert compose(host, 'sha256sum', node).split()[0] == previous
+        probe = post(update, rollout, 200, receipt=True)
+        assert probe['server']['id'] == result['id'] and probe['server']['status'] == 'ready'
+        assert probe['server']['host_key_fingerprint'] == fingerprint and probe['node']['arch'] == current['arch']
+        assert post(update, dict(action='check'), 200) == current
+        assert post(update, rollout, 409)['error'] == 'node_update_changed'
+        assert compose(host, 'sha256sum', backup).split()[0] == previous
+        compose(host, 'unlink', backup)
+        print('Rolling SSH update: identity, architecture, digests, streamed receipt and fresh probe OK', file=sys.stderr)
     if role == 'deploy':
+        assert post(update, rollout, 409)['error'] == 'node_rollout_unavailable'
         # Use the real SSH probe before any deployment or transfer is active.
         server = '/' + result['id']
 

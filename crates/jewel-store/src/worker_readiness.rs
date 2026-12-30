@@ -24,6 +24,56 @@ pub struct WorkerReadinessItem {
 }
 
 impl Store {
+    /// Check again after the SSH comparison. In the final write transaction,
+    /// pause dispatch until a successful probe publishes fresh capabilities.
+    /// The caller holds this host's probe guard through upload and re-probe.
+    pub async fn admit_worker_rollout(
+        &self,
+        session: &str,
+        server: &ServerRecord,
+        drain: bool,
+        event: &str,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        admin_session(&mut tx, session).await?;
+        pinned_host(&mut tx, server).await?;
+        let idle: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM servers s
+             JOIN server_keys k ON k.server_id=s.id AND length(k.ciphertext)>0
+             JOIN server_probes p ON p.server_id=s.id
+             WHERE s.id=? AND s.name=? AND s.status='ready'
+             AND (s.role='worker' OR (s.role='trusted' AND EXISTS(
+                 SELECT 1 FROM trusted_workers w WHERE w.server_id=s.id AND w.fingerprint=s.host_key_fingerprint)))
+             AND NOT EXISTS(SELECT 1 FROM servers other WHERE other.id<>s.id
+                 AND other.status!='revoked' AND other.host_key_fingerprint=s.host_key_fingerprint)
+             AND NOT EXISTS(SELECT 1 FROM server_rotations WHERE server_id=s.id)
+             AND NOT EXISTS(SELECT 1 FROM jobs WHERE runner_server_id=s.id AND state='running')
+             AND NOT EXISTS(SELECT 1 FROM worker_slots WHERE worker=s.id)
+             AND NOT EXISTS(SELECT 1 FROM live_workspaces WHERE worker=s.id))",
+        )
+        .bind(&server.id)
+        .bind(&server.name)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !idle || server.status != "ready" || server.host_key_fingerprint.trim().is_empty() {
+            return Err(StoreError::Conflict);
+        }
+        if drain {
+            // All claim paths require 'ready'. Keep the last known probe and
+            // let the standard guarded scheduler recover after an interruption.
+            sqlx::query("UPDATE servers SET status='degraded' WHERE id=?")
+                .bind(&server.id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("INSERT INTO audit_log(event) VALUES(?)")
+            .bind(event)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// The caller holds the probe guard through preparation and the next probe.
     /// An empty queue alone cannot exclude a new claim after this commit: the
     /// saved capabilities must exclude both job and agent dispatch as well.
@@ -178,6 +228,161 @@ mod tests {
             store.admit_worker_preparation(session, row, PREPARE),
         )
         .await
+    }
+
+    const ROLLOUT: &str = r#"{"event":"server.rollout_node","server_id":"w","actor":"admin"}"#;
+
+    async fn rollout(
+        store: &Store,
+        session: &str,
+        row: &ServerRecord,
+        drain: bool,
+    ) -> Result<(), StoreError> {
+        with_request_actor(
+            "admin".into(),
+            store.admit_worker_rollout(session, row, drain, ROLLOUT),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn rollout_drains_before_new_job_and_agent_claims_until_reprobed(
+    ) -> Result<(), StoreError> {
+        let (store, path, session) = fixture().await?;
+        sqlx::raw_sql(
+            "UPDATE server_probes SET last_probe=json_set(last_probe,'$.node.agent_sandbox',1);
+            INSERT INTO repositories(id,owner,name,default_branch,visibility)
+                VALUES('repo','acme','app','main','private');
+            INSERT INTO tasks(id,repository_id,title,description,mode,merge_policy,max_rework)
+                VALUES('task','repo','App','','single','human_required',1);
+            INSERT INTO runs(id,task_id,state) VALUES('run','task','Queued');
+            INSERT INTO jobs(id,run_id,workflow_name,job_key,trust_level,runner_server_id,state,commands,workflow_deadline)
+                VALUES('build','run','CI','build','presubmit','w','queued','[[\"true\"]]',unixepoch()+600);
+            INSERT INTO agent_dispatch(run_id,phase) VALUES('run','queued')",
+        )
+        .execute(store.pool())
+        .await?;
+        let row = store.server("w").await?;
+        rollout(&store, &session, &row, false).await?;
+        assert_eq!(store.server("w").await?, row);
+        let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("UPDATE jobs SET state='running'")
+            .execute(&mut *tx)
+            .await?;
+        {
+            let pending = rollout(&store, &session, &row, true);
+            tokio::pin!(pending);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut pending)
+                    .await
+                    .is_err()
+            );
+            tx.commit().await?;
+            assert!(matches!(pending.await, Err(StoreError::Conflict)));
+        }
+        assert_eq!(store.server("w").await?, row);
+        sqlx::raw_sql("UPDATE jobs SET state='queued'; UPDATE agent_dispatch SET worker='w'")
+            .execute(store.pool())
+            .await?;
+        assert!(matches!(
+            rollout(&store, &session, &row, true).await,
+            Err(StoreError::Conflict)
+        ));
+        sqlx::raw_sql("UPDATE agent_dispatch SET worker=NULL;
+            CREATE TRIGGER reject_rollout BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT,'failed'); END")
+            .execute(store.pool()).await?;
+        assert!(matches!(
+            rollout(&store, &session, &row, true).await,
+            Err(StoreError::Database(_))
+        ));
+        assert_eq!(store.server("w").await?, row);
+        sqlx::query("DROP TRIGGER reject_rollout")
+            .execute(store.pool())
+            .await?;
+        rollout(&store, &session, &row, true).await?;
+        let held = store.server("w").await?;
+        assert_eq!(held.status, "degraded");
+        assert_eq!(held.last_probe, row.last_probe);
+        assert_eq!(report(&store, &session).await?.workers, 0);
+        assert!(matches!(
+            rollout(&store, &session, &row, true).await,
+            Err(StoreError::Conflict)
+        ));
+        assert!(matches!(
+            store.claim_job("build").await,
+            Err(StoreError::Conflict)
+        ));
+        assert!(store.claim_agent().await?.is_none());
+        let node = serde_json::json!({"job_sandbox":1,"job_deadline":1,"agent_sandbox":1});
+        assert!(matches!(
+            store
+                .record_server_probe(&row, None, Ok((&node, &serde_json::Value::Null)))
+                .await,
+            Err(StoreError::Conflict)
+        ));
+        store
+            .record_server_probe(&held, None, Ok((&node, &serde_json::Value::Null)))
+            .await?;
+        assert_eq!(
+            store.claim_job("build").await?.runner_server_id.as_deref(),
+            Some("w")
+        );
+        assert_eq!(store.claim_agent().await?.unwrap().worker, "w");
+        cleanup(store, path).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rollout_requires_same_admin_pin_name_and_managed_worker() -> Result<(), StoreError> {
+        let (store, path, session) = fixture().await?;
+        let row = store.server("w").await?;
+        assert!(matches!(
+            rollout(&store, "another", &row, true).await,
+            Err(StoreError::Forbidden)
+        ));
+        for change in [
+            "UPDATE servers SET name='renamed'",
+            "UPDATE servers SET name='build', role='deploy'",
+            "UPDATE servers SET role='trusted'",
+            "INSERT INTO trusted_workers VALUES('w','old','admin')",
+        ] {
+            sqlx::query(change).execute(store.pool()).await?;
+            let target = if change.contains("renamed") {
+                row.clone()
+            } else {
+                store.server("w").await?
+            };
+            assert!(matches!(
+                rollout(&store, &session, &target, true).await,
+                Err(StoreError::Conflict)
+            ));
+        }
+        sqlx::raw_sql("UPDATE trusted_workers SET fingerprint='pin';
+            INSERT INTO servers(id,name,host,port,user,role,region,status,host_key_confirmed,host_key_fingerprint)
+            VALUES('dup','alias','host',22,'runner','deploy','test','ready',1,'pin')")
+            .execute(store.pool()).await?;
+        let trusted = store.server("w").await?;
+        assert!(matches!(
+            rollout(&store, &session, &trusted, true).await,
+            Err(StoreError::Conflict)
+        ));
+        sqlx::raw_sql(
+            "UPDATE servers SET status='revoked' WHERE id='dup';
+            UPDATE server_keys SET ciphertext=x'' WHERE server_id='w'",
+        )
+        .execute(store.pool())
+        .await?;
+        assert!(matches!(
+            rollout(&store, &session, &trusted, true).await,
+            Err(StoreError::Conflict)
+        ));
+        sqlx::query("UPDATE server_keys SET ciphertext=x'01' WHERE server_id='w'")
+            .execute(store.pool())
+            .await?;
+        rollout(&store, &session, &trusted, true).await?;
+        assert_eq!(store.server("w").await?.status, "degraded");
+        cleanup(store, path).await;
+        Ok(())
     }
 
     async fn unavailable(store: &Store) -> Result<ServerRecord, StoreError> {

@@ -101,14 +101,14 @@ impl Envelope {
 pub(crate) async fn diagnose(
     tx: &mut Transaction<'_, Sqlite>,
     key: &MasterKey,
-) -> Result<bool, StoreError> {
+) -> Result<Option<usize>, StoreError> {
     if !sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='import_grants')",
     )
     .fetch_one(&mut **tx)
     .await?
     {
-        return Ok(true);
+        return Ok(Some(0));
     }
     if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM import_queue q
@@ -118,12 +118,15 @@ pub(crate) async fn diagnose(
     .fetch_one(&mut **tx)
     .await?
     {
-        return Ok(false);
+        return Ok(None);
     }
     let sample = sqlx::query_as::<_, Envelope>("SELECT * FROM import_grants LIMIT 1")
         .fetch_optional(&mut **tx)
         .await?;
-    Ok(sample.is_none_or(|row| row.open(key).is_ok()))
+    Ok(match sample {
+        None => Some(0),
+        Some(row) => row.open(key).ok().map(|_| 1),
+    })
 }
 
 async fn read(

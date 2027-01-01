@@ -3241,6 +3241,8 @@ docker compose run --rm --no-deps jewel backup --output /data/backups/pre-upgrad
 docker compose cp jewel:/data/backups/pre-upgrade ./pre-upgrade
 # Preserve a copy off-host; retain the previous image tag and the old volume.
 docker compose build jewel
+# On main, rehearse with the candidate image before touching the live database.
+docker compose run --rm --no-deps jewel verify-backup --input /data/backups/pre-upgrade --check-key
 docker compose run --rm --no-deps jewel migrate
 docker compose up -d --no-build jewel
 docker compose exec jewel jewel doctor
@@ -3277,6 +3279,46 @@ the original master key before starting. If activation was interrupted the
 `.restore-in-progress` marker blocks startup; keep that volume for diagnosis
 and repeat the restore on a fresh one. Run `python scripts/test-backup.py`
 with Python 3.11+ after a local debug build to exercise crash recovery and a full restore.
+
+### Verify a backup before upgrading
+
+Use the candidate binary on **main**. The command accepts snapshots from
+`v0.1.0-beta.1`, whose binary predates this command. You can check a completed
+snapshot while the original instance runs. Creating a snapshot still requires
+the [offline procedure](#backup-and-restore). Use only your own trusted backups.
+
+```sh
+jewel verify-backup --input ./pre-upgrade
+# Supply the original JEWEL_MASTER_KEY through the environment.
+mkdir -m 700 ./rehearsal
+jewel verify-backup --input ./pre-upgrade --scratch-dir ./rehearsal --check-key --json
+```
+
+The command copies the snapshot into a private temporary directory. It checks
+the manifest and available digests, validates saved settings, runs SQLite
+integrity and foreign-key checks, checks Git connectivity and tests the same
+migrations and webhook pause as restore. It does not load the live configuration,
+take the service lock, activate a volume or start a listener. Keep the input
+unchanged throughout. A read-only mount works. The temporary copy is removed
+before a success report. After a forced interruption, inspect the scratch
+directory for private `.jewel-verify-*` directories.
+
+Allow room for a full copy plus SQLite migration space. The default is the
+system temporary directory. For larger backups the stock Compose service's
+64 MiB `/tmp` can be too small. Mount an existing private directory writable
+by UID 10001 as `/scratch` and pass `--scratch-dir /scratch`. Keep it outside
+the backup and separate from live repositories.
+
+Stop on any nonzero exit. On success, `--json` returns the backup format,
+repository count (including recycled repositories), `checksums` (v2+),
+`settings` (v3+) and `master_key_samples`. That last value is `null` when
+`--check-key` was omitted. With the flag, the key must be well formed.
+Zero means the snapshot had no credential samples to authenticate it.
+A positive number counts the samples authenticated by the same checks as
+`doctor`, including every registry credential. A mismatch fails the command.
+Keep a tested off-host copy and perform a fresh-volume restore before retiring
+the original. This rehearsal stops before publishing files and cannot establish
+whether the target host will boot or external services will work.
 
 ## Diagnostics
 

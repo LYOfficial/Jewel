@@ -129,6 +129,20 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Rehearse a restore on a temporary copy without opening the live instance.
+    VerifyBackup {
+        #[arg(long)]
+        input: PathBuf,
+        /// Existing private directory with space for a full copy (default: system temp).
+        #[arg(long)]
+        scratch_dir: Option<PathBuf>,
+        /// Also check JEWEL_MASTER_KEY against stored credential samples.
+        #[arg(long)]
+        check_key: bool,
+        /// Print a machine-readable summary on success.
+        #[arg(long)]
+        json: bool,
+    },
     Restore {
         #[arg(long)]
         input: PathBuf,
@@ -152,7 +166,10 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     logging::init();
-    if !matches!(command, Command::GenMasterKey) {
+    if !matches!(
+        command,
+        Command::GenMasterKey | Command::VerifyBackup { .. }
+    ) {
         config::init()?;
     }
     match command {
@@ -167,6 +184,12 @@ async fn main() -> Result<()> {
             println!("database migrations are ready");
         }
         Command::Backup { output } => backup::create(&output).await?,
+        Command::VerifyBackup {
+            input,
+            scratch_dir,
+            check_key,
+            json,
+        } => backup::verify(&input, scratch_dir.as_deref(), check_key, json).await?,
         Command::Restore { input } => backup::restore(&input).await?,
         Command::Serve => serve().await?,
         Command::OpenApi => unreachable!(),

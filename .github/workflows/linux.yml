@@ -9,6 +9,8 @@ on:
       - '.github/workflows/linux.yml'
       - 'scripts/package-linux.sh'
       - 'scripts/test-package.py'
+      - 'scripts/test-backup.py'
+      - 'crates/jewel-server/src/backup.rs'
       - 'scripts/prepare_nodes.py'
       - 'scripts/test-prepare-nodes.py'
       - 'scripts/test-prepare-worker-ssh.py'

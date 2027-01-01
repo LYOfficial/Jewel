@@ -225,6 +225,10 @@ def exercise(root, project, source=None):
         run(project, 'jewel', 'backup', '--output', '/data/backups/pre-upgrade')
         # Keep the source volume, but release its network before starting the restore project.
         compose(project, 'down')
+        verified = run(restored, '-v', volume + ':/original:ro', 'jewel', 'verify-backup',
+                       '--input', '/original/backups/pre-upgrade', '--check-key', '--json')
+        assert json.loads(verified) == dict(format=3, repositories=1, checksums=True, settings=True,
+                                            master_key_samples=1)
         run(restored, '-v', volume + ':/original:ro', 'jewel', 'restore', '--input', '/original/backups/pre-upgrade')
         run(restored, 'jewel', 'migrate')
         destination = start(restored)

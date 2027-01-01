@@ -1342,6 +1342,15 @@ impl Store {
         path: &Path,
         key: Option<&MasterKey>,
     ) -> Result<bool, StoreError> {
+        Ok(Self::diagnose_database_samples(path, key).await?.is_some())
+    }
+
+    /// None means a missing key or a failed check. Some(0) means no stored
+    /// credential could confirm a well-formed key. Never expose row identities.
+    pub async fn diagnose_database_samples(
+        path: &Path,
+        key: Option<&MasterKey>,
+    ) -> Result<Option<usize>, StoreError> {
         use sqlx::{Connection, SqliteConnection};
         let options = SqliteConnectOptions::new().filename(path).read_only(true);
         let mut db = SqliteConnection::connect_with(&options).await?;
@@ -1349,23 +1358,29 @@ impl Store {
         sqlx::query("SELECT state FROM runs LIMIT 1")
             .fetch_optional(&mut *tx)
             .await?;
-        let Some(key) = key else { return Ok(false) };
-        let matches = Self::volume_key_matches(&mut tx, key).await?;
+        let matches = match key {
+            Some(key) => Self::volume_key_samples(&mut tx, key).await?,
+            None => None,
+        };
         tx.commit().await?;
         db.close().await?;
         Ok(matches)
     }
 
-    async fn volume_key_matches(
+    async fn volume_key_samples(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         key: &MasterKey,
-    ) -> Result<bool, StoreError> {
-        if !workflow_values::diagnose(tx, key).await?
-            || !imports::diagnose(tx, key).await?
-            || !registries::diagnose(tx, key).await?
-        {
-            return Ok(false);
-        }
+    ) -> Result<Option<usize>, StoreError> {
+        let Some(workflow) = workflow_values::diagnose(tx, key).await? else {
+            return Ok(None);
+        };
+        let Some(grants) = imports::diagnose(tx, key).await? else {
+            return Ok(None);
+        };
+        let Some(registry) = registries::diagnose(tx, key).await? else {
+            return Ok(None);
+        };
+        let mut samples = workflow + grants + registry;
         for (table, column, query) in [
             ("webhooks", "sealed", "SELECT 'webhook:'||repository_id||':'||id||':'||host, sealed FROM webhooks LIMIT 1"),
             ("server_keys", "ciphertext", "SELECT 'server-key:'||server_id, ciphertext FROM server_keys LIMIT 1"),
@@ -1384,15 +1399,16 @@ impl Store {
             if let Some((aad, mut blob)) = sqlx::query_as::<_, (String, Vec<u8>)>(query)
                 .fetch_optional(&mut **tx).await? {
                 if table == "model_profiles" {
-                    let Ok(decoded) = URL_SAFE_NO_PAD.decode(blob) else { return Ok(false) };
+                    let Ok(decoded) = URL_SAFE_NO_PAD.decode(blob) else { return Ok(None) };
                     blob = decoded;
                 }
                 if key.open(&blob, aad.as_bytes()).is_err() {
-                    return Ok(false);
+                    return Ok(None);
                 }
+                samples += 1;
             }
         }
-        Ok(true)
+        Ok(Some(samples))
     }
 
     /// A single read snapshot, with no repository, user or job identifiers.
@@ -5026,7 +5042,7 @@ async fn check_volume_key(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     key: &MasterKey,
 ) -> Result<(), StoreError> {
-    if Store::volume_key_matches(tx, key).await? {
+    if Store::volume_key_samples(tx, key).await?.is_some() {
         Ok(())
     } else {
         Err(StoreError::InvalidMasterKey)

@@ -111,14 +111,14 @@ pub(super) fn context(repository: &str, id: &str, version: &str) -> Vec<u8> {
 pub(super) async fn diagnose(
     tx: &mut Transaction<'_, Sqlite>,
     key: &MasterKey,
-) -> Result<bool, StoreError> {
+) -> Result<Option<usize>, StoreError> {
     if !sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_credentials')",
     )
     .fetch_one(&mut **tx)
     .await?
     {
-        return Ok(true);
+        return Ok(Some(0));
     }
     let rows = sqlx::query_as::<_, (String, String, String, Vec<u8>)>(
         "SELECT repository,id,version,ciphertext FROM registry_credentials ORDER BY repository LIMIT ?",
@@ -127,27 +127,28 @@ pub(super) async fn diagnose(
     .fetch_all(&mut **tx)
     .await?;
     if rows.len() > MAX_ENTRIES {
-        return Ok(false);
+        return Ok(None);
     }
+    let samples = rows.len();
     for (repository, id, version, ciphertext) in rows {
         if registry_path::validate(&repository).is_err()
             || !valid_id(&id)
             || !valid_revision(&version)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let Ok(bytes) = key.open(&ciphertext, &context(&repository, &id, &version)) else {
-            return Ok(false);
+            return Ok(None);
         };
         if !std::str::from_utf8(&bytes)
             .ok()
             .and_then(|s| s.split_once(':'))
             .is_some_and(|(username, secret)| valid_credentials(username, secret))
         {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(true)
+    Ok(Some(samples))
 }
 
 pub(super) async fn catalog(
@@ -409,7 +410,7 @@ mod tests {
         fixture(async |store, session, key| {
             let mut tx = store.pool.begin().await?;
             sqlx::query("DROP TABLE registry_credentials").execute(&mut *tx).await?;
-            assert!(diagnose(&mut tx, key).await?);
+            assert_eq!(diagnose(&mut tx, key).await?, Some(0));
             tx.rollback().await?;
             sqlx::query("INSERT INTO model_profiles(id,name,base_url,model,protocol,scope,harness,adaptation_status,api_key_ciphertext)
                 VALUES('m','model','url','m','openai_compatible','instance','h','ok',?)")
@@ -431,8 +432,8 @@ mod tests {
             assert_eq!(both.items[0].repository, API);
             assert_eq!(both.items[1].repository, SITE);
             let mut tx = store.pool.begin().await?;
-            assert!(diagnose(&mut tx, key).await?);
-            assert!(!diagnose(&mut tx, &wrong).await?);
+            assert_eq!(diagnose(&mut tx, key).await?, Some(2));
+            assert_eq!(diagnose(&mut tx, &wrong).await?, None);
             tx.commit().await?;
             let foreign: Vec<u8> = sqlx::query_scalar("SELECT ciphertext FROM registry_credentials WHERE repository=?")
                 .bind(API).fetch_one(store.pool()).await?;
@@ -441,7 +442,7 @@ mod tests {
                 sqlx::query("UPDATE registry_credentials SET ciphertext=? WHERE repository=?")
                     .bind(&swapped).bind(SITE).execute(store.pool()).await?;
                 let mut tx = store.pool.begin().await?;
-                assert!(!diagnose(&mut tx, key).await?);
+                assert_eq!(diagnose(&mut tx, key).await?, None);
                 tx.commit().await?;
                 for change in [save(&both, SITE), remove(&both, SITE), save(&both, API)] {
                     assert!(matches!(store.change_registry(session, &change, key).await, Err(StoreError::InvalidMasterKey)));

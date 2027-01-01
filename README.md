@@ -68,7 +68,7 @@ Git 托管一套、Agent 工具一套、CI/CD 又一套?三套账号、三份配
 ## 本机快速开始
 
 1. **新装 Linux amd64** 推荐在 [Releases](https://github.com/LYOfficial/Jewel/releases) 选择一个版本，照该版命令下载并安装 Docker ZIP。安装器会校验提交、ZIP、内部镜像归档和镜像 ID，默认只监听 `127.0.0.1:3000`。需 Docker 经典镜像存储、Compose v2、Git、Bash 和 Python 3.10+，详见[安装条件](docs/OPERATIONS.md#install-from-a-verified-archive)。
-2. **其他环境** 可选 [Linux x86_64 或 ARM64 原生包](docs/OPERATIONS.md#linux-packages)，或在下方从源码构建。已有数据的实例请先[离线备份](docs/OPERATIONS.md#backup-and-restore)，单独保管主密钥。新装命令不能用于升级。
+2. **其他环境** 可选 [Linux x86_64 或 ARM64 原生包](docs/OPERATIONS.md#linux-packages)，或在下方从源码构建。已有数据的实例请先[离线备份](docs/OPERATIONS.md#backup-and-restore)，单独保管主密钥。主线可用 `jewel verify-backup --input ./pre-upgrade --check-key` 在临时副本上[演练恢复](docs/OPERATIONS.md#verify-a-backup-before-upgrading)。新装命令不能用于升级。
 3. **首次使用** 在本机或通过 SSH 转发访问工作台，登录后立即修改初始密码。在「仓库」创建私有仓库，打开「新建文件」并[首次提交](docs/OPERATIONS.md#first-commit-in-the-browser) `README.md`。后续修改在新分支提交并创建拉取请求。这个流程无需模型或外部账号。
 4. **首次运行（主线）** 回到工作台，选择仓库并点击「检查运行条件」。按提示补齐默认分支、编码模型和普通工作机，再填写任务。创建后需在运行页单独派发。[操作说明](docs/OPERATIONS.md#prepare-your-first-agent-run)
 

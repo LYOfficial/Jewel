@@ -261,16 +261,20 @@ pub async fn create(output: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn restore(input: &Path) -> Result<()> {
-    let _lock = lock_data()?;
-    let db = data_path();
-    let root = db.parent().unwrap();
-    for entry in fs::read_dir(root)? {
-        ensure!(
-            entry?.file_name() == LOCK,
-            "restore requires a fresh, empty data directory"
-        );
-    }
+#[derive(Serialize)]
+struct Verification {
+    format: u32,
+    repositories: usize,
+    #[serde(skip)]
+    has_repository_dir: bool,
+    checksums: bool,
+    settings: bool,
+    master_key_samples: Option<usize>,
+}
+
+// Both commands rehearse exactly the same restore through migration and
+// webhook quarantine. Only restore can publish the resulting files.
+async fn prepare_restore(input: &Path, stage: &Path) -> Result<Verification> {
     let path = input.join("manifest.json");
     ensure!(
         fs::symlink_metadata(&path)?.is_file(),
@@ -283,18 +287,17 @@ pub async fn restore(input: &Path) -> Result<()> {
             && manifest.repositories == input.join("repos").try_exists()?,
         "unrecognized or incomplete backup"
     );
-    let stage = Stage::new(root)?;
     let mut files = BTreeMap::new();
-    copy_tree(input, &stage.0, Path::new("jewel.db"), &mut files)?;
+    copy_tree(input, stage, Path::new("jewel.db"), &mut files)?;
     if manifest.repositories {
-        copy_tree(input, &stage.0, Path::new("repos"), &mut files)?;
+        copy_tree(input, stage, Path::new("repos"), &mut files)?;
     }
     if manifest.format >= 3 {
         ensure!(
             fs::symlink_metadata(input.join(CONFIG))?.is_file(),
             "invalid configuration snapshot"
         );
-        copy_tree(input, &stage.0, Path::new(CONFIG), &mut files)?;
+        copy_tree(input, stage, Path::new(CONFIG), &mut files)?;
     }
     if manifest.format >= 2 {
         ensure!(files == manifest.sha256, "backup checksum mismatch");
@@ -302,39 +305,137 @@ pub async fn restore(input: &Path) -> Result<()> {
         eprintln!("legacy v1 snapshot has no checksums; checking SQLite and Git integrity");
     }
     if manifest.format >= 3 {
-        config::check_snapshot(&fs::read_to_string(stage.0.join(CONFIG))?)?;
+        config::check_snapshot(&fs::read_to_string(stage.join(CONFIG))?)?;
     }
-    let snapshot = stage.0.join("jewel.db");
+    let snapshot = stage.join("jewel.db");
     let repos = Store::offline_snapshot(&snapshot, None).await?;
     ensure!(
         manifest.format == 4 || !Store::has_trash_history(&snapshot).await?,
         "repository trash requires format 4"
     );
-    verify_repos(&stage.0, &repos)?;
+    verify_repos(stage, &repos)?;
     Store::preflight_migrations(&snapshot).await?;
     Store::pause_restored_webhooks(&snapshot).await?;
+    Ok(Verification {
+        format: manifest.format,
+        repositories: repos.len(),
+        has_repository_dir: manifest.repositories,
+        checksums: manifest.format >= 2,
+        settings: manifest.format >= 3,
+        master_key_samples: None,
+    })
+}
+
+pub async fn verify(
+    input: &Path,
+    scratch: Option<&Path>,
+    check_key: bool,
+    json: bool,
+) -> Result<()> {
+    let key = check_key
+        .then(super::configured_master_key)
+        .transpose()
+        .context("a valid JEWEL_MASTER_KEY is required for --check-key")?;
+    let input = input.canonicalize().context("cannot locate backup")?;
+    // Canonicalize for the containment check only. Git for Windows does not
+    // accept the verbatim path prefix returned by canonicalize as --git-dir.
+    let scratch = scratch
+        .map(Path::to_owned)
+        .unwrap_or_else(std::env::temp_dir);
+    let resolved = scratch
+        .canonicalize()
+        .context("cannot locate scratch directory")?;
+    ensure!(
+        !resolved.starts_with(&input),
+        "scratch directory must be outside the backup"
+    );
+    let mut temporary = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let stage = temporary.prefix(".jewel-verify-").tempdir_in(scratch)?;
+    let result: Result<Verification> = async {
+        let mut report = prepare_restore(&input, stage.path()).await?;
+        if let Some(key) = key {
+            let samples =
+                Store::diagnose_database_samples(&stage.path().join("jewel.db"), Some(&key))
+                    .await?
+                    .context("master key check failed on the backup")?;
+            report.master_key_samples = Some(samples);
+        }
+        Ok(report)
+    }
+    .await;
+    stage
+        .close()
+        .context("could not remove temporary backup copy")?;
+    let report = result?;
+    if json {
+        println!("{}", serde_json::to_string(&report)?);
+    } else {
+        println!(
+            "Backup v{}: {} repositories. SQLite, Git and restore rehearsal passed.",
+            report.format, report.repositories
+        );
+        println!(
+            "Checksums: {}. Settings: {}.",
+            if report.checksums {
+                "verified"
+            } else {
+                "absent"
+            },
+            if report.settings {
+                "validated"
+            } else {
+                "absent"
+            }
+        );
+        match report.master_key_samples {
+            None => println!("Master key not checked. Use --check-key to check stored samples."),
+            Some(0) => println!("No encrypted samples available to confirm the master key."),
+            Some(n) => println!("Master key authenticated {n} credential samples."),
+        }
+    }
+    Ok(())
+}
+
+pub async fn restore(input: &Path) -> Result<()> {
+    let _lock = lock_data()?;
+    let db = data_path();
+    let root = db.parent().unwrap();
+    for entry in fs::read_dir(root)? {
+        ensure!(
+            entry?.file_name() == LOCK,
+            "restore requires a fresh, empty data directory"
+        );
+    }
+    let stage = Stage::new(root)?;
+    let report = prepare_restore(input, &stage.0).await?;
+    let snapshot = stage.0.join("jewel.db");
     // Fail closed across the activation renames, including after an abrupt exit.
     let marker = root.join(RESTORE);
     File::create_new(&marker)?.sync_all()?;
     super::repository_rename::sync(root)?;
-    if manifest.repositories {
+    if report.has_repository_dir {
         fs::rename(stage.0.join("repos"), root.join("repos"))?;
     }
     // Keep the old host's listeners and paths inert until an operator reviews them.
-    if manifest.format >= 3 {
+    if report.settings {
         fs::rename(stage.0.join(CONFIG), root.join(CONFIG))?;
     }
     fs::rename(snapshot, &db)?;
-    if manifest.format == 4 {
+    if report.format == 4 {
         publish_v4(root, true)?;
     } else {
         fs::remove_file(marker)?;
     }
     println!(
         "restored {} repositories; supply the original master key before startup",
-        repos.len()
+        report.repositories
     );
-    if manifest.format >= 3 {
+    if report.settings {
         println!("review {CONFIG} in the data directory; it is not activated automatically");
     }
     Ok(())

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise a real offline backup after abrupt shutdown, then restore from scratch."""
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -79,6 +80,40 @@ def exercise(root):
         else:
             assert not p.returncode, (p.stdout, p.stderr)
 
+    scratch = root / 'verification scratch'
+    scratch.mkdir()
+
+    def verify(source, *, version=3, expected_repos=2, check_key=True, secret=key, error=None, work=scratch):
+        def inventory():
+            return {p.relative_to(source): (hashlib.sha256(p.read_bytes()).digest() if p.is_file() else None)
+                    for p in source.rglob('*')}
+
+        before = inventory()
+        command = [jewel, 'verify-backup', '--input', source, '--scratch-dir', work, '--json']
+        if check_key:
+            command.append('--check-key')
+        # Never try to load live settings or lock the instance, even while it is serving.
+        scope = dict(env, JEWEL_MASTER_KEY=secret, JEWEL_CONFIG=str(root / 'no-live-config'))
+        result = subprocess.run(command, env=scope, capture_output=True, encoding='utf8', timeout=30)
+        assert inventory() == before and not list(scratch.iterdir())
+        assert all(not v or v not in result.stdout + result.stderr
+                   for v in (secret, token, key, model_secret, workflow_secret, registry_user, registry_secret))
+        if error:
+            assert result.returncode and not result.stdout and error in result.stderr, result.stderr
+            return
+        assert result.returncode == 0, result.stderr
+        summary = json.loads(result.stdout)
+        samples = summary.pop('master_key_samples')
+        assert summary == dict(format=version, repositories=expected_repos,
+                               checksums=version >= 2, settings=version >= 3)
+        if not check_key:
+            assert samples is None
+        elif expected_repos == 0:
+            assert samples == 0
+        else:
+            assert samples >= 3  # model, workflow and registry credentials
+        assert ('no checksums' in result.stderr) == (version == 1)
+
     def serve():
         server = subprocess.Popen([jewel, 'serve'], env=env, stdout=subprocess.DEVNULL)
         try:
@@ -125,6 +160,8 @@ def exercise(root):
     # Bootstrap the remaining schema first, then substitute the original table
     # while offline. Leave one retired registration and a live one to preserve.
     cli('migrate')
+    empty = root / 'fresh'
+    cli('backup', '--output', empty)
     with closing(sqlite3.connect(data / 'jewel.db')) as db:
         triggers = db.execute("SELECT sql FROM sqlite_schema WHERE type='trigger' AND tbl_name='servers'").fetchall()
         assert len(triggers) == 3
@@ -142,6 +179,7 @@ def exercise(root):
     cli('migrate')
     server = serve()
     try:
+        verify(empty, expected_repos=0)
         cli('backup', '--output', backup, error='data directory in use')
         cli('migrate', error='data directory in use')
         api('models', dict(name='offline', model='demo', base_url='https://fixture.invalid/v1',
@@ -340,7 +378,30 @@ def exercise(root):
     cli('restore', '--input', backup, error='empty data directory')
     manifest = json.loads((backup / 'manifest.json').read_text())
     assert manifest['format'] == 3
+    verify(backup)
+    verify(backup, check_key=False, secret=wrong)
+    verify(backup, secret=wrong, error='master key check failed')
+    verify(backup, secret='', error='valid JEWEL_MASTER_KEY')
+    verify(backup, work=backup / 'repos', error='outside the backup')
+    print('Backup rehearsal: no live config, empty database, keys, scratch isolation and cleanup OK')
     snapshot = 'jewel.restored.toml'
+    # Matching digests alone must not pass the rehearsal. The stored TOML
+    # must parse and each database repository must still have a usable HEAD.
+    raw_manifest = (backup / 'manifest.json').read_bytes()
+    for relative, damaged, reason in (
+        (snapshot, b'[broken', 'invalid TOML'),
+        ('repos/admin/demo.git/HEAD', b'broken\n', 'repository integrity check failed'),
+    ):
+        file = backup / relative
+        original = file.read_bytes()
+        try:
+            file.write_bytes(damaged)
+            changed = {**manifest['sha256'], relative: hashlib.sha256(damaged).hexdigest()}
+            (backup / 'manifest.json').write_text(json.dumps(dict(manifest, sha256=changed)), encoding='utf8')
+            verify(backup, error=reason)
+        finally:
+            file.write_bytes(original)
+            (backup / 'manifest.json').write_bytes(raw_manifest)
     settings = tomllib.loads((backup / snapshot).read_text(encoding='utf8'))
     assert settings['http']['port'] == port and settings['bench']['max_cents'] == 7
     assert settings['import']['max_mib'] == 64 and not settings['import']['readonly']
@@ -374,6 +435,7 @@ def exercise(root):
     for file in [backup / 'jewel.db', backup / repo.relative_to(data) / 'HEAD', backup / snapshot]:
         original = file.read_bytes()
         file.write_bytes(original + b'corrupt')
+        verify(backup, error='checksum mismatch')
         cli('restore', '--input', backup, error='checksum mismatch')
         assert not repo.exists() and not (data / 'jewel.db').exists() and not (data / snapshot).exists()
         file.write_bytes(original)
@@ -500,6 +562,8 @@ def exercise(root):
         (backup / 'manifest.json').write_text(json.dumps(manifest), encoding='utf8')
         target = root / f'legacy-{version}'
         env.update(JEWEL_DATA_DIR=str(target))
+        verify(backup, version=version)
+        assert not target.exists()
         cli('restore', '--input', backup)
         assert (target / 'jewel.db').is_file() and not (target / snapshot).exists()
     print('Legacy v1 and v2 restores OK')
@@ -530,8 +594,10 @@ def exercise(root):
     volume = root/'trash-restored'
     env.update(JEWEL_DATA_DIR=str(volume))
     (snapshot4/'manifest.json').write_text(json.dumps(dict(manifest4, format=3)))
+    verify(snapshot4, error='requires format 4')
     cli('restore', '--input', snapshot4, error='requires format 4')
     (snapshot4/'manifest.json').write_text(json.dumps(manifest4))
+    verify(snapshot4, version=4)
     cli('restore', '--input', snapshot4)
     doctor()
     fence = volume/'.restore-in-progress'

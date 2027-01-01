@@ -82,19 +82,22 @@ impl Envelope {
 pub(super) async fn diagnose(
     tx: &mut Transaction<'_, Sqlite>,
     master: &MasterKey,
-) -> Result<bool, StoreError> {
+) -> Result<Option<usize>, StoreError> {
     if !sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_values')",
     )
     .fetch_one(&mut **tx)
     .await?
     {
-        return Ok(true);
+        return Ok(Some(0));
     }
     let sample = sqlx::query_as::<_, Envelope>("SELECT * FROM workflow_values LIMIT 1")
         .fetch_optional(&mut **tx)
         .await?;
-    Ok(sample.is_none_or(|row| row.open(master).is_ok()))
+    Ok(match sample {
+        None => Some(0),
+        Some(row) => row.open(master).ok().map(|_| 1),
+    })
 }
 
 async fn authorize(
